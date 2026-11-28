@@ -169,15 +169,23 @@ The explicit command is retained for compatibility, but it is not required: any
 ordinary actionable comment from the authorised human on an AI-generated PR
 starts a revision the same way. Central AI classifies each comment locally:
 
-- explicit `/ai revise <feedback>` commands work exactly as before;
-- ordinary actionable feedback is accepted as a revision request;
+- explicit `/ai revise <feedback>` commands work exactly as before, including
+  multiline feedback: everything after the command token is the request;
+- ordinary actionable feedback is accepted as a revision request; polite
+  requests phrased as questions ("could you please fix the merge conflict?")
+  count as actionable, while bare discussion questions get an acknowledgement;
+- blank lines, Markdown, bullet points and code blocks in feedback are
+  preserved; feedback never has to fit a formatting convention;
 - recognised but malformed commands (for example `/ai assist` or a bare
   `/ai revise`) get a public reply explaining the valid usage — they are never
   silently ignored;
-- comments that look like a directive but are too vague (or bare questions) get
-  an acknowledgement asking for a concrete change;
+- comments that look like a directive but are too vague get an acknowledgement
+  asking for a concrete change;
 - bot comments, automation status updates, pleasantries and unauthorised
   feedback are ignored silently.
+
+The classifier hands the authorisation gate one JSON object with the complete
+feedback text, so multiline comments are never truncated at the first line.
 
 Central AI acknowledges the request, queues it behind earlier feedback for the
 same PR, checks out the current PR head, and supplies the original issue,

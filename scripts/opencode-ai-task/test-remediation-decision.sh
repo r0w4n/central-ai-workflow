@@ -90,6 +90,8 @@ check "a close-episode decision is announced publicly" \
   "grep -q 'ready for human review' '$PATCH_BODY_FILE'"
 check "the closed episode records the attempt and limit" \
   "grep -q 'attempt=2 max=3 status=ready-for-review' '$PATCH_BODY_FILE'"
+check "the closed episode records the verified head" \
+  "grep -q 'status=ready-for-review run=901 head=2222222222222222222222222222222222222222' '$PATCH_BODY_FILE'"
 check "the close decision never starts an agent run" \
   "[ \"\$(sed -n 's/^proceed=//p' <<<\"\$OUT\" | head -n 1)\" = false ]"
 check "the action is preserved for the workflow" \
@@ -143,6 +145,8 @@ check "the created status comment id is captured" \
   "[ \"\$(sed -n 's/^status_comment_id=//p' <<<\"\$OUT\" | head -n 1)\" = 556 ]"
 check "the in-progress marker carries the episode state" \
   "grep -q 'attempt=1 max=3 status=in_progress' '$PATCH_BODY_FILE'"
+check "the in-progress marker carries the verified head" \
+  "grep -q 'status=in_progress run=901 head=1111111111111111111111111111111111111111' '$PATCH_BODY_FILE'"
 
 # --- 4. skip decisions change nothing -------------------------------------------
 GATE_SKIP='proceed=false reason=no open authorised AI PR acknowledge=silent action=skip

@@ -17,15 +17,23 @@ the four-stage patch-artifact architecture.
   `authorise-revision.sh` applies the pure generic policy. The gate is repeated
   before agent execution, and publication performs a final head check.
 - `feedback-classify.sh` is a pure local classifier for PR comments. It maps
-  explicit `/ai revise` commands, ordinary actionable feedback, vague comments
-  and bare questions, malformed `/ai` commands, pleasantries, and automation
-  markers to acknowledgement classes so the gate never spawns an agent on noise
-  and never silently ignores a recognised command from the authorised user.
+  explicit `/ai revise` commands (including multiline feedback), ordinary
+  actionable feedback, polite requests phrased as questions, vague comments and
+  bare discussion questions, malformed `/ai` commands, pleasantries, and
+  automation markers to acknowledgement classes so the gate never spawns an
+  agent on noise and never silently ignores a recognised command from the
+  authorised user. It emits one JSON object (`{"class":...,"feedback":...}`)
+  whose feedback value preserves the complete multiline comment; the key=value
+  protocol that previously truncated feedback at the first line is gone.
 - `remediation-gate.sh` re-reads the PR, linked issue, persistent remediation
-  state and the failing check runs of the current head;
-  `remediation-authorise.sh` applies the pure episode policy (attempt bounds,
-  deduplication, stale takeover, escalation). The gate is repeated before agent
-  execution, and publication performs the same final head check as revisions.
+  state and the failing check runs of the current head, and re-verifies the
+  head after listing check runs so a concurrent push cannot make the decision
+  stale; `remediation-authorise.sh` applies the pure episode policy (attempt
+  bounds, deduplication, stale takeover, escalation). A ready-for-review close
+  additionally requires verified mergeability (an unknown state is pending
+  verification) and no in-flight revision or remediation run. The gate is
+  repeated before agent execution, and publication performs the same final
+  head check as revisions.
 - `remediation-status.sh` maintains one persistent remediation status comment
   per PR carrying the episode marker, failing checks, attempt/limit, summaries
   and workflow links, including the ready-for-review and human-intervention

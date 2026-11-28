@@ -42,7 +42,11 @@ write token must never be available to the model process.
   diagnostic when check runs cannot be listed, so a permission failure is
   never silently treated as a green or empty result. A ready-for-review
   status is only published when the gate independently verifies that no
-  checks are pending and at least one completed check run passes.
+  checks are pending and at least one completed check run passes, that GitHub
+  reports the pull request mergeable (an unknown or unverified mergeability
+  state is pending verification, never success), that the head whose checks
+  were evaluated is still the current head, and that no revision or remediation
+  run is still in flight.
   Remediation log excerpts are untrusted CI output: they are redacted before
   entering the agent context and withheld entirely when redaction cannot
   verify them.

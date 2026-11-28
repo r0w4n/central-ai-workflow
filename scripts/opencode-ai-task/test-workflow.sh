@@ -109,6 +109,16 @@ assert_not_in "$workflow" "close-episode handling is not re-implemented inline i
   'PROCEED." != true . && .\$\{ACTION\}. = close-episode'
 assert_in "$workflow" "comments cannot select the model" \
   'SPEC_FILE="\$\{ISSUE_SPEC_FILE\}"'
+assert_in "$workflow" "the complete unmodified comment reaches the revision agent spec" \
+  'jq -r ..body. "\$\{COMMENT_DATA_FILE\}"'
+assert_in "$here/remediation-gate.sh" "the gate verifies mergeability from the pull request" \
+  'GATE_PR_MERGEABLE'
+assert_in "$here/remediation-authorise.sh" "unknown mergeability is pending verification, never success" \
+  'mergeability is not verified yet'
+assert_in "$here/remediation-authorise.sh" "merge conflicts block a ready-for-review declaration" \
+  'merge conflicts that must be resolved'
+assert_in "$here/remediation-gate.sh" "the gate re-verifies the head after listing check runs" \
+  'head changed while check runs were being evaluated'
 assert_in "$workflow" "per-PR concurrency never cancels queued feedback" \
   "cancel-in-progress: false"
 

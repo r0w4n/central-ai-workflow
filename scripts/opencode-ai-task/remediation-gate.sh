@@ -78,6 +78,13 @@ COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments"
 while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
   case "${COMMENT_BODY}" in
     *"<!-- central-ai-remediation pr=${PR_NUMBER} "*) ;;
+    *"<!-- central-ai-revision "*)
+      # A revision status comment records whether a human-requested revision
+      # run is still in flight (status=accepted): an outstanding revision must
+      # block a ready-for-review declaration.
+      REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+      continue
+      ;;
     *) continue ;;
   esac
   STATE_COMMENT_ID="${COMMENT_ID}"
@@ -93,6 +100,7 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
   fi
 done <<<"${COMMENTS}"
 [ -z "${STATE_COMMENT_ID}" ] && STATE_STATUS=none
+[ -n "${REVISION_STATUS:-}" ] || REVISION_STATUS=""
 
 # --- Check runs of the current head -------------------------------------------
 # An API failure must be distinguishable from a verified empty or green
@@ -120,6 +128,20 @@ while IFS=$'\t' read -r CR_STATUS CR_CONCLUSION CR_NAME; do
   esac
 done <<<"${CHECK_ROWS}"
 FAILED_CHECKS="$(printf '%s' "${FAILED_CHECKS}" | sort -u | paste -sd'|' -)"
+
+# The head must still be the commit whose check runs were just evaluated: a
+# push between the PR read and the check-run listing would make this decision
+# stale, so the PR is re-read and the head re-verified before any policy runs.
+PR_DATA_NOW="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" ||
+  fail "could not re-read pull request #${PR_NUMBER} after listing check runs"
+HEAD_SHA_NOW="$(jq -r '.head.sha // ""' <<<"${PR_DATA_NOW}")"
+if [ "${HEAD_SHA_NOW}" != "${HEAD_SHA}" ]; then
+  fail "pull request #${PR_NUMBER} head changed while check runs were being evaluated (${HEAD_SHA:0:12} -> ${HEAD_SHA_NOW:0:12}); the evaluation is stale and must be retried"
+fi
+# mergeable is null while GitHub is still computing; treat that as pending
+# verification, never as a green result.
+MERGEABLE="$(jq -r 'if .mergeable == null then "" else (.mergeable | tostring) end' <<<"${PR_DATA_NOW}")"
+MERGEABLE_STATE="$(jq -r '.mergeable_state // ""' <<<"${PR_DATA_NOW}")"
 
 # --- Relation of the current head to the episode's last known head ------------
 RELATION=none
@@ -162,6 +184,9 @@ DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_HEAD_RELATION="${RELATION}" \
   GATE_CHECK_TOTAL="${COMPLETED_TOTAL}" \
   GATE_PENDING_CHECKS="${PENDING_TOTAL}" \
+  GATE_PR_MERGEABLE="${MERGEABLE}" \
+  GATE_PR_MERGEABLE_STATE="${MERGEABLE_STATE}" \
+  GATE_REVISION_STATUS="${REVISION_STATUS}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \
   bash "$(dirname "$0")/remediation-authorise.sh")"
