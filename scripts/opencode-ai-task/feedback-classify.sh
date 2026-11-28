@@ -106,15 +106,17 @@ case "${lower}" in ok) emit non-actionable ;; esac
 # merge conflict?"): it describes a concrete change and is actionable. A bare
 # question without a request ("why does it retrigger?") is discussion.
 request_signal() { # $1 = lowercased comment; request verb must be present
+  # Note: *add* already matches "address", so no separate address pattern.
   case "$1" in
-    *fix*|*resolve*|*update*|*change*|*remove*|*delete*|*add*|*address*|*adjust*|*handle*|*correct*|*rebase*|*merge*|*refactor*|*revert*|*improve*|*revise*|*rework*|*implement*|*support*|*prevent*|*restore*)
+    *fix*|*resolve*|*update*|*change*|*remove*|*delete*|*add*|*adjust*|*handle*|*correct*|*rebase*|*merge*|*refactor*|*revert*|*improve*|*revise*|*rework*|*implement*|*support*|*prevent*|*restore*)
       return 0 ;;
     *) return 1 ;;
   esac
 }
 polite_request() { # $1 = lowercased comment; polite phrasing plus a request
+  # Note: *please* already matches "please fix".
   case "$1" in
-    *please*|*'can you'*|*'could you'*|*'would you'*|*'will you'*|*'please fix'*|*'kindly'*)
+    *please*|*'can you'*|*'could you'*|*'would you'*|*'will you'*|*'kindly'*)
       request_signal "$1" ;;
     *) return 1 ;;
   esac
