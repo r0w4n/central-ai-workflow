@@ -117,7 +117,7 @@ checks_list() {
     ready-for-review)
       echo "### Automatic remediation successful — ready for human review"
       echo
-      echo "All required checks now pass after automatic remediation (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). The pull request is ready for your functional review and merge approval; nothing is merged automatically."
+      echo "All checks pass and the pull request merges cleanly after automatic remediation (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). The pull request is ready for your functional review and merge approval; nothing is merged automatically."
       ;;
   esac
   if [ -n "$RUN_URL" ]; then

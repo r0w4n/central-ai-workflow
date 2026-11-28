@@ -4,6 +4,10 @@
 #
 # Runs the authorisation gate against simulated GitHub event data and verifies
 # each policy scenario without any network access, credentials or model calls.
+# The trigger model under test: an implementation starts only on an explicit
+# Backlog -> Todo move by the authorised user (issues.status_changed) or on an
+# explicit manual dispatch; labels, assignments and every automatic GitHub
+# status transition are refused.
 # Usage: bash scripts/opencode-ai-task/test-authorise.sh
 
 set -euo pipefail
@@ -38,59 +42,82 @@ run_gate() {
   fi
 }
 
-scenario="authorised: r0w4n created issue and applied ai-task"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
+# Baseline environment for a status_changed trigger evaluation: an explicit
+# Backlog -> Todo move by the authorised user, verified live.
+export GATE_TRIGGER=status_changed \
+  GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n GATE_SENDER=r0w4n \
+  GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
+  GATE_REQUIRED_AUTHOR=r0w4n \
+  GATE_ISSUE_STATUS_CATEGORY=planned \
+  GATE_EVENT_STATUS_CATEGORY=planned \
+  GATE_EVENT_STATUS_FROM_CATEGORY=backlog \
+  GATE_ASSIGNMENT_TRIGGERED=false
+
+scenario="allowed: authorised user explicitly moves their issue from Backlog to Todo"
 run_gate allow
 
 scenario="rejected: issue created by another user"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=someone-else \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
+GATE_ISSUE_AUTHOR=someone-else run_gate deny
 
-scenario="rejected: label applied by another user"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=someone-else GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
-
-scenario="rejected: different label applied"
-GATE_EVENT_LABEL=enhancement GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
+scenario="rejected: status change made by another user"
+GATE_SENDER=someone-else run_gate deny
 
 scenario="rejected: closed issue"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=closed GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
+GATE_ISSUE_STATE=closed run_gate deny
 
-scenario="rejected: label applied to a pull request"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=true GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
+scenario="rejected: status event belongs to a pull request"
+GATE_IS_PULL_REQUEST=true run_gate deny
 
 scenario="rejected: empty issue description"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=false \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
-
-scenario="rejected: missing label (labeler spoof attempt via other route)"
-GATE_EVENT_LABEL= GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate deny
+GATE_BODY_NONEMPTY=false run_gate deny
 
 scenario="allowed: case-insensitive login comparison matches GitHub semantics"
-GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=R0W4N \
-GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
-run_gate allow
+GATE_ISSUE_AUTHOR=R0W4N GATE_SENDER=R0w4n run_gate allow
+
+scenario="rejected: event status is not a planned status (Done)"
+GATE_EVENT_STATUS_CATEGORY=completed run_gate deny
+scenario="rejected: event status is not a planned status (In progress)"
+GATE_EVENT_STATUS_CATEGORY=started run_gate deny
+
+scenario="rejected: previous status was not Backlog (created in Todo)"
+GATE_EVENT_STATUS_FROM_CATEGORY=planned run_gate deny
+scenario="rejected: first status assignment (from = none) is not a Backlog move"
+GATE_EVENT_STATUS_FROM_CATEGORY= run_gate deny
+
+# GitHub automatically moves an issue from Backlog to Todo when a person is
+# assigned, with the assigner as the event sender. The timeline correlation is
+# the only available distinction, so it is fail-closed.
+scenario="rejected: status change coincided with an assignment (automatic transition)"
+GATE_ASSIGNMENT_TRIGGERED=true run_gate deny
+
+scenario="rejected: transition could not be verified as intentional (missing timeline evidence)"
+GATE_ASSIGNMENT_TRIGGERED= run_gate deny
+
+# Revalidation: the live status must still be Todo when the decision is made.
+scenario="rejected: live issue status is no longer Todo (stale or redelivered event)"
+GATE_ISSUE_STATUS_CATEGORY=backlog run_gate deny
+scenario="rejected: live issue status is In progress; the event is stale"
+GATE_ISSUE_STATUS_CATEGORY=started run_gate deny
+scenario="rejected: live issue status is Done"
+GATE_ISSUE_STATUS_CATEGORY=completed run_gate deny
+scenario="rejected: live issue status is unknown (status feature unavailable)"
+GATE_ISSUE_STATUS_CATEGORY= run_gate deny
+
+# --- Manual dispatch recovery ---------------------------------------------------
+scenario="allowed: manual dispatch recovery with the issue still in Todo"
+GATE_TRIGGER=dispatch run_gate allow
+
+scenario="allowed: manual dispatch recovery of an interrupted In progress run"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=started run_gate allow
+
+scenario="rejected: manual dispatch from Backlog was never deliberately submitted"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=backlog run_gate deny
+
+scenario="rejected: manual dispatch with an unknown issue status"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY= run_gate deny
+
+scenario="rejected: dispatch by another user"
+GATE_TRIGGER=dispatch GATE_SENDER=someone-else run_gate deny
 
 scenario="configuration error surfaces as failure (rc=1)"
 if env -u GATE_REQUIRED_AUTHOR bash "$gate" >/dev/null 2>&1; then
@@ -101,7 +128,15 @@ else
   echo "PASS: $scenario"
 fi
 
+scenario="configuration error: unknown trigger kind (rc=1)"
+if GATE_TRIGGER=labeled bash "$gate" >/dev/null 2>&1; then
+  fail=$((fail + 1))
+  echo "FAIL: $scenario (expected nonzero exit)"
+else
+  pass=$((pass + 1))
+  echo "PASS: $scenario"
+fi
+
 echo
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
-

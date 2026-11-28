@@ -19,12 +19,19 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
                                failures --------------------------> notify (issue write)
 ```
 
-1. **Authorise** supports two modes. Initial implementation checks the issue
-   author, label, labeler, open state, body, and duplicate state. Revision mode
-   re-reads the immutable feedback comment and verifies the human author, open
-   PR state, Central AI provenance, automation PR author, approved base,
-   same-repository `ai/issue-<n>` head, linked issue, and exact current head
-   SHA. The central policy requires `r0w4n` and `ai-task`.
+1. **Authorise** supports two modes. Initial implementation starts only when
+   the authorised human explicitly moves their own open issue from a Backlog
+   status to a planned status (Todo) using GitHub's native issue statuses
+   (`issues.status_changed`); the gate revalidates the live issue (author,
+   state, status, body, duplicate state), refuses GitHub's automatic
+   transitions (creation, closing, reopening, linked pull requests and
+   assignment-driven moves, correlated through the issue-event timeline), and
+   skips duplicates. Manual dispatch recovery evaluates the same fields
+   against the live issue. Revision mode re-reads the immutable feedback
+   comment and verifies the human author, open PR state, Central AI
+   provenance, automation PR author, approved base, same-repository
+   `ai/issue-<n>` head, linked active issue, and exact current head SHA. The
+   central policy requires the authorised user `r0w4n`; no labels are used.
 2. **Implement** checks out the caller at the runner workspace root, so
    `$GITHUB_WORKSPACE` is the Git repository root, and the central workflow
    under a temporary `automation/` directory that is removed before the agent
@@ -169,15 +176,23 @@ The explicit command is retained for compatibility, but it is not required: any
 ordinary actionable comment from the authorised human on an AI-generated PR
 starts a revision the same way. Central AI classifies each comment locally:
 
-- explicit `/ai revise <feedback>` commands work exactly as before;
-- ordinary actionable feedback is accepted as a revision request;
+- explicit `/ai revise <feedback>` commands work exactly as before, including
+  multiline feedback: everything after the command token is the request;
+- ordinary actionable feedback is accepted as a revision request; polite
+  requests phrased as questions ("could you please fix the merge conflict?")
+  count as actionable, while bare discussion questions get an acknowledgement;
+- blank lines, Markdown, bullet points and code blocks in feedback are
+  preserved; feedback never has to fit a formatting convention;
 - recognised but malformed commands (for example `/ai assist` or a bare
   `/ai revise`) get a public reply explaining the valid usage — they are never
   silently ignored;
-- comments that look like a directive but are too vague (or bare questions) get
-  an acknowledgement asking for a concrete change;
+- comments that look like a directive but are too vague get an acknowledgement
+  asking for a concrete change;
 - bot comments, automation status updates, pleasantries and unauthorised
   feedback are ignored silently.
+
+The classifier hands the authorisation gate one JSON object with the complete
+feedback text, so multiline comments are never truncated at the first line.
 
 Central AI acknowledges the request, queues it behind earlier feedback for the
 same PR, checks out the current PR head, and supplies the original issue,
@@ -226,7 +241,8 @@ state and execution:
 2. Central revalidates everything authoritatively: the PR must be open,
    same-repository, on an approved `ai/issue-<n>` branch, created by the
    approved automation App with Central provenance, and attached to an open
-   labelled issue. Failing checks are re-read from the **current** head commit,
+   issue that is still an active task (Todo or In progress). Failing checks
+   are re-read from the **current** head commit,
    so stale events for superseded commits are dropped instead of remediating.
 3. A single persistent status comment per PR records the episode: current
    status, failing checks, attempt number and limit, corrective summary,
@@ -283,16 +299,29 @@ Maintainers may change a mapping centrally after validating a model and adding
 it to `allowed_model`. Runner sizing remains independent of model selection.
 The draft PR records complexity, model, and central automation SHA.
 
-## Manual and live testing
+## Issue lifecycle and manual testing
 
-The caller exposes manual modes for initial implementation and a failed
-revision retry. Dry-run performs authorisation and duplicate/idempotency checks
-only. For a live end-to-end test, use an open issue authored
-and labelled `ai-task` by `r0w4n`, set `dry_run: false`, then confirm that a
-draft `ai/issue-<n>` PR is created and that a second run is rejected as a
-duplicate. Then add `/ai revise` feedback and confirm the same PR receives one
-descendant commit, its checks rerun, and a second feedback comment produces a
-second commit. Close the scratch PR and delete its branch afterward.
+The status-driven lifecycle uses GitHub's native issue statuses:
+
+| Status | Behaviour |
+|---|---|
+| Backlog | No agent activity. |
+| Todo | Explicitly moving an authorised issue from Backlog here starts the implementation. |
+| In progress | The agent is implementing; Central records this on accept. |
+| In review | GitHub moves the issue itself when the AI pull request is published. |
+| Done | Set automatically when the pull request merges and closes the issue. |
+
+Labels, assignments, commands and manual steps are not required. To use a
+GitHub Projects board, enable status sync on the project so board moves update
+the issue status; both paths produce the same `issues.status_changed` event.
+
+Dry-run performs authorisation, live-status and duplicate/idempotency checks
+only. For a live end-to-end test, use an open issue authored by `r0w4n`, move
+it from Backlog to Todo, and confirm that a `ai/issue-<n>` PR is created, that
+a second move (after resetting to Backlog) is rejected as a duplicate while the
+pull request is open, and that `/ai revise` feedback appends a descendant
+commit with reruns of the consumer checks. Close the scratch PR and delete its
+branch afterward.
 
 ## Production settings
 

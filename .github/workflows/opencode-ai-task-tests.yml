@@ -40,11 +40,13 @@ jobs:
           echo "${RUNNER_TEMP}" >>"${GITHUB_PATH}"
 
       - name: Check workflow syntax
-        # actionlint 1.7.12 predates GitHub's documented job.workflow_* fields.
-        # Ignore only that missing type definition; every other rule remains on.
+        # actionlint 1.7.12 predates GitHub's documented job.workflow_* fields
+        # and the public-preview issues.status_changed activity type.
+        # Ignore only those missing definitions; every other rule remains on.
         run: >-
           actionlint
           -ignore 'property "workflow_(repository|sha|ref)" is not defined'
+          -ignore 'invalid activity type "status_changed" for "issues" Webhook event'
 
       - name: Check shell syntax
         run: |

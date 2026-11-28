@@ -22,6 +22,9 @@ here="$(dirname "$0")"
 deny() { echo "proceed=false reason=$1 acknowledge=${2:-silent}"; exit 0; }
 allow() { echo "proceed=true reason=$1 acknowledge=public"; exit 0; }
 lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# Deny reasons are consumed line-based by the workflow (key=value protocol), so
+# any untrusted comment text quoted in a reason is collapsed to one line.
+single_line() { printf '%s' "$1" | jq -rRs 'gsub("\\s+"; " ")'; }
 # The same GitHub App may surface as '<slug>[bot]' (REST) or 'app/<slug>'
 # (GraphQL/PR-list projections); both identify the approved automation.
 normalise_login() { lowercase "$1" | sed -e 's|^app/||' -e 's|\[bot\]$||'; }
@@ -52,21 +55,21 @@ fi
   deny "workflow actor is not authorised"
 
 CLASSIFICATION="$(GATE_COMMENT_BODY="${comment_body}" bash "${here}/feedback-classify.sh")"
-CLASS="$(sed -n 's/^class=//p' <<<"${CLASSIFICATION}")"
-FEEDBACK="$(sed -n 's/^feedback=//p' <<<"${CLASSIFICATION}")"
+# The classifier emits one JSON object; parse it with jq. The feedback value
+# may span multiple lines, so line-based parsing would silently truncate it.
+CLASS="$(jq -r '.class // ""' <<<"${CLASSIFICATION}")"
+FEEDBACK="$(jq -r '.feedback // ""' <<<"${CLASSIFICATION}")"
 
 case "${CLASS}" in
   revise)
     : ;;
   feedback)
-    # Ordinary actionable feedback: the whole comment is the request.
-    FEEDBACK="${comment_body}"
-    ;;
+    : ;;
   revise-empty)
     deny "the /ai revise command must be followed by feedback describing the requested change" public
     ;;
   unknown-command)
-    deny "the /ai command '${comment_body}' is not recognised; use '/ai revise <feedback>' or write the requested change as an ordinary comment" public
+    deny "the /ai command '$(single_line "${comment_body}")' is not recognised; use '/ai revise <feedback>' or write the requested change as an ordinary comment" public
     ;;
   clarify)
     deny "the comment does not describe a concrete change; reply with the specific change you want, or use '/ai revise <feedback>'" public
@@ -85,7 +88,10 @@ esac
 [ "${GATE_ISSUE_STATE:-}" = open ] || deny "linked issue is not open" public
 [ "$(lowercase "${GATE_ISSUE_AUTHOR:-}")" = "$(lowercase "$required_author")" ] ||
   deny "linked issue author is not authorised" public
-[ "${GATE_ISSUE_LABELLED:-false}" = true ] || deny "linked issue lacks the required AI label" public
+case "${GATE_ISSUE_STATUS_CATEGORY:-}" in
+  planned | started) ;;
+  *) deny "linked issue is not an active AI task (status category '${GATE_ISSUE_STATUS_CATEGORY:-none}')" public ;;
+esac
 [ "${GATE_ISSUE_BODY_NONEMPTY:-false}" = true ] || deny "linked issue description is empty" public
 
 allow "revision request, pull request provenance and linked issue verified"

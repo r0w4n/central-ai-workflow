@@ -13,19 +13,43 @@ the four-stage patch-artifact architecture.
   repository Actions settings that gate publication (`GET /repos/{owner}/
   {repo}/actions/permissions/workflow`) and fails closed with remediation
   before implementation; an unverifiable API warns and continues.
+- `implementation-gate.sh` fetches the live issue for an implementation
+  request, correlates `issues.status_changed` events with the issue-event
+  timeline so GitHub's automatic assignment transitions never start an agent,
+  and delegates the pure trigger policy to `authorise.sh`. API failures exit
+  with explicit diagnostics and are never converted into decisions.
+- `authorise.sh` is the pure policy: only an explicit Backlog -> Todo move by
+  the authorised human (or an explicit manual dispatch on an active issue)
+  starts an agent; labels, assignments and every automatic transition are
+  refused, and the live issue status must still be Todo at decision time.
+- `set-issue-status.sh` records the implementation lifecycle on the issue
+  (an accepted implementation moves it to In progress; GitHub moves a linked
+  issue to In review on PR publication and to Done on merge). Failures are
+  warnings, not authorisation failures, and never re-trigger anything.
+- `dedup-check.sh` prevents duplicate implementations: an existing task branch
+  with an open PR skips quietly; a branch without a PR fails loudly so a
+  previous incomplete run cannot be silently overwritten.
 - `revision-gate.sh` re-reads the PR, immutable comment, and linked issue;
   `authorise-revision.sh` applies the pure generic policy. The gate is repeated
   before agent execution, and publication performs a final head check.
 - `feedback-classify.sh` is a pure local classifier for PR comments. It maps
-  explicit `/ai revise` commands, ordinary actionable feedback, vague comments
-  and bare questions, malformed `/ai` commands, pleasantries, and automation
-  markers to acknowledgement classes so the gate never spawns an agent on noise
-  and never silently ignores a recognised command from the authorised user.
+  explicit `/ai revise` commands (including multiline feedback), ordinary
+  actionable feedback, polite requests phrased as questions, vague comments and
+  bare discussion questions, malformed `/ai` commands, pleasantries, and
+  automation markers to acknowledgement classes so the gate never spawns an
+  agent on noise and never silently ignores a recognised command from the
+  authorised user. It emits one JSON object (`{"class":...,"feedback":...}`)
+  whose feedback value preserves the complete multiline comment; the key=value
+  protocol that previously truncated feedback at the first line is gone.
 - `remediation-gate.sh` re-reads the PR, linked issue, persistent remediation
-  state and the failing check runs of the current head;
-  `remediation-authorise.sh` applies the pure episode policy (attempt bounds,
-  deduplication, stale takeover, escalation). The gate is repeated before agent
-  execution, and publication performs the same final head check as revisions.
+  state and the failing check runs of the current head, and re-verifies the
+  head after listing check runs so a concurrent push cannot make the decision
+  stale; `remediation-authorise.sh` applies the pure episode policy (attempt
+  bounds, deduplication, stale takeover, escalation). A ready-for-review close
+  additionally requires verified mergeability (an unknown state is pending
+  verification) and no in-flight revision or remediation run. The gate is
+  repeated before agent execution, and publication performs the same final
+  head check as revisions.
 - `remediation-status.sh` maintains one persistent remediation status comment
   per PR carrying the episode marker, failing checks, attempt/limit, summaries
   and workflow links, including the ready-for-review and human-intervention

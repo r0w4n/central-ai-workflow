@@ -40,34 +40,67 @@ runs only focused checks while implementing.
 Revision coverage uses realistic GitHub REST and event payloads.
 `test-revision.sh` exercises authorised feedback, empty/malformed commands,
 unauthorised and bot authors, provenance, fork/base/branch checks, closed or
-merged PR rejection, and audit comments. `test-revision-publish.sh` proves two
-consecutive comments add commits to one existing PR branch, no second PR is
-created, and a concurrent head update is refused without overwriting it.
-Static checks cover event routing, per-PR concurrency, App publication,
-protected paths, failure status, and the absence of consumer build logic.
-`test-consumer-setup-actions.sh` exercises a revision head that predates its
-local setup action, nested local action resolution, exact restoration of an
-older head's action files, and failure when the caller has no setup action.
+merged PR rejection, linked-issue status checks, and audit comments. It
+includes the exact Rudiment PR #44
+comment that the historical line-based protocol rejected with "revision
+feedback is empty" and asserts the complete classification → authorisation
+pipeline accepts it with the full feedback preserved, and that multiline
+unknown commands keep the key=value deny protocol single-line.
+`test-revision-publish.sh` proves two consecutive comments add commits to one
+existing PR branch, no second PR is created, and a concurrent head update is
+refused without overwriting it. Static checks cover event routing, per-PR
+concurrency, App publication, protected paths, failure status, the absence of
+consumer build logic, and that the revision task spec receives the complete
+unmodified comment. `test-consumer-setup-actions.sh` exercises a revision head
+that predates its local setup action, nested local action resolution, exact
+restoration of an older head's action files, and failure when the caller has no
+setup action.
+
+The status-driven implementation trigger has dedicated coverage.
+`test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo
+move by the authorised user starts an agent; first status assignments, moves
+between other statuses, other users, closed issues, pull-request issues, empty
+descriptions, assignment-driven automatic transitions and unverified
+transitions are refused; the live status must still be Todo (stale, delayed and
+redelivered events are refused); and manual dispatch recovery requires Todo or
+In progress. `test-implementation-gate.sh` covers the network gate with
+GitHub-shaped stubs: live-issue revalidation, assignment-timeline correlation
+(a fresh assignment blocks, an old assignment does not), explicit API
+diagnostics that are never converted into decisions, and the lifecycle status
+updates of `set-issue-status.sh`. `test-workflow.sh` asserts that the reusable
+workflow and every caller example use `issues.status_changed` with the
+Backlog -> planned conditions and that the `ai-task` label dependency is gone.
 
 Feedback classification and automated remediation have dedicated coverage.
 `test-feedback-classify.sh` pins the classifier contract: explicit
-`/ai revise` commands, malformed commands such as `/ai assist` and bare
-`/ai revise`, ordinary actionable feedback, vague comments and bare questions
-(acknowledged rather than executed), pleasantries, emoji reactions, automation
-markers and blank comments (ignored silently). `test-remediation.sh` covers the
-remediation policy and its network gate: first-failure episodes, attempt
-accounting across pushed corrections, fresh episodes on unrelated heads,
-in-progress deduplication and self-recheck, stale takeover, configurable
-attempt limits, escalation after the limit, `checks-passed` episode closure,
-trigger-actor policy, fork refusal, and the persistent status comment marker
-and lifecycle (in progress, completed, failed, escalated, ready for review).
-`test-remediation-context.sh` covers failing-check retrieval, redacted log
-excerpts, per-job degradation with explicit API diagnostics, and
-`test-remediation-decision.sh` covers the episode-state wiring: a
-close-episode decision updates the status comment to ready-for-review and
-never reaches an agent run, escalation stops the loop with the diagnosis,
-remediate decisions write the in-progress comment, and dry runs change
-nothing.
+`/ai revise` commands (single-line and multiline, with bullets and code
+blocks), malformed commands such as `/ai assist` and bare `/ai revise`, ordinary
+actionable feedback, vague comments and bare discussion questions (acknowledged
+rather than executed), polite requests phrased as questions (executed as
+feedback), leading/trailing whitespace and blank lines, pleasantries, emoji
+reactions, automation markers and blank comments (ignored silently). It also
+pins the structured protocol: the classifier emits exactly one JSON object
+whose feedback value preserves multiline content, quotes and backslashes —
+multiline feedback can no longer be truncated by a key=value line protocol.
+`test-remediation.sh` covers the remediation policy and its network gate:
+first-failure episodes, attempt accounting across pushed corrections, fresh
+episodes on unrelated heads, in-progress deduplication and self-recheck, stale
+takeover, configurable attempt limits, escalation after the limit,
+`checks-passed` episode closure, trigger-actor policy, fork refusal, and the
+persistent status comment marker and lifecycle (in progress, completed, failed,
+escalated, ready for review). A green check-run page can no longer close a
+conflicted PR: mergeability must be verified by GitHub (an unknown state is
+pending verification, never success), an in-flight revision run blocks the
+ready-for-review declaration, a fresh in-progress remediation run blocks it,
+and a head change between the PR read and the check-run listing aborts the gate
+with an explicit stale-evaluation diagnostic — while a conflicted PR may still
+receive remediation for real failures. `test-remediation-context.sh` covers
+failing-check retrieval, redacted log excerpts, per-job degradation with
+explicit API diagnostics, and `test-remediation-decision.sh` covers the
+episode-state wiring: a close-episode decision updates the status comment to
+ready-for-review with the verified head recorded and never reaches an agent
+run, escalation stops the loop with the diagnosis, remediate decisions write
+the in-progress comment, and dry runs change nothing.
 `test-workflow.sh` additionally asserts that remediation is gated to router
 events, silent feedback is never answered publicly, and retry dispatch depends
 on the caller workflow input.

@@ -2,6 +2,8 @@
   "number": 42,
   "state": "open",
   "merged": false,
+  "mergeable": true,
+  "mergeable_state": "clean",
   "title": "ai: issue #17: Improve the metronome",
   "body": "<!-- central-ai-generated-pr -->\n\n## Summary\n\nInitial implementation.\n\nCloses #17",
   "user": {"login": "central-ai-publisher[bot]", "type": "Bot"},

@@ -11,7 +11,7 @@
 # Inputs (environment):
 #   REPOSITORY, PR_NUMBER, REMEDIATION_EVENT (checks-failed|checks-passed)
 #   REQUIRED_AUTHOR, EXPECTED_PR_AUTHOR, APPROVED_BASE_BRANCH
-#   TRIGGER_ACTOR, REQUIRED_LABEL
+#   TRIGGER_ACTOR
 #   MAX_ATTEMPTS        optional attempt limit (default 3)
 #   CURRENT_RUN_ID      optional: this run's id (in-progress recheck)
 # Output: key=value lines; consumed by the authorise job's decision step.
@@ -31,7 +31,6 @@ REQUIRED_AUTHOR="${REQUIRED_AUTHOR:?REQUIRED_AUTHOR is required}"
 EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR:?EXPECTED_PR_AUTHOR is required}"
 APPROVED_BASE_BRANCH="${APPROVED_BASE_BRANCH:?APPROVED_BASE_BRANCH is required}"
 TRIGGER_ACTOR="${TRIGGER_ACTOR:?TRIGGER_ACTOR is required}"
-REQUIRED_LABEL="${REQUIRED_LABEL:-ai-task}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 CURRENT_RUN_ID="${CURRENT_RUN_ID:-}"
 
@@ -78,6 +77,13 @@ COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments"
 while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
   case "${COMMENT_BODY}" in
     *"<!-- central-ai-remediation pr=${PR_NUMBER} "*) ;;
+    *"<!-- central-ai-revision "*)
+      # A revision status comment records whether a human-requested revision
+      # run is still in flight (status=accepted): an outstanding revision must
+      # block a ready-for-review declaration.
+      REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+      continue
+      ;;
     *) continue ;;
   esac
   STATE_COMMENT_ID="${COMMENT_ID}"
@@ -93,6 +99,7 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
   fi
 done <<<"${COMMENTS}"
 [ -z "${STATE_COMMENT_ID}" ] && STATE_STATUS=none
+[ -n "${REVISION_STATUS:-}" ] || REVISION_STATUS=""
 
 # --- Check runs of the current head -------------------------------------------
 # An API failure must be distinguishable from a verified empty or green
@@ -120,6 +127,20 @@ while IFS=$'\t' read -r CR_STATUS CR_CONCLUSION CR_NAME; do
   esac
 done <<<"${CHECK_ROWS}"
 FAILED_CHECKS="$(printf '%s' "${FAILED_CHECKS}" | sort -u | paste -sd'|' -)"
+
+# The head must still be the commit whose check runs were just evaluated: a
+# push between the PR read and the check-run listing would make this decision
+# stale, so the PR is re-read and the head re-verified before any policy runs.
+PR_DATA_NOW="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" ||
+  fail "could not re-read pull request #${PR_NUMBER} after listing check runs"
+HEAD_SHA_NOW="$(jq -r '.head.sha // ""' <<<"${PR_DATA_NOW}")"
+if [ "${HEAD_SHA_NOW}" != "${HEAD_SHA}" ]; then
+  fail "pull request #${PR_NUMBER} head changed while check runs were being evaluated (${HEAD_SHA:0:12} -> ${HEAD_SHA_NOW:0:12}); the evaluation is stale and must be retried"
+fi
+# mergeable is null while GitHub is still computing; treat that as pending
+# verification, never as a green result.
+MERGEABLE="$(jq -r 'if .mergeable == null then "" else (.mergeable | tostring) end' <<<"${PR_DATA_NOW}")"
+MERGEABLE_STATE="$(jq -r '.mergeable_state // ""' <<<"${PR_DATA_NOW}")"
 
 # --- Relation of the current head to the episode's last known head ------------
 RELATION=none
@@ -149,7 +170,7 @@ DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_ISSUE_NUMBER="${ISSUE_NUMBER}" \
   GATE_ISSUE_STATE="$(jq -r '.state // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_AUTHOR="$(jq -r '.user.login // ""' <<<"${ISSUE_DATA}")" \
-  GATE_ISSUE_LABELLED="$(jq -r --arg label "${REQUIRED_LABEL}" 'if any(.labels[]?; .name == $label) then "true" else "false" end' <<<"${ISSUE_DATA}")" \
+  GATE_ISSUE_STATUS_CATEGORY="$(jq -r '.status.category // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")" \
   GATE_EPISODE_STATUS="${STATE_STATUS}" \
   GATE_EPISODE_SHA="${STATE_EPISODE_SHA}" \
@@ -162,6 +183,9 @@ DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_HEAD_RELATION="${RELATION}" \
   GATE_CHECK_TOTAL="${COMPLETED_TOTAL}" \
   GATE_PENDING_CHECKS="${PENDING_TOTAL}" \
+  GATE_PR_MERGEABLE="${MERGEABLE}" \
+  GATE_PR_MERGEABLE_STATE="${MERGEABLE_STATE}" \
+  GATE_REVISION_STATUS="${REVISION_STATUS}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \
   bash "$(dirname "$0")/remediation-authorise.sh")"

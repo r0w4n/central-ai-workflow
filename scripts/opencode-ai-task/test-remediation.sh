@@ -30,7 +30,7 @@ export GATE_PR_AUTOMATION_MARKER=true
 export GATE_ISSUE_NUMBER=17
 export GATE_ISSUE_STATE=open
 export GATE_ISSUE_AUTHOR=r0w4n
-export GATE_ISSUE_LABELLED=true
+export GATE_ISSUE_STATUS_CATEGORY=started
 export GATE_ISSUE_BODY_NONEMPTY=true
 export GATE_TRIGGER_ACTOR='github-actions[bot]'
 export GATE_EPISODE_STATUS=none
@@ -42,6 +42,14 @@ export GATE_PENDING_CHECKS=0
 export GATE_MAX_ATTEMPTS=3
 export GATE_NOW=1000000
 export GATE_STALE_SECONDS=7200
+# Readiness fields (empty means "not verified"); per-test overrides rely on
+# these being exported so temporary assignments reach the gate.
+export GATE_PR_MERGEABLE=''
+export GATE_PR_MERGEABLE_STATE=''
+export GATE_REVISION_STATUS=''
+export GATE_EPISODE_RUN_ID=''
+export GATE_CURRENT_RUN_ID=''
+export GATE_EPISODE_UPDATED_AT=0
 
 OUT="$(run_gate)"
 check "first failure starts an episode" "grep -q '^proceed=true' <<<\"$OUT\""
@@ -56,7 +64,7 @@ GATE_TRIGGER_ACTOR='github-actions[bot]' GATE_FAILED_CHECKS='' OUT="$(run_gate)"
 check "stale events without verifiable failures are skipped" "grep -q '^proceed=false' <<<\"$OUT\""
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' OUT="$(run_gate)"
 check "checks-passed without an episode is skipped" "grep -q 'action=skip' <<<\"$OUT\""
-GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 GATE_HEAD_RELATION=identical OUT="$(run_gate)"
+GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 GATE_HEAD_RELATION=identical GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean OUT="$(run_gate)"
 check "checks-passed closes a verified green episode" "grep -q 'action=close-episode' <<<\"$OUT\""
 check "closing an episode is announced publicly" "grep -q 'acknowledge=public' <<<\"$OUT\""
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 OUT="$(run_gate)"
@@ -65,6 +73,56 @@ GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PENDING_CHECKS=2
 check "checks-passed with pending checks does not close the episode" "grep -q 'still pending' <<<\"$OUT\""
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='Quality assurance / code-and-unit' OUT="$(run_gate)"
 check "checks-passed with recorded failures does not close the episode" "grep -q 'episode stays open' <<<\"$OUT\""
+
+# --- Ready-for-review readiness: mergeability and outstanding runs -------------
+# Regression: Rudiment PR #44 was announced ready for review while GitHub
+# reported the pull request unmergeable (mergeable=false, CONFLICTING) because
+# the close decision relied on check runs alone.
+GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_EPISODE_STATUS=completed \
+  GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0 \
+  GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 \
+  GATE_HEAD_RELATION=identical GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=dirty OUT="$(run_gate)"
+check "a conflicted pull request is never closed as ready for review" \
+  "grep -q 'merge conflicts that must be resolved; readiness cannot be declared' <<<\"\$OUT\" && grep -q 'action=skip' <<<\"\$OUT\""
+GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=unknown OUT="$(run_gate)"
+check "an unverified mergeability state is pending, never success" \
+  "grep -q 'mergeability is not verified yet' <<<\"\$OUT\""
+GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=dirty OUT="$(run_gate)"
+check "a dirty mergeable_state blocks readiness even when mergeable is true" \
+  "grep -q 'merge conflicts that must be resolved' <<<\"\$OUT\""
+GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=unstable GATE_REVISION_STATUS=accepted OUT="$(run_gate)"
+check "an in-flight revision run blocks a ready-for-review close" \
+  "grep -q 'a revision run is still in progress' <<<\"\$OUT\""
+GATE_REVISION_STATUS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 \
+  GATE_EPISODE_RUN_ID=901 GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=999000 GATE_NOW=1000000 OUT="$(run_gate)"
+check "a fresh in-progress remediation run blocks a ready-for-review close" \
+  "grep -q 'a remediation run is still in progress' <<<\"\$OUT\""
+# The remediation run itself may recheck: the owning run closing on green is fine.
+GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_RUN_ID=902 \
+  GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=999000 GATE_NOW=1000000 OUT="$(run_gate)"
+check "the owning run may close its own green episode" "grep -q 'action=close-episode' <<<\"\$OUT\""
+# An abandoned (stale) in-progress state does not block closure: nothing is running.
+GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_RUN_ID=901 \
+  GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=1000 GATE_NOW=1000000 OUT="$(run_gate)"
+check "a stale in-progress remediation state does not block closure" \
+  "grep -q 'action=close-episode' <<<\"\$OUT\""
+# Completed checks with everything verified still closes (regression control).
+GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_RUN_ID=901 \
+  GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=1000 GATE_NOW=1000000 \
+  GATE_REVISION_STATUS=completed OUT="$(run_gate)"
+check "a verified green mergeable episode still closes" "grep -q 'action=close-episode' <<<\"\$OUT\""
+# Restore the checks-failed baseline for the attempt-accounting tests below.
+GATE_REMEDIATION_EVENT=checks-failed
+GATE_FAILED_CHECKS='Quality assurance / code-and-unit|CodeQL (rust)'
+GATE_EPISODE_STATUS=none
+GATE_EPISODE_ATTEMPT=0
+GATE_EPISODE_LAST_HEAD=''
+GATE_HEAD_RELATION=none
+GATE_EPISODE_RUN_ID=''
+GATE_CURRENT_RUN_ID=''
+GATE_EPISODE_UPDATED_AT=0
+GATE_NOW=1000000
+GATE_REVISION_STATUS=''
 GATE_REMEDIATION_EVENT=checks-failed GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0
 GATE_PR_AUTHOR=mallory OUT="$(run_gate)"
 check "PR provenance is enforced" "grep -q 'approved automation' <<<\"$OUT\""
@@ -94,6 +152,14 @@ check "escalation is announced publicly" "grep -q 'acknowledge=public' <<<\"$OUT
 # An escalated episode never re-runs automatically.
 GATE_EPISODE_STATUS=escalated GATE_EPISODE_ATTEMPT=3 OUT="$(run_gate)"
 check "escalated episodes require human intervention" "grep -q 'action=skip' <<<\"$OUT\""
+# The linked issue must still be an active AI task (Todo / In progress /
+# In review); the ai-task label dependency is gone.
+GATE_EPISODE_STATUS=none GATE_ISSUE_STATUS_CATEGORY=backlog OUT="$(run_gate)"
+check "remediation is refused when the linked issue is not an active AI task" \
+  "grep -q 'not an active AI task' <<<\"\$OUT\""
+GATE_ISSUE_STATUS_CATEGORY=started OUT="$(run_gate)"
+check "remediation accepts a linked issue in an active status" \
+  "grep -q '^proceed=true' <<<\"\$OUT\""
 # Configurable limit: cap of one escalates after the first attempt.
 GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=1 GATE_MAX_ATTEMPTS=1 OUT="$(run_gate)"
 check "the attempt limit is configurable" "grep -q 'action=escalate' <<<\"$OUT\""
@@ -144,7 +210,7 @@ chmod +x "$tmp/bin/gh"
 
 OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
   REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
-  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' REQUIRED_LABEL=ai-task \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' \
   MAX_ATTEMPTS=3 GATE_NOW=999999999999 \
   bash "${here}/remediation-gate.sh")"
 check "gate reads the episode state from the sticky comment" "grep -q '^attempt=2$' <<<\"\$OUT\""
@@ -240,6 +306,121 @@ OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_E
   APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
   bash "${here}/remediation-gate.sh")"
 check "a verified failure amid pending checks still remediates" "grep -q '^proceed=true' <<<\"\$OUT\""
+
+# --- Gate-level readiness verification ------------------------------------------
+# A green, completed check-run page must still not close a conflicted PR:
+# the gate reads mergeability from the pull request and the policy refuses a
+# ready-for-review declaration while the PR does not merge cleanly.
+CONFLICTED_PAGE="$(sed -e 's/"mergeable": true/"mergeable": false/' -e 's/"mergeable_state": "clean"/"mergeable_state": "dirty"/' "$fixtures/pull-request.json")"
+GREEN_PAGE='{"total_count":1,"check_runs":[{"name":"checks","id":7009,"status":"completed","conclusion":"success","details_url":""}]}'
+cat >"$tmp/bin/gh" <<FAKEGH
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+  [ "\${prev}" = "--jq" ] && jq_expr="\${arg}"
+  prev="\${arg}"
+done
+case "\$*" in
+  *"pulls/42"*) printf '%s' '${CONFLICTED_PAGE}' | jq -r "\${jq_expr:-.}" ;;
+  *"issues/17"*) jq -r "\${jq_expr:-.}" "$fixtures/issue.json" ;;
+  *"issues/42/comments"*) printf '%s\t%s\t%s\n' "${STATE_COMMENT_ID}" "2026-11-27T10:00:00Z" '${STATE_BODY}' ;;
+  *"check-runs"*)
+    # Green page for the close attempt, failing page for the remediation attempt.
+    if [ "\${REMEDIATION_EVENT:-}" = checks-passed ]; then
+      printf '%s\n' '${GREEN_PAGE}' | jq -r "\${jq_expr:-.}"
+    else
+      printf '%s\n' '${CHECK_RUNS_PAGE}' | jq -r "\${jq_expr:-.}"
+    fi
+    ;;
+  *"compare/"*) echo '{"status":"identical"}' ;;
+  *) echo "unexpected gh call: \$*" >&2; exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/bin/gh"
+OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-passed \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
+  bash "${here}/remediation-gate.sh")"
+check "a green conflicted pull request is not closed as ready for review" \
+  "grep -q 'merge conflicts that must be resolved' <<<\"\$OUT\" && grep -q 'action=skip' <<<\"\$OUT\""
+OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
+  bash "${here}/remediation-gate.sh")"
+check "a conflicted pull request may still receive remediation for real failures" \
+  "grep -q '^proceed=true' <<<\"\$OUT\""
+
+# An in-flight revision run (status=accepted on the revision status comment)
+# blocks a ready-for-review declaration.
+cat >"$tmp/bin/gh" <<FAKEGH
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+  [ "\${prev}" = "--jq" ] && jq_expr="\${arg}"
+  prev="\${arg}"
+done
+case "\$*" in
+  *"pulls/42"*) jq -r "\${jq_expr:-.}" "$fixtures/pull-request.json" ;;
+  *"issues/17"*) jq -r "\${jq_expr:-.}" "$fixtures/issue.json" ;;
+  *"issues/42/comments"*)
+    printf '%s\t%s\t%s\n' "${STATE_COMMENT_ID}" "2026-11-27T10:00:00Z" '${STATE_BODY}'
+    printf '%s\t%s\t%s\n' 9100 "2026-11-27T10:05:00Z" '<!-- central-ai-revision comment=9001 status=accepted run=77 -->'
+    ;;
+  *"check-runs"*) printf '%s\n' '${GREEN_PAGE}' | jq -r "\${jq_expr:-.}" ;;
+  *"compare/"*) echo '{"status":"identical"}' ;;
+  *) echo "unexpected gh call: \$*" >&2; exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/bin/gh"
+OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-passed \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
+  bash "${here}/remediation-gate.sh")"
+check "an in-flight revision run blocks episode closure at the gate" \
+  "grep -q 'a revision run is still in progress' <<<\"\$OUT\""
+
+# The head must still be current after the check runs are listed: a push during
+# evaluation aborts the gate with an explicit stale-evaluation diagnostic.
+HEAD_COUNT_FILE="$tmp/head-calls"
+: >"$HEAD_COUNT_FILE"
+cat >"$tmp/bin/gh" <<FAKEGH
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+  [ "\${prev}" = "--jq" ] && jq_expr="\${arg}"
+  prev="\${arg}"
+done
+case "\$*" in
+  *"pulls/42"*)
+    n=\$(( \$(cat "$HEAD_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
+    echo \$n >"$HEAD_COUNT_FILE"
+    if [ \$n -eq 1 ]; then
+      jq -r "\${jq_expr:-.}" "$fixtures/pull-request.json"
+    else
+      sed 's/1111111111111111111111111111111111111111/9999999999999999999999999999999999999999/' "$fixtures/pull-request.json" | jq -r "\${jq_expr:-.}"
+    fi
+    ;;
+  *"issues/17"*) jq -r "\${jq_expr:-.}" "$fixtures/issue.json" ;;
+  *"issues/42/comments"*) printf '%s\t%s\t%s\n' "${STATE_COMMENT_ID}" "2026-11-27T10:00:00Z" '${STATE_BODY}' ;;
+  *"check-runs"*) printf '%s\n' '${GREEN_PAGE}' | jq -r "\${jq_expr:-.}" ;;
+  *"compare/"*) echo '{"status":"identical"}' ;;
+  *) echo "unexpected gh call: \$*" >&2; exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/bin/gh"
+if OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-passed \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
+  bash "${here}/remediation-gate.sh" 2>"$tmp/err.txt")"; then
+  ko "a head change during evaluation aborts the gate"
+else
+  ok "a head change during evaluation aborts the gate"
+fi
+check "the stale-head diagnostic names the race" \
+  "grep -q 'head changed while check runs were being evaluated' '$tmp/err.txt' && grep -q '::error::' '$tmp/err.txt'"
 
 # A forked head never reaches the policy layer.
 cat >"$tmp/bin/gh" <<FAKEGH

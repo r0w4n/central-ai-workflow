@@ -16,6 +16,8 @@
 #   GATE_FAILED_CHECKS       pipe-separated failing check names (may be empty)
 #   GATE_CHECK_TOTAL         completed check runs verified on the current head
 #   GATE_PENDING_CHECKS      check runs still pending on the current head
+#   GATE_PR_MERGEABLE        "true"|"false"|"" ("" = not verified yet by GitHub)
+#   GATE_PR_MERGEABLE_STATE  dirty|blocked|clean|unstable|unknown|draft|""
 #   GATE_EPISODE_STATUS      none|in_progress|completed|failed|escalated|ready-for-review
 #   GATE_EPISODE_SHA         episode's first failing head commit
 #   GATE_EPISODE_LAST_HEAD   latest head commit known to the episode
@@ -28,6 +30,8 @@
 #                            current head vs GATE_EPISODE_LAST_HEAD
 #   GATE_MAX_ATTEMPTS        configured attempt limit (default 3)
 #   GATE_CURRENT_RUN_ID      this workflow run (recheck bookkeeping)
+#   GATE_REVISION_STATUS     status of the latest revision on the PR
+#                            (accepted = a revision run is still in flight)
 #   GATE_NOW                 epoch seconds now (test injection)
 #   GATE_STALE_SECONDS       in-progress state older than this is abandoned
 #
@@ -109,7 +113,10 @@ esac
 [ "${GATE_ISSUE_STATE:-}" = open ] || deny "linked issue is not open"
 [ "$(lowercase "${GATE_ISSUE_AUTHOR:-}")" = "$(lowercase "${GATE_REQUIRED_AUTHOR:-}")" ] ||
   deny "linked issue author is not authorised"
-[ "${GATE_ISSUE_LABELLED:-false}" = true ] || deny "linked issue lacks the required AI label"
+case "${GATE_ISSUE_STATUS_CATEGORY:-}" in
+  planned | started) ;;
+  *) deny "linked issue is not an active AI task (status category '${GATE_ISSUE_STATUS_CATEGORY:-none}')" ;;
+esac
 [ "${GATE_ISSUE_BODY_NONEMPTY:-false}" = true ] || deny "linked issue description is empty"
 
 # --- Episode bookkeeping -------------------------------------------------------
@@ -162,10 +169,38 @@ case "${GATE_REMEDIATION_EVENT}" in
     if [ "${CHECK_TOTAL}" -lt 1 ]; then
       deny "no completed check runs were verified on the head; readiness cannot be verified" silent
     fi
+    # Readiness verification beyond the check runs: a green head alone never
+    # closes an episode. Mergeability must be verified by GitHub, an unknown
+    # state is pending verification (never success), and no revision or
+    # remediation run may still be in flight.
+    MERGEABLE="${GATE_PR_MERGEABLE:-}"
+    if [ "${GATE_PR_MERGEABLE_STATE:-}" = unknown ]; then
+      MERGEABLE=""
+    fi
+    case "${MERGEABLE}" in
+      true)
+        if [ "${GATE_PR_MERGEABLE_STATE:-}" = dirty ]; then
+          deny "the pull request has merge conflicts that must be resolved; readiness cannot be declared" silent
+        fi
+        ;;
+      false)
+        deny "the pull request has merge conflicts that must be resolved; readiness cannot be declared" silent
+        ;;
+      *)
+        deny "pull-request mergeability is not verified yet; readiness cannot be declared" silent
+        ;;
+    esac
+    if [ "${GATE_REVISION_STATUS:-}" = accepted ]; then
+      deny "a revision run is still in progress; readiness cannot be declared yet" silent
+    fi
+    if [ "${STATUS}" = in_progress ] && [ "${CURRENT_RUN:-}" != "${EPISODE_RUN:-}" ] &&
+      [ "$((NOW - UPDATED_AT))" -lt "${STALE_SECONDS}" ]; then
+      deny "a remediation run is still in progress; readiness cannot be declared yet" silent
+    fi
     case "${STATUS}" in
       none | escalated) deny "no open remediation episode to close" silent ;;
       ready-for-review) deny "remediation episode is already closed as ready for review" silent ;;
-      *) allow "all ${CHECK_TOTAL} completed checks pass; remediation episode closed" public close-episode ;;
+      *) allow "all ${CHECK_TOTAL} completed checks pass and the pull request merges cleanly; remediation episode closed" public close-episode ;;
     esac
     ;;
   checks-failed)
