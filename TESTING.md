@@ -40,7 +40,8 @@ runs only focused checks while implementing.
 Revision coverage uses realistic GitHub REST and event payloads.
 `test-revision.sh` exercises authorised feedback, empty/malformed commands,
 unauthorised and bot authors, provenance, fork/base/branch checks, closed or
-merged PR rejection, and audit comments. It includes the exact Rudiment PR #44
+merged PR rejection, linked-issue status checks, and audit comments. It
+includes the exact Rudiment PR #44
 comment that the historical line-based protocol rejected with "revision
 feedback is empty" and asserts the complete classification → authorisation
 pipeline accepts it with the full feedback preserved, and that multiline
@@ -54,6 +55,21 @@ unmodified comment. `test-consumer-setup-actions.sh` exercises a revision head
 that predates its local setup action, nested local action resolution, exact
 restoration of an older head's action files, and failure when the caller has no
 setup action.
+
+The status-driven implementation trigger has dedicated coverage.
+`test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo
+move by the authorised user starts an agent; first status assignments, moves
+between other statuses, other users, closed issues, pull-request issues, empty
+descriptions, assignment-driven automatic transitions and unverified
+transitions are refused; the live status must still be Todo (stale, delayed and
+redelivered events are refused); and manual dispatch recovery requires Todo or
+In progress. `test-implementation-gate.sh` covers the network gate with
+GitHub-shaped stubs: live-issue revalidation, assignment-timeline correlation
+(a fresh assignment blocks, an old assignment does not), explicit API
+diagnostics that are never converted into decisions, and the lifecycle status
+updates of `set-issue-status.sh`. `test-workflow.sh` asserts that the reusable
+workflow and every caller example use `issues.status_changed` with the
+Backlog -> planned conditions and that the `ai-task` label dependency is gone.
 
 Feedback classification and automated remediation have dedicated coverage.
 `test-feedback-classify.sh` pins the classifier contract: explicit

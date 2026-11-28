@@ -11,10 +11,11 @@ ko() { fail=$((fail + 1)); echo "FAIL: $1"; }
 
 for caller in "$root/examples/generic-opencode-ai-task.yml" "$root/examples/custom-environment-opencode-ai-task.yml"; do
   name="$(basename "$caller")"
-  if grep -q 'types: \[labeled\]' "$caller" && grep -q "github.event.label.name == 'ai-task'" "$caller"; then
-    ok "$name retains issues:labeled and ai-task trigger"
+  if grep -q 'types: \[status_changed\]' "$caller" && grep -q "github.event.action == 'status_changed'" "$caller" \
+    && grep -q "github.event.changes.status.from.category == 'backlog'" "$caller"; then
+    ok "$name retains the status-driven trigger"
   else
-    ko "$name retains issues:labeled and ai-task trigger"
+    ko "$name retains the status-driven trigger"
   fi
   if grep -q 'workflow_dispatch:' "$caller" && grep -q 'dry_run:' "$caller"; then
     ok "$name retains manual dry-run dispatch"

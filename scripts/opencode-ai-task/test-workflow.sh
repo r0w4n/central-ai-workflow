@@ -72,11 +72,27 @@ assert_in "$workflow" "implement job gated on authorisation output" \
   ko "all model-touching stages gated on authorisation"
 assert_in "$workflow" "issue author gate present" \
   "github\.event\.issue\.user\.login"
-assert_in "$workflow" "label application sender gate present" \
+assert_in "$workflow" "status-change sender gate present" \
   "github\.event\.sender\.login"
-[ "$(grep -c "authorise.sh" "$workflow")" -ge 2 ] &&
-  ok "authorisation gate script used in authorise and implement jobs" ||
-  ko "authorisation gate script used in authorise and implement jobs"
+assert_in "$workflow" "implementation is triggered by an explicit Backlog -> planned status move" \
+  "github\.event\.action == 'status_changed'"
+assert_in "$workflow" "the trigger requires the previous status to be Backlog" \
+  "github\.event\.changes\.status\.from\.category == 'backlog'"
+assert_in "$workflow" "the trigger requires a planned (Todo) status" \
+  "github\.event\.status\.category == 'planned'"
+assert_not_in "$workflow" "the ai-task label dependency is removed" \
+  "ai-task'"
+assert_not_in "$workflow" "label events cannot start an agent" \
+  "github\.event\.action == 'labeled'"
+assert_in "$here/authorise.sh" "assignment-driven transitions are refused by the policy" \
+  "coincided with an assignment"
+assert_in "$here/implementation-gate.sh" "the gate script delegates to the pure policy" \
+  'authorise\.sh'
+[ "$(grep -c "implementation-gate.sh" "$workflow")" -ge 2 ] &&
+  ok "implementation gate used in authorise and implement jobs" ||
+  ko "implementation gate used in authorise and implement jobs"
+assert_in "$workflow" "an accepted implementation records the lifecycle status" \
+  'set-issue-status\.sh'
 assert_in "$workflow" "dry-run dispatch mode preserved" \
   "inputs\.dry_run"
 assert_in "$workflow" "consumer setup interface is declared" \
@@ -137,10 +153,10 @@ if block_contains authorise "contents: write"; then
 else
   ok "authorise job has no write permissions"
 fi
-if block_contains authorise "pull-requests: write" && block_contains authorise "issues: read"; then
-  ok "trusted authorise job can acknowledge PR revisions"
+if block_contains authorise "pull-requests: write" && block_contains authorise "issues: write"; then
+  ok "trusted authorise job can acknowledge revisions and record the lifecycle status"
 else
-  ko "trusted authorise job can acknowledge PR revisions"
+  ko "trusted authorise job can acknowledge revisions and record the lifecycle status"
 fi
 pb="$(job_block implement)"
 if block_contains implement "contents: write"; then

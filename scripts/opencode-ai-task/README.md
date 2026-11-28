@@ -13,6 +13,22 @@ the four-stage patch-artifact architecture.
   repository Actions settings that gate publication (`GET /repos/{owner}/
   {repo}/actions/permissions/workflow`) and fails closed with remediation
   before implementation; an unverifiable API warns and continues.
+- `implementation-gate.sh` fetches the live issue for an implementation
+  request, correlates `issues.status_changed` events with the issue-event
+  timeline so GitHub's automatic assignment transitions never start an agent,
+  and delegates the pure trigger policy to `authorise.sh`. API failures exit
+  with explicit diagnostics and are never converted into decisions.
+- `authorise.sh` is the pure policy: only an explicit Backlog -> Todo move by
+  the authorised human (or an explicit manual dispatch on an active issue)
+  starts an agent; labels, assignments and every automatic transition are
+  refused, and the live issue status must still be Todo at decision time.
+- `set-issue-status.sh` records the implementation lifecycle on the issue
+  (an accepted implementation moves it to In progress; GitHub moves a linked
+  issue to In review on PR publication and to Done on merge). Failures are
+  warnings, not authorisation failures, and never re-trigger anything.
+- `dedup-check.sh` prevents duplicate implementations: an existing task branch
+  with an open PR skips quietly; a branch without a PR fails loudly so a
+  previous incomplete run cannot be silently overwritten.
 - `revision-gate.sh` re-reads the PR, immutable comment, and linked issue;
   `authorise-revision.sh` applies the pure generic policy. The gate is repeated
   before agent execution, and publication performs a final head check.

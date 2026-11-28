@@ -30,7 +30,7 @@ export GATE_PR_AUTOMATION_MARKER=true
 export GATE_ISSUE_NUMBER=17
 export GATE_ISSUE_STATE=open
 export GATE_ISSUE_AUTHOR=r0w4n
-export GATE_ISSUE_LABELLED=true
+export GATE_ISSUE_STATUS_CATEGORY=started
 export GATE_ISSUE_BODY_NONEMPTY=true
 export GATE_TRIGGER_ACTOR='github-actions[bot]'
 export GATE_EPISODE_STATUS=none
@@ -152,6 +152,14 @@ check "escalation is announced publicly" "grep -q 'acknowledge=public' <<<\"$OUT
 # An escalated episode never re-runs automatically.
 GATE_EPISODE_STATUS=escalated GATE_EPISODE_ATTEMPT=3 OUT="$(run_gate)"
 check "escalated episodes require human intervention" "grep -q 'action=skip' <<<\"$OUT\""
+# The linked issue must still be an active AI task (Todo / In progress /
+# In review); the ai-task label dependency is gone.
+GATE_EPISODE_STATUS=none GATE_ISSUE_STATUS_CATEGORY=backlog OUT="$(run_gate)"
+check "remediation is refused when the linked issue is not an active AI task" \
+  "grep -q 'not an active AI task' <<<\"\$OUT\""
+GATE_ISSUE_STATUS_CATEGORY=started OUT="$(run_gate)"
+check "remediation accepts a linked issue in an active status" \
+  "grep -q '^proceed=true' <<<\"\$OUT\""
 # Configurable limit: cap of one escalates after the first attempt.
 GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=1 GATE_MAX_ATTEMPTS=1 OUT="$(run_gate)"
 check "the attempt limit is configurable" "grep -q 'action=escalate' <<<\"$OUT\""
@@ -202,7 +210,7 @@ chmod +x "$tmp/bin/gh"
 
 OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
   REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
-  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' REQUIRED_LABEL=ai-task \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' \
   MAX_ATTEMPTS=3 GATE_NOW=999999999999 \
   bash "${here}/remediation-gate.sh")"
 check "gate reads the episode state from the sticky comment" "grep -q '^attempt=2$' <<<\"\$OUT\""

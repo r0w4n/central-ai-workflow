@@ -30,7 +30,7 @@ export GATE_TRIGGER_ACTOR=r0w4n
 export GATE_ISSUE_NUMBER=17
 export GATE_ISSUE_STATE=open
 export GATE_ISSUE_AUTHOR=r0w4n
-export GATE_ISSUE_LABELLED=true
+export GATE_ISSUE_STATUS_CATEGORY=started
 export GATE_ISSUE_BODY_NONEMPTY=true
 
 run_gate() { bash "${here}/authorise-revision.sh"; }
@@ -64,6 +64,12 @@ GATE_PR_STATE=open GATE_PR_MERGED=true OUT="$(run_gate)"
 check "merged PR is rejected" "grep -q 'already merged' <<<\"$OUT\""
 GATE_PR_MERGED=false GATE_PR_HEAD_REPOSITORY=mallory/fork OUT="$(run_gate)"
 check "fork head is rejected" "grep -q 'expected repository' <<<\"$OUT\""
+GATE_PR_HEAD_REPOSITORY=r0w4n/example GATE_ISSUE_STATUS_CATEGORY=backlog OUT="$(run_gate)"
+check "a linked issue that is no longer an active AI task is rejected" \
+  "grep -q 'not an active AI task' <<<\"\$OUT\""
+GATE_ISSUE_STATUS_CATEGORY=started OUT="$(run_gate)"
+check "a linked issue in Todo or In progress still authorises a revision" \
+  "grep -q '^proceed=true' <<<\"\$OUT\""
 GATE_PR_HEAD_REPOSITORY=r0w4n/example GATE_PR_HEAD_BRANCH=feature/not-ai OUT="$(run_gate)"
 check "unexpected head branch is rejected" "grep -q 'approved AI branch' <<<\"$OUT\""
 GATE_PR_HEAD_BRANCH=ai/issue-17 GATE_PR_AUTHOR=mallory OUT="$(run_gate)"
@@ -85,7 +91,7 @@ FAKEGH
 chmod +x "$tmp/bin/gh"
 OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=9001 \
   REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
-  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n REQUIRED_LABEL=ai-task \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n \
   bash "${here}/revision-gate.sh")"
 check "realistic API payload authorises the revision" "grep -q '^proceed=true' <<<\"$OUT\""
 check "gate derives the linked issue" "grep -q '^issue_number=17$' <<<\"$OUT\""
@@ -124,7 +130,7 @@ esac
 FAKEGH
 OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=9002 \
   REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
-  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n REQUIRED_LABEL=ai-task \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n \
   bash "${here}/revision-gate.sh")"
 check "PR #44 regression: gate authorises the multiline comment payload" \
   "grep -q '^proceed=true' <<<\"\$OUT\""

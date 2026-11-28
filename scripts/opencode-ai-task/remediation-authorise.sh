@@ -113,7 +113,10 @@ esac
 [ "${GATE_ISSUE_STATE:-}" = open ] || deny "linked issue is not open"
 [ "$(lowercase "${GATE_ISSUE_AUTHOR:-}")" = "$(lowercase "${GATE_REQUIRED_AUTHOR:-}")" ] ||
   deny "linked issue author is not authorised"
-[ "${GATE_ISSUE_LABELLED:-false}" = true ] || deny "linked issue lacks the required AI label"
+case "${GATE_ISSUE_STATUS_CATEGORY:-}" in
+  planned | started) ;;
+  *) deny "linked issue is not an active AI task (status category '${GATE_ISSUE_STATUS_CATEGORY:-none}')" ;;
+esac
 [ "${GATE_ISSUE_BODY_NONEMPTY:-false}" = true ] || deny "linked issue description is empty"
 
 # --- Episode bookkeeping -------------------------------------------------------

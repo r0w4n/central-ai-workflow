@@ -88,7 +88,10 @@ esac
 [ "${GATE_ISSUE_STATE:-}" = open ] || deny "linked issue is not open" public
 [ "$(lowercase "${GATE_ISSUE_AUTHOR:-}")" = "$(lowercase "$required_author")" ] ||
   deny "linked issue author is not authorised" public
-[ "${GATE_ISSUE_LABELLED:-false}" = true ] || deny "linked issue lacks the required AI label" public
+case "${GATE_ISSUE_STATUS_CATEGORY:-}" in
+  planned | started) ;;
+  *) deny "linked issue is not an active AI task (status category '${GATE_ISSUE_STATUS_CATEGORY:-none}')" public ;;
+esac
 [ "${GATE_ISSUE_BODY_NONEMPTY:-false}" = true ] || deny "linked issue description is empty" public
 
 allow "revision request, pull request provenance and linked issue verified"

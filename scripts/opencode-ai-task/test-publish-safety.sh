@@ -157,11 +157,13 @@ BASE_SHA="$(git -C "$TRUSTED" rev-parse HEAD)"
 )
 make_artifact "$tmp/e2e-art" "$TRUSTED"
 
-# A. authorise (gate, authorised event)
+# A. authorise (gate, authorised status trigger)
 GATE_OUT="$(
-  GATE_EVENT_LABEL=ai-task GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
+  GATE_TRIGGER=status_changed GATE_ISSUE_STATE=open GATE_ISSUE_AUTHOR=r0w4n \
   GATE_SENDER=r0w4n GATE_IS_PULL_REQUEST=false GATE_BODY_NONEMPTY=true \
-  GATE_REQUIRED_AUTHOR=r0w4n GATE_REQUIRED_LABEL=ai-task \
+  GATE_REQUIRED_AUTHOR=r0w4n GATE_ISSUE_STATUS_CATEGORY=planned \
+  GATE_EVENT_STATUS_CATEGORY=planned GATE_EVENT_STATUS_FROM_CATEGORY=backlog \
+  GATE_ASSIGNMENT_TRIGGERED=false \
   bash "$here/authorise.sh"
 )"
 check "authorisation accepts the authorised issue" \

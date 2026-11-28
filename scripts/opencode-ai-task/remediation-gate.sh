@@ -11,7 +11,7 @@
 # Inputs (environment):
 #   REPOSITORY, PR_NUMBER, REMEDIATION_EVENT (checks-failed|checks-passed)
 #   REQUIRED_AUTHOR, EXPECTED_PR_AUTHOR, APPROVED_BASE_BRANCH
-#   TRIGGER_ACTOR, REQUIRED_LABEL
+#   TRIGGER_ACTOR
 #   MAX_ATTEMPTS        optional attempt limit (default 3)
 #   CURRENT_RUN_ID      optional: this run's id (in-progress recheck)
 # Output: key=value lines; consumed by the authorise job's decision step.
@@ -31,7 +31,6 @@ REQUIRED_AUTHOR="${REQUIRED_AUTHOR:?REQUIRED_AUTHOR is required}"
 EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR:?EXPECTED_PR_AUTHOR is required}"
 APPROVED_BASE_BRANCH="${APPROVED_BASE_BRANCH:?APPROVED_BASE_BRANCH is required}"
 TRIGGER_ACTOR="${TRIGGER_ACTOR:?TRIGGER_ACTOR is required}"
-REQUIRED_LABEL="${REQUIRED_LABEL:-ai-task}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 CURRENT_RUN_ID="${CURRENT_RUN_ID:-}"
 
@@ -171,7 +170,7 @@ DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_ISSUE_NUMBER="${ISSUE_NUMBER}" \
   GATE_ISSUE_STATE="$(jq -r '.state // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_AUTHOR="$(jq -r '.user.login // ""' <<<"${ISSUE_DATA}")" \
-  GATE_ISSUE_LABELLED="$(jq -r --arg label "${REQUIRED_LABEL}" 'if any(.labels[]?; .name == $label) then "true" else "false" end' <<<"${ISSUE_DATA}")" \
+  GATE_ISSUE_STATUS_CATEGORY="$(jq -r '.status.category // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")" \
   GATE_EPISODE_STATUS="${STATE_STATUS}" \
   GATE_EPISODE_SHA="${STATE_EPISODE_SHA}" \

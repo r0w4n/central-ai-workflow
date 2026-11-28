@@ -4,5 +4,5 @@
   "title": "Improve the metronome",
   "body": "Implement a responsive metronome control.",
   "user": {"login": "r0w4n", "type": "User"},
-  "labels": [{"name": "ai-task"}]
+  "status": {"id": 4, "name": "In progress", "category": "started"}
 }

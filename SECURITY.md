@@ -16,11 +16,16 @@ write token must never be available to the model process.
   reusable workflow ref to be a full immutable SHA and checks the checkout's
   actual `HEAD`. Implement snapshots these scripts before the agent runs.
 - Authorisation completes before any model or model secret is used. The
-  `r0w4n` author/labeler policy and `ai-task` label are centrally owned.
+  `r0w4n` author/trigger policy is centrally owned. Implementations start only
+  on an explicit Backlog -> Todo move of an authorised issue (or an explicit
+  manual dispatch); labels, assignments and every automatic GitHub status
+  transition are refused, with assignment-driven transitions correlated
+  through the issue-event timeline and refused fail-closed.
 - Revision authorisation is repeated from GitHub API state inside the trusted
   workflow. It binds an immutable comment ID to an authorised human, open
   same-repository PR created by the configured automation bot, approved base,
-  `ai/issue-<n>` head, authorised linked issue, and pinned head SHA. Ordinary
+  `ai/issue-<n>` head, authorised linked issue in an active status, and pinned
+  head SHA. Ordinary
   comments are classified by a pure, local classifier before anything is
   executed; bot comments, automation status updates, pleasantries and
   unauthorised feedback are ignored without spawning an agent.

@@ -1,8 +1,10 @@
 name: OpenCode AI task
 
 on:
+  # An explicit move of an issue from Backlog to Todo starts the
+  # implementation; labels, assignments and automatic transitions never do.
   issues:
-    types: [labeled]
+    types: [status_changed]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -57,12 +59,14 @@ permissions:
 
 jobs:
   ai-task:
-    # The central workflow classifies every PR comment (explicit /ai revise,
-    # ordinary actionable feedback, bots and noise) and revalidates all
-    # authorisation itself; the caller only routes events.
+    # The central workflow owns all classification and authorisation; this
+    # caller only routes events (a Backlog -> Todo move, PR feedback comments
+    # and manual dispatch).
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'issues' && github.event.label.name == 'ai-task') ||
+      (github.event_name == 'issues' && github.event.action == 'status_changed' &&
+       github.event.changes.status.from.category == 'backlog' &&
+       github.event.status.category == 'planned') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request)
     uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@<CENTRAL_RELEASE_SHA>
     with:

@@ -116,7 +116,6 @@ concurrency:
 
 env:
   AUTHORISED_USER: r0w4n
-  REQUIRED_LABEL: ai-task
   OPENCODE_CLI_VERSION: '2.3.2'
 
 jobs:
@@ -133,8 +132,9 @@ jobs:
       (
         inputs.task_mode == 'implementation' &&
         github.event_name == 'issues' &&
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ai-task' &&
+        github.event.action == 'status_changed' &&
+        github.event.changes.status.from.category == 'backlog' &&
+        github.event.status.category == 'planned' &&
         github.event.sender.login == 'r0w4n' &&
         github.event.issue.user.login == 'r0w4n' &&
         github.event.issue.state == 'open' &&
@@ -149,7 +149,9 @@ jobs:
       )
     permissions:
       contents: read
-      issues: read
+      # The authorise job records the accepted implementation on the issue by
+      # moving it to In progress; issue-status choice requires issues: write.
+      issues: write
       # PR timeline comments need this scope in GitHub's current runtime.
       pull-requests: write
       # Failing-check verification through the Checks API.
@@ -208,12 +210,11 @@ jobs:
           EVENT_RUN_ATTEMPT: ${{ github.run_attempt }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          GATE_EVENT_LABEL: ${{ github.event.label.name }}
-          GATE_ISSUE_STATE: ${{ github.event.issue.state }}
-          GATE_ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           GATE_SENDER: ${{ github.event.sender.login }}
-          GATE_IS_PULL_REQUEST: ${{ github.event.issue.pull_request != null }}
-          GATE_BODY_NONEMPTY: ${{ github.event.issue.body != '' }}
+          GATE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
+          GATE_EVENT_STATUS: ${{ toJSON(github.event.status) }}
+          GATE_EVENT_STATUS_FROM: ${{ toJSON(github.event.changes.status.from) }}
+          GATE_EVENT_ISSUE_UPDATED_AT: ${{ github.event.issue.updated_at }}
         run: |
           set -euo pipefail
           case "${TASK_MODE}" in implementation|revision|remediation) ;; *)
@@ -227,23 +228,20 @@ jobs:
               echo "::error::issue_number must be numeric in implementation mode"
               exit 1
             }
-            if [ "${EVENT_NAME}" = workflow_dispatch ]; then
-              ISSUE_DATA="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}")"
-              GATE_ISSUE_AUTHOR="$(jq -r '.user.login' <<<"${ISSUE_DATA}")"
-              GATE_ISSUE_STATE="$(jq -r '.state' <<<"${ISSUE_DATA}")"
-              export GATE_SENDER="${GITHUB_ACTOR}"
-              GATE_IS_PULL_REQUEST="$(jq -r 'if .pull_request == null then "false" else "true" end' <<<"${ISSUE_DATA}")"
-              GATE_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")"
-              export GATE_ISSUE_AUTHOR GATE_ISSUE_STATE GATE_IS_PULL_REQUEST GATE_BODY_NONEMPTY
-              if jq -e --arg label "${REQUIRED_LABEL}" '.labels[] | select(.name == $label)' >/dev/null 2>&1 <<<"${ISSUE_DATA}"; then
-                export GATE_EVENT_LABEL="${REQUIRED_LABEL}"
-              else
-                export GATE_EVENT_LABEL=""
-              fi
-            fi
-            export GATE_REQUIRED_AUTHOR="${AUTHORISED_USER}"
-            export GATE_REQUIRED_LABEL="${REQUIRED_LABEL}"
-            GATE_OUT="$(bash automation/scripts/opencode-ai-task/authorise.sh)"
+            # implementation-gate.sh fetches the LIVE issue (a stale, delayed
+            # or redelivered event must not start an agent), correlates
+            # status_changed events with the issue-event timeline so GitHub's
+            # automatic assignment transitions never start an agent, and
+            # applies the pure trigger policy in authorise.sh. Dispatch
+            # recovery by the authorised user revalidates the same fields.
+            GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+              TRIGGER="${GATE_TRIGGER}" \
+              EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
+              EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
+              EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
+              AUTHORISED_USER="${AUTHORISED_USER}" GATE_SENDER="${GATE_SENDER}" \
+              bash automation/scripts/opencode-ai-task/implementation-gate.sh)"
+            echo "${GATE_OUT}"
             PROCEED="$(sed -n 's/^proceed=\([a-z]*\).*/\1/p' <<<"${GATE_OUT}")"
             REASON="$(sed -n 's/^proceed=[a-z]* reason=\(.*\)$/\1/p' <<<"${GATE_OUT}")"
             if [ "${PROCEED}" = true ]; then
@@ -255,6 +253,16 @@ jobs:
               elif [ "${DEDUP_RC}" -ne 0 ]; then
                 exit "${DEDUP_RC}"
               fi
+            fi
+            # Lifecycle: the agent is implementing this issue. GitHub moves a
+            # linked issue to In review when the AI pull request is published
+            # and to Done when it merges. A status change by the workflow
+            # never re-triggers implementation: the policy only accepts an
+            # explicit Backlog -> planned move by the authorised human.
+            if [ "${PROCEED}" = true ] && [ "${DRY_RUN}" != true ]; then
+              REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+                STATUS="In progress" GH_TOKEN="${GH_TOKEN}" \
+                bash automation/scripts/opencode-ai-task/set-issue-status.sh || true
             fi
             {
               echo "proceed=${PROCEED}"
@@ -284,7 +292,6 @@ jobs:
               CURRENT_RUN_ID="${RUN_ID}" REPOSITORY="${GITHUB_REPOSITORY}" PR_NUMBER="${PR_NUMBER}" \
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
               APPROVED_BASE_BRANCH="${APPROVED_BASE_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
-              REQUIRED_LABEL="${REQUIRED_LABEL}" \
               bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
             echo "${GATE_OUT}"
             # Episode-state transitions and the agent-run decision are owned
@@ -313,7 +320,7 @@ jobs:
           GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" PR_NUMBER="${PR_NUMBER}" COMMENT_ID="${COMMENT_ID}" \
             REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
             APPROVED_BASE_BRANCH="${APPROVED_BASE_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
-            REQUIRED_LABEL="${REQUIRED_LABEL}" bash automation/scripts/opencode-ai-task/revision-gate.sh)"
+            bash automation/scripts/opencode-ai-task/revision-gate.sh)"
           echo "${GATE_OUT}"
           PROCEED="$(sed -n 's/^proceed=\([a-z]*\).*/\1/p' <<<"${GATE_OUT}")"
           REASON="$(sed -n 's/^proceed=[a-z]* reason=\(.*\) acknowledge=[a-z]*$/\1/p' <<<"${GATE_OUT}")"
@@ -502,21 +509,18 @@ jobs:
       - name: Re-check authorisation and pinned PR head
         env:
           GH_TOKEN: ${{ github.token }}
-          GATE_EVENT_LABEL: ${{ github.event.label.name }}
-          GATE_ISSUE_STATE: ${{ github.event.issue.state }}
-          GATE_ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          GATE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
+          GATE_EVENT_STATUS: ${{ toJSON(github.event.status) }}
+          GATE_EVENT_STATUS_FROM: ${{ toJSON(github.event.changes.status.from) }}
+          GATE_EVENT_ISSUE_UPDATED_AT: ${{ github.event.issue.updated_at }}
           GATE_SENDER: ${{ github.event.sender.login }}
-          GATE_IS_PULL_REQUEST: ${{ github.event.issue.pull_request != null }}
-          GATE_BODY_NONEMPTY: ${{ github.event.issue.body != '' }}
-          GATE_REQUIRED_AUTHOR: r0w4n
-          GATE_REQUIRED_LABEL: ai-task
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
             GATE_OUT="$(REMEDIATION_EVENT="${REMEDIATION_EVENT}" MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
               CURRENT_RUN_ID="${GITHUB_RUN_ID}" REPOSITORY="${GITHUB_REPOSITORY}" PR_NUMBER="${PR_NUMBER}" \
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
-              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" REQUIRED_LABEL="${REQUIRED_LABEL}" \
+              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash "${TRUSTED_SCRIPTS}/remediation-gate.sh")"
             grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Remediation authorisation no longer holds."; exit 1; }
             [ "$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}" | head -n 1)" = "${BASE_SHA}" ] || {
@@ -528,7 +532,7 @@ jobs:
           if [ "${TASK_MODE}" = revision ]; then
             GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" PR_NUMBER="${PR_NUMBER}" COMMENT_ID="${COMMENT_ID}" \
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
-              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" REQUIRED_LABEL="${REQUIRED_LABEL}" \
+              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash "${TRUSTED_SCRIPTS}/revision-gate.sh")"
             grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Revision authorisation no longer holds."; exit 1; }
             [ "$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}")" = "${BASE_SHA}" ] || {
@@ -537,21 +541,17 @@ jobs:
             }
             exit 0
           fi
-          if [ -z "${GATE_ISSUE_AUTHOR}" ]; then
-            ISSUE_DATA="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}")"
-            GATE_ISSUE_AUTHOR="$(jq -r '.user.login' <<<"${ISSUE_DATA}")"
-            GATE_ISSUE_STATE="$(jq -r '.state' <<<"${ISSUE_DATA}")"
-            export GATE_SENDER="${GITHUB_ACTOR}"
-            GATE_IS_PULL_REQUEST="$(jq -r 'if .pull_request == null then "false" else "true" end' <<<"${ISSUE_DATA}")"
-            GATE_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")"
-            export GATE_ISSUE_AUTHOR GATE_ISSUE_STATE GATE_IS_PULL_REQUEST GATE_BODY_NONEMPTY
-            if jq -e --arg label "${GATE_REQUIRED_LABEL}" '.labels[] | select(.name == $label)' >/dev/null 2>&1 <<<"${ISSUE_DATA}"; then
-              export GATE_EVENT_LABEL="${GATE_REQUIRED_LABEL}"
-            else
-              export GATE_EVENT_LABEL=""
-            fi
-          fi
-          GATE_OUT="$(bash "${TRUSTED_SCRIPTS}/authorise.sh")"
+          # Implementation mode revalidates the trigger against the LIVE issue
+          # (status must still be Todo) with the same policy as the authorise
+          # job; the decision was made against possibly stale event payloads.
+          GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+            TRIGGER="${GATE_TRIGGER}" \
+            EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
+            EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
+            EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
+            AUTHORISED_USER="${AUTHORISED_USER}" GATE_SENDER="${GATE_SENDER}" \
+            bash "${TRUSTED_SCRIPTS}/implementation-gate.sh")"
+          echo "${GATE_OUT}"
           grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Authorisation no longer holds."; exit 1; }
 
       - name: Fetch trusted task context and select model
