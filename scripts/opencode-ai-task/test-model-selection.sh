@@ -19,7 +19,7 @@ run_selection() {
 }
 
 echo 'ordinary issue body' >"$tmp/default.md"
-if run_selection "$tmp/default.md" && grep -qx 'complexity=medium' "$tmp/out" && grep -qx 'model=opencode-go/glm-5.3-flash' "$tmp/out"; then
+if run_selection "$tmp/default.md" && grep -qx 'complexity=medium' "$tmp/out" && grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out"; then
   ok "missing metadata uses the documented medium default"
 else
   ko "missing metadata uses the documented medium default"
@@ -27,16 +27,18 @@ fi
 
 for complexity in simple medium complex; do
   printf '<!-- ai-task-config\ncomplexity: %s\n-->\n' "$complexity" >"$tmp/$complexity.md"
-  if run_selection "$tmp/$complexity.md" && grep -qx "complexity=$complexity" "$tmp/out"; then
-    ok "$complexity complexity is accepted"
+  expected_model='opencode/deepseek-v4.1-flash-free'
+  if [ "$complexity" = complex ]; then expected_model='opencode-go/glm-5.3-flash'; fi
+  if run_selection "$tmp/$complexity.md" && grep -qx "complexity=$complexity" "$tmp/out" && grep -qx "model=$expected_model" "$tmp/out"; then
+    ok "$complexity complexity selects the expected model"
   else
-    ko "$complexity complexity is accepted"
+    ko "$complexity complexity selects the expected model"
   fi
 done
 
 cat >"$tmp/override.md" <<'EOF'
 <!-- ai-task-config
-complexity: complex
+complexity: medium
 model: opencode-go/glm-5.3-flash
 -->
 EOF
@@ -44,6 +46,18 @@ if run_selection "$tmp/override.md" && grep -qx 'model=opencode-go/glm-5.3-flash
   ok "approved explicit model override is accepted"
 else
   ko "approved explicit model override is accepted"
+fi
+
+cat >"$tmp/free-override.md" <<'EOF'
+<!-- ai-task-config
+complexity: complex
+model: opencode/deepseek-v4.1-flash-free
+-->
+EOF
+if run_selection "$tmp/free-override.md" && grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out"; then
+  ok "approved free model can override complex tasks"
+else
+  ko "approved free model can override complex tasks"
 fi
 
 cat >"$tmp/rejected.md" <<'EOF'

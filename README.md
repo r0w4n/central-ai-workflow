@@ -292,9 +292,18 @@ exact member of the central allowlist. Duplicate blocks, unknown fields,
 unsupported complexity values, malformed content, and unapproved models fail
 closed.
 
-Mappings live in [`config/models.conf`](config/models.conf). All three classes
-currently map to the previously validated model
-`opencode-go/glm-5.3-flash`; no unverified identifiers have been invented.
+Mappings live in [`config/models.conf`](config/models.conf). Simple and medium
+(default) tasks select `opencode/deepseek-v4.1-flash-free`; complex tasks
+select `opencode-go/glm-5.3-flash`. An explicit approved model override in the
+original issue can select either tier independently of complexity. Ordinary
+issues therefore require no additional metadata to use the free tier.
+
+DeepSeek's free model is a temporary offer documented in the
+[OpenCode model catalogue](https://opencode.ai/docs/console/models/).
+The existing API credential is retained; verify access from the pinned CLI
+and GitHub runner before rolling out to consumer repositories. If the free
+model is unavailable or rate limited, the task fails rather than automatically
+consuming paid allowance. There is no automatic model fallback.
 Maintainers may change a mapping centrally after validating a model and adding
 it to `allowed_model`. Runner sizing remains independent of model selection.
 The draft PR records complexity, model, and central automation SHA.
