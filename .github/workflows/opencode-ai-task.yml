@@ -211,6 +211,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GATE_SENDER: ${{ github.event.sender.login }}
           GATE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
+          GATE_EVENT_LABEL: ${{ github.event.label.name }}
           GATE_EVENT_STATUS: ${{ toJSON(github.event.status) }}
           GATE_EVENT_STATUS_FROM: ${{ toJSON(github.event.changes.status.from) }}
           GATE_EVENT_ISSUE_UPDATED_AT: ${{ github.event.issue.updated_at }}
@@ -510,6 +511,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GATE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
+          GATE_EVENT_LABEL: ${{ github.event.label.name }}
           GATE_EVENT_STATUS: ${{ toJSON(github.event.status) }}
           GATE_EVENT_STATUS_FROM: ${{ toJSON(github.event.changes.status.from) }}
           GATE_EVENT_ISSUE_UPDATED_AT: ${{ github.event.issue.updated_at }}
@@ -546,6 +548,7 @@ jobs:
           # job; the decision was made against possibly stale event payloads.
           GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
             TRIGGER="${GATE_TRIGGER}" \
+            EVENT_LABEL="${GATE_EVENT_LABEL}" \
             EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
             EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
             EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
