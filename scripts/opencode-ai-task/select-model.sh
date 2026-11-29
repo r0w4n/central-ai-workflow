@@ -82,21 +82,22 @@ case "${complexity}" in
   *) fail "unsupported complexity '${complexity}'" ;;
 esac
 
-# An unlabelled task always runs the free model, regardless of complexity.
+# An unlabelled task always runs GLM-5.3 Flash on Go, regardless of complexity.
 # Reject obsolete model metadata rather than silently overriding the label policy.
 [ -z "${explicit_model}" ] || fail "model: issue metadata is no longer supported; choose an ai-model: issue label"
 for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; do
-  [ "${configured_model}" = 'opencode/deepseek-v4.1-flash-free' ] ||
-    fail "complexity mappings must default to DeepSeek Free; use ai-model: labels for paid models"
+  [ "${configured_model}" = 'opencode-go/glm-5.3-flash' ] ||
+    fail "complexity mappings must default to GLM-5.3 Flash; use ai-model: labels for overrides"
 done
 
-selected_model='opencode/deepseek-v4.1-flash-free'
+selected_model='opencode-go/glm-5.3-flash'
 label_count=0
 while IFS= read -r model_label; do
   [ -n "${model_label}" ] || continue
   label_count=$((label_count + 1))
   [ "${label_count}" -le 1 ] || fail "multiple ai-model: labels are not permitted"
   case "${model_label}" in
+    ai-model:free) selected_model='opencode/deepseek-v4.1-flash-free' ;;
     ai-model:glm-5.3-flash) selected_model='opencode-go/glm-5.3-flash' ;;
     ai-model:glm-5.3) selected_model='opencode-go/glm-5.3' ;;
     ai-model:codex) selected_model='openai/gpt-5.3-codex' ;;
