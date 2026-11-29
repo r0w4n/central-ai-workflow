@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prove that the separately checked-out central scripts match the immutable
-# revision used by the reusable workflow invocation.
+# job.workflow_sha of the reusable workflow. GitHub may report workflow_ref
+# as either an immutable SHA or a mutable @refs/heads/main reference.
 
 set -euo pipefail
 
@@ -18,8 +19,10 @@ actual="$(git -C "${AUTOMATION_REPO}" rev-parse HEAD)"
   fail "trusted scripts resolved to ${actual}, expected ${AUTOMATION_SHA}"
 
 case "${WORKFLOW_REF}" in
-  *@"${AUTOMATION_SHA}") ;;
-  *) fail "reusable workflow ref and automation_ref differ (${WORKFLOW_REF})" ;;
+  r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@"${AUTOMATION_SHA}" | \\
+  r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@refs/heads/main)
+    ;;
+  *) fail "unrecognised reusable workflow ref (${WORKFLOW_REF})" ;;
 esac
 
 echo "Trusted automation checkout verified at ${AUTOMATION_SHA}."
