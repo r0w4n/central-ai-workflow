@@ -432,6 +432,12 @@ assert_in "$workflow" "target checkout has its own path" \
   "path: target"
 assert_in "$workflow" "model selection runs from trusted scripts" \
   'TRUSTED_SCRIPTS\}/select-model.sh'
+assert_in "$workflow" "selected model is always run at high effort" \
+  '--model "\$\{MODEL\}#\$\{MODEL_VARIANT\}"'
+assert_in "$workflow" "live issue labels are used for model selection" \
+  'ISSUE_LABELS_FILE="\$\{ISSUE_DATA_FILE\}"'
+assert_in "$workflow" "Codex is explicitly provisioned as an optional secret" \
+  'OPENAI_API_KEY:'
 assert_in "$workflow" "model mapping is centrally owned" \
   'automation/config/models.conf'
 assert_not_in "$workflow" "caller repository variables cannot select arbitrary models" \
