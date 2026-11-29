@@ -94,9 +94,15 @@ checks_list() {
       fi
       ;;
     escalated)
-      echo "### Automatic remediation limit reached — human intervention required"
-      echo
-      echo "Automatic remediation did not resolve the failing checks within **${MAX_ATTEMPTS} attempts** (episode started on commit [\`${episode_sha_short}\`](https://github.com/${REPOSITORY}/commit/${EPISODE_SHA})). No further automatic retries will run."
+      if [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; then
+        echo "### Automatic remediation paused — human intervention required"
+        echo
+        echo "The agent produced no safe patch after **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**. Further automatic retries are stopped pending human review."
+      else
+        echo "### Automatic remediation limit reached — human intervention required"
+        echo
+        echo "Automatic remediation did not resolve the failing checks within **${MAX_ATTEMPTS} attempts** (episode started on commit [\`${episode_sha_short}\`](https://github.com/${REPOSITORY}/commit/${EPISODE_SHA})). No further automatic retries will run."
+      fi
       echo
       echo "#### Failing checks"
       echo
