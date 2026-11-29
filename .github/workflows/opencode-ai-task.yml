@@ -628,7 +628,7 @@ jobs:
             echo "COMPLEXITY=${COMPLEXITY}"
           } >>"${GITHUB_ENV}"
           echo "::notice title=Selected AI model::${MODEL}#${MODEL_VARIANT} (complexity: ${COMPLEXITY})"
-          printf '### Selected AI model\\n\\n\`%s#%s\` (complexity: %s)\\n' "${MODEL}" "${MODEL_VARIANT}" "${COMPLEXITY}" >>"${GITHUB_STEP_SUMMARY}"
+          printf '### Selected AI model\n\n%s#%s (complexity: %s)\n' "${MODEL}" "${MODEL_VARIANT}" "${COMPLEXITY}" >>"${GITHUB_STEP_SUMMARY}"
           rm -f "${PR_SUMMARY_FILE}"
 
       # github.sha is the immutable caller revision (the approved base for
