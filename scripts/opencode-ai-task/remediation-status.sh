@@ -107,6 +107,13 @@ checks_list() {
         echo
         echo "${REASON}"
       fi
+      if [ -n "${SUMMARY_FILE}" ] && [ -f "${SUMMARY_FILE}" ]; then
+        echo
+        echo "#### Agent findings (no patch published)"
+        echo
+        head -c 6000 "${SUMMARY_FILE}"
+        echo
+      fi
       echo
       echo "#### Suggested next steps"
       echo
