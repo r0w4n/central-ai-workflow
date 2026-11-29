@@ -67,7 +67,7 @@ body_nonempty="${GATE_BODY_NONEMPTY:-false}"
 issue_status_category="${GATE_ISSUE_STATUS_CATEGORY:-}"
 
 case "${trigger}" in
-  status_changed | dispatch) ;;
+  status_changed | labeled | dispatch) ;;
   *) echo "denied: GATE_TRIGGER must be status_changed or dispatch" >&2; exit 1 ;;
 esac
 
@@ -105,6 +105,10 @@ if [ "$body_nonempty" != "true" ]; then
 fi
 
 case "${trigger}" in
+  labeled)
+    [ "${GATE_EVENT_LABEL:-}" = ai-task ] || deny_because "trigger was not the ai-task label"
+    [ "${GATE_HAS_AI_LABEL:-}" = true ] || deny_because "ai-task label is no longer present"
+    ;;
   status_changed)
     # Only an explicit move from a Backlog status to a planned status (Todo)
     # starts an agent. First status assignments (from = none) are excluded:
@@ -141,6 +145,9 @@ esac
 
 # Revalidated live status: a stale, delayed or redelivered event must not
 # start an agent after the issue moved on (for example back to Backlog).
+if [ "${trigger}" = labeled ]; then
+  allow "issue authorised: ai-task label and live issue verified"
+fi
 case "${issue_status_category}" in
   planned) ;;
   started)

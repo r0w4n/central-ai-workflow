@@ -119,6 +119,16 @@ GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY= run_gate deny
 scenario="rejected: dispatch by another user"
 GATE_TRIGGER=dispatch GATE_SENDER=someone-else run_gate deny
 
+# Label-based implementation: verify the event and current label independently.
+scenario="allowed: authorised user adds ai-task label"
+GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=true run_gate allow
+scenario="rejected: different label event"
+GATE_TRIGGER=labeled GATE_EVENT_LABEL=other GATE_HAS_AI_LABEL=true run_gate deny
+scenario="rejected: label removed before authorisation"
+GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=false run_gate deny
+scenario="rejected: label trigger from another user"
+GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=true GATE_SENDER=someone-else run_gate deny
+
 scenario="configuration error surfaces as failure (rc=1)"
 if env -u GATE_REQUIRED_AUTHOR bash "$gate" >/dev/null 2>&1; then
   fail=$((fail + 1))
@@ -129,7 +139,7 @@ else
 fi
 
 scenario="configuration error: unknown trigger kind (rc=1)"
-if GATE_TRIGGER=labeled bash "$gate" >/dev/null 2>&1; then
+if GATE_TRIGGER=unknown bash "$gate" >/dev/null 2>&1; then
   fail=$((fail + 1))
   echo "FAIL: $scenario (expected nonzero exit)"
 else
