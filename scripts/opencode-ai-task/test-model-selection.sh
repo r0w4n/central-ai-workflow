@@ -24,25 +24,25 @@ echo 'ordinary issue body' >"$tmp/default.md"
 make_labels "$tmp/empty.json" ai-task
 if run_selection "$tmp/default.md" "$tmp/empty.json" &&
    grep -qx 'complexity=medium' "$tmp/out" &&
-   grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out" &&
+   grep -qx 'model=opencode-go/glm-5.3-flash' "$tmp/out" &&
    grep -qx 'variant=high' "$tmp/out"; then
-  ok 'ai-task without model label selects DeepSeek Free at high'
+  ok 'ai-task without model label selects GLM-5.3 Flash at high'
 else
-  ko 'ai-task without model label selects DeepSeek Free at high'
+  ko 'ai-task without model label selects GLM-5.3 Flash at high'
 fi
 
 for complexity in simple medium complex; do
   printf '<!-- ai-task-config\ncomplexity: %s\n-->\n' "$complexity" >"$tmp/$complexity.md"
   if run_selection "$tmp/$complexity.md" "$tmp/empty.json" &&
      grep -qx "complexity=$complexity" "$tmp/out" &&
-     grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out"; then
-    ok "unlabelled $complexity task stays on free model"
+     grep -qx 'model=opencode-go/glm-5.3-flash' "$tmp/out"; then
+    ok "unlabelled $complexity task uses GLM-5.3 Flash"
   else
-    ko "unlabelled $complexity task stays on free model"
+    ko "unlabelled $complexity task uses GLM-5.3 Flash"
   fi
 done
 
-for entry in 'glm-5.3-flash opencode-go/glm-5.3-flash' 'glm-5.3 opencode-go/glm-5.3' 'codex openai/gpt-5.3-codex'; do
+for entry in 'free opencode/deepseek-v4.1-flash-free' 'glm-5.3-flash opencode-go/glm-5.3-flash' 'glm-5.3 opencode-go/glm-5.3' 'codex openai/gpt-5.3-codex'; do
   read -r label model <<<"$entry"
   make_labels "$tmp/$label.json" ai-task "ai-model:$label"
   if run_selection "$tmp/default.md" "$tmp/$label.json" &&
@@ -102,11 +102,11 @@ else
   ko 'missing allowlist entry rejects paid label'
 fi
 
-sed 's|complex=opencode/deepseek-v4.1-flash-free|complex=opencode-go/glm-5.3-flash|' "$config" >"$tmp/paid-default.conf"
-if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/paid-default.conf" && grep -q 'complexity mappings must default' "$tmp/err"; then
-  ok 'free default cannot silently switch to paid for complex tasks'
+sed 's|complex=opencode-go/glm-5.3-flash|complex=opencode/deepseek-v4.1-flash-free|' "$config" >"$tmp/free-default.conf"
+if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/free-default.conf" && grep -q 'complexity mappings must default' "$tmp/err"; then
+  ok 'GLM default cannot silently switch to free for complex tasks'
 else
-  ko 'free default cannot silently switch to paid for complex tasks'
+  ko 'GLM default cannot silently switch to free for complex tasks'
 fi
 
 printf '[]\n' >"$tmp/bad-labels.json"
