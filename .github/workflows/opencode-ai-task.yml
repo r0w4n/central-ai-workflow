@@ -1072,8 +1072,8 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          REASON="No safe reproducible change identified; human review is required. Automatic retries stopped."
           STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+            REASON="No safe reproducible change identified; human review is required. Automatic retries stopped." \
             SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
             bash automation/scripts/opencode-ai-task/remediation-status.sh
           echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
