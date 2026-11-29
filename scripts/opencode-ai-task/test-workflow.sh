@@ -78,6 +78,15 @@ assert_in "$workflow" "implementation starts on labeled events" \
   "github\\.event\\.action == 'labeled'"
 assert_in "$workflow" "implementation requires the ai-task label" \
   "github\\.event\\.label\\.name == 'ai-task'"
+# Regression: both the initial gate and the later live-state recheck must
+# receive the originating label; otherwise the first job exits with an unset
+# variable or the recheck quietly rejects a valid ai-task event.
+[ "$(grep -Fc 'GATE_EVENT_LABEL: ${{ github.event.label.name }}' "$workflow")" -eq 2 ] &&
+  ok "both implementation gates receive the event label in their environment" ||
+  ko "both implementation gates receive the event label in their environment"
+[ "$(grep -Fc 'EVENT_LABEL="${GATE_EVENT_LABEL}"' "$workflow")" -eq 2 ] &&
+  ok "both implementation gates forward the event label to the policy script" ||
+  ko "both implementation gates forward the event label to the policy script"
 assert_in "$here/authorise.sh" "label policy checks event label" \
   'GATE_EVENT_LABEL'
 assert_in "$here/authorise.sh" "label policy checks current label" \
