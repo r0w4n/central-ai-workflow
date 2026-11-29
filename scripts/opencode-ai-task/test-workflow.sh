@@ -280,10 +280,11 @@ if sed -n "${o_start},${o_end}p" "$workflow" | grep -qE "GH_TOKEN|github\.token|
 else
   ok "OpenCode step receives no GitHub token"
 fi
-if [ "$(grep -c -- "OPENCODE_API_KEY:" "$workflow")" -le 2 ]; then
-  ok "API key referenced only in the implement and diagnostics steps"
+if [ "$(grep -Ec "^[[:space:]]+OPENCODE_API_KEY: " "$workflow")" -eq 2 ] &&
+   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 2 ]; then
+  ok "provider API keys appear only in implement and diagnostics step environments"
 else
-  ko "API key referenced only in the implement and diagnostics steps"
+  ko "provider API keys appear only in implement and diagnostics step environments"
 fi
 
 # --- Trusted script ordering ---------------------------------------------------
