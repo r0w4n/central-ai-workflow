@@ -44,7 +44,7 @@ ASSIGNMENT_SLACK_SECONDS="${ASSIGNMENT_SLACK_SECONDS:-5}"
 fail() { echo "::error::$1" >&2; exit 1; }
 
 case "${TRIGGER}" in
-  status_changed | dispatch) ;;
+  status_changed | labeled | dispatch) ;;
   *) fail "TRIGGER must be status_changed or dispatch" ;;
 esac
 case "${ISSUE_NUMBER}" in
@@ -54,6 +54,7 @@ esac
 ISSUE_DATA="$(gh api "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}")" ||
   fail "could not read issue #${ISSUE_NUMBER} (GET /repos/${REPOSITORY}/issues/${ISSUE_NUMBER})"
 
+live_has_ai_label="$(jq -r '[.labels[]? | if type == "string" then . else .name end] | index("ai-task") != null' <<<"${ISSUE_DATA}")"
 live_status_category="$(jq -r '.status.category // ""' <<<"${ISSUE_DATA}")"
 live_status_name="$(jq -r '.status.name // ""' <<<"${ISSUE_DATA}")"
 live_state="$(jq -r '.state // ""' <<<"${ISSUE_DATA}")"
@@ -93,6 +94,8 @@ fi
 
 DECISION="$(GATE_REQUIRED_AUTHOR="${AUTHORISED_USER}" \
   GATE_TRIGGER="${TRIGGER}" \
+  GATE_EVENT_LABEL="${EVENT_LABEL:-}" \
+  GATE_HAS_AI_LABEL="${live_has_ai_label}" \
   GATE_ISSUE_STATE="${live_state}" \
   GATE_ISSUE_AUTHOR="${live_author}" \
   GATE_SENDER="${GATE_SENDER:?GATE_SENDER is required}" \
