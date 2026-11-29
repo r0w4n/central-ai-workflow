@@ -28,6 +28,7 @@ HEAD_SHA="${HEAD_SHA:?HEAD_SHA is required}"
 CONTEXT_DIR="${CONTEXT_DIR:?CONTEXT_DIR is required}"
 MAX_JOBS="${MAX_JOBS:-6}"
 MAX_LOG_LINES="${MAX_LOG_LINES:-250}"
+[[ "${MAX_LOG_LINES}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::MAX_LOG_LINES must be positive" >&2; exit 1; }
 CONTEXT_FILE="${CONTEXT_DIR}/remediation-context.md"
 
 fail() { echo "::error::$1" >&2; exit 1; }
@@ -66,12 +67,15 @@ while IFS=$'\t' read -r CHECK_NAME CHECK_ID CHECK_URL CHECK_CONCLUSION; do
       echo "Details: ${CHECK_URL}"
       echo
     fi
-    if LOG="$(gh api "repos/${REPOSITORY}/actions/jobs/${CHECK_ID}/logs" 2>"${CONTEXT_DIR}/job-${CHECK_ID}-error.txt")" && [ -n "${LOG}" ]; then
-      EXCERPT="$(printf '%s\n' "${LOG}" |
-        grep -E -B2 -A8 '##\[(error|notice)\]|::error::|FAILED|Error:|error:' |
-        head -n "${MAX_LOG_LINES}")"
+    # The Actions log contains ANSI styling; gh refuses to print it without
+    # this flag. Strip formatting before passing untrusted text to OpenCode.
+    if LOG="$(gh api --allow-escape-sequences "repos/${REPOSITORY}/actions/jobs/${CHECK_ID}/logs" 2>"${CONTEXT_DIR}/job-${CHECK_ID}-error.txt")" && [ -n "${LOG}" ]; then
+      CLEAN_LOG="$(printf '%s\n' "${LOG}" | LC_ALL=C sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g')"
+      EXCERPT="$(printf '%s\n' "${CLEAN_LOG}" |
+        grep -E -B2 -A8 '##\[(error|notice)\]|::error::|FAILED|FAIL|Error:|error:|[0-9]+ failed' |
+        sed -n "1,${MAX_LOG_LINES}p" || true)"
       if [ -z "${EXCERPT}" ]; then
-        EXCERPT="$(printf '%s\n' "${LOG}" | tail -n "${MAX_LOG_LINES}")"
+        EXCERPT="$(printf '%s\n' "${CLEAN_LOG}" | tail -n "${MAX_LOG_LINES}")"
       fi
       echo "Log excerpt (untrusted CI output):"
       echo
@@ -80,10 +84,41 @@ while IFS=$'\t' read -r CHECK_NAME CHECK_ID CHECK_URL CHECK_CONCLUSION; do
     else
       if [ -s "${CONTEXT_DIR}/job-${CHECK_ID}-error.txt" ]; then
         echo "(job log excerpts could not be downloaded for this check run: $(head -c 300 "${CONTEXT_DIR}/job-${CHECK_ID}-error.txt" | tr '\n' ' '); review the linked run)"
-        rm -f "${CONTEXT_DIR}/job-${CHECK_ID}-error.txt"
       else
         echo "(no job logs were produced for this check run; review the linked run)"
       fi
+      echo
+    fi
+    rm -f "${CONTEXT_DIR}/job-${CHECK_ID}-error.txt"
+
+    # Browser QA's console output only exposes its last server requests.
+    # The artifact contains Playwright failures; read bounded text only.
+    if [[ "${CHECK_NAME}" == "Browser correctness and accessibility" &&
+          "${CHECK_URL}" =~ /actions/runs/([0-9]+) ]]; then
+      QA_RUN_ID="${BASH_REMATCH[1]}"
+      QA_DIR="${CONTEXT_DIR}/qa-artifact-${CHECK_ID}"
+      mkdir -p "${QA_DIR}"
+      if gh run download "${QA_RUN_ID}" --repo "${REPOSITORY}" \
+        --name qa-browser-accessibility --dir "${QA_DIR}" \
+        2>"${CONTEXT_DIR}/artifact-${CHECK_ID}-error.txt"; then
+        echo "Browser QA artifact excerpts (untrusted data):"
+        echo
+        excerpt_count=0
+        while IFS= read -r -d '' report; do
+          [ "${excerpt_count}" -lt 4 ] || break
+          excerpt_count=$((excerpt_count + 1))
+          echo "Report: ${report#${QA_DIR}/}"
+          head -c 12000 "${report}" |
+            LC_ALL=C sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' |
+            sed 's/^/    /'
+          echo
+        done < <(find "${QA_DIR}" -type f \( -name 'latest.md' -o -name 'error-context.md' \) -print0 | sort -z)
+      else
+        echo "(browser QA artifact unavailable; review the linked Actions run)"
+      fi
+      # Do not retain untrusted extracted binaries for the redaction pass.
+      rm -rf "${QA_DIR}"
+      rm -f "${CONTEXT_DIR}/artifact-${CHECK_ID}-error.txt"
       echo
     fi
   } >>"${CONTEXT_FILE}"
