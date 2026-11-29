@@ -280,11 +280,11 @@ if sed -n "${o_start},${o_end}p" "$workflow" | grep -qE "GH_TOKEN|github\.token|
 else
   ok "OpenCode step receives no GitHub token"
 fi
-if [ "$(grep -Ec "^[[:space:]]+OPENCODE_API_KEY: " "$workflow")" -eq 2 ] &&
-   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 2 ]; then
-  ok "provider API keys appear only in implement and diagnostics step environments"
+if [ "$(grep -Ec "^[[:space:]]+OPENCODE_API_KEY: " "$workflow")" -eq 3 ] &&
+   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 3 ]; then
+  ok "provider API keys appear only in agent, diagnosis-redaction and failure-diagnostics environments"
 else
-  ko "provider API keys appear only in implement and diagnostics step environments"
+  ko "provider API keys appear only in agent, diagnosis-redaction and failure-diagnostics environments"
 fi
 
 # --- Trusted script ordering ---------------------------------------------------
@@ -392,6 +392,24 @@ assert_in "$tests_wf" "regression workflow has read-only permissions" \
   "contents: read"
 assert_in "$tests_wf" "regression workflow drops persisted credentials" \
   "persist-credentials: false"
+
+# --- Remediation diagnosis and bounded retries ---------------------------------
+assert_in "$workflow" "no-change remediation is detected in the trusted workflow" \
+  "Preserve a no-change remediation diagnosis"
+assert_in "$workflow" "no-change diagnoses bypass patch export" \
+  "steps.diagnosis.outputs.no_changes != 'true'"
+assert_in "$workflow" "no-change diagnosis is delivered through a restricted artifact" \
+  "opencode-remediation-diagnosis"
+assert_in "$workflow" "no-change diagnosis stops further automatic attempts" \
+  "Escalate no-change remediation with agent diagnosis"
+assert_in "$workflow" "failed remediation status preserves the head SHA" \
+  'HEAD_SHA="\$\{BASE_SHA\}"'
+assert_in "$here/fetch-remediation-context.sh" "job logs permit ANSI styling without passing escape codes to the agent" \
+  '--allow-escape-sequences'
+assert_in "$here/fetch-remediation-context.sh" "browser QA failure artifacts are inspected" \
+  'gh run download'
+assert_in "$here/remediation-gate.sh" "legacy missing head markers use the episode origin for comparison" \
+  'COMPARE_BASE='
 
 # --- Artifact-only data flow ---------------------------------------------------
 assert_in "$workflow" "implement uploads only the artifact directory" \
