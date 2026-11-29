@@ -74,16 +74,16 @@ assert_in "$workflow" "issue author gate present" \
   "github\.event\.issue\.user\.login"
 assert_in "$workflow" "status-change sender gate present" \
   "github\.event\.sender\.login"
-assert_in "$workflow" "implementation is triggered by an explicit Backlog -> planned status move" \
-  "github\.event\.action == 'status_changed'"
-assert_in "$workflow" "the trigger requires the previous status to be Backlog" \
-  "github\.event\.changes\.status\.from\.category == 'backlog'"
-assert_in "$workflow" "the trigger requires a planned (Todo) status" \
-  "github\.event\.status\.category == 'planned'"
-assert_not_in "$workflow" "the ai-task label dependency is removed" \
-  "ai-task'"
-assert_not_in "$workflow" "label events cannot start an agent" \
-  "github\.event\.action == 'labeled'"
+assert_in "$workflow" "implementation starts on labeled events" \\
+  "github\\.event\\.action == 'labeled'"
+assert_in "$workflow" "implementation requires the ai-task label" \\
+  "github\\.event\\.label\\.name == 'ai-task'"
+assert_in "$here/authorise.sh" "label policy checks event label" \\
+  'GATE_EVENT_LABEL'
+assert_in "$here/authorise.sh" "label policy checks current label" \\
+  'GATE_HAS_AI_LABEL'
+assert_in "$here/implementation-gate.sh" "live issue label is verified" \\
+  'live_has_ai_label='
 assert_in "$here/authorise.sh" "assignment-driven transitions are refused by the policy" \
   "coincided with an assignment"
 assert_in "$here/implementation-gate.sh" "the gate script delegates to the pure policy" \
