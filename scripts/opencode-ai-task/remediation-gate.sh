@@ -143,12 +143,16 @@ MERGEABLE="$(jq -r 'if .mergeable == null then "" else (.mergeable | tostring) e
 MERGEABLE_STATE="$(jq -r '.mergeable_state // ""' <<<"${PR_DATA_NOW}")"
 
 # --- Relation of the current head to the episode's last known head ------------
+# Old failure comments may have an empty head= field. Use the recorded
+# episode start as a conservative fallback, so a descendant PR head cannot
+# reset the attempt counter and start another paid retry episode.
 RELATION=none
-if [ -n "${STATE_LAST_HEAD}" ]; then
-  if [ "${STATE_LAST_HEAD}" = "${HEAD_SHA}" ]; then
+COMPARE_BASE="${STATE_LAST_HEAD:-${STATE_EPISODE_SHA}}"
+if [ -n "${COMPARE_BASE}" ]; then
+  if [ "${COMPARE_BASE}" = "${HEAD_SHA}" ]; then
     RELATION=identical
   else
-    RELATION="$(gh api "repos/${REPOSITORY}/compare/${STATE_LAST_HEAD}...${HEAD_SHA}" --jq '.status // "diverged"' 2>/dev/null)" || RELATION=diverged
+    RELATION="$(gh api "repos/${REPOSITORY}/compare/${COMPARE_BASE}...${HEAD_SHA}" --jq '.status // "diverged"' 2>/dev/null)" || RELATION=diverged
     case "${RELATION}" in ahead | behind | identical | diverged) ;; *) RELATION=diverged ;; esac
   fi
 fi
