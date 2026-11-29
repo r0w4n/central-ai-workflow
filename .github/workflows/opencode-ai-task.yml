@@ -444,6 +444,7 @@ jobs:
       actions: read
     outputs:
       artifact_ready: ${{ steps.upload.outputs.artifact-id != '' }}
+      diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
@@ -754,9 +755,47 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"
 
+      - name: Preserve a no-change remediation diagnosis
+        id: diagnosis
+        if: steps.agent.outcome == 'success' && inputs.task_mode == 'remediation'
+        working-directory: ${{ github.workspace }}
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --abbrev-ref HEAD)" = "${BRANCH}" ] || {
+            echo "::error::Agent did not finish on the authorised branch"
+            exit 1
+          }
+          # Leave dirty/no-commit work to the normal fail-closed export check.
+          if [ -z "$(git status --porcelain)" ] &&
+             [ "$(git rev-list --count "${BASE_SHA}..${BRANCH}")" -eq 0 ]; then
+            DIAG="${RUNNER_TEMP}/remediation-diagnosis"
+            mkdir -p "${DIAG}"
+            if [ -s "${PR_SUMMARY_FILE}" ]; then
+              head -c 16000 "${PR_SUMMARY_FILE}" >"${DIAG}/summary.md"
+            else
+              printf 'The agent made no safe code changes and did not provide a detailed diagnosis.\n' >"${DIAG}/summary.md"
+            fi
+            bash "${TRUSTED_SCRIPTS}/redact.sh" "${DIAG}"
+            echo "no_changes=true" >>"${GITHUB_OUTPUT}"
+            echo "::notice::No safe patch produced. The diagnosis will be escalated without another automatic model call."
+          fi
+
+      - name: Upload no-change remediation diagnosis
+        id: upload_diagnosis
+        if: steps.diagnosis.outputs.no_changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencode-remediation-diagnosis
+          path: ${{ runner.temp }}/remediation-diagnosis/summary.md
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Export changes as restricted artifact
         id: export
-        if: always() && (steps.agent.outcome == 'success' || steps.checkpoint.outcome == 'success')
+        if: always() && steps.diagnosis.outputs.no_changes != 'true' && (steps.agent.outcome == 'success' || steps.checkpoint.outcome == 'success')
         working-directory: ${{ github.workspace }}
         env:
           AUTOMATION_SHA: ${{ job.workflow_sha }}
@@ -977,11 +1016,11 @@ jobs:
             bash automation/scripts/opencode-ai-task/remediation-status.sh
 
   notify:
-    name: Report task failure
+    name: Report task failure or no-change diagnosis
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [authorise, implement, validate, publish]
-    if: always() && failure() && needs.authorise.outputs.proceed == 'true'
+    if: always() && (failure() || needs.implement.outputs.diagnosis_only == 'true') && needs.authorise.outputs.proceed == 'true'
     permissions:
       issues: write
       pull-requests: write
@@ -994,6 +1033,7 @@ jobs:
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
+      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
       REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
       ATTEMPT: ${{ needs.authorise.outputs.attempt }}
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
@@ -1016,8 +1056,30 @@ jobs:
           AUTOMATION_SHA: ${{ job.workflow_sha }}
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Download no-change remediation diagnosis
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-remediation-diagnosis
+          path: ${{ runner.temp }}/remediation-diagnosis
+
+      - name: Escalate no-change remediation with agent diagnosis
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+            REASON="No safe reproducible change identified; human review is required. Automatic retries stopped." \
+            SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
+            bash automation/scripts/opencode-ai-task/remediation-status.sh
+          echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
+
       - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation'
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1027,12 +1089,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${ATTEMPT}" -ge "${REMEDIATION_MAX_ATTEMPTS}" ] 2>/dev/null && [ -n "${REMEDIATION_MAX_ATTEMPTS}" ]; then
-            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
+            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
               bash automation/scripts/opencode-ai-task/remediation-status.sh
             echo "::notice::Remediation limit reached for PR #${PR_NUMBER}; escalated to a human."
             exit 0
           fi
-          STATUS=failed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
+          STATUS=failed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
             bash automation/scripts/opencode-ai-task/remediation-status.sh
           if [ -z "${CALLER_WORKFLOW}" ]; then
             echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."

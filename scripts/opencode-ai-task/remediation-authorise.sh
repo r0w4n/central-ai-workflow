@@ -226,7 +226,7 @@ case "${GATE_REMEDIATION_EVENT}" in
         allow "taking over a stale in-progress remediation state" silent
         ;;
       completed | failed | ready-for-review)
-        if [ "${SAME_HEAD}" = true ] || { [ "${RELATION}" = ahead ] && [ "${STATUS}" = completed ]; }; then
+        if [ "${SAME_HEAD}" = true ] || [ "${RELATION}" = ahead ]; then
           # Same failure chain: the previous push did not fix the checks, or
           # the previous attempt failed without pushing.
           if ! advance_attempt; then

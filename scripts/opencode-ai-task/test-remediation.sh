@@ -142,6 +142,12 @@ check "repeated failure consumes the next attempt" "grep -q '^attempt=2$' <<<\"$
 # failed again: same episode, attempt two.
 GATE_EPISODE_STATUS=completed GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=2222222222222222222222222222222222222222 GATE_HEAD_RELATION=ahead OUT="$(run_gate)"
 check "a failed fix on the same chain continues the episode" "grep -q '^attempt=2$' <<<\"$OUT\""
+# Regression: legacy failure comments omitted head=. The gate compares with
+# the episode origin, so a descendant may not reset the three-attempt limit.
+GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=2 GATE_EPISODE_LAST_HEAD='' GATE_HEAD_RELATION=ahead OUT="$(run_gate)"
+check "legacy missing-head failure consumes attempt three" "grep -q '^attempt=3$' <<<\"$OUT\""
+GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_LAST_HEAD='' GATE_HEAD_RELATION=ahead OUT="$(run_gate)"
+check "descendant head never bypasses attempt ceiling" "grep -q 'action=escalate' <<<\"$OUT\""
 # An unrelated head (force-push) starts a fresh episode.
 GATE_EPISODE_STATUS=completed GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_LAST_HEAD=2222222222222222222222222222222222222222 GATE_HEAD_RELATION=diverged OUT="$(run_gate)"
 check "an unrelated head starts a fresh episode" "grep -q '^attempt=1$' <<<\"$OUT\""
@@ -457,12 +463,29 @@ check "in-progress marker carries the episode state" \
 check "in-progress lists attempt and limit" "grep -q 'attempt 2 of 3' '$tmp/status.md'"
 check "in-progress lists failing checks" "grep -q 'CodeQL (rust)' '$tmp/status.md'"
 
+STATUS_DRY_RUN=1 STATUS=failed REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
+  HEAD_SHA=2222222222222222222222222222222222222222 \
+  RUN_ID=900 COMMENT_FILE="$tmp/failed.md" bash "$here/remediation-status.sh" >/dev/null
+check "failed remediation marker preserves its current head" \
+  "grep -q 'attempt=2 max=3 status=failed run=900 head=2222222222222222222222222222222222222222' '$tmp/failed.md'"
+
 STATUS_DRY_RUN=1 STATUS=escalated REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=3 MAX_ATTEMPTS=3 \
   FAILED_CHECKS='CodeQL (rust)' RUN_ID=900 RUN_URL=https://example.invalid/runs/900 \
   COMMENT_FILE="$tmp/escalated.md" bash "${here}/remediation-status.sh" >/dev/null
 check "escalation asks for human intervention" "grep -q 'human intervention required' '$tmp/escalated.md'"
 check "escalation documents the episode start" "grep -q '111111111111' '$tmp/escalated.md'"
+
+STATUS_DRY_RUN=1 STATUS=escalated REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  HEAD_SHA=2222222222222222222222222222222222222222 \
+  REASON="No safe reproducible patch" COMMENT_FILE="$tmp/early.md" \
+  bash "$here/remediation-status.sh" >/dev/null
+check "early escalation reports the actual attempt without falsely claiming the limit" \
+  "grep -q 'after \\*\\*attempt 1 of 3\\*\\*' '$tmp/early.md' && ! grep -q 'limit reached' '$tmp/early.md'"
+check "early escalation retains the agent diagnosis" \
+  "grep -q 'No safe reproducible patch' '$tmp/early.md'"
 
 STATUS_DRY_RUN=1 STATUS=ready-for-review REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \

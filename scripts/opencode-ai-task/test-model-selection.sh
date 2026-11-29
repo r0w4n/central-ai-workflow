@@ -91,10 +91,10 @@ fi
 
 cat >"$tmp/bad.conf" <<'EOF'
 default_complexity=medium
-simple=opencode/deepseek-v4.1-flash-free
-medium=opencode/deepseek-v4.1-flash-free
-complex=opencode/deepseek-v4.1-flash-free
-allowed_model=opencode/deepseek-v4.1-flash-free
+simple=opencode-go/glm-5.3-flash
+medium=opencode-go/glm-5.3-flash
+complex=opencode-go/glm-5.3-flash
+allowed_model=opencode-go/glm-5.3-flash
 EOF
 if ! run_selection "$tmp/default.md" "$tmp/codex.json" "$tmp/bad.conf" && grep -q 'not in the approved allowlist' "$tmp/err"; then
   ok 'missing allowlist entry rejects paid label'

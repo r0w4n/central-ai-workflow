@@ -94,9 +94,15 @@ checks_list() {
       fi
       ;;
     escalated)
-      echo "### Automatic remediation limit reached — human intervention required"
-      echo
-      echo "Automatic remediation did not resolve the failing checks within **${MAX_ATTEMPTS} attempts** (episode started on commit [\`${episode_sha_short}\`](https://github.com/${REPOSITORY}/commit/${EPISODE_SHA})). No further automatic retries will run."
+      if [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; then
+        echo "### Automatic remediation paused — human intervention required"
+        echo
+        echo "The agent produced no safe patch after **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**. Further automatic retries are stopped pending human review."
+      else
+        echo "### Automatic remediation limit reached — human intervention required"
+        echo
+        echo "Automatic remediation did not resolve the failing checks within **${MAX_ATTEMPTS} attempts** (episode started on commit [\`${episode_sha_short}\`](https://github.com/${REPOSITORY}/commit/${EPISODE_SHA})). No further automatic retries will run."
+      fi
       echo
       echo "#### Failing checks"
       echo
@@ -106,6 +112,13 @@ checks_list() {
         echo "#### Diagnosis"
         echo
         echo "${REASON}"
+      fi
+      if [ -n "${SUMMARY_FILE}" ] && [ -f "${SUMMARY_FILE}" ]; then
+        echo
+        echo "#### Agent findings (no patch published)"
+        echo
+        head -c 6000 "${SUMMARY_FILE}"
+        echo
       fi
       echo
       echo "#### Suggested next steps"
