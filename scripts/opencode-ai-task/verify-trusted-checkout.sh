@@ -19,8 +19,7 @@ actual="$(git -C "${AUTOMATION_REPO}" rev-parse HEAD)"
   fail "trusted scripts resolved to ${actual}, expected ${AUTOMATION_SHA}"
 
 case "${WORKFLOW_REF}" in
-  r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@"${AUTOMATION_SHA}" | \\
-  r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@refs/heads/main)
+  r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@"${AUTOMATION_SHA}" | r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@refs/heads/main)
     ;;
   *) fail "unrecognised reusable workflow ref (${WORKFLOW_REF})" ;;
 esac
