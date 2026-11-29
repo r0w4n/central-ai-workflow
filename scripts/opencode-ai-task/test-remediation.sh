@@ -477,6 +477,16 @@ STATUS_DRY_RUN=1 STATUS=escalated REPOSITORY=r0w4n/example PR_NUMBER=42 \
 check "escalation asks for human intervention" "grep -q 'human intervention required' '$tmp/escalated.md'"
 check "escalation documents the episode start" "grep -q '111111111111' '$tmp/escalated.md'"
 
+STATUS_DRY_RUN=1 STATUS=escalated REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  HEAD_SHA=2222222222222222222222222222222222222222 \
+  REASON="No safe reproducible patch" COMMENT_FILE="$tmp/early.md" \
+  bash "$here/remediation-status.sh" >/dev/null
+check "early escalation reports the actual attempt without falsely claiming the limit" \
+  "grep -q 'after \\*\\*attempt 1 of 3\\*\\*' '$tmp/early.md' && ! grep -q 'limit reached' '$tmp/early.md'"
+check "early escalation retains the agent diagnosis" \
+  "grep -q 'No safe reproducible patch' '$tmp/early.md'"
+
 STATUS_DRY_RUN=1 STATUS=ready-for-review REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
   RUN_ID=900 COMMENT_FILE="$tmp/ready.md" bash "${here}/remediation-status.sh" >/dev/null
