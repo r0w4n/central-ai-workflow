@@ -83,6 +83,9 @@ on:
       OPENCODE_GO_API_KEY:
         description: OpenCode Go API credential
         required: true
+      OPENAI_API_KEY:
+        description: Optional OpenAI API credential, required only for the Codex model label
+        required: false
       APP_ID:
         description: Optional GitHub App client ID; required for revision and remediation modes
         required: false
@@ -614,13 +617,18 @@ jobs:
             cp "${ISSUE_SPEC_FILE}" "${SPEC_FILE}"
           fi
           # Comments cannot select models; policy is derived from the original issue only.
-          SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+          SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_DATA_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
           MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
           COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
+          MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"
+          [ "${MODEL_VARIANT}" = high ] || { echo "::error::High reasoning variant is required"; exit 1; }
           {
             echo "MODEL=${MODEL}"
+            echo "MODEL_VARIANT=${MODEL_VARIANT}"
             echo "COMPLEXITY=${COMPLEXITY}"
           } >>"${GITHUB_ENV}"
+          echo "::notice title=Selected AI model::${MODEL}#${MODEL_VARIANT} (complexity: ${COMPLEXITY})"
+          printf '### Selected AI model\n\n%s#%s (complexity: %s)\n' "${MODEL}" "${MODEL_VARIANT}" "${COMPLEXITY}" >>"${GITHUB_STEP_SUMMARY}"
           rm -f "${PR_SUMMARY_FILE}"
 
       # github.sha is the immutable caller revision (the approved base for
@@ -662,6 +670,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}"
@@ -723,7 +732,20 @@ jobs:
           Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave a clean committed tree on ${BRANCH}.
           EOF
           fi
-          opencode run --auto --archived --model "${MODEL}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")"
+          # Give OpenCode only the credential required by the selected provider.
+          # A missing Codex API key is a hard error, never a fallback to free.
+          case "${MODEL}" in
+            openai/*)
+              [ -n "${OPENAI_API_KEY:-}" ] || { echo "::error::Set the OPENAI_API_KEY repository secret to use ai-model:codex"; exit 1; }
+              unset OPENCODE_API_KEY
+              ;;
+            opencode/*|opencode-go/*)
+              [ -n "${OPENCODE_API_KEY:-}" ] || { echo "::error::Missing OPENCODE_GO_API_KEY"; exit 1; }
+              unset OPENAI_API_KEY
+              ;;
+            *) echo "::error::Unapproved model provider"; exit 1 ;;
+          esac
+          opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")"
 
       - name: Checkpoint interrupted agent work
         id: checkpoint
@@ -755,6 +777,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
           DIAG="${RUNNER_TEMP}/opencode-diagnostics"

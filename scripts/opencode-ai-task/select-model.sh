@@ -6,11 +6,14 @@ set -euo pipefail
 
 SPEC_FILE="${SPEC_FILE:?SPEC_FILE is required}"
 MODEL_CONFIG="${MODEL_CONFIG:?MODEL_CONFIG is required}"
+ISSUE_LABELS_FILE="${ISSUE_LABELS_FILE:?ISSUE_LABELS_FILE is required}"
 
 fail() { echo "::error::$1" >&2; exit 1; }
 
 [ -f "${SPEC_FILE}" ] || fail "issue specification is missing"
 [ -f "${MODEL_CONFIG}" ] || fail "model configuration is missing"
+[ -f "${ISSUE_LABELS_FILE}" ] || fail "issue labels JSON is missing"
+jq -e '(.labels | type) == "array"' "${ISSUE_LABELS_FILE}" >/dev/null || fail "issue labels JSON must contain a labels array"
 
 default_complexity=""
 simple_model=""
@@ -39,10 +42,10 @@ for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; 
   [ -n "${configured_model}" ] || fail "every complexity must have a model mapping"
 done
 
-# Metadata format (at most one block per issue):
+# Optional issue metadata describes complexity only. Model choice is solely
+# controlled by approved issue labels, not editable Markdown or PR comments.
 # <!-- ai-task-config
 # complexity: medium
-# model: opencode-go/glm-5.3-flash
 # -->
 block_count="$(grep -c '^<!--[[:space:]]*ai-task-config[[:space:]]*$' "${SPEC_FILE}" || true)"
 [ "${block_count}" -le 1 ] || fail "issue contains multiple ai-task-config blocks"
@@ -75,24 +78,37 @@ fi
 
 [ -n "${complexity}" ] || complexity="${default_complexity}"
 case "${complexity}" in
-  simple) selected_model="${simple_model}" ;;
-  medium) selected_model="${medium_model}" ;;
-  complex) selected_model="${complex_model}" ;;
+  simple|medium|complex) ;;
   *) fail "unsupported complexity '${complexity}'" ;;
 esac
 
-if [ -n "${explicit_model}" ]; then
-  case "${explicit_model}" in
-    *[!A-Za-z0-9._/-]*|'') fail "explicit model contains invalid characters" ;;
+# An unlabelled task always runs GLM-5.3 Flash on Go, regardless of complexity.
+# Reject obsolete model metadata rather than silently overriding the label policy.
+[ -z "${explicit_model}" ] || fail "model: issue metadata is no longer supported; choose an ai-model: issue label"
+for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; do
+  [ "${configured_model}" = 'opencode-go/glm-5.3-flash' ] ||
+    fail "complexity mappings must default to GLM-5.3 Flash; use ai-model: labels for overrides"
+done
+
+selected_model='opencode-go/glm-5.3-flash'
+label_count=0
+while IFS= read -r model_label; do
+  [ -n "${model_label}" ] || continue
+  label_count=$((label_count + 1))
+  [ "${label_count}" -le 1 ] || fail "multiple ai-model: labels are not permitted"
+  case "${model_label}" in
+    ai-model:free) selected_model='opencode/deepseek-v4.1-flash-free' ;;
+    ai-model:glm-5.3-flash) selected_model='opencode-go/glm-5.3-flash' ;;
+    ai-model:glm-5.3) selected_model='opencode-go/glm-5.3' ;;
+    ai-model:codex) selected_model='openai/gpt-5.3-codex' ;;
+    *) fail "unapproved model selection label '${model_label}'" ;;
   esac
-  if ! grep -Fxq -- "${explicit_model}" <<<"${allowed_models}"; then
-    fail "explicit model '${explicit_model}' is not approved"
-  fi
-  selected_model="${explicit_model}"
-fi
+done < <(jq -r '.labels[] | .name | strings | select(startswith("ai-model:"))' "${ISSUE_LABELS_FILE}")
 
 if ! grep -Fxq -- "${selected_model}" <<<"${allowed_models}"; then
-  fail "mapped model '${selected_model}' is not in the approved allowlist"
+  fail "selected model '${selected_model}' is not in the approved allowlist"
 fi
 
-printf 'complexity=%s\nmodel=%s\n' "${complexity}" "${selected_model}"
+# Fail closed if a model lacks the explicit high variant. OpenCode must not
+# silently downgrade to medium/default reasoning.
+printf 'complexity=%s\nmodel=%s\nvariant=high\n' "${complexity}" "${selected_model}"

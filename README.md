@@ -71,6 +71,39 @@ from the pinned base checkout.
 See [SECURITY.md](SECURITY.md) for the full threat model and
 [TESTING.md](TESTING.md) for the regression matrix.
 
+## Selecting an AI model with issue labels
+
+Rudiment retains `ai-task` as the **only implementation trigger**. Add zero or
+one model label **before** applying `ai-task` to the issue:
+
+| Optional issue label | OpenCode model | Reasoning |
+| --- | --- | --- |
+| *(none)* | `opencode-go/glm-5.3-flash` | `high` |
+| `ai-model:free` | `opencode/deepseek-v4.1-flash-free` | `high` |
+| `ai-model:glm-5.3-flash` | `opencode-go/glm-5.3-flash` | `high` |
+| `ai-model:glm-5.3` | `opencode-go/glm-5.3` | `high` |
+| `ai-model:codex` | `openai/gpt-5.3-codex` | `high` |
+
+Changing a model label alone never triggers implementation. Invalid or multiple
+`ai-model:` labels fail closed before any model call. All task complexities
+default to GLM-5.3 Flash on OpenCode Go; use `ai-model:free` to opt into
+DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
+for implementations, revisions and CI remediation; PR comments cannot select
+or override a model. New agent runs read current issue labels, so changing
+the issue label before a subsequent revision/remediation changes its model.
+
+Each agent invocation uses OpenCode's explicit `#high` model variant and
+fails if that variant is unsupported; it must not silently downgrade.
+
+GLM labels use the existing `OPENCODE_GO_API_KEY` secret. Codex requires an
+**OpenAI API credential**, wired separately as `OPENAI_API_KEY` in the caller
+and reusable workflow. A ChatGPT subscription is not an OpenAI API key.
+Never put keys into issues, labels, comments or PR text.
+
+Provision the four `ai-model:` labels in each consumer repository using
+**Issues → Labels**. Then optionally choose one label before adding `ai-task`.
+No label is required to use the GLM-5.3 Flash default.
+
 ## Onboard a repository
 
 Copy the generic caller from

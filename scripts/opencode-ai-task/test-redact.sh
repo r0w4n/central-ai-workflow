@@ -38,6 +38,13 @@ check "x-access-token URL redacted" \
 check "github_pat_ redacted" \
   "! grep -q 'github_pat_AAAA' '$tmp/log.txt'"
 
+# OpenAI/Codex credentials must also be redacted without leaking into artifacts.
+OPENAI_TEST_KEY='sk-test-OpenAI-Codex-ABC12345'
+printf 'codex=%s\\n' "$OPENAI_TEST_KEY" >"$tmp/codex.txt"
+OPENAI_API_KEY="$OPENAI_TEST_KEY" bash "$here/redact.sh" "$tmp" >/dev/null
+check "OpenAI API key is redacted" \
+  "! grep -qF '$OPENAI_TEST_KEY' '$tmp/codex.txt' && grep -qF '[REDACTED-OPENAI-KEY]' '$tmp/codex.txt'"
+
 # An unset key must not corrupt files (empty sed pattern regression).
 printf 'innocent line\n' >"$tmp/plain.txt"
 bash "$here/redact.sh" "$tmp" >/dev/null

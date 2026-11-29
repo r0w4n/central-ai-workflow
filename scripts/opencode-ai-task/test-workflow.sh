@@ -280,10 +280,11 @@ if sed -n "${o_start},${o_end}p" "$workflow" | grep -qE "GH_TOKEN|github\.token|
 else
   ok "OpenCode step receives no GitHub token"
 fi
-if [ "$(grep -c -- "OPENCODE_API_KEY:" "$workflow")" -le 2 ]; then
-  ok "API key referenced only in the implement and diagnostics steps"
+if [ "$(grep -Ec "^[[:space:]]+OPENCODE_API_KEY: " "$workflow")" -eq 2 ] &&
+   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 2 ]; then
+  ok "provider API keys appear only in implement and diagnostics step environments"
 else
-  ko "API key referenced only in the implement and diagnostics steps"
+  ko "provider API keys appear only in implement and diagnostics step environments"
 fi
 
 # --- Trusted script ordering ---------------------------------------------------
@@ -432,6 +433,12 @@ assert_in "$workflow" "target checkout has its own path" \
   "path: target"
 assert_in "$workflow" "model selection runs from trusted scripts" \
   'TRUSTED_SCRIPTS\}/select-model.sh'
+assert_in "$workflow" "selected model is always run at high effort" \
+  '--model "\$\{MODEL\}#\$\{MODEL_VARIANT\}"'
+assert_in "$workflow" "live issue labels are used for model selection" \
+  'ISSUE_LABELS_FILE="\$\{ISSUE_DATA_FILE\}"'
+assert_in "$workflow" "Codex is explicitly provisioned as an optional secret" \
+  'OPENAI_API_KEY:'
 assert_in "$workflow" "model mapping is centrally owned" \
   'automation/config/models.conf'
 assert_not_in "$workflow" "caller repository variables cannot select arbitrary models" \
