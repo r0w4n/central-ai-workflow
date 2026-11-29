@@ -132,9 +132,8 @@ jobs:
       (
         inputs.task_mode == 'implementation' &&
         github.event_name == 'issues' &&
-        github.event.action == 'status_changed' &&
-        github.event.changes.status.from.category == 'backlog' &&
-        github.event.status.category == 'planned' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'ai-task' &&
         github.event.sender.login == 'r0w4n' &&
         github.event.issue.user.login == 'r0w4n' &&
         github.event.issue.state == 'open' &&
@@ -236,6 +235,7 @@ jobs:
             # recovery by the authorised user revalidates the same fields.
             GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
               TRIGGER="${GATE_TRIGGER}" \
+              EVENT_LABEL="${GATE_EVENT_LABEL}" \
               EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
               EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
               EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
