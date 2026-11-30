@@ -179,8 +179,20 @@ if [ "${TASK_MODE}" != implementation ]; then
   if [ "${PATCH_BASE}" = "${BASE_SHA}" ]; then
     git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${BASE_SHA}" HEAD || fail "revision does not preserve existing PR history"
   else
-    REMOTE_TARGET="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${DEFAULT_BRANCH}" | awk 'NR == 1 {print $1}')"
-    [ "${REMOTE_TARGET}" = "${TARGET_SHA}" ] || fail "approved target changed while the revision was running"
+    # The target may advance while the agent is running. Fetch its current
+    # history into the isolated publication clone without checking it out,
+    # running hooks or recursively fetching submodules. Only forward movement
+    # is allowed; the validated patch series remains based on TARGET_SHA.
+    git -C "${PUBLISH_WORK}" fetch --no-tags --no-recurse-submodules --no-auto-gc \
+      publish-origin "refs/heads/${DEFAULT_BRANCH}" ||
+      fail "could not fetch the current approved target"
+    REMOTE_TARGET="$(git -C "${PUBLISH_WORK}" rev-parse --verify 'FETCH_HEAD^{commit}')" ||
+      fail "could not resolve the current approved target"
+    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${REMOTE_TARGET}" ||
+      fail "approved target history was rewritten while the revision was running"
+    if [ "${REMOTE_TARGET}" != "${TARGET_SHA}" ]; then
+      echo "::notice::Approved target advanced normally from ${TARGET_SHA} to ${REMOTE_TARGET}; publishing the validated revision against its original pinned base. GitHub will assess mergeability against the current target."
+    fi
     git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" HEAD || fail "revision is not based on the pinned target"
     git -C "${PUBLISH_WORK}" merge-base "${BASE_SHA}" "${TARGET_SHA}" >/dev/null || fail "rebase target has no shared history"
     if git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
