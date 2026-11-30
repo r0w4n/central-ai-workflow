@@ -173,6 +173,43 @@ fi
 validate_and_apply "$tmp/rebase-trusted" "$COMPETING_HEAD" 9004 "$tmp/rebase-artifact" rebase
 REBASE_WORK="$(sed -n 's/^WORK=//p' "$tmp/rebase-apply.out")"
 check "reconstructed rebase tree matches agent tree" "[ \"\$(git -C '$REBASE_WORK' rev-parse 'HEAD^{tree}')\" = '$EXPECTED_TREE' ]"
+# Simulate another PR merging into main while the agent was working. The
+# validated result remains based on TARGET_SHA and must not be discarded.
+git -C "$tmp/competitor" checkout -q main
+printf 'another merged PR\n' >"$tmp/competitor/later.txt"
+git -C "$tmp/competitor" add later.txt
+git -C "$tmp/competitor" commit -qm 'another merged PR'
+git -C "$tmp/competitor" push -q origin main
+ADVANCED_TARGET="$(git -C "$tmp/competitor" rev-parse HEAD)"
+
+# A rewind is not normal forward movement. Fail closed before changing the
+# task branch, even with a valid artifact and the correct PR-head lease.
+git -C "$tmp/competitor" push -q --force origin "$BASE1:refs/heads/main"
+write_fake_gh "$COMPETING_HEAD"
+if PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+  REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$REBASE_WORK" ARTIFACT_DIR="$tmp/rebase-validated" \
+  PUBLICATION_RESULT_FILE="$tmp/rebase-rewind-result" bash "$here/publish-pr.sh" >"$tmp/rebase-rewind.log" 2>&1; then
+  ko "rewritten target history is rejected"
+else
+  check "rewritten target history is rejected" "grep -q 'approved target history was rewritten' '$tmp/rebase-rewind.log'"
+fi
+check "target rewrite rejection preserves PR head" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
+
+# A deleted target must likewise fail closed.
+git -C "$tmp/competitor" push -q origin --delete main
+if PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+  REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$REBASE_WORK" ARTIFACT_DIR="$tmp/rebase-validated" \
+  PUBLICATION_RESULT_FILE="$tmp/rebase-deleted-result" bash "$here/publish-pr.sh" >"$tmp/rebase-deleted.log" 2>&1; then
+  ko "deleted target is rejected"
+else
+  check "deleted target is rejected" "grep -q 'could not fetch the current approved target' '$tmp/rebase-deleted.log'"
+fi
+check "deleted target rejection preserves PR head" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
+
+# Restore the normally advanced target and publish the same validated artifact.
+git -C "$tmp/competitor" push -q origin "$ADVANCED_TARGET:refs/heads/main"
 write_fake_gh "$COMPETING_HEAD"
 PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
   BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
@@ -182,7 +219,8 @@ REBASED_HEAD="$(git -C "$tmp/remote.git" rev-parse "refs/heads/$BRANCH")"
 check "rebased revision is published onto target" "git -C '$tmp/remote.git' merge-base --is-ancestor '$TARGET_SHA' '$REBASED_HEAD'"
 check "rebased PR series is linear" "[ -z \"\$(git -C '$tmp/remote.git' rev-list --merges '$TARGET_SHA..$REBASED_HEAD')\" ]"
 check "published tree retains original PR and target changes" "[ \"\$(git -C '$tmp/remote.git' rev-parse '$REBASED_HEAD^{tree}')\" = '$EXPECTED_TREE' ]"
-check "main remains untouched" "[ \"\$(git -C '$tmp/remote.git' rev-parse refs/heads/main)\" = '$TARGET_SHA' ]"
+check "advanced main remains untouched" "[ \"\$(git -C '$tmp/remote.git' rev-parse refs/heads/main)\" = '$ADVANCED_TARGET' ]"
+check "publication does not incorporate unvalidated newer target" "! git -C '$tmp/remote.git' merge-base --is-ancestor '$ADVANCED_TARGET' '$REBASED_HEAD'"
 unset TARGET_SHA
 
 echo
