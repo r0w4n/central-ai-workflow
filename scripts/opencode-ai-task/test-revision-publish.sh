@@ -130,6 +130,61 @@ check "unexpected remote head rejects the revision" "[ '$RC' -ne 0 ]"
 check "competing contributor commit is not overwritten" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
 check "head-change rejection is explicit" "grep -q 'remote branch head changed' '$tmp/compete.err'"
 
+# Rebase onto main containing a merge commit, then export, validate, replay
+# and publish. Main's protected-path changes are inherited, not AI patches.
+git -C "$tmp/competitor" checkout -q -b main "$BASE1"
+printf 'main change\n' >"$tmp/competitor/main.txt"
+git -C "$tmp/competitor" add main.txt
+git -C "$tmp/competitor" commit -qm main
+git -C "$tmp/competitor" checkout -q -b main-side "$BASE1"
+mkdir -p "$tmp/competitor/.github"
+printf 'trusted workflow\n' >"$tmp/competitor/.github/trusted.txt"
+git -C "$tmp/competitor" add .github/trusted.txt
+git -C "$tmp/competitor" commit -qm side
+git -C "$tmp/competitor" checkout -q main
+git -C "$tmp/competitor" merge -q --no-ff -m 'merge trusted main change' main-side
+git -C "$tmp/competitor" push -q origin main
+export TARGET_SHA="$(git -C "$tmp/competitor" rev-parse HEAD)"
+git clone -q --no-checkout "$tmp/remote.git" "$tmp/rebase-trusted"
+git -C "$tmp/rebase-trusted" checkout -q --detach "$COMPETING_HEAD"
+git clone -q "$tmp/rebase-trusted" "$tmp/rebase-agent"
+git -C "$tmp/rebase-agent" config user.name agent
+git -C "$tmp/rebase-agent" config user.email agent@example.com
+git -C "$tmp/rebase-agent" checkout -q -b "$BRANCH" "$COMPETING_HEAD"
+git -C "$tmp/rebase-agent" rebase "$TARGET_SHA"
+EXPECTED_TREE="$(git -C "$tmp/rebase-agent" rev-parse 'HEAD^{tree}')"
+(
+  cd "$tmp/rebase-agent"
+  TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
+    BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" ARTIFACT_DIR="$tmp/rebase-artifact" \
+    PR_SUMMARY_FILE="$tmp/summary-9003.md" ISSUE_TITLE_FILE="$tmp/title-9003.txt" \
+    bash "$here/export-changes.sh" >/dev/null
+)
+check "rebase artifact retains original PR head" "grep -q '\"base_sha\": \"$COMPETING_HEAD\"' '$tmp/rebase-artifact/meta.json'"
+check "rebase artifact uses independently pinned patch base" "grep -q '\"patch_base_sha\": \"$TARGET_SHA\"' '$tmp/rebase-artifact/meta.json'"
+if TARGET_SHA="$BASE1" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" ARTIFACT_DIR="$tmp/rebase-artifact" \
+  TRUSTED_REPO="$tmp/rebase-trusted" WORK_DIR="$tmp/rebase-wrong" \
+  bash "$here/validate-changes.sh" >"$tmp/rebase-wrong.log" 2>&1; then
+  ko "wrong pinned rebase target rejected"
+else
+  check "wrong pinned rebase target rejected" "grep -q 'artifact patch base does not match pinned target' '$tmp/rebase-wrong.log'"
+fi
+validate_and_apply "$tmp/rebase-trusted" "$COMPETING_HEAD" 9004 "$tmp/rebase-artifact" rebase
+REBASE_WORK="$(sed -n 's/^WORK=//p' "$tmp/rebase-apply.out")"
+check "reconstructed rebase tree matches agent tree" "[ \"\$(git -C '$REBASE_WORK' rev-parse 'HEAD^{tree}')\" = '$EXPECTED_TREE' ]"
+write_fake_gh "$COMPETING_HEAD"
+PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+  REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$REBASE_WORK" ARTIFACT_DIR="$tmp/rebase-validated" \
+  PUBLICATION_RESULT_FILE="$tmp/rebase-result" bash "$here/publish-pr.sh" >/dev/null
+REBASED_HEAD="$(git -C "$tmp/remote.git" rev-parse "refs/heads/$BRANCH")"
+check "rebased revision is published onto target" "git -C '$tmp/remote.git' merge-base --is-ancestor '$TARGET_SHA' '$REBASED_HEAD'"
+check "rebased PR series is linear" "[ -z \"\$(git -C '$tmp/remote.git' rev-list --merges '$TARGET_SHA..$REBASED_HEAD')\" ]"
+check "published tree retains original PR and target changes" "[ \"\$(git -C '$tmp/remote.git' rev-parse '$REBASED_HEAD^{tree}')\" = '$EXPECTED_TREE' ]"
+check "main remains untouched" "[ \"\$(git -C '$tmp/remote.git' rev-parse refs/heads/main)\" = '$TARGET_SHA' ]"
+unset TARGET_SHA
+
 echo
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

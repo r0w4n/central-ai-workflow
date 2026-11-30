@@ -52,11 +52,25 @@ CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 [ "${CURRENT_BRANCH}" = "${BRANCH}" ] ||
   fail "implementation did not finish on ${BRANCH} (on '${CURRENT_BRANCH}')"
 
-COMMIT_COUNT="$(git rev-list --count "${BASE_SHA}..${BRANCH}")"
+# Normal revisions append to the pinned PR head. A rebase instead exports
+# the complete linear PR series relative to the independently pinned target.
+PATCH_BASE="${BASE_SHA}"
+if ! git merge-base --is-ancestor "${BASE_SHA}" "${BRANCH}"; then
+  [ "${TASK_MODE}" != implementation ] || fail "implementation does not preserve pinned base"
+  [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
+  git merge-base "${BASE_SHA}" "${TARGET_SHA}" >/dev/null || fail "rebase target has no shared history"
+  if git merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
+    fail "rebase target does not advance the existing PR"
+  fi
+  git merge-base --is-ancestor "${TARGET_SHA}" "${BRANCH}" || fail "revision is not based on the pinned target"
+  PATCH_BASE="${TARGET_SHA}"
+fi
+
+COMMIT_COUNT="$(git rev-list --count "${PATCH_BASE}..${BRANCH}")"
 [ "${COMMIT_COUNT}" -ge 1 ] || fail "no commits were made on ${BRANCH}"
 
 # Merge commits cannot be represented by format-patch; require linear history.
-MERGES="$(git rev-list --merges "${BASE_SHA}..${BRANCH}" | wc -l | tr -d ' ')"
+MERGES="$(git rev-list --merges "${PATCH_BASE}..${BRANCH}" | wc -l | tr -d ' ')"
 [ "${MERGES}" -eq 0 ] ||
   fail "merge commits found on ${BRANCH}; linear history is required"
 
@@ -71,7 +85,7 @@ rm -rf "${ARTIFACT_DIR}"
 mkdir -p "${ARTIFACT_DIR}/patches"
 
 git format-patch --binary --no-signature \
-  -o "${ARTIFACT_DIR}/patches" "${BASE_SHA}..${BRANCH}" >/dev/null ||
+  -o "${ARTIFACT_DIR}/patches" "${PATCH_BASE}..${BRANCH}" >/dev/null ||
   fail "could not generate patch files"
 
 PATCH_COUNT="$(find "${ARTIFACT_DIR}/patches" -type f -name '*.patch' | wc -l | tr -d ' ')"
@@ -92,7 +106,7 @@ fi
 
 HEAD_SHA="$(git rev-parse HEAD)"
 cat >"${ARTIFACT_DIR}/meta.json" <<EOF
-{"task_mode": "${TASK_MODE}", "issue_number": "${BRANCH#ai/issue-}", "pr_number": ${PR_NUMBER}, "comment_id": ${COMMENT_ID}, "branch": "${BRANCH}", "base_sha": "${BASE_SHA}", "head_sha": "${HEAD_SHA}", "commit_count": ${COMMIT_COUNT}, "complexity": "${COMPLEXITY}", "model": "${MODEL:-}", "automation_sha": "${AUTOMATION_SHA}", "validated": "false"}
+{"task_mode": "${TASK_MODE}", "issue_number": "${BRANCH#ai/issue-}", "pr_number": ${PR_NUMBER}, "comment_id": ${COMMENT_ID}, "branch": "${BRANCH}", "base_sha": "${BASE_SHA}", "patch_base_sha": "${PATCH_BASE}", "head_sha": "${HEAD_SHA}", "commit_count": ${COMMIT_COUNT}, "complexity": "${COMPLEXITY}", "model": "${MODEL:-}", "automation_sha": "${AUTOMATION_SHA}", "validated": "false"}
 EOF
 
 write_checksums "${ARTIFACT_DIR}"

@@ -170,6 +170,7 @@ jobs:
       status_comment_id: ${{ steps.decision.outputs.status_comment_id }}
       branch: ${{ steps.decision.outputs.branch }}
       base_sha: ${{ steps.decision.outputs.base_sha }}
+      target_sha: ${{ steps.pin_target.outputs.target_sha }}
       action: ${{ steps.decision.outputs.action }}
       attempt: ${{ steps.decision.outputs.attempt }}
       max_attempts: ${{ steps.decision.outputs.max_attempts }}
@@ -407,6 +408,18 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Pin approved target for conflict resolution
+        id: pin_target
+        if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode != 'implementation'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${TARGET_BRANCH}" --jq '.object.sha')"
+          [[ "${TARGET_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not pin approved target."; exit 1; }
+          echo "target_sha=${TARGET_SHA}" >>"${GITHUB_OUTPUT}"
+
       - name: Check revision publication credentials
         if: steps.decision.outputs.proceed == 'true' && inputs.task_mode != 'implementation' && inputs.dry_run == false
         env:
@@ -452,6 +465,7 @@ jobs:
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
       BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       REMEDIATION_EVENT: ${{ inputs.remediation_event }}
       REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
       REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
@@ -689,7 +703,7 @@ jobs:
           3. Reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
           4. Fix the root cause of every listed failing check. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
           5. Run the focused project checks that failed, plus directly affected neighbours, before finishing. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test.
-          6. Commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}.
+          6. Commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}. If conflict resolution is needed, rebase onto the pinned approved target commit ${TARGET_SHA}, preserving existing PR work; do not merge the target branch.
           7. Write a concise summary to ${PR_SUMMARY_FILE}: the root cause, what you changed for each failing check, validation results, and anything uncertain. This summary is published on the pull request.
 
           Reserve the last 5 minutes of this 35-minute agent budget to commit and summarize. If a failure cannot be fixed within this run, leave the diagnosis in the summary and stop rerunning unchanged checks; repeated failures escalate to a human automatically.
@@ -707,7 +721,7 @@ jobs:
           2. Follow AGENTS.md and project guidance.
           3. Inspect the current implementation and history. Make only the focused changes requested; preserve unrelated and previously approved work.
           4. Run focused consumer-owned checks after meaningful changes. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test, including a clean-base comparison. If a check fails, retry it at most once after a specific fix and spend at most 5 minutes diagnosing it. Report whether it reproduces on a clean, freshly built base; never infer that from a stale build.
-          5. Commit useful checkpoints during implementation, then commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}.
+          5. Commit useful checkpoints during implementation, then commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}. For requested merge-conflict resolution, rebase onto the pinned approved target commit ${TARGET_SHA}, not a moving branch; preserve existing PR work and resolve conflicts without merge commits. Do not rebase ordinary revisions unnecessarily.
           6. Write a concise summary, validation results and limitations to ${PR_SUMMARY_FILE}.
 
           Reserve the last 5 minutes of this 35-minute agent budget to commit and summarize. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
@@ -855,6 +869,7 @@ jobs:
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
       BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
     steps:
       - name: Check out target repository at pinned base
         uses: actions/checkout@v7
@@ -862,7 +877,7 @@ jobs:
           ref: ${{ needs.authorise.outputs.base_sha }}
           path: target
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - name: Check out trusted central automation
         uses: actions/checkout@v7
         with:
@@ -915,6 +930,7 @@ jobs:
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
       BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
       ATTEMPT: ${{ needs.authorise.outputs.attempt }}
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
@@ -928,7 +944,7 @@ jobs:
           ref: ${{ needs.authorise.outputs.base_sha }}
           path: target
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - name: Check out trusted central automation
         uses: actions/checkout@v7
         with:
@@ -1034,6 +1050,7 @@ jobs:
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
       BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
       ATTEMPT: ${{ needs.authorise.outputs.attempt }}
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
