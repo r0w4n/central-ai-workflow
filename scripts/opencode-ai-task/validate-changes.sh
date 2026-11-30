@@ -75,6 +75,13 @@ META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 [ "${META_PR_NUMBER}" = "${PR_NUMBER}" ] || fail "artifact PR number mismatch"
 [ "${META_COMMENT_ID}" = "${COMMENT_ID}" ] || fail "artifact comment ID mismatch"
 [ "${META_BASE}" = "${BASE_SHA}" ] || fail "artifact base_sha mismatch"
+PATCH_BASE="$(json_string_value "${META}" patch_base_sha)"
+PATCH_BASE="${PATCH_BASE:-${BASE_SHA}}"
+if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+  [ "${TASK_MODE}" != implementation ] || fail "implementation cannot rewrite history"
+  [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
+  [ "${PATCH_BASE}" = "${TARGET_SHA}" ] || fail "artifact patch base does not match pinned target"
+fi
 [ "${META_BRANCH}" = "${BRANCH}" ] || fail "artifact branch mismatch"
 [ "${META_ISSUE}" = "${ISSUE_NUMBER}" ] || fail "artifact issue mismatch"
 require_numeric "${META_COUNT}" || fail "artifact commit_count invalid"
@@ -113,7 +120,13 @@ git -C "${WORK_DIR}" config user.email "opencode-ai-task[bot]@users.noreply.gith
 CLONED_SHA="$(git -C "${WORK_DIR}" rev-parse HEAD)"
 [ "${CLONED_SHA}" = "${BASE_SHA}" ] || fail "trusted checkout is not at the expected base commit"
 
-git -C "${WORK_DIR}" checkout -q -b "${BRANCH}" ||
+if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+  git -C "${WORK_DIR}" merge-base "${BASE_SHA}" "${PATCH_BASE}" >/dev/null || fail "rebase target has no shared history"
+  if git -C "${WORK_DIR}" merge-base --is-ancestor "${PATCH_BASE}" "${BASE_SHA}"; then
+    fail "rebase target does not advance the existing PR"
+  fi
+fi
+git -C "${WORK_DIR}" checkout -q -b "${BRANCH}" "${PATCH_BASE}" ||
   fail "could not create the task branch in the validation clone"
 
 if ! git -C "${WORK_DIR}" am "${ARTIFACT_DIR}"/patches/*.patch >"${WORK_DIR}.am.log" 2>&1; then
@@ -128,12 +141,12 @@ if [ -n "$(git -C "${WORK_DIR}" status --porcelain)" ]; then
   fail "applied changes left an unclean tree"
 fi
 
-TREE_DIFF="$(git -C "${WORK_DIR}" diff --name-only "${BASE_SHA}..${BRANCH}")"
+TREE_DIFF="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}")"
 if [ -z "${TREE_DIFF}" ]; then
   fail "the patch series produces no file changes"
 fi
 
-PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${BASE_SHA}..${BRANCH}" -- \
+PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}" -- \
   .github/ .githooks/ scripts/opencode-ai-task/ || true)"
 if [ -n "${PROTECTED}" ]; then
   echo "::error::The implementation modifies protected CI, hook or automation security paths:" >&2
@@ -148,11 +161,11 @@ if [ -n "${UNEXPECTED_MODES}" ]; then
   fail "symlinks or submodules are not permitted"
 fi
 
-APPLIED_COUNT="$(git -C "${WORK_DIR}" rev-list --count "${BASE_SHA}..${BRANCH}")"
+APPLIED_COUNT="$(git -C "${WORK_DIR}" rev-list --count "${PATCH_BASE}..${BRANCH}")"
 [ "${APPLIED_COUNT}" = "${META_COUNT}" ] ||
   fail "applied commit count (${APPLIED_COUNT}) does not match the artifact (${META_COUNT})"
 
-MERGES="$(git -C "${WORK_DIR}" rev-list --merges "${BASE_SHA}..${BRANCH}" | wc -l | tr -d ' ')"
+MERGES="$(git -C "${WORK_DIR}" rev-list --merges "${PATCH_BASE}..${BRANCH}" | wc -l | tr -d ' ')"
 [ "${MERGES}" -eq 0 ] || fail "merge commits appeared during validation"
 
 # --- 6. optional validated re-export ------------------------------------------
@@ -160,7 +173,7 @@ if [ -n "${VALIDATED_OUT}" ]; then
   rm -rf "${VALIDATED_OUT}"
   mkdir -p "${VALIDATED_OUT}/patches"
   git -C "${WORK_DIR}" format-patch --binary --no-signature \
-    -o "${VALIDATED_OUT}/patches" "${BASE_SHA}..${BRANCH}" >/dev/null ||
+    -o "${VALIDATED_OUT}/patches" "${PATCH_BASE}..${BRANCH}" >/dev/null ||
     fail "could not regenerate the validated artifact"
   cp -f "${ARTIFACT_DIR}/pr-summary.md" "${ARTIFACT_DIR}/issue-title.txt" \
     "${ARTIFACT_DIR}/meta.json" "${VALIDATED_OUT}/"

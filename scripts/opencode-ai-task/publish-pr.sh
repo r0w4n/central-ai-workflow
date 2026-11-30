@@ -84,6 +84,13 @@ META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
   fail "artifact branch (${META_BRANCH:-<missing>}) does not match the task branch (${BRANCH})"
 [ "${META_BASE}" = "${BASE_SHA}" ] ||
   fail "artifact base does not match the pinned base revision"
+PATCH_BASE="$(json_string_value "${META}" patch_base_sha)"
+PATCH_BASE="${PATCH_BASE:-${BASE_SHA}}"
+if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+  [ "${TASK_MODE}" != implementation ] || fail "implementation cannot rewrite history"
+  [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
+  [ "${PATCH_BASE}" = "${TARGET_SHA}" ] || fail "artifact patch base does not match pinned target"
+fi
 require_numeric "${META_ISSUE}" || fail "artifact issue number is invalid"
 [ "${META_AUTOMATION_SHA}" = "${AUTOMATION_SHA:?AUTOMATION_SHA is required}" ] ||
   fail "artifact automation version does not match the reusable workflow"
@@ -169,10 +176,21 @@ if [ "${TASK_MODE}" != implementation ]; then
 
   REMOTE_HEAD="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${BRANCH}" | awk 'NR == 1 {print $1}')"
   [ "${REMOTE_HEAD}" = "${BASE_SHA}" ] || fail "remote branch head changed while the revision was running"
-  git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${BASE_SHA}" HEAD || fail "revision does not preserve existing PR history"
+  if [ "${PATCH_BASE}" = "${BASE_SHA}" ]; then
+    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${BASE_SHA}" HEAD || fail "revision does not preserve existing PR history"
+  else
+    REMOTE_TARGET="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${DEFAULT_BRANCH}" | awk 'NR == 1 {print $1}')"
+    [ "${REMOTE_TARGET}" = "${TARGET_SHA}" ] || fail "approved target changed while the revision was running"
+    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" HEAD || fail "revision is not based on the pinned target"
+    git -C "${PUBLISH_WORK}" merge-base "${BASE_SHA}" "${TARGET_SHA}" >/dev/null || fail "rebase target has no shared history"
+    if git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
+      fail "rebase target does not advance the existing PR"
+    fi
+  fi
 
-  # The exact lease makes the push atomic with the preceding checks. The new
-  # head is a descendant of BASE_SHA, so this cannot discard approved history.
+  # The exact lease makes the PR-head check atomic with the push. Ordinary
+  # revisions preserve ancestry; rebases may rewrite only the authorised PR
+  # branch after reconstruction against the independently pinned target.
   git -C "${PUBLISH_WORK}" push --no-verify \
     "--force-with-lease=refs/heads/${BRANCH}:${BASE_SHA}" \
     publish-origin "HEAD:refs/heads/${BRANCH}" ||
