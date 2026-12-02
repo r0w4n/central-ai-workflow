@@ -208,6 +208,23 @@ else
 fi
 check "deleted target rejection preserves PR head" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
 
+# Reproduce PR #129: main and the PR both append to the same file.
+git -C "$tmp/competitor" checkout -q main
+printf 'conflicting main change\n' >>"$tmp/competitor/app.txt"
+git -C "$tmp/competitor" add app.txt
+git -C "$tmp/competitor" commit -qm 'conflicting target advance'
+git -C "$tmp/competitor" push -q origin main
+: >"$tmp/conflict-output"
+if PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$REBASE_WORK" ARTIFACT_DIR="$tmp/rebase-validated" GITHUB_OUTPUT="$tmp/conflict-output" PUBLICATION_RESULT_FILE="$tmp/conflict-result" bash "$here/publish-pr.sh" >"$tmp/conflict.log" 2>&1; then
+  ko "conflicting forward target is rejected"
+else
+  check "conflicting forward target is rejected" "grep -q 'fresh conflict remediation required' '$tmp/conflict.log'"
+fi
+check "conflict signals bounded recovery" "grep -qx 'target_conflict=true' '$tmp/conflict-output'"
+check "conflicting target leaves PR head unchanged" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
+check "conflicting target does not record successful publication" "[ ! -e '$tmp/conflict-result' ]"
+git -C "$tmp/competitor" push -q --force origin "$ADVANCED_TARGET:refs/heads/main"
+
 # Restore the normally advanced target and publish the same validated artifact.
 git -C "$tmp/competitor" push -q origin "$ADVANCED_TARGET:refs/heads/main"
 write_fake_gh "$COMPETING_HEAD"

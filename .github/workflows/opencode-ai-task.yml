@@ -703,7 +703,7 @@ jobs:
           3. Reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
           4. Fix the root cause of every listed failing check. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
           5. Run the focused project checks that failed, plus directly affected neighbours, before finishing. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test.
-          6. Commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}. If conflict resolution is needed, rebase onto the pinned approved target commit ${TARGET_SHA}, preserving existing PR work; do not merge the target branch.
+          6. Check for merge conflicts against the pinned approved target commit ${TARGET_SHA} even if there are no failed CI checks (a dirty PR may not run CI). Resolve conflicts by rebasing onto that commit, preserving existing PR work; do not merge the target branch. Commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}.
           7. Write a concise summary to ${PR_SUMMARY_FILE}: the root cause, what you changed for each failing check, validation results, and anything uncertain. This summary is published on the pull request.
 
           Reserve the last 5 minutes of this 35-minute agent budget to commit and summarize. If a failure cannot be fixed within this run, leave the diagnosis in the summary and stop rerunning unchanged checks; repeated failures escalate to a human automatically.
@@ -914,6 +914,8 @@ jobs:
 
   publish:
     name: D. Publish initial PR or revision
+    outputs:
+      target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [authorise, implement, validate]
@@ -988,6 +990,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - name: Push branch and publish task result
+        id: publish_result
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           USING_APP_TOKEN: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
@@ -1135,6 +1138,17 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh
+      - name: Dispatch bounded conflict recovery after a revision
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.target_conflict == 'true' && inputs.caller_workflow != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The remediation gate independently verifies a dirty, authorised
+          # PR and enforces the existing per-episode attempt limit.
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
+            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
       - name: Comment on the source issue
         if: needs.authorise.outputs.task_mode == 'implementation'
         continue-on-error: true

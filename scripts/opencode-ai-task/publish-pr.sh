@@ -163,6 +163,32 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Check the candidate against the live approved target without checking out,
+# rebasing or executing consumer code in this credentialed job.
+# Only a confirmed merge conflict is eligible for automated conflict recovery.
+verify_live_target() {
+  git -C "${PUBLISH_WORK}" fetch --no-tags --no-recurse-submodules --no-auto-gc publish-origin "refs/heads/${DEFAULT_BRANCH}" ||
+    fail "could not fetch the current approved target"
+  REMOTE_TARGET="$(git -C "${PUBLISH_WORK}" rev-parse --verify 'FETCH_HEAD^{commit}')" ||
+    fail "could not resolve the current approved target"
+  git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${REMOTE_TARGET}" ||
+    fail "approved target history was rewritten while the revision was running"
+  if [ "${REMOTE_TARGET}" != "${TARGET_SHA}" ]; then
+    local rc=0
+    git -C "${PUBLISH_WORK}" merge-tree --write-tree "${REMOTE_TARGET}" HEAD >/dev/null || rc=$?
+    case "${rc}" in
+      0) echo "::notice::Approved target advanced to ${REMOTE_TARGET}; validated revision still merges cleanly." ;;
+      1)
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "target_conflict=true" >>"${GITHUB_OUTPUT}"
+        fi
+        fail "approved target advanced and conflicts with the validated revision; fresh conflict remediation required"
+        ;;
+      *) fail "could not verify mergeability against the current approved target" ;;
+    esac
+  fi
+}
+
 # --- Push only the approved task branch --------------------------------------
 if [ "${TASK_MODE}" != implementation ]; then
   # Revalidate the mutable PR state immediately before the authenticated push.
@@ -179,20 +205,7 @@ if [ "${TASK_MODE}" != implementation ]; then
   if [ "${PATCH_BASE}" = "${BASE_SHA}" ]; then
     git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${BASE_SHA}" HEAD || fail "revision does not preserve existing PR history"
   else
-    # The target may advance while the agent is running. Fetch its current
-    # history into the isolated publication clone without checking it out,
-    # running hooks or recursively fetching submodules. Only forward movement
-    # is allowed; the validated patch series remains based on TARGET_SHA.
-    git -C "${PUBLISH_WORK}" fetch --no-tags --no-recurse-submodules --no-auto-gc \
-      publish-origin "refs/heads/${DEFAULT_BRANCH}" ||
-      fail "could not fetch the current approved target"
-    REMOTE_TARGET="$(git -C "${PUBLISH_WORK}" rev-parse --verify 'FETCH_HEAD^{commit}')" ||
-      fail "could not resolve the current approved target"
-    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${REMOTE_TARGET}" ||
-      fail "approved target history was rewritten while the revision was running"
-    if [ "${REMOTE_TARGET}" != "${TARGET_SHA}" ]; then
-      echo "::notice::Approved target advanced normally from ${TARGET_SHA} to ${REMOTE_TARGET}; publishing the validated revision against its original pinned base. GitHub will assess mergeability against the current target."
-    fi
+    verify_live_target
     git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" HEAD || fail "revision is not based on the pinned target"
     git -C "${PUBLISH_WORK}" merge-base "${BASE_SHA}" "${TARGET_SHA}" >/dev/null || fail "rebase target has no shared history"
     if git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
@@ -207,6 +220,11 @@ if [ "${TASK_MODE}" != implementation ]; then
     "--force-with-lease=refs/heads/${BRANCH}:${BASE_SHA}" \
     publish-origin "HEAD:refs/heads/${BRANCH}" ||
     fail "revision push was rejected because the PR branch changed"
+  # Catch a target update in the interval between the pre-push check and push.
+  # Do not roll back a published branch: that could overwrite another writer.
+  if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+    verify_live_target
+  fi
 else
   git -C "${PUBLISH_WORK}" push --no-verify publish-origin "${BRANCH}:${BRANCH}" ||
     fail "pushing ${BRANCH} failed"
