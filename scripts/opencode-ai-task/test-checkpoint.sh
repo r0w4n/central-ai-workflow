@@ -47,3 +47,137 @@ if (cd "$tmp/target" && BRANCH=ai/issue-8 BASE_SHA="$base" RUNNER_TEMP="$tmp" \
   exit 1
 fi
 echo 'PASS: checkpoint refuses an unexpected branch'
+
+# Exercise the trusted retry loop without consuming real model calls or wall
+# clock time. The real checkpoint script is tested independently above.
+mkdir -p "$tmp/mock-bin" "$tmp/mock-trusted"
+cat >"$tmp/mock-bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+count="$(cat "$MOCK_STATE/calls" 2>/dev/null || echo 0)"
+count=$((count + 1))
+echo "$count" >"$MOCK_STATE/calls"
+printf '%s\n' "${!#}" >"$MOCK_STATE/prompt-$count"
+case "$MOCK_SCENARIO" in
+  recover) [ "$count" -ge 2 ] && exit 0 || exit 124 ;;
+  timeout|unsafe) exit 124 ;;
+  error) exit 42 ;;
+  *) exit 99 ;;
+esac
+MOCK
+chmod +x "$tmp/mock-bin/timeout"
+cat >"$tmp/mock-trusted/checkpoint-on-failure.sh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+echo checkpoint >>"$MOCK_STATE/checkpoints"
+[ "$MOCK_SCENARIO" != unsafe ]
+MOCK
+printf 'Implement the original issue.\n' >"$tmp/original-prompt.md"
+printf 'Original issue requirements\n' >"$tmp/original-spec.md"
+run_retry_case() {
+  local scenario="$1" expected_rc="$2" expected_calls="$3" expected_checkpoints="$4"
+  local state="$tmp/retry-$scenario" rc=0
+  mkdir -p "$state"
+  PATH="$tmp/mock-bin:$PATH" MOCK_STATE="$state" MOCK_SCENARIO="$scenario" \
+    TRUSTED_SCRIPTS="$tmp/mock-trusted" BRANCH=ai/issue-7 BASE_SHA="$base" \
+    SPEC_FILE="$tmp/original-spec.md" INSTRUCTIONS_FILE="$tmp/original-prompt.md" \
+    PR_SUMMARY_FILE="$state/summary.md" MODEL=test-model MODEL_VARIANT=high \
+    bash "$here/run-implementation-with-retries.sh" >"$state/output" || rc=$?
+  [ "$rc" -eq "$expected_rc" ]
+  [ "$(cat "$state/calls")" -eq "$expected_calls" ]
+  local checkpoint_count=0
+  if [ -f "$state/checkpoints" ]; then
+    checkpoint_count="$(wc -l <"$state/checkpoints")"
+  fi
+  [ "$checkpoint_count" -eq "$expected_checkpoints" ]
+  if [ "$expected_calls" -gt 1 ]; then
+    grep -q 'Implement the original issue' "$state/prompt-2"
+    grep -q 'Continuation attempt 2 of 3' "$state/prompt-2"
+    grep -q 'Do not recreate or reset the branch' "$state/prompt-2"
+  fi
+  echo "PASS: bounded continuation $scenario"
+}
+run_retry_case recover 0 2 1
+run_retry_case timeout 124 3 2
+run_retry_case unsafe 124 1 1
+run_retry_case error 42 1 0
+
+# Integration: real GNU timeout, real git checkpoint, and a deterministic
+# stand-in for OpenCode. Shorten only the test deadline, not production.
+real_timeout="$(command -v timeout)"
+mkdir -p "$tmp/real-bin"
+cat >"$tmp/real-bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+rc=0
+"$REAL_TIMEOUT" --kill-after=0.2s 2s "${@:3}" || rc=$?
+printf '%s\n' "$rc" >>"$REAL_STATE/exit-codes"
+exit "$rc"
+MOCK
+cat >"$tmp/real-bin/opencode" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ ! -e "$REAL_STATE/started" ]; then
+  if [ "$REAL_SCENARIO" = forced ]; then
+    trap '' TERM
+  else
+    trap 'exit 0' TERM
+  fi
+  git switch -c "$BRANCH"
+  printf 'interrupted source\n' > source.txt
+  touch "$REAL_STATE/started"
+  while :; do sleep 1; done
+fi
+[ "$(git branch --show-current)" = "$BRANCH" ]
+[ "$(git log -1 --format=%s)" = 'wip: preserve interrupted AI task checkpoint' ]
+[ -z "$(git status --porcelain)" ]
+grep -qx 'interrupted source' source.txt
+[[ "${!#}" == *'Continuation attempt 2 of 3'* ]]
+printf 'finished source\n' >>source.txt
+git add source.txt
+git commit -qm 'fix: complete task after timeout'
+printf 'completed validation\n' >"$PR_SUMMARY_FILE"
+MOCK
+chmod +x "$tmp/real-bin/timeout" "$tmp/real-bin/opencode"
+
+run_real_case() {
+  local scenario="$1" expected_rc="$2"
+  local state="$tmp/real-$scenario" base_sha
+  mkdir -p "$state"
+  git init -q "$state/repo"
+  git -C "$state/repo" config user.name Test
+  git -C "$state/repo" config user.email test@example.com
+  git -C "$state/repo" commit --allow-empty -qm base
+  base_sha="$(git -C "$state/repo" rev-parse HEAD)"
+  (
+    cd "$state/repo"
+    PATH="$tmp/real-bin:$PATH" REAL_TIMEOUT="$real_timeout" REAL_STATE="$state" \
+      REAL_SCENARIO="$scenario" TRUSTED_SCRIPTS="$here" BRANCH=ai/issue-9 \
+      BASE_SHA="$base_sha" RUNNER_TEMP="$state" SPEC_FILE="$tmp/original-spec.md" \
+      INSTRUCTIONS_FILE="$tmp/original-prompt.md" PR_SUMMARY_FILE="$state/summary.md" \
+      MODEL=test-model MODEL_VARIANT=high bash "$here/run-implementation-with-retries.sh"
+    [ "$(git rev-list --count "$base_sha"..HEAD)" -eq 2 ]
+    [ -z "$(git status --porcelain)" ]
+    grep -qx 'finished source' source.txt
+    grep -qx 'completed validation' "$state/summary.md"
+    BRANCH=ai/issue-9 BASE_SHA="$base_sha" ARTIFACT_DIR="$state/artifact" \
+      PR_SUMMARY_FILE="$state/summary.md" ISSUE_TITLE_FILE="$tmp/title.txt" \
+      COMPLEXITY=medium MODEL=test-model AUTOMATION_SHA=1111111111111111111111111111111111111111 \
+      bash "$here/export-changes.sh" >/dev/null
+  )
+  printf '%s\n0\n' "$expected_rc" >"$state/expected-exits"
+  cmp "$state/expected-exits" "$state/exit-codes"
+  git clone -q "$state/repo" "$state/trusted"
+  git -C "$state/trusted" checkout -q "$base_sha"
+  ARTIFACT_DIR="$state/artifact" TRUSTED_REPO="$state/trusted" BASE_SHA="$base_sha" \
+    BRANCH=ai/issue-9 ISSUE_NUMBER=9 WORK_DIR="$state/validated-work" \
+    AUTOMATION_SHA=1111111111111111111111111111111111111111 \
+    bash "$here/validate-changes.sh" >/dev/null
+  grep -qx 'interrupted source' "$state/validated-work/source.txt"
+  grep -qx 'finished source' "$state/validated-work/source.txt"
+  echo "PASS: real timeout $scenario ($expected_rc) resumes and validates"
+}
+run_real_case graceful 124
+run_real_case forced 137
