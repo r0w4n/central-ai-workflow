@@ -15,11 +15,13 @@ for attempt in 1 2 3; do
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
-  # GNU timeout returns 124 on deadline. Other failures are not assumed
-  # transient; leave them to the existing fail-closed checkpoint stage.
-  if [ "$rc" -ne 124 ] || [ "$attempt" -eq 3 ]; then
+  # GNU timeout returns 124 on deadline or 137 if SIGKILL is required.
+  # 137 can also indicate another SIGKILL (e.g. OOM), so only retry after
+  # the same safe checkpoint checks, within the bounded attempt budget.
+  if { [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; } || [ "$attempt" -eq 3 ]; then
     exit "$rc"
   fi
+  echo "::warning::Agent interrupted (exit ${rc}); attempting safe checkpoint before retry."
   # The existing trusted checkpoint verifies branch and base ancestry and
   # commits useful work. If no checkpoint is possible, stop and report.
   if ! bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"; then
