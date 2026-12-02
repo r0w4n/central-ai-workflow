@@ -47,3 +47,58 @@ if (cd "$tmp/target" && BRANCH=ai/issue-8 BASE_SHA="$base" RUNNER_TEMP="$tmp" \
   exit 1
 fi
 echo 'PASS: checkpoint refuses an unexpected branch'
+
+# Exercise the trusted retry loop without consuming real model calls or wall
+# clock time. The real checkpoint script is tested independently above.
+mkdir -p "$tmp/mock-bin" "$tmp/mock-trusted"
+cat >"$tmp/mock-bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+count="$(cat "$MOCK_STATE/calls" 2>/dev/null || echo 0)"
+count=$((count + 1))
+echo "$count" >"$MOCK_STATE/calls"
+printf '%s\n' "${!#}" >"$MOCK_STATE/prompt-$count"
+case "$MOCK_SCENARIO" in
+  recover) [ "$count" -ge 2 ] && exit 0 || exit 124 ;;
+  timeout|unsafe) exit 124 ;;
+  error) exit 42 ;;
+  *) exit 99 ;;
+esac
+MOCK
+chmod +x "$tmp/mock-bin/timeout"
+cat >"$tmp/mock-trusted/checkpoint-on-failure.sh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+echo checkpoint >>"$MOCK_STATE/checkpoints"
+[ "$MOCK_SCENARIO" != unsafe ]
+MOCK
+printf 'Implement the original issue.\n' >"$tmp/original-prompt.md"
+printf 'Original issue requirements\n' >"$tmp/original-spec.md"
+run_retry_case() {
+  local scenario="$1" expected_rc="$2" expected_calls="$3" expected_checkpoints="$4"
+  local state="$tmp/retry-$scenario" rc=0
+  mkdir -p "$state"
+  PATH="$tmp/mock-bin:$PATH" MOCK_STATE="$state" MOCK_SCENARIO="$scenario" \
+    TRUSTED_SCRIPTS="$tmp/mock-trusted" BRANCH=ai/issue-7 BASE_SHA="$base" \
+    SPEC_FILE="$tmp/original-spec.md" INSTRUCTIONS_FILE="$tmp/original-prompt.md" \
+    PR_SUMMARY_FILE="$state/summary.md" MODEL=test-model MODEL_VARIANT=high \
+    bash "$here/run-implementation-with-retries.sh" >"$state/output" || rc=$?
+  [ "$rc" -eq "$expected_rc" ]
+  [ "$(cat "$state/calls")" -eq "$expected_calls" ]
+  local checkpoint_count=0
+  if [ -f "$state/checkpoints" ]; then
+    checkpoint_count="$(wc -l <"$state/checkpoints")"
+  fi
+  [ "$checkpoint_count" -eq "$expected_checkpoints" ]
+  if [ "$expected_calls" -gt 1 ]; then
+    grep -q 'Implement the original issue' "$state/prompt-2"
+    grep -q 'Continuation attempt 2 of 3' "$state/prompt-2"
+    grep -q 'Do not recreate or reset the branch' "$state/prompt-2"
+  fi
+  echo "PASS: bounded continuation $scenario"
+}
+run_retry_case recover 0 2 1
+run_retry_case timeout 124 3 2
+run_retry_case unsafe 124 1 1
+run_retry_case error 42 1 0
