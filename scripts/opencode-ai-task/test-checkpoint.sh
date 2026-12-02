@@ -102,3 +102,82 @@ run_retry_case recover 0 2 1
 run_retry_case timeout 124 3 2
 run_retry_case unsafe 124 1 1
 run_retry_case error 42 1 0
+
+# Integration: real GNU timeout, real git checkpoint, and a deterministic
+# stand-in for OpenCode. Shorten only the test deadline, not production.
+real_timeout="$(command -v timeout)"
+mkdir -p "$tmp/real-bin"
+cat >"$tmp/real-bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+rc=0
+"$REAL_TIMEOUT" --kill-after=0.2s 2s "${@:3}" || rc=$?
+printf '%s\n' "$rc" >>"$REAL_STATE/exit-codes"
+exit "$rc"
+MOCK
+cat >"$tmp/real-bin/opencode" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ ! -e "$REAL_STATE/started" ]; then
+  if [ "$REAL_SCENARIO" = forced ]; then
+    trap '' TERM
+  else
+    trap 'exit 0' TERM
+  fi
+  git switch -c "$BRANCH"
+  printf 'interrupted source\n' > source.txt
+  touch "$REAL_STATE/started"
+  while :; do sleep 1; done
+fi
+[ "$(git branch --show-current)" = "$BRANCH" ]
+[ "$(git log -1 --format=%s)" = 'wip: preserve interrupted AI task checkpoint' ]
+[ -z "$(git status --porcelain)" ]
+grep -qx 'interrupted source' source.txt
+[[ "${!#}" == *'Continuation attempt 2 of 3'* ]]
+printf 'finished source\n' >>source.txt
+git add source.txt
+git commit -qm 'fix: complete task after timeout'
+printf 'completed validation\n' >"$PR_SUMMARY_FILE"
+MOCK
+chmod +x "$tmp/real-bin/timeout" "$tmp/real-bin/opencode"
+
+run_real_case() {
+  local scenario="$1" expected_rc="$2"
+  local state="$tmp/real-$scenario" base_sha
+  mkdir -p "$state"
+  git init -q "$state/repo"
+  git -C "$state/repo" config user.name Test
+  git -C "$state/repo" config user.email test@example.com
+  git -C "$state/repo" commit --allow-empty -qm base
+  base_sha="$(git -C "$state/repo" rev-parse HEAD)"
+  (
+    cd "$state/repo"
+    PATH="$tmp/real-bin:$PATH" REAL_TIMEOUT="$real_timeout" REAL_STATE="$state" \
+      REAL_SCENARIO="$scenario" TRUSTED_SCRIPTS="$here" BRANCH=ai/issue-9 \
+      BASE_SHA="$base_sha" RUNNER_TEMP="$state" SPEC_FILE="$tmp/original-spec.md" \
+      INSTRUCTIONS_FILE="$tmp/original-prompt.md" PR_SUMMARY_FILE="$state/summary.md" \
+      MODEL=test-model MODEL_VARIANT=high bash "$here/run-implementation-with-retries.sh"
+    [ "$(git rev-list --count "$base_sha"..HEAD)" -eq 2 ]
+    [ -z "$(git status --porcelain)" ]
+    grep -qx 'finished source' source.txt
+    grep -qx 'completed validation' "$state/summary.md"
+    BRANCH=ai/issue-9 BASE_SHA="$base_sha" ARTIFACT_DIR="$state/artifact" \
+      PR_SUMMARY_FILE="$state/summary.md" ISSUE_TITLE_FILE="$tmp/title.txt" \
+      COMPLEXITY=medium MODEL=test-model AUTOMATION_SHA=1111111111111111111111111111111111111111 \
+      bash "$here/export-changes.sh" >/dev/null
+  )
+  printf '%s\n0\n' "$expected_rc" >"$state/expected-exits"
+  cmp "$state/expected-exits" "$state/exit-codes"
+  git clone -q "$state/repo" "$state/trusted"
+  git -C "$state/trusted" checkout -q "$base_sha"
+  ARTIFACT_DIR="$state/artifact" TRUSTED_REPO="$state/trusted" BASE_SHA="$base_sha" \
+    BRANCH=ai/issue-9 ISSUE_NUMBER=9 WORK_DIR="$state/validated-work" \
+    AUTOMATION_SHA=1111111111111111111111111111111111111111 \
+    bash "$here/validate-changes.sh" >/dev/null
+  grep -qx 'interrupted source' "$state/validated-work/source.txt"
+  grep -qx 'finished source' "$state/validated-work/source.txt"
+  echo "PASS: real timeout $scenario ($expected_rc) resumes and validates"
+}
+run_real_case graceful 124
+run_real_case forced 137
