@@ -204,8 +204,12 @@ case "${GATE_REMEDIATION_EVENT}" in
     esac
     ;;
   checks-failed)
-    [ -n "${GATE_FAILED_CHECKS:-}" ] ||
+    # A confirmed merge conflict prevents PR CI from running at all.
+    # Treat it as actionable only when the live API independently verifies dirty.
+    if [ -z "${GATE_FAILED_CHECKS:-}" ] &&
+       ! { [ "${GATE_PR_MERGEABLE:-}" = false ] && [ "${GATE_PR_MERGEABLE_STATE:-}" = dirty ]; }; then
       deny "no failed checks could be verified for the current head" silent
+    fi
     case "${STATUS}" in
       none)
         new_episode

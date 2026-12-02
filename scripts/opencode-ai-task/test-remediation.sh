@@ -111,6 +111,11 @@ GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_RUN_ID=901 \
   GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=1000 GATE_NOW=1000000 \
   GATE_REVISION_STATUS=completed OUT="$(run_gate)"
 check "a verified green mergeable episode still closes" "grep -q 'action=close-episode' <<<\"\$OUT\""
+# A conflicted PR may have no CI runs because GitHub cannot create a merge ref.
+GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=dirty GATE_EPISODE_STATUS=none OUT="$(run_gate)"
+check "confirmed conflict without failing checks is actionable" "grep -q 'proceed=true' <<<\"\$OUT\""
+GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GATE_PR_MERGEABLE='' GATE_PR_MERGEABLE_STATE=unknown GATE_EPISODE_STATUS=none OUT="$(run_gate)"
+check "unknown mergeability without failing checks does not trigger recovery" "grep -q 'proceed=false' <<<\"\$OUT\""
 # Restore the checks-failed baseline for the attempt-accounting tests below.
 GATE_REMEDIATION_EVENT=checks-failed
 GATE_FAILED_CHECKS='Quality assurance / code-and-unit|CodeQL (rust)'
