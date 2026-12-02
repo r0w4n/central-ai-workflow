@@ -443,7 +443,7 @@ jobs:
   implement:
     name: B. Implement with OpenCode
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.task_mode == 'implementation' && 140 || 60 }}
     needs: authorise
     if: needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false
     permissions:
@@ -681,7 +681,9 @@ jobs:
 
       - name: Implement the task
         id: agent
-        timeout-minutes: 35
+        # Initial implementations can resume locally twice; keep time for the
+        # existing final checkpoint, diagnostics and artifact upload.
+        timeout-minutes: ${{ inputs.task_mode == 'implementation' && 110 || 35 }}
         working-directory: ${{ github.workspace }}
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
@@ -747,6 +749,10 @@ jobs:
           Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave a clean committed tree on ${BRANCH}.
           EOF
           fi
+          cat >>"${INSTRUCTIONS_FILE}" <<'EOF'
+
+          For temporary diagnostic commands, use an explicit 60-second wall-clock timeout (for example, timeout --kill-after=5s 60s <command>); a longer timeout is permitted only for a documented legitimately long-running project check, not a blocked locator or exploratory reproduction. Do not retry a diagnostic after a timeout without a specific fix. Keep diagnostic files and generated artifacts outside the target checkout in RUNNER_TEMP, never commit temporary reproductions, and report pre-existing or apparently unrelated failures with the evidence and uncertainty rather than investigating them beyond the task scope. Preserve real regression tests and do not hide failures from PR CI.
+          EOF
           # Give OpenCode only the credential required by the selected provider.
           # A missing Codex API key is a hard error, never a fallback to free.
           case "${MODEL}" in
@@ -760,7 +766,13 @@ jobs:
               ;;
             *) echo "::error::Unapproved model provider"; exit 1 ;;
           esac
-          opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")"
+          # Reuse the authorised checkout and original issue specification on
+          # timeouts; only the trusted outer loop may decide to retry.
+          if [ "${TASK_MODE}" = implementation ]; then
+            bash "${TRUSTED_SCRIPTS}/run-implementation-with-retries.sh"
+          else
+            opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")"
+          fi
 
       - name: Checkpoint interrupted agent work
         id: checkpoint
