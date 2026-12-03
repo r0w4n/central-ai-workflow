@@ -75,7 +75,7 @@ echo 'PASS: default cap, explicit longer check and finalization window'
 start_diagnostic_attempt
 (cd "$tmp" && expect 0 guard 'echo scratch')
 # Exercise the real plugin callback with a mocked OpenCode V2 registration.
-node --experimental-default-type=module --input-type=module - "$here/diagnostic-plugin/index.js" <<'JS'
+node --input-type=module - "$here/diagnostic-plugin/index.js" <<'JS'
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 const plugin = (await import(pathToFileURL(process.argv[2]).href)).default;
