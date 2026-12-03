@@ -10,7 +10,7 @@ prepare_diagnostic_guard() {
   # settings. A non-JSON file fails explicitly rather than disabling the guard.
   if [ ! -f "$config" ]; then printf '{}\n' >"$config"; fi
   jq --arg plugin "${TRUSTED_SCRIPTS}/diagnostic-plugin" \
-    '.plugins = ((.plugins // []) + [$plugin] | unique)' "$config" >"$config.guard-tmp"
+    '.plugins = ((.plugins // []) | if index($plugin) then . else . + [$plugin] end)' "$config" >"$config.guard-tmp"
   mv "$config.guard-tmp" "$config"
 }
 start_diagnostic_attempt() {
