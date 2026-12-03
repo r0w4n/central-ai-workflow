@@ -389,3 +389,35 @@ Recommended:
   match organizational policy.
 
 Release and pin-update instructions are in [docs/RELEASING.md](docs/RELEASING.md).
+
+
+### Agent diagnostic guardrails
+
+All three task modes use a central OpenCode V2 shell lifecycle plugin loaded
+from the trusted automation snapshot, outside the target checkout. Ordinary
+shell commands have a maximum 60-second wall-clock budget (including the
+termination grace). For legitimate longer focused project checks, put
+`# ai-project-check: <specific reason>` on a separate first line and request a
+sufficient shell timeout; the hard cap is five minutes. The consumer still
+owns its authoritative PR checks. Do not use this exception for exploratory
+browser reproductions or blocked locators.
+
+After two unsuccessful runs of an identical command in the same directory
+with the same tracked patch, the guard refuses further runs. A specific
+tracked change permits a focused retry; merely committing the same patch or
+continuing after a timeout does not reset the count. The guard preserves
+command output and exit codes. After 30 minutes of each 35-minute attempt,
+only short, simple Git finalization commands are allowed through the shell;
+write the summary using file editing tools. A timeout, repeated failure or
+failed explicitly declared project check remains unverified until a
+successful retry of that command. An unresolved blocker or missing hook
+registration cannot convert an otherwise successful agent exit into a
+successful validation. Existing checkpoint, artifact validation and
+publication rules continue to apply.
+
+This is an operational control, not a security boundary: the agent runner
+and consumer setup remain untrusted. Exact-command matching does not infer
+semantic equivalence between different commands, and only tracked changes
+are treated as new evidence. Project-specific checks and tests remain in
+consumer repositories. Review and validate hook compatibility with the
+pinned OpenCode CLI before releasing a new immutable workflow SHA.
