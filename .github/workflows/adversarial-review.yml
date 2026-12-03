@@ -2,16 +2,10 @@ name: Adversarial AI review (reusable)
 on:
   workflow_call:
     inputs:
-      mode:
-        required: true
-        type: string
       pr_number:
         required: true
         type: string
       comment_id:
-        type: string
-        default: ''
-      event_head:
         type: string
         default: ''
       automation_pr_author:
@@ -20,63 +14,35 @@ on:
       approved_base:
         required: true
         type: string
-      required_checks:
-        required: true
-        type: string
     secrets:
       OPENCODE_GO_API_KEY:
         required: false
       OPENAI_API_KEY:
         required: false
 concurrency:
-  group: ${{ inputs.mode == 'review' && format('opencode-ai-task-{0}-{1}', github.repository, inputs.pr_number) || format('adversarial-gate-{0}-{1}', github.repository, inputs.pr_number) }}
+  group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.comment_id }}
   cancel-in-progress: false
 permissions: {}
 env:
   PR_NUMBER: ${{ inputs.pr_number }}
   COMMENT_ID: ${{ inputs.comment_id }}
-  EVENT_HEAD: ${{ inputs.event_head }}
   AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
   APPROVED_BASE: ${{ inputs.approved_base }}
-  REQUIRED_CHECKS: ${{ inputs.required_checks }}
   TRIGGER_ACTOR: ${{ github.actor }}
   OPENCODE_CLI_VERSION: '2.3.2'
 jobs:
-  gate:
-    if: inputs.mode == 'gate' && github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: write
-      statuses: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: automation
-          persist-credentials: false
-      - name: Set pending gate for AI PRs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CENTRAL_SHA: ${{ job.workflow_sha }}
-        run: |
-          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          python3 automation/scripts/adversarial-review/review.py gate
   authorise:
-    if: inputs.mode == 'review' && github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n'
+    if: github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && format('{0}', github.event.issue.number) == inputs.pr_number && format('{0}', github.event.comment.id) == inputs.comment_id
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: read
-      checks: read
-      statuses: write
     outputs:
       sha: ${{ steps.authorise.outputs.sha }}
       base: ${{ steps.authorise.outputs.base }}
+      claim_id: ${{ steps.authorise.outputs.claim_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -84,7 +50,7 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - name: Revalidate exact human acceptance and current CI
+      - name: Authorise human review command and snapshot PR
         id: authorise
         env:
           GH_TOKEN: ${{ github.token }}
@@ -184,15 +150,13 @@ jobs:
           retention-days: 1
   publish:
     needs: [authorise, review]
-    if: always() && needs.authorise.result == 'success'
+    if: always() && needs.authorise.outputs.claim_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       issues: read
       pull-requests: write
-      checks: read
-      statuses: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -205,12 +169,13 @@ jobs:
         with:
           name: adversarial-result-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/review-output
-      - name: Validate and publish exact-head verdict on fresh runner
+      - name: Validate and publish advisory review on fresh runner
         env:
           GH_TOKEN: ${{ github.token }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           REVIEW_SHA: ${{ needs.authorise.outputs.sha }}
           REVIEW_BASE: ${{ needs.authorise.outputs.base }}
+          REVIEW_CLAIM_ID: ${{ needs.authorise.outputs.claim_id }}
           REVIEW_JOB_RESULT: ${{ needs.review.result }}
           REVIEW_RESULT: ${{ runner.temp }}/review-output/result.json
         run: |

@@ -8,7 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-CONTEXT = "Adversarial AI review"
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_EVIDENCE = 180_000
@@ -43,11 +42,6 @@ def head(p):
     require(SHA.fullmatch(value), "Invalid head")
     return value
 
-def is_ai(p):
-    author = p["user"]["login"].lower()
-    expected = os.environ["AUTOMATION_PR_AUTHOR"].lower()
-    return author == expected or p["head"]["ref"].startswith("ai/issue-")
-
 def check_pr(p):
     require(p["state"] == "open" and not p["merged"], "PR not open")
     require(p["base"]["ref"] == os.environ["APPROVED_BASE"], "Unapproved base")
@@ -58,37 +52,11 @@ def check_pr(p):
     require("<!-- central-ai-generated-pr -->" in (p.get("body") or "") or
             re.search(r"Created automatically by OpenCode from issue #[0-9]+", p.get("body") or ""),
             "Missing Central provenance")
-    require(not p["draft"], "Draft PR is not ready for acceptance")
     issue = api(f"{repo()}/issues/{match[1]}")
     require(issue["state"] == "open" and issue["user"]["login"].lower() == OWNER
             and not issue.get("pull_request") and bool((issue.get("body") or "").strip()),
             "Linked issue is not active and authorised")
-    require((issue.get("status") or {}).get("category") in ("planned", "started"), "Linked issue not in active status")
     return issue
-
-# A short acceptance refers to the latest immutable, trusted PR-specific
-# gate notice, not whatever head happens to exist when a queued job starts.
-# The old gate notice is supported for PRs opened before this release.
-LEGACY_NOTICE = re.compile(
-    r"When the functionality and CI pass, request independent code review of this exact commit:\n\n"
-    r"`/ai review ([0-9a-f]{40})`\n\nA new commit requires fresh acceptance\. The review does not merge the PR\.")
-NOTICE = re.compile(
-    r"<!-- adversarial-review-head: ([0-9a-f]{40}) -->\n"
-    r"When the functionality and CI pass, comment `/ai review` to request independent code review\.\n\n"
-    r"Accepted preview commit: `\1`\. A new commit requires fresh acceptance\. The review does not merge the PR\.")
-
-def latest_notice():
-    notes = []
-    for page in pages(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments?per_page=100"):
-        for c in page:
-            if c["user"]["login"] != "github-actions[bot]" or c["user"]["type"] != "Bot":
-                continue
-            match = NOTICE.fullmatch(c["body"]) or LEGACY_NOTICE.fullmatch(c["body"])
-            if match:
-                notes.append((c, match[1]))
-    if not notes:
-        return None
-    return max(notes, key=lambda n: (n[0]["created_at"], n[0]["id"]))
 
 def assert_comment(p):
     cid = os.environ["COMMENT_ID"]
@@ -96,72 +64,46 @@ def assert_comment(p):
     c = api(f"{repo()}/issues/comments/{cid}")
     require(os.environ["TRIGGER_ACTOR"].lower() == OWNER and
             c["user"]["login"].lower() == OWNER and c["user"]["type"] == "User",
-            "Only authorised human can accept functionality")
+            "Only authorised human can request review")
     require(c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"]), "Comment belongs to different PR")
-    require(c["created_at"] == c["updated_at"], "Edited acceptance is not supported")
+    require(c["created_at"] == c["updated_at"], "Edited review commands are not supported")
     command = c["body"].strip()
-    if command == "/ai review":
-        note = latest_notice()
-        require(note is not None, "No trusted review-ready notice; wait for the gate or use the explicit SHA command")
-        notice, accepted_sha = note
-        require(notice["created_at"] == notice["updated_at"] and notice["created_at"] < c["created_at"],
-                "Review-ready notice must precede acceptance; post a fresh /ai review after the gate")
-        require(accepted_sha == head(p), "PR head changed after the review-ready notice; review the new preview and retry")
-    else:
-        require(command == "/ai review " + head(p), "Use /ai review or /ai review followed by the exact current 40-character head SHA")
+    require(command in ("/ai review", "/ai review " + head(p)), "Use /ai review or /ai review followed by the current full head SHA")
     return cid
 
-def checks_green(p):
-    sha = head(p)
-    rows = [r for page in pages(f"{repo()}/commits/{sha}/check-runs?filter=latest&per_page=100")
-            for r in page["check_runs"]]
-    # Caller specifies real authoritative check names. Unknown or missing names
-    # are not treated as success; the review status is not a check run.
-    names = json.loads(os.environ["REQUIRED_CHECKS"])
-    require(isinstance(names, list) and names and all(isinstance(n, str) and n for n in names), "Configure required CI check names")
-    for name in names:
-        matches = [r for r in rows if r["name"] == name]
-        require(matches and all(r["status"] == "completed" and r["conclusion"] == "success" for r in matches),
-                "Authoritative CI is missing, pending or failing; retry after it passes")
-    require(p["mergeable"] is True, "PR mergeability is not verified")
+def marker(cid):
+    require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
+    return f"<!-- central-ai-advisory-review comment={cid} -->"
 
-def status(sha, state, description):
-    require(SHA.fullmatch(sha), "Invalid status SHA")
-    gh(f"{repo()}/statuses/{sha}", "-X", "POST", "-f", f"context={CONTEXT}",
-       "-f", f"state={state}", "-f", f"description={description[:140]}",
-       "-f", f"target_url={os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
 
-def previous(sha):
-    return [r for page in pages(f"{repo()}/commits/{sha}/statuses?per_page=100")
-            for r in page if r["context"] == CONTEXT and r["creator"]["login"] == "github-actions[bot]"]
+def trusted_claim(c, cid):
+    return (c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot"
+            and c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"])
+            and c["body"].startswith(marker(cid) + "\n"))
 
-def comment(body):
-    gh(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments", "-X", "POST", "-f", "body=" + body)
 
-def gate():
-    p = pr()
-    sha = head(p)
-    require(p["state"] == "open" and p["base"]["ref"] == os.environ["APPROVED_BASE"], "Not an open PR to approved base")
-    require(sha == os.environ["EVENT_HEAD"], "Stale PR event")
-    prior = previous(sha)
-    if is_ai(p):
-        if not prior or prior[0]["description"].startswith("Not a Central AI PR"):
-            status(sha, "pending", "Awaiting human functional acceptance and AI review")
-        note = latest_notice()
-        if note and note[1] == sha and note[0]["created_at"] == note[0]["updated_at"]:
-            return
-        comment(f"<!-- adversarial-review-head: {sha} -->\n"
-                "When the functionality and CI pass, comment `/ai review` to request independent code review.\n\n"
-                f"Accepted preview commit: `{sha}`. A new commit requires fresh acceptance. The review does not merge the PR.")
-    else:
-        # A fork can propose the same commit SHA as an AI PR; it must never
-        # mint a non-AI pass on that shared SHA. Only trusted same-repo authors
-        # receive the explicit non-AI policy, and existing statuses stay intact.
-        require(p["head"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"] and
-                p["user"]["login"].lower() in (OWNER, "dependabot[bot]"),
-                "Non-AI PR requires explicit maintainer handling")
-        if not prior:
-            status(sha, "success", "Not a Central AI PR (explicit non-AI policy)")
+def claim(cid, sha):
+    require(not any(trusted_claim(c, cid)
+                    for page in pages(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments?per_page=100")
+                    for c in page), "Review command already processed; post a new comment to retry")
+    body = f"{marker(cid)}\n### Independent AI review: in progress\nRequested commit: `{sha}`."
+    row = json.loads(gh(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments",
+                        "-X", "POST", "-f", "body=" + body))
+    claim_id = str(row["id"])
+    require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
+    return claim_id
+
+
+def finish(cid, claim_id, body):
+    require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
+    endpoint = f"{repo()}/issues/comments/{claim_id}"
+    require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
+    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
+
+
+def same_snapshot(p, sha, base):
+    return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
+
 
 def contents(path, sha):
     # API path is encoded by component; never interpret names as shell or code.
@@ -208,31 +150,33 @@ def evidence(p, issue):
 
 def authorise():
     p = pr()
-    issue = check_pr(p)
     cid = assert_comment(p)
-    checks_green(p)
-    require(not any(r["description"].startswith(f"Review {cid} ") for r in previous(head(p))),
-            "This immutable acceptance comment has already been processed; use a new comment to retry")
-    data = evidence(p, issue)
-    current = pr()
-    require(head(current) == head(p) and current["base"]["sha"] == p["base"]["sha"], "PR changed while collecting evidence")
-    out = Path(os.environ["REVIEW_INPUT"])
-    out.mkdir()
-    (out / "evidence.json").write_text(json.dumps(data, ensure_ascii=False))
-    (out / "issue.json").write_text(json.dumps(issue))
-    (out / "issue.md").write_text(issue["body"])
-    selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
-        env={**os.environ, "SPEC_FILE": str(out / "issue.md"), "ISSUE_LABELS_FILE": str(out / "issue.json"),
-             "MODEL_CONFIG": str(ROOT / "config/models.conf")}, text=True)
-    selected = dict(line.split("=", 1) for line in selection.splitlines())
-    require(selected["variant"] == "high", "Missing high reasoning variant")
-    (out / "model.txt").write_text(selected["model"] + "#high")
-    # No raw issue metadata needs to cross the trust boundary.
-    (out / "issue.json").unlink()
-    (out / "issue.md").unlink()
-    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-        f.write(f"sha={head(p)}\nbase={p['base']['sha']}\n")
-    status(head(p), "pending", f"Review {cid} in progress")
+    issue = check_pr(p)
+    sha, base = head(p), p["base"]["sha"]
+    claim_id = claim(cid, sha)
+    try:
+        data = evidence(p, issue)
+        require(same_snapshot(pr(), sha, base), "PR changed while collecting evidence")
+        out = Path(os.environ["REVIEW_INPUT"])
+        out.mkdir()
+        (out / "evidence.json").write_text(json.dumps(data, ensure_ascii=False))
+        (out / "issue.json").write_text(json.dumps(issue))
+        (out / "issue.md").write_text(issue["body"])
+        selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
+            env={**os.environ, "SPEC_FILE": str(out / "issue.md"), "ISSUE_LABELS_FILE": str(out / "issue.json"),
+                 "MODEL_CONFIG": str(ROOT / "config/models.conf")}, text=True)
+        selected = dict(line.split("=", 1) for line in selection.splitlines())
+        require(selected["variant"] == "high", "Missing high reasoning variant")
+        (out / "model.txt").write_text(selected["model"] + "#high")
+        (out / "issue.json").unlink()
+        (out / "issue.md").unlink()
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\n")
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
+               "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
+        raise
+
 
 def result(text, expected_paths):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
@@ -258,43 +202,49 @@ def result(text, expected_paths):
     return obj
 
 def publish():
+    cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
+    sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
+    require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
+    heading = f"Reviewed commit: `{sha}` (base `{base}`)."
+    stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
-    check_pr(p)
-    cid = assert_comment(p)
-    require(head(p) == os.environ["REVIEW_SHA"] and p["base"]["sha"] == os.environ["REVIEW_BASE"],
-            "Review is stale")
-    sha = head(p)
-    state = "failure"
-    description = f"Review {cid} incomplete or failed"
-    if os.environ["REVIEW_JOB_RESULT"] == "success":
-        checks_green(p)
-        # Obtain expected coverage from the trusted live PR rather than the model.
-        expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
-        require(len(expected) == p["changed_files"], "Incomplete current file inventory")
-        try:
+    if not same_snapshot(p, sha, base):
+        finish(cid, claim_id, stale)
+        return
+    obj = None
+    try:
+        check_pr(p)
+        assert_comment(p)
+        if os.environ["REVIEW_JOB_RESULT"] == "success":
+            expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
+            require(len(expected) == p["changed_files"], "Incomplete current file inventory")
             obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
-        except (ValueError, OSError, TypeError, KeyError):
-            obj = None
-        if obj:
-            verdict = obj["verdict"]
-            # JSON code block with backticks escaped prevents model-produced
-            # mentions/HTML markers from becoming automation commands.
-            rendered = json.dumps(obj, ensure_ascii=True, indent=2).replace("\x60", r"\u0060").replace("@", r"\u0040")
-            comment(f"### Independent AI review: {verdict}\nReviewed commit: \x60{sha}\x60\n\n"
-                    + "\x60\x60\x60json\n" + rendered + "\n\x60\x60\x60\n\n"
-                    + ("Manual merge remains required." if verdict == "pass" else
-                       "Address material findings using the existing revision workflow, then accept the new preview and comment /ai review."))
-            state = "success" if verdict == "pass" else "failure"
-            description = f"Review {cid} {verdict}"
-    current = pr()
-    require(head(current) == sha and current["base"]["sha"] == p["base"]["sha"] and current["state"] == "open",
-            "PR changed before publication")
-    status(sha, state, description)
-    require(state == "success", "Adversarial review did not pass")
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    if not same_snapshot(pr(), sha, base):
+        finish(cid, claim_id, stale)
+        return
+    if obj is None:
+        finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
+               "\n\nReview execution or validation failed. See the workflow log and retry with a new comment.")
+        raise ValueError("Review execution or validation failed")
+    lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
+    for f in obj["findings"]:
+        lines += ["", f"{f['severity'].upper()}: {f['path']}:{f['line']}",
+                  f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]
+    if not obj["findings"]:
+        lines += ["", "No findings reported."]
+    for limitation in obj["limitations"]:
+        lines += ["", "Limitation: " + limitation]
+    rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
+    finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
+           + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
+           + "Advisory only. No code or merge status was changed. A human decides the next step.")
+
 
 if __name__ == "__main__":
     try:
-        {"gate": gate, "authorise": authorise, "publish": publish}[sys.argv[1]]()
+        {"authorise": authorise, "publish": publish}[sys.argv[1]]()
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", type(exc).__name__, str(exc) if isinstance(exc, ValueError) else "", file=sys.stderr)

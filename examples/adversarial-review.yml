@@ -1,36 +1,20 @@
 name: Adversarial AI review routing
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
   issue_comment:
     types: [created]
 permissions:
   contents: read
   issues: read
   pull-requests: write
-  checks: read
-  statuses: write
 jobs:
-  gate:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main'
-    uses: r0w4n/central-ai-workflow/.github/workflows/adversarial-review.yml@<CENTRAL_RELEASE_SHA>
-    with:
-      mode: gate
-      pr_number: ${{ format('{0}', github.event.pull_request.number) }}
-      event_head: ${{ github.event.pull_request.head.sha }}
-      automation_pr_author: central-ai-publisher[bot]
-      approved_base: main
-      required_checks: '["REPLACE WITH ACTUAL REQUIRED CHECK NAME"]'
   review:
     if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && (github.event.comment.body == '/ai review' || startsWith(github.event.comment.body, '/ai review '))
     uses: r0w4n/central-ai-workflow/.github/workflows/adversarial-review.yml@<CENTRAL_RELEASE_SHA>
     with:
-      mode: review
       pr_number: ${{ format('{0}', github.event.issue.number) }}
       comment_id: ${{ format('{0}', github.event.comment.id) }}
       automation_pr_author: central-ai-publisher[bot]
       approved_base: main
-      required_checks: '["REPLACE WITH ACTUAL REQUIRED CHECK NAME"]'
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
