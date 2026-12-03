@@ -751,7 +751,7 @@ jobs:
           fi
           cat >>"${INSTRUCTIONS_FILE}" <<'EOF'
 
-          For temporary diagnostic commands, use an explicit 60-second wall-clock timeout (for example, timeout --kill-after=5s 60s <command>); a longer timeout is permitted only for a documented legitimately long-running project check, not a blocked locator or exploratory reproduction. Do not retry a diagnostic after a timeout without a specific fix. Keep diagnostic files and generated artifacts outside the target checkout in RUNNER_TEMP, never commit temporary reproductions, and report pre-existing or apparently unrelated failures with the evidence and uncertainty rather than investigating them beyond the task scope. Preserve real regression tests and do not hide failures from PR CI.
+          The central shell guard caps ordinary commands (including temporary diagnostics) at 60 seconds. For a legitimate focused project-owned check that needs longer, prefix the shell command with a separate first line "# ai-project-check: <specific reason>" (maximum five minutes, not for exploratory reproductions or blocked locators). After two unsuccessful attempts at the same command with unchanged tracked evidence, the guard refuses further executions; investigate the input path, make a specific fix, or report the blocker instead of varying the command to evade the limit. In the last five minutes only simple Git finalization commands are permitted; write the summary with the file editing tool. Any unresolved guard blocker means validation is unverified. Keep scratch files and generated diagnostic artifacts outside the target checkout in RUNNER_TEMP. Preserve real regression tests and do not hide failures from PR CI.
           EOF
           # Give OpenCode only the credential required by the selected provider.
           # A missing Codex API key is a hard error, never a fallback to free.
@@ -766,12 +766,17 @@ jobs:
               ;;
             *) echo "::error::Unapproved model provider"; exit 1 ;;
           esac
+          source "${TRUSTED_SCRIPTS}/diagnostic-session.sh"
+          prepare_diagnostic_guard
           # Reuse the authorised checkout and original issue specification on
           # timeouts; only the trusted outer loop may decide to retry.
           if [ "${TASK_MODE}" = implementation ]; then
             bash "${TRUSTED_SCRIPTS}/run-implementation-with-retries.sh"
           else
-            opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")"
+            start_diagnostic_attempt
+            rc=0
+            opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")" || rc=$?
+            finish_diagnostic_attempt "$rc"
           fi
 
       - name: Checkpoint interrupted agent work
