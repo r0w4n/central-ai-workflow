@@ -15,7 +15,7 @@ if ! jq -e '
   (.pr.user.login == "dependabot[bot]" and .pr.user.type == "Bot") and
   (.pr.base.ref == $i.approved_base and .pr.base.repo.full_name == $i.repository) and
   (.pr.head.repo.full_name == $i.repository) and
-  (.pr.head.ref | type == "string" and startswith("dependabot/") and length > 11) and
+  (.pr.head.ref | type == "string" and test("^dependabot/[A-Za-z0-9._/-]+$")) and
   (.pr.head.sha | type == "string" and test("^[0-9a-f]{40}$")) and
   (.comment.issue_url == ($i.api_url + "/repos/" + $i.repository + "/issues/" + ($i.pr.number | tostring))) and
   (.comment.user.type == "User" and (.comment.user.login | ascii_downcase) == ($i.required_author | ascii_downcase)) and

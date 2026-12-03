@@ -51,8 +51,17 @@ require_numeric "${ISSUE_NUMBER}" || fail "issue number is not numeric"
 case "${TASK_MODE}" in implementation|revision|remediation) ;; *) fail "invalid task mode" ;; esac
 require_numeric "${PR_NUMBER}" || fail "PR number is not numeric"
 require_numeric "${COMMENT_ID}" || fail "comment ID is not numeric"
-[ "${BRANCH}" = "ai/issue-${ISSUE_NUMBER}" ] ||
-  fail "branch '${BRANCH}' does not match ai/issue-${ISSUE_NUMBER}"
+PR_KIND="${PR_KIND:-ai}"
+case "$PR_KIND" in
+  ai)
+    [ "${BRANCH}" = "ai/issue-${ISSUE_NUMBER}" ] ||
+      fail "branch '${BRANCH}' does not match ai/issue-${ISSUE_NUMBER}"
+    ;;
+  dependabot)
+    require_dependabot_identity || fail "invalid Dependabot revision identity"
+    ;;
+  *) fail "unknown PR kind" ;;
+esac
 
 # --- 1. artifact integrity -----------------------------------------------------
 [ -d "${ARTIFACT_DIR}" ] || fail "artifact directory is missing"
@@ -69,6 +78,8 @@ META_COMPLEXITY="$(json_string_value "${META}" complexity)"
 META_MODEL="$(json_string_value "${META}" model)"
 META_AUTOMATION_SHA="$(json_string_value "${META}" automation_sha)"
 META_TASK_MODE="$(json_string_value "${META}" task_mode)"
+META_PR_KIND="$(json_string_value "${META}" pr_kind)"
+[ "${META_PR_KIND:-ai}" = "$PR_KIND" ] || fail "artifact PR kind mismatch"
 META_PR_NUMBER="$(json_number_value "${META}" pr_number)"
 META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 [ "${META_TASK_MODE}" = "${TASK_MODE}" ] || fail "artifact task_mode mismatch"
@@ -78,6 +89,7 @@ META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 PATCH_BASE="$(json_string_value "${META}" patch_base_sha)"
 PATCH_BASE="${PATCH_BASE:-${BASE_SHA}}"
 if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+  [ "$PR_KIND" != dependabot ] || fail "Dependabot history rewrite is not enabled"
   [ "${TASK_MODE}" != implementation ] || fail "implementation cannot rewrite history"
   [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
   [ "${PATCH_BASE}" = "${TARGET_SHA}" ] || fail "artifact patch base does not match pinned target"
