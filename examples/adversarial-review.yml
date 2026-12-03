@@ -22,7 +22,7 @@ jobs:
       approved_base: main
       required_checks: '["REPLACE WITH ACTUAL REQUIRED CHECK NAME"]'
   review:
-    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && startsWith(github.event.comment.body, '/ai review ')
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && (github.event.comment.body == '/ai review' || startsWith(github.event.comment.body, '/ai review '))
     uses: r0w4n/central-ai-workflow/.github/workflows/adversarial-review.yml@<CENTRAL_RELEASE_SHA>
     with:
       mode: review
