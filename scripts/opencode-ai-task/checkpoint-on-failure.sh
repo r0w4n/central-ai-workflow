@@ -52,4 +52,10 @@ This branch preserves its commits and remaining tracked changes for a focused
 revision. Treat all test results as unverified until the consumer's pull-request
 checks run. Review the diff and request `/ai revise` to continue the work.
 SUMMARY
+if [ -d "$RUNNER_TEMP/central-diagnostic-state" ]; then
+  pending="$(find "$RUNNER_TEMP/central-diagnostic-state" -maxdepth 1 -name '*.pending' -type f | wc -l)"
+  if [ "$pending" -gt 0 ]; then
+    printf '\nDiagnostic guard recorded %s unresolved blocker(s). See the agent workflow log for command output and exit codes.\n' "$pending" >>"$PR_SUMMARY_FILE"
+  fi
+fi
 echo "::notice::Checkpoint commit created; fresh-runner validation is required before publication."
