@@ -7,11 +7,13 @@ shell="$1"; command="$2"; requested_ms="$3"
 state="$AI_GUARD_STATE"
 mkdir -p "$state"
 budget=60
+project_check=0
 identity="$command"
 # A longer project check needs an explicit reason. Do not count a changed
 # reason as new evidence for an otherwise identical command.
 if [[ "$command" == '# ai-project-check: '?*$'\n'* ]]; then
   budget=300
+  project_check=1
   identity="${command#*$'\n'}"
 fi
 key="$(printf '%s\0%s' "$PWD" "$identity" | sha256sum | cut -d' ' -f1)"
@@ -66,7 +68,7 @@ if (( rc == 0 )); then
 else
   count=$((count + 1))
   printf '%s\n' "$count" >"$attempt_file"
-  if (( rc == 124 || rc == 137 || count >= 2 )); then
+  if (( rc == 124 || rc == 137 || count >= 2 || project_check == 1 )); then
     printf 'diagnostic failed (exit %s; attempt %s)\n' "$rc" "$count" >"$pending"
   fi
   echo "Guarded command exited $rc (unsuccessful attempt $count/2 for this evidence)." >&2
