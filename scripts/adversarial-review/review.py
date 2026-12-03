@@ -63,7 +63,7 @@ def check_pr(p):
     require(issue["state"] == "open" and issue["user"]["login"].lower() == OWNER
             and not issue.get("pull_request") and bool((issue.get("body") or "").strip()),
             "Linked issue is not active and authorised")
-    require(issue.get("status", {}).get("category") in ("planned", "started"), "Linked issue not in active status")
+    require((issue.get("status") or {}).get("category") in ("planned", "started"), "Linked issue not in active status")
     return issue
 
 def assert_comment(p):
@@ -110,14 +110,22 @@ def gate():
     sha = head(p)
     require(p["state"] == "open" and p["base"]["ref"] == os.environ["APPROVED_BASE"], "Not an open PR to approved base")
     require(sha == os.environ["EVENT_HEAD"], "Stale PR event")
-    if previous(sha):
-        return
+    prior = previous(sha)
     if is_ai(p):
+        if prior and not prior[0]["description"].startswith("Not a Central AI PR"):
+            return
         status(sha, "pending", "Awaiting human functional acceptance and AI review")
         comment("When the functionality and CI pass, request independent code review of this exact commit:\n\n"
                 + "\x60/ai review " + sha + "\x60\n\nA new commit requires fresh acceptance. The review does not merge the PR.")
     else:
-        status(sha, "success", "Not a Central AI PR (explicit non-AI policy)")
+        # A fork can propose the same commit SHA as an AI PR; it must never
+        # mint a non-AI pass on that shared SHA. Only trusted same-repo authors
+        # receive the explicit non-AI policy, and existing statuses stay intact.
+        require(p["head"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"] and
+                p["user"]["login"].lower() in (OWNER, "dependabot[bot]"),
+                "Non-AI PR requires explicit maintainer handling")
+        if not prior:
+            status(sha, "success", "Not a Central AI PR (explicit non-AI policy)")
 
 def contents(path, sha):
     # API path is encoded by component; never interpret names as shell or code.
@@ -135,11 +143,20 @@ def evidence(p, issue):
     compare = api(f"{repo()}/compare/{base}...{sha}")
     merge_base = compare["merge_base_commit"]["sha"]
     require(SHA.fullmatch(merge_base), "Invalid merge base")
+    def tree_modes(commit):
+        tree = api(f"{repo()}/git/trees/{commit}?recursive=1")
+        require(not tree["truncated"], "Git tree inventory is truncated")
+        return {x["path"]: x["mode"] for x in tree["tree"]}
+    before_modes, after_modes = tree_modes(merge_base), tree_modes(sha)
     data = {"issue": issue["body"], "pr_description": p.get("body"), "base": base,
             "head": sha, "merge_base": merge_base, "files": []}
     for f in files:
         path = f["filename"]
         require(f["status"] in ("added", "removed", "modified", "renamed"), "Unsupported file change")
+        if f["status"] != "added":
+            require(before_modes.get(f.get("previous_filename", path)) in ("100644", "100755"), "Unsupported old file type")
+        if f["status"] != "removed":
+            require(after_modes.get(path) in ("100644", "100755"), "Unsupported new file type")
         before = None if f["status"] == "added" else contents(f.get("previous_filename", path), merge_base)
         after = None if f["status"] == "removed" else contents(path, sha)
         data["files"].append({"path": path, "old_path": f.get("previous_filename", path),
@@ -161,7 +178,8 @@ def authorise():
     require(not any(r["description"].startswith(f"Review {cid} ") for r in previous(head(p))),
             "This immutable acceptance comment has already been processed; use a new comment to retry")
     data = evidence(p, issue)
-    require(head(pr()) == head(p), "PR changed while collecting evidence")
+    current = pr()
+    require(head(current) == head(p) and current["base"]["sha"] == p["base"]["sha"], "PR changed while collecting evidence")
     out = Path(os.environ["REVIEW_INPUT"])
     out.mkdir()
     (out / "evidence.json").write_text(json.dumps(data, ensure_ascii=False))
