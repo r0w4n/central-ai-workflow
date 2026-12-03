@@ -1,0 +1,6 @@
+{
+  "name": "central-ai-diagnostic-guard",
+  "private": true,
+  "type": "module",
+  "main": "./index.js"
+}
