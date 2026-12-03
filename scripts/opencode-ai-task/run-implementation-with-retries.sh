@@ -3,7 +3,9 @@
 # runner. Do not dispatch another workflow or bypass artifact validation.
 set -euo pipefail
 : "${TRUSTED_SCRIPTS:?}" "${BRANCH:?}" "${BASE_SHA:?}" "${SPEC_FILE:?}" "${INSTRUCTIONS_FILE:?}" "${PR_SUMMARY_FILE:?}" "${MODEL:?}" "${MODEL_VARIANT:?}"
+source "$(dirname "$0")/diagnostic-session.sh"
 for attempt in 1 2 3; do
+  start_diagnostic_attempt
   prompt="$(cat "${INSTRUCTIONS_FILE}")"
   if [ "$attempt" -gt 1 ]; then
     prompt+=$'\n\n'
@@ -12,6 +14,7 @@ for attempt in 1 2 3; do
   echo "::notice::Initial implementation attempt $attempt of 3."
   rc=0
   timeout --kill-after=10s 35m opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+  finish_diagnostic_attempt "$rc" || rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
