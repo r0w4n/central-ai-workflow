@@ -56,6 +56,7 @@ fi
 
 # Explicit commands: "/ai ..." is always acknowledged, never silently ignored.
 case "${body}" in
+  '/ai review'|'/ai review '*) emit non-actionable ;;
   '/ai revise') emit revise-empty ;;
   '/ai revise'*)
     if [[ "${body}" =~ ^/ai[[:space:]]revise[[:space:]] ]]; then
