@@ -35,9 +35,18 @@ COMMENT_ID="${COMMENT_ID:-0}"
 
 fail() { echo "::error::$1" >&2; exit 1; }
 
-# The branch name must follow the automation's own convention.
-require_numeric "${BRANCH#ai/issue-}" ||
-  fail "task branch '${BRANCH}' does not match ai/issue-<number>"
+PR_KIND="${PR_KIND:-ai}"
+case "$PR_KIND" in
+  ai)
+    require_numeric "${BRANCH#ai/issue-}" ||
+      fail "task branch '${BRANCH}' does not match ai/issue-<number>"
+    ISSUE_NUMBER="${BRANCH#ai/issue-}"
+    ;;
+  dependabot)
+    require_dependabot_identity || fail "invalid Dependabot revision identity"
+    ;;
+  *) fail "unknown PR kind" ;;
+esac
 case "${TASK_MODE}" in implementation|revision|remediation) ;; *) fail "invalid task mode" ;; esac
 require_numeric "${PR_NUMBER}" || fail "PR number is not numeric"
 require_numeric "${COMMENT_ID}" || fail "comment ID is not numeric"
@@ -56,6 +65,7 @@ CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 # the complete linear PR series relative to the independently pinned target.
 PATCH_BASE="${BASE_SHA}"
 if ! git merge-base --is-ancestor "${BASE_SHA}" "${BRANCH}"; then
+  [ "$PR_KIND" != dependabot ] || fail "Dependabot history rewrite is not enabled"
   [ "${TASK_MODE}" != implementation ] || fail "implementation does not preserve pinned base"
   [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
   git merge-base "${BASE_SHA}" "${TARGET_SHA}" >/dev/null || fail "rebase target has no shared history"
@@ -106,7 +116,7 @@ fi
 
 HEAD_SHA="$(git rev-parse HEAD)"
 cat >"${ARTIFACT_DIR}/meta.json" <<EOF
-{"task_mode": "${TASK_MODE}", "issue_number": "${BRANCH#ai/issue-}", "pr_number": ${PR_NUMBER}, "comment_id": ${COMMENT_ID}, "branch": "${BRANCH}", "base_sha": "${BASE_SHA}", "patch_base_sha": "${PATCH_BASE}", "head_sha": "${HEAD_SHA}", "commit_count": ${COMMIT_COUNT}, "complexity": "${COMPLEXITY}", "model": "${MODEL:-}", "automation_sha": "${AUTOMATION_SHA}", "validated": "false"}
+{"task_mode": "${TASK_MODE}", "pr_kind": "${PR_KIND}", "issue_number": "${ISSUE_NUMBER}", "pr_number": ${PR_NUMBER}, "comment_id": ${COMMENT_ID}, "branch": "${BRANCH}", "base_sha": "${BASE_SHA}", "patch_base_sha": "${PATCH_BASE}", "head_sha": "${HEAD_SHA}", "commit_count": ${COMMIT_COUNT}, "complexity": "${COMPLEXITY}", "model": "${MODEL:-}", "automation_sha": "${AUTOMATION_SHA}", "validated": "false"}
 EOF
 
 write_checksums "${ARTIFACT_DIR}"

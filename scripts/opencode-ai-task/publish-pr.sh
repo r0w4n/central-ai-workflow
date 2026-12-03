@@ -73,6 +73,11 @@ META_MODEL="$(json_string_value "${META}" model)"
 META_COMPLEXITY="$(json_string_value "${META}" complexity)"
 META_AUTOMATION_SHA="$(json_string_value "${META}" automation_sha)"
 META_TASK_MODE="$(json_string_value "${META}" task_mode)"
+# Do not accept a new artifact kind until the dedicated publication gate
+# is integrated and tested. In particular, do not treat it as an AI issue.
+META_PR_KIND="$(json_string_value "${META}" pr_kind)"
+[ "${PR_KIND:-ai}" = ai ] && [ "${META_PR_KIND:-ai}" = ai ] ||
+  fail "Dependabot publication is not enabled"
 META_PR_NUMBER="$(json_number_value "${META}" pr_number)"
 META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 [ "${META_TASK_MODE}" = "${TASK_MODE}" ] || fail "artifact task mode does not match this run"

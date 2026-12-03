@@ -62,3 +62,13 @@ json_number_value() {
   sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$1" | head -n 1
 }
 
+
+# Dependabot artifacts are issue-less, explicitly requested revisions only.
+# Restrict branch spelling to characters supported by the legacy metadata
+# reader and GitHub's generated branch names. Git also checks ref syntax.
+require_dependabot_identity() {
+  [ "${TASK_MODE:-}" = revision ] && [ "${ISSUE_NUMBER:-}" = 0 ] &&
+    [[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ && "${COMMENT_ID:-}" =~ ^[1-9][0-9]*$ ]] &&
+    [[ "${BRANCH:-}" =~ ^dependabot/[A-Za-z0-9._/-]+$ ]] &&
+    git check-ref-format "refs/heads/$BRANCH" >/dev/null 2>&1
+}
