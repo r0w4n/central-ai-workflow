@@ -66,6 +66,30 @@ def check_pr(p):
     require((issue.get("status") or {}).get("category") in ("planned", "started"), "Linked issue not in active status")
     return issue
 
+# A short acceptance refers to the latest immutable, trusted PR-specific
+# gate notice, not whatever head happens to exist when a queued job starts.
+# The old gate notice is supported for PRs opened before this release.
+LEGACY_NOTICE = re.compile(
+    r"When the functionality and CI pass, request independent code review of this exact commit:\n\n"
+    r"`/ai review ([0-9a-f]{40})`\n\nA new commit requires fresh acceptance\. The review does not merge the PR\.")
+NOTICE = re.compile(
+    r"<!-- adversarial-review-head: ([0-9a-f]{40}) -->\n"
+    r"When the functionality and CI pass, comment `/ai review` to request independent code review\.\n\n"
+    r"Accepted preview commit: `\1`\. A new commit requires fresh acceptance\. The review does not merge the PR\.")
+
+def latest_notice():
+    notes = []
+    for page in pages(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments?per_page=100"):
+        for c in page:
+            if c["user"]["login"] != "github-actions[bot]" or c["user"]["type"] != "Bot":
+                continue
+            match = NOTICE.fullmatch(c["body"]) or LEGACY_NOTICE.fullmatch(c["body"])
+            if match:
+                notes.append((c, match[1]))
+    if not notes:
+        return None
+    return max(notes, key=lambda n: (n[0]["created_at"], n[0]["id"]))
+
 def assert_comment(p):
     cid = os.environ["COMMENT_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
@@ -75,7 +99,16 @@ def assert_comment(p):
             "Only authorised human can accept functionality")
     require(c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"]), "Comment belongs to different PR")
     require(c["created_at"] == c["updated_at"], "Edited acceptance is not supported")
-    require(c["body"].strip() == "/ai review " + head(p), "Use /ai review followed by the exact current 40-character head SHA")
+    command = c["body"].strip()
+    if command == "/ai review":
+        note = latest_notice()
+        require(note is not None, "No trusted review-ready notice; wait for the gate or use the explicit SHA command")
+        notice, accepted_sha = note
+        require(notice["created_at"] == notice["updated_at"] and notice["created_at"] < c["created_at"],
+                "Review-ready notice must precede acceptance; post a fresh /ai review after the gate")
+        require(accepted_sha == head(p), "PR head changed after the review-ready notice; review the new preview and retry")
+    else:
+        require(command == "/ai review " + head(p), "Use /ai review or /ai review followed by the exact current 40-character head SHA")
     return cid
 
 def checks_green(p):
@@ -112,11 +145,14 @@ def gate():
     require(sha == os.environ["EVENT_HEAD"], "Stale PR event")
     prior = previous(sha)
     if is_ai(p):
-        if prior and not prior[0]["description"].startswith("Not a Central AI PR"):
+        if not prior or prior[0]["description"].startswith("Not a Central AI PR"):
+            status(sha, "pending", "Awaiting human functional acceptance and AI review")
+        note = latest_notice()
+        if note and note[1] == sha and note[0]["created_at"] == note[0]["updated_at"]:
             return
-        status(sha, "pending", "Awaiting human functional acceptance and AI review")
-        comment("When the functionality and CI pass, request independent code review of this exact commit:\n\n"
-                + "\x60/ai review " + sha + "\x60\n\nA new commit requires fresh acceptance. The review does not merge the PR.")
+        comment(f"<!-- adversarial-review-head: {sha} -->\n"
+                "When the functionality and CI pass, comment `/ai review` to request independent code review.\n\n"
+                f"Accepted preview commit: `{sha}`. A new commit requires fresh acceptance. The review does not merge the PR.")
     else:
         # A fork can propose the same commit SHA as an AI PR; it must never
         # mint a non-AI pass on that shared SHA. Only trusted same-repo authors
@@ -247,7 +283,7 @@ def publish():
             comment(f"### Independent AI review: {verdict}\nReviewed commit: \x60{sha}\x60\n\n"
                     + "\x60\x60\x60json\n" + rendered + "\n\x60\x60\x60\n\n"
                     + ("Manual merge remains required." if verdict == "pass" else
-                       "Address material findings using the existing revision workflow, then accept and review the new SHA."))
+                       "Address material findings using the existing revision workflow, then accept the new preview and comment /ai review."))
             state = "success" if verdict == "pass" else "failure"
             description = f"Review {cid} {verdict}"
     current = pr()
