@@ -20,7 +20,7 @@ export default {
         original, String(requested)].map(quote).join(" ");
       event.timeout = requested;
       // Preserve the runner guard environment for the actual child process.
-      for (const name of ["AI_GUARD_STATE", "AI_GUARD_ATTEMPT_START", "BASE_SHA"]) {
+      for (const name of ["AI_GUARD_STATE", "AI_GUARD_ATTEMPT_START", "BASE_SHA", "GITHUB_WORKSPACE"]) {
         event.env[name] = process.env[name];
       }
     });
