@@ -1,0 +1,19 @@
+name: Adversarial review regression tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  review-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_adversarial_review.py -v
+      - name: Review command must not trigger revisions
+        run: |
+          test "$(bash scripts/opencode-ai-task/feedback-classify.sh '/ai review aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' | jq -r .class)" = non-actionable
+          test "$(bash scripts/opencode-ai-task/feedback-classify.sh '/ai revise fix this' | jq -r .class)" = revise
