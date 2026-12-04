@@ -86,7 +86,7 @@ class ReviewEventTests(unittest.TestCase):
         events = stream(
             tool("read"),
             {"type": "text", "part": {"text": "Checking requirements..."}},
-            {"type": "text", "part": {"text": '```json\\n{"verdict":"incomplete"}\\n```'}})
+            {"type": "text", "part": {"text": '```json\n{"verdict":"incomplete"}\n```'}})
         self.assertEqual(json.loads(parser.extract_result(events)),
                          {"verdict": "incomplete"})
 
