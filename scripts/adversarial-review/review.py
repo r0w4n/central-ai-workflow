@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Trusted, text-only adversarial review orchestration. Never execute PR code."""
-import base64
 import hashlib
 import json
 import os
@@ -11,7 +10,8 @@ from pathlib import Path
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
-MAX_EVIDENCE = 180_000
+# Context is a bounded advisory input; source code is read from the local checkout.
+MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -106,13 +106,6 @@ def same_snapshot(p, sha, base):
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
 
 
-def contents(path, sha):
-    # API path is encoded by component; never interpret names as shell or code.
-    from urllib.parse import quote
-    data = api(f"{repo()}/contents/{quote(path, safe='/')}?ref={sha}")
-    require(data.get("type") == "file" and data.get("encoding") == "base64", "Unsupported or oversized file")
-    return base64.b64decode(data["content"], validate=False).decode("utf-8")
-
 def discussion(endpoint, cid=None):
     """Keep source identity and content; exclude the current review's own traffic."""
     rows = []
@@ -127,8 +120,8 @@ def discussion(endpoint, cid=None):
             rows[-1]["author"] = user.get("login")
             rows[-1]["author_type"] = user.get("type")
             rows[-1]["author_association"] = c.get("author_association")
-            require(len(json.dumps(rows).encode()) <= MAX_EVIDENCE,
-                    "Discussion exceeds review evidence budget")
+            require(len(json.dumps(rows).encode()) <= MAX_CONTEXT,
+                    "Review conversation is too large")
     return sorted(rows, key=lambda c: c["id"])
 
 
@@ -160,43 +153,6 @@ def context_digest(context):
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
-def evidence(p, issue, context=None):
-    sha = head(p)
-    base = p["base"]["sha"]
-    require(SHA.fullmatch(base), "Invalid base SHA")
-    files = [f for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
-    require(0 < len(files) == p["changed_files"] <= 50, "Changed-file inventory incomplete or too large")
-    compare = api(f"{repo()}/compare/{base}...{sha}")
-    merge_base = compare["merge_base_commit"]["sha"]
-    require(SHA.fullmatch(merge_base), "Invalid merge base")
-    def tree_modes(commit):
-        tree = api(f"{repo()}/git/trees/{commit}?recursive=1")
-        require(not tree["truncated"], "Git tree inventory is truncated")
-        return {x["path"]: x["mode"] for x in tree["tree"]}
-    before_modes, after_modes = tree_modes(merge_base), tree_modes(sha)
-    context = context if context is not None else review_context(p, issue, os.environ["COMMENT_ID"])
-    data = {**context, "base": base, "head": sha, "merge_base": merge_base, "files": []}
-    require(len(json.dumps(data).encode()) <= MAX_EVIDENCE, "Discussion exceeds review evidence budget")
-    for f in files:
-        path = f["filename"]
-        require(f["status"] in ("added", "removed", "modified", "renamed"), "Unsupported file change")
-        if f["status"] != "added":
-            require(before_modes.get(f.get("previous_filename", path)) in ("100644", "100755"), "Unsupported old file type")
-        if f["status"] != "removed":
-            require(after_modes.get(path) in ("100644", "100755"), "Unsupported new file type")
-        before = None if f["status"] == "added" else contents(f.get("previous_filename", path), merge_base)
-        after = None if f["status"] == "removed" else contents(path, sha)
-        data["files"].append({"path": path, "old_path": f.get("previous_filename", path),
-                              "before": before, "after": after, "patch": f.get("patch")})
-        require(len(json.dumps(data).encode()) <= MAX_EVIDENCE, "Review evidence exceeds budget; split the PR")
-    # Read trusted base conventions when present, not instructions from PR head.
-    try:
-        data["base_agents"] = contents("AGENTS.md", base)
-    except subprocess.CalledProcessError:
-        data["base_agents"] = None
-    require(len(json.dumps(data).encode()) <= MAX_EVIDENCE, "Review evidence exceeds budget")
-    return data
-
 def authorise():
     p = pr()
     cid = assert_comment(p)
@@ -205,11 +161,15 @@ def authorise():
     claim_id = claim(cid, sha)
     try:
         context = review_context(p, issue, cid)
-        data = evidence(p, issue, context)
-        require(same_snapshot(pr(), sha, base), "PR changed while collecting evidence")
+        # Only requirements and discussion cross the jobs boundary. The reviewer
+        # fetches the exact commit and builds its own local diff on a tokenless
+        # runner, instead of serialising old/new source files into JSON.
+        require(len(json.dumps(context).encode()) <= MAX_CONTEXT,
+                "Review conversation is too large")
+        require(same_snapshot(pr(), sha, base), "PR changed while collecting review context")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
-        (out / "evidence.json").write_text(json.dumps(data, ensure_ascii=False))
+        (out / "context.json").write_text(json.dumps(context, ensure_ascii=False))
         (out / "issue.json").write_text(json.dumps(issue))
         (out / "issue.md").write_text(issue["body"])
         selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
