@@ -64,7 +64,7 @@ class ReviewTests(unittest.TestCase):
             return {"id": i, "user": user, "body": body, "html_url": "https://example.test/comment"}
         issue = [comment(1, owner, "First amendment"), comment(2, owner, "Second amendment")]
         pr_comments = [comment(3, owner, "PR amendment"), comment(123, owner, "/ai review"),
-                       comment(456, bot, review.marker("123") + "\\nReview in progress")]
+                       comment(456, bot, review.marker("123") + "\nReview in progress")]
         reviews = [comment(5, owner, "Review body")]
         inline = [comment(6, owner, "Inline feedback")]
         def pages(endpoint):
@@ -86,7 +86,7 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(ctx["pr_review_comments"][0]["body"], "Inline feedback")
             self.assertEqual(ctx["issue_comments"][0]["author"], "r0w4n")
             initial = review.context_digest(ctx)
-            pr_comments[-1]["body"] = review.marker("123") + "\\nReview completed"
+            pr_comments[-1]["body"] = review.marker("123") + "\nReview completed"
             self.assertEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
             issue[0]["body"] = "Edited amendment"
             self.assertNotEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
