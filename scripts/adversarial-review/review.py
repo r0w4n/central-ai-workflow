@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Trusted, text-only adversarial review orchestration. Never execute PR code."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -112,7 +113,54 @@ def contents(path, sha):
     require(data.get("type") == "file" and data.get("encoding") == "base64", "Unsupported or oversized file")
     return base64.b64decode(data["content"], validate=False).decode("utf-8")
 
-def evidence(p, issue):
+def discussion(endpoint, cid=None):
+    """Keep source identity and content; exclude the current review's own traffic."""
+    rows = []
+    for page in pages(endpoint + "?per_page=100"):
+        for c in page:
+            if cid is not None and (str(c["id"]) == cid or trusted_claim_candidate(c, cid)):
+                continue
+            rows.append({k: c.get(k) for k in (
+                "id", "body", "html_url", "created_at", "updated_at", "submitted_at",
+                "state", "path", "line", "original_line", "commit_id", "in_reply_to_id")})
+            user = c.get("user") or {}
+            rows[-1]["author"] = user.get("login")
+            rows[-1]["author_type"] = user.get("type")
+            rows[-1]["author_association"] = c.get("author_association")
+            require(len(json.dumps(rows).encode()) <= MAX_EVIDENCE,
+                    "Discussion exceeds review evidence budget")
+    return sorted(rows, key=lambda c: c["id"])
+
+
+def trusted_claim_candidate(c, cid):
+    # The current acknowledgement changes when we publish; do not hash it.
+    user = c.get("user") or {}
+    return (user.get("login") == "github-actions[bot]"
+            and user.get("type") == "Bot"
+            and (c.get("body") or "").startswith(marker(cid) + "\n"))
+
+
+def review_context(p, issue, cid):
+    issue_number = int(re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
+    n = p["number"]
+    return {
+        "issue": issue["body"],
+        "issue_number": issue_number,
+        "issue_url": issue.get("html_url"),
+        "issue_comments": discussion(f"{repo()}/issues/{issue_number}/comments"),
+        "pr_description": p.get("body"),
+        "pr_comments": discussion(f"{repo()}/issues/{n}/comments", cid),
+        "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews"),
+        "pr_review_comments": discussion(f"{repo()}/pulls/{n}/comments"),
+        "requirements_owner": OWNER,
+    }
+
+
+def context_digest(context):
+    return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+
+
+def evidence(p, issue, context=None):
     sha = head(p)
     base = p["base"]["sha"]
     require(SHA.fullmatch(base), "Invalid base SHA")
@@ -126,8 +174,9 @@ def evidence(p, issue):
         require(not tree["truncated"], "Git tree inventory is truncated")
         return {x["path"]: x["mode"] for x in tree["tree"]}
     before_modes, after_modes = tree_modes(merge_base), tree_modes(sha)
-    data = {"issue": issue["body"], "pr_description": p.get("body"), "base": base,
-            "head": sha, "merge_base": merge_base, "files": []}
+    context = context if context is not None else review_context(p, issue, os.environ["COMMENT_ID"])
+    data = {**context, "base": base, "head": sha, "merge_base": merge_base, "files": []}
+    require(len(json.dumps(data).encode()) <= MAX_EVIDENCE, "Discussion exceeds review evidence budget")
     for f in files:
         path = f["filename"]
         require(f["status"] in ("added", "removed", "modified", "renamed"), "Unsupported file change")
@@ -155,7 +204,8 @@ def authorise():
     sha, base = head(p), p["base"]["sha"]
     claim_id = claim(cid, sha)
     try:
-        data = evidence(p, issue)
+        context = review_context(p, issue, cid)
+        data = evidence(p, issue, context)
         require(same_snapshot(pr(), sha, base), "PR changed while collecting evidence")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
@@ -171,7 +221,7 @@ def authorise():
         (out / "issue.json").unlink()
         (out / "issue.md").unlink()
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-            f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\n")
+            f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\ncontext_digest={context_digest(context)}\n")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
                "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
@@ -181,7 +231,7 @@ def authorise():
 def result(text, expected_paths):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     obj = json.loads(text)
-    require(isinstance(obj, dict) and set(obj) == {"verdict", "coverage", "findings", "limitations"}, "Invalid review schema")
+    require(isinstance(obj, dict) and set(obj) == {"verdict", "coverage", "requirements", "findings", "limitations"}, "Invalid review schema")
     require(obj["verdict"] in ("pass", "changes_required", "incomplete"), "Invalid review verdict")
     require(isinstance(obj["coverage"], list) and all(isinstance(p, str) for p in obj["coverage"]) and
             len(set(obj["coverage"])) == len(obj["coverage"]) and set(obj["coverage"]) <= set(expected_paths), "Invalid coverage")
@@ -193,12 +243,26 @@ def result(text, expected_paths):
         require(finding["severity"] in ("critical", "high", "medium", "low") and finding["path"] in expected_paths
                 and type(finding["line"]) is int and finding["line"] > 0, "Invalid finding location")
         require(all(isinstance(finding[k], str) and 0 < len(finding[k]) <= 2000 for k in ("evidence", "impact", "correction")), "Invalid finding text")
+    require(isinstance(obj["requirements"], list) and 0 < len(obj["requirements"]) <= 60,
+            "Missing or oversized acceptance assessment")
+    for criterion in obj["requirements"]:
+        require(isinstance(criterion, dict) and set(criterion) ==
+                {"requirement", "source", "status", "evidence", "correction"}, "Invalid requirement assessment")
+        require(criterion["status"] in ("met", "unmet", "unverified"), "Invalid requirement status")
+        require(all(isinstance(criterion[k], str) and 0 < len(criterion[k]) <= 2000
+                    for k in ("requirement", "source", "evidence")), "Invalid requirement evidence")
+        require(isinstance(criterion["correction"], str) and len(criterion["correction"]) <= 2000
+                and (criterion["status"] != "unmet" or bool(criterion["correction"].strip())),
+                "Unmet requirement needs actionable correction")
+    unmet = any(c["status"] == "unmet" for c in obj["requirements"])
+    unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     blocking = any(f["severity"] != "low" for f in obj["findings"])
     if obj["verdict"] == "pass":
-        require(not blocking and not obj["limitations"] and set(obj["coverage"]) == set(expected_paths),
-                "A pass requires complete coverage and no blocking findings or limitations")
+        require(not blocking and not unmet and not unverified and not obj["limitations"]
+                and set(obj["coverage"]) == set(expected_paths),
+                "A pass requires complete coverage, met requirements and no blocking findings or limitations")
     if obj["verdict"] == "changes_required":
-        require(blocking, "Changes required needs material evidence")
+        require(blocking or unmet, "Changes required needs material evidence or an unmet requirement")
     return obj
 
 def publish():
@@ -213,8 +277,12 @@ def publish():
         return
     obj = None
     try:
-        check_pr(p)
+        issue = check_pr(p)
         assert_comment(p)
+        if context_digest(review_context(p, issue, cid)) != os.environ["REVIEW_CONTEXT_DIGEST"]:
+            finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
+                   "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
+            return
         if os.environ["REVIEW_JOB_RESULT"] == "success":
             expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
             require(len(expected) == p["changed_files"], "Incomplete current file inventory")
@@ -229,6 +297,11 @@ def publish():
                "\n\nReview execution or validation failed. See the workflow log and retry with a new comment.")
         raise ValueError("Review execution or validation failed")
     lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
+    for criterion in obj["requirements"]:
+        lines += ["", f"{criterion['status'].upper()}: {criterion['requirement']}",
+                  f"Source: {criterion['source']}", f"Evidence: {criterion['evidence']}"]
+        if criterion["correction"]:
+            lines.append(f"Correction: {criterion['correction']}")
     for f in obj["findings"]:
         lines += ["", f"{f['severity'].upper()}: {f['path']}:{f['line']}",
                   f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]

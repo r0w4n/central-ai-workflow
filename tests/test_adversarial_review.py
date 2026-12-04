@@ -28,7 +28,10 @@ class ReviewTests(unittest.TestCase):
         self.comment = {"user": {"login": "r0w4n", "type": "User"},
                         "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
                         "body": "/ai review " + self.sha, "created_at": "a", "updated_at": "a"}
-        self.valid = {"verdict": "pass", "coverage": ["a.py"], "findings": [], "limitations": []}
+        self.criterion = {"requirement": "Implement feature", "source": "issue #3",
+                          "status": "met", "evidence": "a.py:1 implements feature", "correction": ""}
+        self.valid = {"verdict": "pass", "coverage": ["a.py"], "requirements": [self.criterion],
+                      "findings": [], "limitations": []}
 
     def test_pass(self):
         self.assertEqual(review.result(json.dumps(self.valid), ["a.py"])["verdict"], "pass")
@@ -39,6 +42,54 @@ class ReviewTests(unittest.TestCase):
                                       "evidence": "bug", "impact": "crash", "correction": "fix"}]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 review.result(json.dumps({**self.valid, **change}), ["a.py"])
+
+    def test_requirements_gate(self):
+        for criteria in ([], [{**self.criterion, "status": "unverified"}],
+                         [{**self.criterion, "status": "unmet", "correction": "Implement it"}]):
+            with self.subTest(criteria=criteria), self.assertRaises(ValueError):
+                review.result(json.dumps({**self.valid, "requirements": criteria}), ["a.py"])
+        absent = {**self.criterion, "status": "unmet", "correction": "Implement missing feature"}
+        payload = {**self.valid, "verdict": "changes_required", "requirements": [absent]}
+        self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "changes_required")
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**payload, "requirements": [{**absent, "correction": ""}]}), ["a.py"])
+        unknown = {**self.criterion, "status": "unverified"}
+        payload = {**self.valid, "verdict": "incomplete", "requirements": [unknown]}
+        self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "incomplete")
+
+    def test_discussion_and_context_digest(self):
+        owner = {"login": "r0w4n", "type": "User"}
+        bot = {"login": "github-actions[bot]", "type": "Bot"}
+        def comment(i, user, body):
+            return {"id": i, "user": user, "body": body, "html_url": "https://example.test/comment"}
+        issue = [comment(1, owner, "First amendment"), comment(2, owner, "Second amendment")]
+        pr_comments = [comment(3, owner, "PR amendment"), comment(123, owner, "/ai review"),
+                       comment(456, bot, review.marker("123") + "\nReview in progress")]
+        reviews = [comment(5, owner, "Review body")]
+        inline = [comment(6, owner, "Inline feedback")]
+        def pages(endpoint):
+            if "/issues/3/" in endpoint:
+                return [[issue[0]], [issue[1]]]
+            if "/issues/42/" in endpoint:
+                return [pr_comments]
+            if "/reviews?" in endpoint:
+                return [reviews]
+            if "/pulls/42/comments?" in endpoint:
+                return [inline]
+            raise AssertionError(endpoint)
+        with patch.dict(os.environ, self.env), patch.object(review, "pages", side_effect=pages):
+            ctx = review.review_context(self.p, self.issue, "123")
+            self.assertEqual([c["body"] for c in ctx["issue_comments"]],
+                             ["First amendment", "Second amendment"])
+            self.assertEqual([c["body"] for c in ctx["pr_comments"]], ["PR amendment"])
+            self.assertEqual(ctx["pr_reviews"][0]["body"], "Review body")
+            self.assertEqual(ctx["pr_review_comments"][0]["body"], "Inline feedback")
+            self.assertEqual(ctx["issue_comments"][0]["author"], "r0w4n")
+            initial = review.context_digest(ctx)
+            pr_comments[-1]["body"] = review.marker("123") + "\nReview completed"
+            self.assertEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
+            issue[0]["body"] = "Edited amendment"
+            self.assertNotEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
 
     def test_malformed_and_unknown_file(self):
         for value in ("not JSON", json.dumps({**self.valid, "coverage": ["b.py"]}),
