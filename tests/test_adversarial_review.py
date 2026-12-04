@@ -65,7 +65,8 @@ class ReviewTests(unittest.TestCase):
             return {"id": i, "user": user, "body": body, "html_url": "https://example.test/comment"}
         issue = [comment(1, owner, "First amendment"), comment(2, owner, "Second amendment")]
         pr_comments = [comment(3, owner, "PR amendment"), comment(123, owner, "/ai review"),
-                       comment(456, bot, review.marker("123") + "\nReview in progress")]
+                       comment(456, bot, review.marker("123") + "\nReview in progress"),
+                       comment(789, bot, review.marker("456") + "\nPrior review in progress")]
         reviews = [comment(5, owner, "Review body")]
         inline = [comment(6, owner, "Inline feedback")]
         def pages(endpoint):
@@ -87,7 +88,8 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(ctx["pr_review_comments"][0]["body"], "Inline feedback")
             self.assertEqual(ctx["issue_comments"][0]["author"], "r0w4n")
             initial = review.context_digest(ctx)
-            pr_comments[-1]["body"] = review.marker("123") + "\nReview completed"
+            pr_comments[-1]["body"] = review.marker("456") + "\nPrior review completed"
+            pr_comments[-2]["body"] = review.marker("123") + "\nReview completed"
             self.assertEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
             issue[0]["body"] = "Edited amendment"
             self.assertNotEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
@@ -193,6 +195,11 @@ class ReviewTests(unittest.TestCase):
                       config["permissions"])
         self.assertNotIn("permission", config)
         self.assertNotIn("tools", config)
+        self.assertIn("timeout-minutes: 35", workflow)
+        self.assertIn("timeout 1800 env -i", workflow)
+        self.assertIn('echo "exit_code=$status" >> "$GITHUB_OUTPUT"', workflow)
+        self.assertIn("AI review still running", workflow)
+        self.assertIn("REVIEW_EXIT_CODE: ${{ needs.review.outputs.exit_code }}", workflow)
         self.assertIn("Package trusted event parser (no PR code)", workflow)
         self.assertIn('python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py"', workflow)
         self.assertNotIn('evidence.json', workflow)
@@ -207,10 +214,35 @@ class ReviewTests(unittest.TestCase):
             gh.assert_not_called()
 
     def test_stale_publication_is_labelled(self):
-        env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456"}
+        env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
+               "REVIEW_JOB_RESULT": "success"}
         with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), patch.object(review, "finish") as finish:
             review.publish()
             self.assertIn("stale", finish.call_args.args[2])
+
+    def test_timeout_is_reported_even_when_pr_has_changed(self):
+        env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
+               "REVIEW_EXIT_CODE": "124"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \\
+             patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                review.publish()
+        body = finish.call_args.args[2]
+        self.assertIn("review: timed out", body)
+        self.assertIn("30-minute", body)
+        self.assertNotIn("review: stale", body)
+
+    def test_other_review_failure_is_not_misreported_as_stale(self):
+        env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
+               "REVIEW_EXIT_CODE": "1"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \\
+             patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "execution failed"):
+                review.publish()
+        self.assertIn("review: incomplete", finish.call_args.args[2])
+        self.assertNotIn("review: stale", finish.call_args.args[2])
 
     def test_provenance(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.issue):
