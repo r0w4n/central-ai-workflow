@@ -71,7 +71,9 @@ jobs:
   review:
     needs: authorise
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
+    outputs:
+      exit_code: ${{ steps.ai-review.outputs.exit_code }}
     permissions: {}
     steps:
       - uses: actions/download-artifact@v4
@@ -132,6 +134,7 @@ jobs:
       - name: Install pinned OpenCode
         run: npm install -g --allow-scripts=@opencode/cli "@opencode/cli@$OPENCODE_CLI_VERSION"
       - name: Independent on-demand code review (read-only, no GitHub token)
+        id: ai-review
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -186,7 +189,32 @@ jobs:
           PROMPT
           # Project-provided agent configuration and instruction files are disabled.
           # Only read/search tools are enabled. No PR code is executed.
-          timeout 600 env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl"
+          # Log periodic numeric progress without exposing untrusted model output.
+          # Preserve the exit status for publication even if this step fails.
+          set +e
+          timeout 1800 env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl" &
+          review_pid=$!
+          elapsed=0
+          while kill -0 "$review_pid" 2>/dev/null; do
+            sleep 60
+            elapsed=$((elapsed + 1))
+            if kill -0 "$review_pid" 2>/dev/null; then
+              bytes="$(wc -c < "$RUNNER_TEMP/review-events.jsonl")"
+              echo "AI review still running (${elapsed}m elapsed, ${bytes} bytes of structured events buffered; event contents not logged)."
+            fi
+          done
+          wait "$review_pid"
+          status=$?
+          set -e
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -eq 124 ]; then
+            echo "::error::Independent AI review timed out after 30 minutes; no verdict was produced."
+            exit 124
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
+            exit "$status"
+          fi
           python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
       - uses: actions/upload-artifact@v4
         with:
@@ -224,6 +252,7 @@ jobs:
           REVIEW_CLAIM_ID: ${{ needs.authorise.outputs.claim_id }}
           REVIEW_CONTEXT_DIGEST: ${{ needs.authorise.outputs.context_digest }}
           REVIEW_JOB_RESULT: ${{ needs.review.result }}
+          REVIEW_EXIT_CODE: ${{ needs.review.outputs.exit_code }}
           REVIEW_RESULT: ${{ runner.temp }}/review-output/result.json
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
