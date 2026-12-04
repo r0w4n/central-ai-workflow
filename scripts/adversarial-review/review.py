@@ -113,12 +113,12 @@ def contents(path, sha):
     require(data.get("type") == "file" and data.get("encoding") == "base64", "Unsupported or oversized file")
     return base64.b64decode(data["content"], validate=False).decode("utf-8")
 
-def discussion(endpoint, cid):
+def discussion(endpoint, cid=None):
     """Keep source identity and content; exclude the current review's own traffic."""
     rows = []
     for page in pages(endpoint + "?per_page=100"):
         for c in page:
-            if str(c["id"]) == cid or trusted_claim_candidate(c, cid):
+            if cid is not None and (str(c["id"]) == cid or trusted_claim_candidate(c, cid)):
                 continue
             rows.append({k: c.get(k) for k in (
                 "id", "body", "html_url", "created_at", "updated_at", "submitted_at",
@@ -134,8 +134,9 @@ def discussion(endpoint, cid):
 
 def trusted_claim_candidate(c, cid):
     # The current acknowledgement changes when we publish; do not hash it.
-    return (c.get("user", {}).get("login") == "github-actions[bot]"
-            and c.get("user", {}).get("type") == "Bot"
+    user = c.get("user") or {}
+    return (user.get("login") == "github-actions[bot]"
+            and user.get("type") == "Bot"
             and (c.get("body") or "").startswith(marker(cid) + "\n"))
 
 
@@ -146,11 +147,11 @@ def review_context(p, issue, cid):
         "issue": issue["body"],
         "issue_number": issue_number,
         "issue_url": issue.get("html_url"),
-        "issue_comments": discussion(f"{repo()}/issues/{issue_number}/comments", cid),
+        "issue_comments": discussion(f"{repo()}/issues/{issue_number}/comments"),
         "pr_description": p.get("body"),
         "pr_comments": discussion(f"{repo()}/issues/{n}/comments", cid),
-        "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews", cid),
-        "pr_review_comments": discussion(f"{repo()}/pulls/{n}/comments", cid),
+        "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews"),
+        "pr_review_comments": discussion(f"{repo()}/pulls/{n}/comments"),
         "requirements_owner": OWNER,
     }
 
