@@ -60,6 +60,8 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py authorise
+      - name: Package trusted event parser (no PR code)
+        run: cp automation/scripts/adversarial-review/parse_events.py "$RUNNER_TEMP/review-input/parse_events.py"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}
@@ -169,36 +171,8 @@ jobs:
           PROMPT
           # Project-provided agent configuration and instruction files are disabled.
           # Only read/search tools are enabled. No PR code is executed.
-          timeout 600 env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permission":{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow","external_directory":"deny"},"tools":{"bash":false,"edit":false,"write":false,"patch":false},"autoupdate":false}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl"
-          python3 - "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          if p.stat().st_size > 20_000_000:
-              raise SystemExit("Oversized review event log")
-          parts = []
-          saw_read = False
-          for line in p.read_text().splitlines():
-              event = json.loads(line)
-              kind = event.get("type")
-              if kind in ("error", "tool"):
-                  raise SystemExit("Review tool execution error")
-              if kind == "tool_use":
-                  part = event.get("part") or {}
-                  if part.get("tool") not in ("read", "grep", "glob", "list") or (part.get("state") or {}).get("status") != "completed":
-                      raise SystemExit("Reviewer attempted an unauthorised tool")
-                  saw_read |= part.get("tool") == "read"
-              if kind == "text":
-                  parts.append(event["part"]["text"])
-          if not saw_read:
-              raise SystemExit("Reviewer did not inspect local files")
-          output = "".join(parts).strip()
-          if not output or len(output.encode()) > 24000:
-              raise SystemExit("Missing or oversized review result")
-          json.loads(output)
-          Path(sys.argv[2]).write_text(output)
-          PY
+          timeout 600 env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl"
+          python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-result-${{ github.run_id }}-${{ github.run_attempt }}
