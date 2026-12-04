@@ -110,7 +110,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->\\n",
+            and bool(re.match(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->\n",
                               c.get("body") or "")))
 
 
