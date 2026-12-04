@@ -166,6 +166,10 @@ if [ -n "${PROTECTED}" ]; then
   fail "protected paths were modified"
 fi
 
+if [ "${PR_KIND}" = dependabot ]; then
+  bash "$(dirname "$0")/preserve-dependabot-update.sh" "${WORK_DIR}"
+fi
+
 UNEXPECTED_MODES="$(git -C "${WORK_DIR}" ls-files -s | awk '$1 == "120000" || $1 == "160000" {print $4}')"
 if [ -n "${UNEXPECTED_MODES}" ]; then
   echo "::error::The implementation introduces symlinks or submodules:" >&2

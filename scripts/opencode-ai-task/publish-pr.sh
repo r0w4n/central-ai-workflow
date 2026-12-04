@@ -73,11 +73,18 @@ META_MODEL="$(json_string_value "${META}" model)"
 META_COMPLEXITY="$(json_string_value "${META}" complexity)"
 META_AUTOMATION_SHA="$(json_string_value "${META}" automation_sha)"
 META_TASK_MODE="$(json_string_value "${META}" task_mode)"
-# Do not accept a new artifact kind until the dedicated publication gate
-# is integrated and tested. In particular, do not treat it as an AI issue.
 META_PR_KIND="$(json_string_value "${META}" pr_kind)"
-[ "${PR_KIND:-ai}" = ai ] && [ "${META_PR_KIND:-ai}" = ai ] ||
-  fail "Dependabot publication is not enabled"
+PR_KIND="${PR_KIND:-ai}"
+[ "${META_PR_KIND:-ai}" = "${PR_KIND}" ] || fail "artifact PR kind mismatch"
+case "${PR_KIND}" in
+  ai) ;;
+  dependabot)
+    require_dependabot_identity || fail "invalid Dependabot revision identity"
+    [ "${USING_APP_TOKEN}" = true ] || fail "Dependabot revision requires App publication credentials"
+    [ "${DEPENDABOT_REVISION_ENABLED:-false}" = true ] || fail "Dependabot publication is not enabled"
+    ;;
+  *) fail "invalid PR kind" ;;
+esac
 META_PR_NUMBER="$(json_number_value "${META}" pr_number)"
 META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 [ "${META_TASK_MODE}" = "${TASK_MODE}" ] || fail "artifact task mode does not match this run"
@@ -92,6 +99,7 @@ META_COMMENT_ID="$(json_number_value "${META}" comment_id)"
 PATCH_BASE="$(json_string_value "${META}" patch_base_sha)"
 PATCH_BASE="${PATCH_BASE:-${BASE_SHA}}"
 if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
+  [ "${PR_KIND}" != dependabot ] || fail "Dependabot history rewrite is not enabled"
   [ "${TASK_MODE}" != implementation ] || fail "implementation cannot rewrite history"
   [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "rebase target is not pinned"
   [ "${PATCH_BASE}" = "${TARGET_SHA}" ] || fail "artifact patch base does not match pinned target"
@@ -216,6 +224,17 @@ if [ "${TASK_MODE}" != implementation ]; then
     if git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
       fail "rebase target does not advance the existing PR"
     fi
+  fi
+
+  if [ "${PR_KIND}" = dependabot ]; then
+    # Fetch and compare the live target, reject conflicts even if it did not move,
+    # and re-check all API pins immediately before the exact-head push.
+    verify_live_target
+    [ "${REMOTE_TARGET}" = "${TARGET_SHA}" ] || fail "Dependabot approved target changed"
+    git -C "${PUBLISH_WORK}" merge-tree --write-tree "${TARGET_SHA}" HEAD >/dev/null ||
+      fail "Dependabot revision conflicts with approved target; use native rebase first"
+    bash "$(dirname "$0")/preserve-dependabot-update.sh" "${PUBLISH_WORK}"
+    bash "$(dirname "$0")/recheck-dependabot.sh"
   fi
 
   # The exact lease makes the PR-head check atomic with the push. Ordinary

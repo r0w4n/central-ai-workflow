@@ -17,6 +17,7 @@ git checkout -qb "$BRANCH"
 printf 'version 2\n' >Cargo.lock
 git commit -qam 'Dependabot update'
 export BASE_SHA="$(git rev-parse HEAD)"
+export TARGET_SHA="$(git rev-parse main)"
 printf 'compatibility fix\n' >fix.txt
 git add fix.txt
 git commit -qm 'fix compatibility'
@@ -34,6 +35,13 @@ reject env COMMENT_ID=124 bash "$here/validate-changes.sh"
 reject env TASK_MODE=implementation bash "$here/validate-changes.sh"
 reject env BRANCH=dependabot/cargo/other bash "$here/validate-changes.sh"
 git checkout -q "$BRANCH"
+printf 'version 1\n' >Cargo.lock
+git commit -qam 'attempt to undo dependency update'
+bash "$here/export-changes.sh"
+git checkout -q "$BASE_SHA"
+reject bash "$here/validate-changes.sh"
+git checkout -q "$BRANCH"
+git reset -q --hard HEAD^
 mkdir -p .github/workflows
 printf 'forbidden\n' >.github/workflows/unsafe.yml
 git add .github/workflows/unsafe.yml

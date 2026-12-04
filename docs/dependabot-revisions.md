@@ -1,0 +1,7 @@
+# Owner-requested Dependabot compatibility revisions
+
+Opt in with dependabot_revision_enabled: true on the reviewed consumer's reusable workflow call. An authorised owner posts /ai revise followed by specific feedback. Ordinary comments and automatic remediation remain disabled for Dependabot. The workflow checks genuine same-repository Dependabot provenance, pins the PR head, base and exact comment content, selects the trusted default model, and includes available failing CI logs. It uses the same isolated implementation, fresh artifact validation and fresh App-token publication jobs as ordinary revisions.
+
+This first live integration is intentionally fast-forward only. The original PR delta and dependency configuration must stay unchanged; conflicts or changes to the upgrade itself must be handled separately (try native @dependabot rebase first). Publication requires a fresh exact authorisation match, a clean candidate merge and the existing branch-head lease; it never pushes main or merges. No interrupted Dependabot checkpoint is published. Existing CI and manual merge remain authoritative. npm lifecycle scripts are disabled during the implementation job; executing dependency code for tests still carries the existing model-credential exposure risk, and no publication credentials are available to the agent.
+
+Before enabling a consumer, run Central regression checks, then verify an actual owner-comment invocation and the resulting CI retrigger. A live model and GitHub App push cannot be established by unit fixtures alone.
