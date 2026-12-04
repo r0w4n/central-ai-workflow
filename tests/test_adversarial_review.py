@@ -143,9 +143,20 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('git init -q "$REVIEW_WORKSPACE/repo"', workflow)
         self.assertIn('rev-parse HEAD', workflow)
         self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
-        self.assertIn('"external_directory":"deny"', workflow)
-        self.assertIn('"bash":false', workflow)
-        self.assertIn('part.get("tool") not in ("read", "grep", "glob", "list")', workflow)
+        # The pinned OpenCode 2.x CLI understands native V2 ordered permissions.
+        import re
+        match = re.search(r"OPENCODE_CONFIG_CONTENT='([^']+)'", workflow)
+        self.assertIsNotNone(match)
+        config = json.loads(match.group(1))
+        self.assertEqual(config["permissions"][0], {"action": "*", "resource": "*", "effect": "deny"})
+        allowed = {r["action"] for r in config["permissions"] if r["effect"] == "allow"}
+        self.assertEqual(allowed, {"read", "grep", "glob", "list"})
+        self.assertIn({"action": "external_directory", "resource": "*", "effect": "deny"},
+                      config["permissions"])
+        self.assertNotIn("permission", config)
+        self.assertNotIn("tools", config)
+        self.assertIn("Package trusted event parser (no PR code)", workflow)
+        self.assertIn('python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py"', workflow)
         self.assertNotIn('evidence.json', workflow)
         self.assertNotIn('--file "$REVIEW_INPUT/', workflow)
 
