@@ -68,6 +68,36 @@ class ReviewEventTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 parser.extract_result(raw)
 
+
+    def test_ignores_intermediate_assistant_text_with_message_ids(self):
+        report = {"verdict": "incomplete", "coverage": ["file.py"], "requirements": [
+            {"requirement": "Implement", "source": "issue", "status": "unverified",
+             "evidence": "Needs verification", "correction": ""}],
+            "findings": [], "limitations": ["Needs verification"]}
+        expected = json.dumps(report)
+        events = stream(
+            {"type": "text", "part": {"messageID": "first", "text": "I will inspect the patch."}},
+            tool("read"),
+            {"type": "text", "part": {"messageID": "final", "text": expected[:70]}},
+            {"type": "text", "part": {"messageID": "final", "text": expected[70:]}})
+        self.assertEqual(json.loads(parser.extract_result(events)), report)
+
+    def test_uses_last_json_when_intermediate_text_has_no_message_ids(self):
+        events = stream(
+            tool("read"),
+            {"type": "text", "part": {"text": "Checking requirements..."}},
+            {"type": "text", "part": {"text": '```json\n{"verdict":"incomplete"}\n```'}})
+        self.assertEqual(json.loads(parser.extract_result(events)),
+                         {"verdict": "incomplete"})
+
+    def test_fails_closed_on_non_json_final_text_even_if_previous_json_valid(self):
+        events = stream(
+            tool("read"),
+            {"type": "text", "part": {"messageID": "first", "text": "{}"}},
+            {"type": "text", "part": {"messageID": "final", "text": "I could not complete the review."}})
+        with self.assertRaisesRegex(ValueError, "Non-JSON final review response"):
+            parser.extract_result(events)
+
     def test_output_size_bounded(self):
         with self.assertRaisesRegex(ValueError, "oversized"):
             parser.extract_result(stream(tool("read"), {"type": "text", "part": {
