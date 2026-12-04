@@ -54,7 +54,7 @@ mkdir -p "$tmp/mock-bin" "$tmp/mock-trusted"
 cat >"$tmp/mock-bin/timeout" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
 count="$(cat "$MOCK_STATE/calls" 2>/dev/null || echo 0)"
 count=$((count + 1))
 echo "$count" >"$MOCK_STATE/calls"
@@ -110,9 +110,9 @@ mkdir -p "$tmp/real-bin"
 cat >"$tmp/real-bin/timeout" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = opencode ]
+[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
 rc=0
-"$REAL_TIMEOUT" --kill-after=0.2s 2s "${@:3}" || rc=$?
+"$REAL_TIMEOUT" --kill-after=0.2s 2s opencode "${@:5}" || rc=$?
 printf '%s\n' "$rc" >>"$REAL_STATE/exit-codes"
 exit "$rc"
 MOCK
@@ -125,7 +125,7 @@ if [ ! -e "$REAL_STATE/started" ]; then
   else
     trap 'exit 0' TERM
   fi
-  git switch -c "$BRANCH"
+  [ "$(git branch --show-current)" = "$BRANCH" ]
   printf 'interrupted source\n' > source.txt
   touch "$REAL_STATE/started"
   while :; do sleep 1; done
@@ -136,8 +136,6 @@ fi
 grep -qx 'interrupted source' source.txt
 [[ "${!#}" == *'Continuation attempt 2 of 3'* ]]
 printf 'finished source\n' >>source.txt
-git add source.txt
-git commit -qm 'fix: complete task after timeout'
 printf 'completed validation\n' >"$PR_SUMMARY_FILE"
 MOCK
 chmod +x "$tmp/real-bin/timeout" "$tmp/real-bin/opencode"
@@ -153,11 +151,13 @@ run_real_case() {
   base_sha="$(git -C "$state/repo" rev-parse HEAD)"
   (
     cd "$state/repo"
+    BRANCH=ai/issue-9 BASE_SHA="$base_sha" bash "$here/prepare-implementation-workspace.sh"
     PATH="$tmp/real-bin:$PATH" REAL_TIMEOUT="$real_timeout" REAL_STATE="$state" \
       REAL_SCENARIO="$scenario" TRUSTED_SCRIPTS="$here" BRANCH=ai/issue-9 \
       BASE_SHA="$base_sha" RUNNER_TEMP="$state" SPEC_FILE="$tmp/original-spec.md" \
       INSTRUCTIONS_FILE="$tmp/original-prompt.md" PR_SUMMARY_FILE="$state/summary.md" \
       MODEL=test-model MODEL_VARIANT=high bash "$here/run-implementation-with-retries.sh"
+    BRANCH=ai/issue-9 BASE_SHA="$base_sha" ISSUE_NUMBER=9 RUNNER_TEMP="$state" bash "$here/capture-implementation.sh"
     [ "$(git rev-list --count "$base_sha"..HEAD)" -eq 2 ]
     [ -z "$(git status --porcelain)" ]
     grep -qx 'finished source' source.txt

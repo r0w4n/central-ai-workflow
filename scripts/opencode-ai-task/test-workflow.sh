@@ -308,7 +308,7 @@ assert_in "$workflow" "initial implementations use trusted continuation" \
 assert_in "$here/run-implementation-with-retries.sh" "continuation has a maximum of three attempts" \
   'for attempt in 1 2 3'
 assert_in "$here/run-implementation-with-retries.sh" "each attempt has an actual execution deadline" \
-  'timeout --kill-after=10s 35m opencode'
+  'timeout --kill-after=10s 35m bash .*run-snapshot-agent.sh'
 assert_in "$workflow" "checkpoint runs after a failed agent step" \
   "steps.agent.outcome == 'failure'"
 assert_in "$workflow" "artifact upload also runs after a checkpoint" \

@@ -84,6 +84,16 @@ write token must never be available to the model process.
   `$GITHUB_WORKSPACE` and every central orchestration tool is present. The automation
   checkout is removed from the workspace before the agent starts, so the agent
   sees a single clean repository.
+- Initial implementation uses a trusted-created branch at the authorised base,
+  removes all local Git remotes, and launches OpenCode in a bubblewrap
+  mount/PID namespace with the target Git metadata mounted read-only. The
+  trusted workflow captures file changes after the agent exits, including
+  interrupted checkpoints. A missing or unusable sandbox fails closed.
+  This is a Git-state integrity boundary, not a complete hostile-code or
+  network sandbox: public GitHub network reads are not blocked, and the
+  implementation runner remains untrusted. Revision and remediation currently
+  retain their separate existing history handling, including approved rebases;
+  migrating these requires a trusted conflict-resolution design.
 - Only numbered binary `format-patch` files, bounded text metadata, and a
   checksum manifest cross the implementation boundary. No repository or Git
   directory is uploaded.

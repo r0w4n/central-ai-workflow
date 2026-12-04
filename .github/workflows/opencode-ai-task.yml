@@ -744,6 +744,16 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: bash "${TRUSTED_SCRIPTS}/preflight.sh"
 
+      - name: Prepare pinned implementation workspace
+        if: env.TASK_MODE == 'implementation'
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          bash "${TRUSTED_SCRIPTS}/prepare-implementation-workspace.sh"
+
       - name: Implement the task
         id: agent
         # Initial implementations can resume locally twice; keep time for the
@@ -815,16 +825,16 @@ jobs:
           The attached issue body is the requirement specification. Work from the current checkout, pinned to a clean base commit.
 
           Required workflow:
-          1. Create and switch to branch ${BRANCH}.
+          1. Work only on the existing local snapshot. The trusted workflow owns branch creation and commits; Git metadata is read-only and the checkout has no remote. Do not fetch, pull, push, switch, rebase, merge, or commit.
           2. Follow AGENTS.md and project guidance.
           3. Implement a minimal, focused change.
           4. Run focused project checks after meaningful changes. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test, including a clean-base comparison. If a check fails, retry it at most once after a specific fix and spend at most 5 minutes diagnosing it. Report whether it reproduces on a clean, freshly built base; never infer that from a stale build.
-          5. Commit useful checkpoints during implementation, then commit the finished change with linear history and a conventional commit referencing issue ${ISSUE_NUMBER}.
+          5. Leave useful file changes in the workspace. The trusted workflow captures checkpoints and commits; do not stage or commit anything yourself.
           6. Write the summary, validation and limitations to ${PR_SUMMARY_FILE}.
 
-          Reserve the last 5 minutes of this 35-minute agent budget to commit and summarize. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
+          Reserve the last 5 minutes of this 35-minute agent budget to summarize. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
 
-          Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave a clean committed tree on ${BRANCH}.
+          Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture.
           EOF
           fi
           cat >>"${INSTRUCTIONS_FILE}" <<'EOF'
@@ -856,6 +866,11 @@ jobs:
             opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")" || rc=$?
             finish_diagnostic_attempt "$rc"
           fi
+
+      - name: Capture successful implementation
+        id: capture
+        if: steps.agent.outcome == 'success' && env.TASK_MODE == 'implementation'
+        run: bash "${TRUSTED_SCRIPTS}/capture-implementation.sh"
 
       - name: Checkpoint interrupted agent work
         id: checkpoint
@@ -904,7 +919,7 @@ jobs:
 
       - name: Export changes as restricted artifact
         id: export
-        if: always() && steps.diagnosis.outputs.no_changes != 'true' && (steps.agent.outcome == 'success' || steps.checkpoint.outcome == 'success')
+        if: always() && steps.diagnosis.outputs.no_changes != 'true' && ((steps.agent.outcome == 'success' && (env.TASK_MODE != 'implementation' || steps.capture.outcome == 'success')) || steps.checkpoint.outcome == 'success')
         working-directory: ${{ github.workspace }}
         env:
           AUTOMATION_SHA: ${{ job.workflow_sha }}

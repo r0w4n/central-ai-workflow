@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The agent gets writable files, not writable target Git metadata.
+# The implement runner remains untrusted; publication validates on a fresh runner.
+set -euo pipefail
+: "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}" "${TRUSTED_SCRIPTS:?}" "${BASE_SHA:?}" "${BRANCH:?}" "${SPEC_FILE:?}" "${INSTRUCTIONS_FILE:?}"
+command -v bwrap >/dev/null || { echo "::error::Required snapshot sandbox missing"; exit 1; }
+[ "$(git -C "$GITHUB_WORKSPACE" symbolic-ref --short HEAD)" = "$BRANCH" ]
+git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$BASE_SHA" HEAD
+[ -z "$(git -C "$GITHUB_WORKSPACE" remote)" ]
+[ -d "$GITHUB_WORKSPACE/.git" ] && [ ! -L "$GITHUB_WORKSPACE/.git" ]
+# Permit toolchain caches and scratch output; protect the target Git directory,
+# trusted scripts and input specification even within the writable mounts.
+# No repository token is supplied. Network egress is not filtered here.
+exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
+  --ro-bind / / --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp \
+  --bind "$HOME" "$HOME" \
+  --bind "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" \
+  --bind "$RUNNER_TEMP" "$RUNNER_TEMP" \
+  --ro-bind "$GITHUB_WORKSPACE/.git" "$GITHUB_WORKSPACE/.git" \
+  --ro-bind "$TRUSTED_SCRIPTS" "$TRUSTED_SCRIPTS" \
+  --ro-bind "$SPEC_FILE" "$SPEC_FILE" \
+  --ro-bind "$INSTRUCTIONS_FILE" "$INSTRUCTIONS_FILE" \
+  --unsetenv GH_TOKEN --unsetenv GITHUB_TOKEN \
+  --unsetenv GITHUB_ENV --unsetenv GITHUB_OUTPUT --unsetenv GITHUB_PATH \
+  --setenv GIT_OPTIONAL_LOCKS 0 \
+  --chdir "$GITHUB_WORKSPACE" \
+  "$(command -v opencode)" "$@"
