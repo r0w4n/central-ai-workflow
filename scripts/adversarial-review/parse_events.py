@@ -16,20 +16,44 @@ def safe_label(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) else "unknown"
 
 
-def _final_json(text_parts, message_ids):
-    """Use the last assistant text message, not all intermediate assistant prose.
+def _candidate_object(candidate):
+    """Extract a final JSON object, allowing a preamble or a JSON code fence.
 
-    OpenCode JSONL emits separate `text` events for intermediate responses and
-    the final answer. Concatenating those events produces invalid JSON even
-    when the final response is a valid JSON object.
+    Only accept an object whose trailing text is whitespace or the closing
+    code fence. The publisher separately verifies the strict review schema.
+    This never interprets earlier standalone JSON as the final verdict.
+    """
+    decoder = json.JSONDecoder()
+    for start in reversed([i for i, char in enumerate(candidate) if char == "{"]):
+        try:
+            obj, end = decoder.raw_decode(candidate, start)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        trailing = candidate[end:].strip()
+        if trailing not in ("", "```"):
+            continue
+        encoded = json.dumps(obj, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > MAX_RESULT_BYTES:
+            raise ValueError("Missing or oversized review result")
+        return encoded
+    return None
+
+
+def _final_json(text_parts, message_ids):
+    """Prefer final message text but tolerate multiple final response events.
+
+    Some OpenCode providers emit a separate message ID per text part, or add a
+    short preamble before JSON. Try the final message first, then bounded
+    suffixes that end at the last response. Never accept JSON from an earlier
+    message unless the final message also contains the closing JSON evidence.
     """
     if not text_parts:
         raise ValueError("Missing review result text")
     grouped = {}
     order = []
     for index, (part, identifier) in enumerate(zip(text_parts, message_ids)):
-        # OpenCode part.messageID is stable across text parts for one message.
-        # Without IDs, treat each text event as a separate potential message.
         key = identifier if identifier else f"missing-{index}"
         if key not in grouped:
             grouped[key] = []
@@ -37,33 +61,20 @@ def _final_json(text_parts, message_ids):
         grouped[key].append(part)
 
     candidates = ["".join(grouped[order[-1]])]
-    # Older event streams may omit messageID even when text was split. Try
-    # suffixes ending with the final event, never earlier standalone messages.
-    if not any(message_ids):
-        for length in range(2, min(len(text_parts), 32) + 1):
-            candidates.append("".join(text_parts[-length:]))
-    oversized = False
+    for length in range(2, min(len(text_parts), 32) + 1):
+        candidates.append("".join(text_parts[-length:]))
+        # OpenCode can insert whitespace between chunks/turns; preserve that
+        # alternative for complete JSON fenced in a final text message.
+        candidates.append("\n".join(text_parts[-length:]))
+
     for candidate in candidates:
-        candidate = candidate.strip()
-        if candidate.startswith("```") and candidate.endswith("```"):
-            lines = candidate.splitlines()
-            if len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json") and lines[-1].strip() == "```":
-                candidate = "\n".join(lines[1:-1]).strip()
-        if len(candidate.encode("utf-8")) > MAX_RESULT_BYTES:
-            oversized = True
-            continue
-        if not candidate:
-            continue
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            return json.dumps(value, ensure_ascii=False)
-    if oversized:
-        raise ValueError("Missing or oversized review result")
+        result = _candidate_object(candidate)
+        if result is not None:
+            return result
+
     raise ValueError(
-        f"Non-JSON final review response (text_events={len(text_parts)}, message_groups={len(order)})"
+        f"Non-JSON final review response (text_events={len(text_parts)}, message_groups={len(order)}, "
+        f"final_length={len(text_parts[-1])}, final_has_brace={'yes' if '{' in text_parts[-1] else 'no'})"
     )
 
 
