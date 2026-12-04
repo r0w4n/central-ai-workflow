@@ -224,7 +224,7 @@ class ReviewTests(unittest.TestCase):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40,
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
                "REVIEW_EXIT_CODE": "124"}
-        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \\
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \
              patch.object(review, "finish") as finish:
             with self.assertRaisesRegex(ValueError, "timed out"):
                 review.publish()
@@ -237,7 +237,7 @@ class ReviewTests(unittest.TestCase):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40,
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
                "REVIEW_EXIT_CODE": "1"}
-        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \\
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \
              patch.object(review, "finish") as finish:
             with self.assertRaisesRegex(ValueError, "execution failed"):
                 review.publish()
