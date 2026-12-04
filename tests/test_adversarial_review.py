@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,6 +113,41 @@ class ReviewTests(unittest.TestCase):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=c), patch.object(review, "pages") as pages:
             self.assertEqual(review.assert_comment(self.p), "123")
             pages.assert_not_called()
+
+    def test_authorise_packages_context_not_source_blobs(self):
+        context = {"issue": "original requirement", "pr_description": "claimed changes",
+                   "issue_comments": [], "pr_comments": [], "pr_reviews": [],
+                   "pr_review_comments": [], "requirements_owner": "r0w4n"}
+        with tempfile.TemporaryDirectory() as root:
+            env = {**self.env, "REVIEW_INPUT": str(Path(root) / "input"),
+                   "GITHUB_OUTPUT": str(Path(root) / "outputs")}
+            with patch.dict(os.environ, env), \
+                 patch.object(review, "pr", return_value=self.p), \
+                 patch.object(review, "assert_comment", return_value="123"), \
+                 patch.object(review, "check_pr", return_value=self.issue), \
+                 patch.object(review, "claim", return_value="456"), \
+                 patch.object(review, "review_context", return_value=context), \
+                 patch.object(review.subprocess, "check_output",
+                              return_value="model=opencode-go/glm-5.3-flash\nvariant=high\n"):
+                review.authorise()
+            input_dir = Path(root) / "input"
+            self.assertEqual({p.name for p in input_dir.iterdir()},
+                             {"context.json", "model.txt"})
+            self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
+            self.assertNotIn("evidence.json", {p.name for p in input_dir.iterdir()})
+            self.assertIn(f"sha={self.sha}", Path(root, "outputs").read_text())
+
+    def test_review_workflow_has_readonly_checkout_boundaries(self):
+        workflow = (Path(__file__).resolve().parents[1] /
+                    ".github/workflows/adversarial-review.yml").read_text()
+        self.assertIn('git init -q "$REVIEW_WORKSPACE/repo"', workflow)
+        self.assertIn('rev-parse HEAD', workflow)
+        self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
+        self.assertIn('"external_directory":"deny"', workflow)
+        self.assertIn('"bash":false', workflow)
+        self.assertIn('part.get("tool") not in ("read", "grep", "glob", "list")', workflow)
+        self.assertNotIn('evidence.json', workflow)
+        self.assertNotIn('--file "$REVIEW_INPUT/', workflow)
 
     def test_duplicate_claim_is_rejected_even_on_new_head(self):
         c = {**self.comment, "user": {"login": "github-actions[bot]", "type": "Bot"},
