@@ -128,7 +128,7 @@ class ReviewTests(unittest.TestCase):
                  patch.object(review, "claim", return_value="456"), \
                  patch.object(review, "review_context", return_value=context), \
                  patch.object(review.subprocess, "check_output",
-                              return_value="model=opencode-go/glm-5.3-flash\\nvariant=high\\n"):
+                              return_value="model=opencode-go/glm-5.3-flash\nvariant=high\n"):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
