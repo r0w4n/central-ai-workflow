@@ -35,10 +35,23 @@ class ReviewEventTests(unittest.TestCase):
                     {"type": "text", "part": {"text": "{}"}}))
             self.assertNotIn("PRIVATE_VALUE", str(caught.exception))
 
-    def test_failed_read_is_distinct_from_unauthorised_tool(self):
-        with self.assertRaisesRegex(ValueError, "tool=read, status=error"):
+    def test_failed_read_can_recover_after_successful_read(self):
+        self.assertEqual(parser.extract_result(stream(
+            tool("read", status="error", error="PRIVATE_PATH"),
+            tool("read", status="completed"),
+            {"type": "text", "part": {"text": "{}"}})), "{}")
+
+    def test_failed_read_only_cannot_pass(self):
+        with self.assertRaisesRegex(ValueError, "did not successfully read"):
             parser.extract_result(stream(
-                tool("read", status="error", error="Permission denied for SECRET_PATH"),
+                tool("read", status="error", error="PRIVATE_PATH"),
+                {"type": "text", "part": {"text": "{}"}}))
+
+    def test_too_many_read_errors_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "Too many unsuccessful"):
+            parser.extract_result(stream(
+                *([tool("read", status="error")] * 21),
+                tool("read", status="completed"),
                 {"type": "text", "part": {"text": "{}"}}))
 
     def test_rejects_no_reads_or_missing_result(self):
