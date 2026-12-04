@@ -30,6 +30,9 @@ git push -q "$REMOTE_URL" "refs/heads/main" "refs/heads/$BRANCH"
 printf 'fix\n' >compat.txt
 git add compat.txt
 git commit -qm 'fix compatibility'
+export ISSUE_TITLE_FILE="$tmp/title.txt" PR_SUMMARY_FILE="$tmp/summary.md"
+printf 'Dependabot compatibility revision\n' >"$ISSUE_TITLE_FILE"
+printf 'Compatibility fix validated\n' >"$PR_SUMMARY_FILE"
 bash "$here/export-changes.sh"
 git switch -q --detach "$BASE_SHA"
 bash "$here/validate-changes.sh"
@@ -63,7 +66,10 @@ bash "$here/recheck-dependabot.sh"
 reject() { if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi; }
 reject env DEPENDABOT_REVISION_ENABLED=false bash "$here/publish-pr.sh"
 reject env USING_APP_TOKEN=false bash "$here/publish-pr.sh"
-reject env COMMENT_SHA256=wrong bash "$here/publish-pr.sh"
+if env COMMENT_SHA256=wrong bash "$here/publish-pr.sh" >"$tmp/wrong-pin.log" 2>&1; then
+  echo "Unexpected publication with wrong comment pin" >&2; exit 1
+fi
+grep -F "Dependabot authorisation pins no longer match" "$tmp/wrong-pin.log"
 [ "$(git --git-dir="$REMOTE_URL" rev-parse "refs/heads/$BRANCH")" = "$BASE_SHA" ]
 bash "$here/publish-pr.sh"
 new="$(git --git-dir="$REMOTE_URL" rev-parse "refs/heads/$BRANCH")"
