@@ -98,6 +98,41 @@ class ReviewEventTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Non-JSON final review response"):
             parser.extract_result(events)
 
+    def test_final_json_object_with_prose_preamble(self):
+        report = {"verdict": "incomplete", "coverage": [], "requirements": [],
+                  "findings": [], "limitations": []}
+        events = stream(tool("read"),
+                        {"type": "text", "part": {"messageID": "last",
+                            "text": "Review complete. Here is the result:\n" + json.dumps(report)}})
+        self.assertEqual(json.loads(parser.extract_result(events)), report)
+
+    def test_final_json_split_across_distinct_message_ids(self):
+        report = {"verdict": "incomplete", "coverage": [], "requirements": [],
+                  "findings": [], "limitations": []}
+        data = json.dumps(report)
+        events = stream(tool("read"),
+                        {"type": "text", "part": {"messageID": "one",
+                            "text": "I inspected the source."}},
+                        {"type": "text", "part": {"messageID": "two", "text": data[:40]}},
+                        {"type": "text", "part": {"messageID": "three", "text": data[40:]}})
+        self.assertEqual(json.loads(parser.extract_result(events)), report)
+
+    def test_final_fenced_json_with_preamble(self):
+        events = stream(tool("read"),
+                        {"type": "text", "part": {"text":
+                            "Here is the review:\n" + "```json\n{\"verdict\":\"incomplete\"}\n```"}})
+        self.assertEqual(json.loads(parser.extract_result(events)),
+                         {"verdict": "incomplete"})
+
+    def test_cannot_accept_earlier_json_if_final_answer_is_prose(self):
+        events = stream(tool("read"),
+                        {"type": "text", "part": {"messageID": "earlier", "text": "{}"}},
+                        {"type": "text", "part": {"messageID": "final",
+                            "text": "Unable to review source."}})
+        with self.assertRaisesRegex(ValueError, "Non-JSON"):
+            parser.extract_result(events)
+
+
     def test_output_size_bounded(self):
         with self.assertRaisesRegex(ValueError, "oversized"):
             parser.extract_result(stream(tool("read"), {"type": "text", "part": {
