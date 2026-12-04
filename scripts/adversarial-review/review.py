@@ -106,12 +106,21 @@ def same_snapshot(p, sha, base):
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
 
 
+def advisory_status_comment(c):
+    """Review-status bot messages are not requirements and may finish mid-review."""
+    user = c.get("user") or {}
+    return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
+            and bool(re.match(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->\n",
+                              c.get("body") or "")))
+
+
 def discussion(endpoint, cid=None):
     """Keep source identity and content; exclude the current review's own traffic."""
     rows = []
     for page in pages(endpoint + "?per_page=100"):
         for c in page:
-            if cid is not None and (str(c["id"]) == cid or trusted_claim_candidate(c, cid)):
+            if advisory_status_comment(c) or (cid is not None and
+                    (str(c["id"]) == cid or trusted_claim_candidate(c, cid))):
                 continue
             rows.append({k: c.get(k) for k in (
                 "id", "body", "html_url", "created_at", "updated_at", "submitted_at",
@@ -287,6 +296,19 @@ def publish():
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
+    # Execution failures take precedence over staleness: no review verdict exists.
+    # In particular a timeout must not be mislabeled because discussion moved.
+    if os.environ["REVIEW_JOB_RESULT"] != "success":
+        if os.environ.get("REVIEW_EXIT_CODE") == "124":
+            finish(cid, claim_id, "### Independent AI review: timed out\n" + heading +
+                   "\n\nThe AI reviewer exceeded its 30-minute execution limit without producing a verdict. "
+                   "This is a review-workflow timeout, not a code-quality verdict. "
+                   "See the workflow log and submit a new /ai review after addressing the timeout.")
+            raise ValueError("Review timed out")
+        finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
+               "\n\nThe review job failed before producing a verdict. "
+               "See the workflow log; submit a new /ai review after correcting the failure.")
+        raise ValueError("Review execution failed")
     if not same_snapshot(p, sha, base):
         finish(cid, claim_id, stale)
         return
@@ -298,10 +320,9 @@ def publish():
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                    "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
             return
-        if os.environ["REVIEW_JOB_RESULT"] == "success":
-            expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
-            require(len(expected) == p["changed_files"], "Incomplete current file inventory")
-            obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
+        expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
+        require(len(expected) == p["changed_files"], "Incomplete current file inventory")
+        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         pass
     if not same_snapshot(pr(), sha, base):

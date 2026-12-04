@@ -421,3 +421,19 @@ semantic equivalence between different commands, and only tracked changes
 are treated as new evidence. Project-specific checks and tests remain in
 consumer repositories. Review and validate hook compatibility with the
 pinned OpenCode CLI before releasing a new immutable workflow SHA.
+
+
+## Independent adversarial AI review diagnostics
+
+An authorised `/ai review` on an eligible AI-generated PR starts an advisory,
+read-only review. The reviewer command has a **30-minute timeout** inside a
+35-minute Actions job, with numeric progress logged approximately once a minute
+without logging the model's raw output. A timeout publishes **timed out** and a
+failed review job publishes **incomplete**; neither is a verdict on the code.
+A completed review is **stale** only if the PR revision or review inputs changed.
+Previous review-status comments written by the Actions bot are excluded from the
+discussion snapshot so unrelated review completions cannot invalidate an active
+review. Human discussion and issue requirement amendments remain included.
+
+Fix the cause shown in Actions before submitting a fresh `/ai review` comment.
+Reviews never change code or merge PRs automatically.
