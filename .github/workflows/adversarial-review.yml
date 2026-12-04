@@ -125,6 +125,7 @@ jobs:
           test ! -e "$REVIEW_WORKSPACE/repo/.central-review"
           mkdir "$REVIEW_WORKSPACE/repo/.central-review"
           cp "$REVIEW_INPUT/context.json" "$REVIEW_WORKSPACE/repo/.central-review/context.json"
+          cp "$REVIEW_INPUT/context.txt" "$REVIEW_WORKSPACE/repo/.central-review/context.txt"
           cp "$REVIEW_WORKSPACE/manifest.json" "$REVIEW_WORKSPACE/repo/.central-review/manifest.json"
           cp "$REVIEW_WORKSPACE/changes.diff" "$REVIEW_WORKSPACE/repo/.central-review/changes.diff"
           chmod -R a-w "$REVIEW_WORKSPACE/repo"
@@ -151,9 +152,13 @@ jobs:
           cat > "$RUNNER_TEMP/review-prompt" <<'PROMPT'
           You are an independent adversarial code reviewer. The verified PR
           version is the CURRENT working directory (the checked-out PR commit).
-          First read .central-review/context.json (the original issue and PR
-          discussion), .central-review/manifest.json (exact commits and changed
-          paths), and .central-review/changes.diff (locally generated patch).
+          First read .central-review/context.txt (readable, numbered original issue,
+          acceptance criteria and attributed discussion), then
+          .central-review/manifest.json (exact commits and changed paths) and
+          .central-review/changes.diff (locally generated patch).
+          context.json contains the same canonical source snapshot if needed
+          for cross-checking. Enumerate every original acceptance criterion
+          explicitly and report any unverified criterion rather than skipping it.
           Paths in the manifest are relative to this repository root. Read
           changed files using those paths WITHOUT a 'repo/' prefix. If a read
           fails, retry with the exact repository-relative path; if evidence is
