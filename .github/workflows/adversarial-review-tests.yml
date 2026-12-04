@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -p test_adversarial_review.py -v
+      - run: python3 -m unittest discover -s tests -p 'test_adversarial_review*.py' -v
       - name: Review command must not trigger revisions
         run: |
           test "$(bash scripts/opencode-ai-task/feedback-classify.sh '/ai review' | jq -r .class)" = non-actionable
