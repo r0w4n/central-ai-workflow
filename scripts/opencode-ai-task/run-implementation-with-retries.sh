@@ -9,11 +9,11 @@ for attempt in 1 2 3; do
   prompt="$(cat "${INSTRUCTIONS_FILE}")"
   if [ "$attempt" -gt 1 ]; then
     prompt+=$'\n\n'
-    prompt+="Continuation attempt $attempt of 3. You are already on the authorised branch ${BRANCH} at the saved checkpoint. Do not recreate or reset the branch. Inspect existing commits and changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent exhausted its time limit. Do not repeat unchanged failing diagnostics."
+    prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent exhausted its time limit. Do not repeat unchanged failing diagnostics."
   fi
   echo "::notice::Initial implementation attempt $attempt of 3."
   rc=0
-  timeout --kill-after=10s 35m opencode run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+  timeout --kill-after=10s 35m bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
   finish_diagnostic_attempt "$rc" || rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0
