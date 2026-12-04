@@ -730,6 +730,13 @@ jobs:
 
       - name: Install pinned OpenCode
         run: |
+          # Install the trusted CLI outside the dependency checkout. Its own
+          # pinned install hook is distinct from consumer lifecycle scripts.
+          if [ "${PR_KIND}" = dependabot ]; then
+            mkdir -p "${RUNNER_TEMP}/opencode-install"
+            cd "${RUNNER_TEMP}/opencode-install"
+            export NPM_CONFIG_IGNORE_SCRIPTS=false
+          fi
           npm install -g --allow-scripts=@opencode/cli "@opencode/cli@${OPENCODE_CLI_VERSION}"
           opencode --version
 
