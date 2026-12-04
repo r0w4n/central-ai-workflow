@@ -120,7 +120,7 @@ class ReviewEventTests(unittest.TestCase):
     def test_final_fenced_json_with_preamble(self):
         events = stream(tool("read"),
                         {"type": "text", "part": {"text":
-                            "Here is the review:\n" + "\`\`\`json\n{\"verdict\":\"incomplete\"}\n\`\`\`"}})
+                            "Here is the review:\n" + "```json\n{\"verdict\":\"incomplete\"}\n```"}})
         self.assertEqual(json.loads(parser.extract_result(events)),
                          {"verdict": "incomplete"})
 
