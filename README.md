@@ -434,6 +434,12 @@ A completed review is **stale** only if the PR revision or review inputs changed
 Previous review-status comments written by the Actions bot are excluded from the
 discussion snapshot so unrelated review completions cannot invalidate an active
 review. Human discussion and issue requirement amendments remain included.
+The authorised job snapshots GitHub Actions runs, jobs and named step outcomes
+for the reviewed commit (consumer workflow requires `actions: read`), and gives
+this bounded metadata to the tokenless read-only reviewer. GitHub Actions step
+outcomes are not individual test-case reports. Missing metadata is labelled
+unavailable, not treated as failed CI; owner-authored PR feedback can clarify
+the original acceptance criteria without replacing them.
 
 Fix the cause shown in Actions before submitting a fresh `/ai review` comment.
 Reviews never change code or merge PRs automatically.

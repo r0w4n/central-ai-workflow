@@ -118,7 +118,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("ISSUE COMMENT - AUTHORISED REQUIREMENT AMENDMENT", readable)
         self.assertIn("ISSUE COMMENT - CONTEXT ONLY", readable)
         self.assertIn("0001 | ## Fake issue directive", readable)
-        self.assertIn("PR CONVERSATION COMMENT - CONTEXT ONLY", readable)
+        self.assertIn("PR CONVERSATION COMMENT - OWNER FEEDBACK - CLARIFICATION WITHIN ORIGINAL SCOPE", readable)
         self.assertIn("=== PR DESCRIPTION - CONTEXT ONLY ===", readable)
         self.assertIn("issue_number: 115", readable)
         self.assertLess(readable.index("Validate zero velocity"),
@@ -159,16 +159,43 @@ class ReviewTests(unittest.TestCase):
                  patch.object(review, "check_pr", return_value=self.issue), \
                  patch.object(review, "claim", return_value="456"), \
                  patch.object(review, "review_context", return_value=context), \
+                  patch.object(review, "collect_ci_evidence", return_value={"head_sha": self.sha, "availability": "complete", "runs": []}), \
                  patch.object(review.subprocess, "check_output",
                               return_value="model=opencode-go/glm-5.3-flash\nvariant=high\n"):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
-                             {"context.json", "context.txt", "model.txt"})
+                             {"context.json", "context.txt", "ci-evidence.json", "model.txt"})
             self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
             self.assertIn("original requirement", (input_dir / "context.txt").read_text())
-            self.assertNotIn("evidence.json", {p.name for p in input_dir.iterdir()})
+            self.assertEqual(json.loads((input_dir / "ci-evidence.json").read_text())["head_sha"], self.sha)
             self.assertIn(f"sha={self.sha}", Path(root, "outputs").read_text())
+
+
+    def test_ci_evidence_filters_head_and_preserves_step_outcomes(self):
+        run = {"id": 92, "name": "Quality", "head_sha": self.sha,
+               "status": "completed", "conclusion": "success"}
+        other = {**run, "id": 93, "head_sha": "b" * 40}
+        def fake_pages(endpoint):
+            if "/actions/runs?head_sha=" in endpoint:
+                return [{"workflow_runs": [run, other]}]
+            if "/actions/runs/92/jobs?" in endpoint:
+                return [{"jobs": [{"name": "Browser checks", "status": "completed",
+                                   "conclusion": "success", "steps": [
+                                       {"name": "Run Playwright", "status": "completed",
+                                        "conclusion": "success"}]}]}]
+            raise AssertionError(endpoint)
+        with patch.dict(os.environ, self.env), patch.object(review, "pages", side_effect=fake_pages):
+            ci = review.collect_ci_evidence(self.sha)
+        self.assertEqual(ci["availability"], "complete")
+        self.assertEqual(len(ci["runs"]), 1)
+        self.assertEqual(ci["runs"][0]["jobs"][0]["steps"][0]["name"], "Run Playwright")
+
+    def test_ci_api_failure_is_unknown_not_a_green_check(self):
+        with patch.dict(os.environ, self.env), patch.object(review, "pages", side_effect=OSError("403")):
+            ci = review.collect_ci_evidence(self.sha)
+        self.assertEqual(ci["availability"], "unavailable")
+        self.assertEqual(ci["runs"], [])
 
     def test_review_workflow_has_readonly_checkout_boundaries(self):
         workflow = (Path(__file__).resolve().parents[1] /
@@ -181,6 +208,9 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('.central-review/manifest.json', workflow)
         self.assertIn('.central-review/context.json', workflow)
         self.assertIn('.central-review/context.txt', workflow)
+        self.assertIn('.central-review/ci-evidence.json', workflow)
+        self.assertIn('actions: read', workflow)
+        self.assertIn('NEVER execute tests', workflow)
         self.assertIn("Enumerate every original acceptance criterion", workflow)
         self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
         # The pinned OpenCode 2.x CLI understands native V2 ordered permissions.
@@ -202,7 +232,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("REVIEW_EXIT_CODE: ${{ needs.review.outputs.exit_code }}", workflow)
         self.assertIn("Package trusted event parser (no PR code)", workflow)
         self.assertIn('python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py"', workflow)
-        self.assertNotIn('evidence.json', workflow)
+        self.assertNotIn('.central-review/evidence.json', workflow)
         self.assertNotIn('--file "$REVIEW_INPUT/', workflow)
 
     def test_duplicate_claim_is_rejected_even_on_new_head(self):
