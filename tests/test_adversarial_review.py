@@ -142,6 +142,11 @@ class ReviewTests(unittest.TestCase):
                     ".github/workflows/adversarial-review.yml").read_text()
         self.assertIn('git init -q "$REVIEW_WORKSPACE/repo"', workflow)
         self.assertIn('rev-parse HEAD', workflow)
+        self.assertIn('cd "$REVIEW_WORKSPACE/repo"', workflow)
+        self.assertIn('test ! -e "$REVIEW_WORKSPACE/repo/.central-review"', workflow)
+        self.assertIn('.central-review/changes.diff', workflow)
+        self.assertIn('.central-review/manifest.json', workflow)
+        self.assertIn('.central-review/context.json', workflow)
         self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
         # The pinned OpenCode 2.x CLI understands native V2 ordered permissions.
         import re
