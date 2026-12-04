@@ -42,13 +42,17 @@ def _final_json(text_parts, message_ids):
     if not any(message_ids):
         for length in range(2, min(len(text_parts), 32) + 1):
             candidates.append("".join(text_parts[-length:]))
+    oversized = False
     for candidate in candidates:
         candidate = candidate.strip()
         if candidate.startswith("```") and candidate.endswith("```"):
             lines = candidate.splitlines()
             if len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json") and lines[-1].strip() == "```":
                 candidate = "\n".join(lines[1:-1]).strip()
-        if not candidate or len(candidate.encode("utf-8")) > MAX_RESULT_BYTES:
+        if len(candidate.encode("utf-8")) > MAX_RESULT_BYTES:
+            oversized = True
+            continue
+        if not candidate:
             continue
         try:
             value = json.loads(candidate)
@@ -56,6 +60,8 @@ def _final_json(text_parts, message_ids):
             continue
         if isinstance(value, dict):
             return json.dumps(value, ensure_ascii=False)
+    if oversized:
+        raise ValueError("Missing or oversized review result")
     raise ValueError(
         f"Non-JSON final review response (text_events={len(text_parts)}, message_groups={len(order)})"
     )
