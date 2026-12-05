@@ -5,6 +5,10 @@ on:
   roles: [admin]
 permissions:
   contents: read
+tools:
+  github: false
+safe-outputs:
+  create-issue: false
 imports:
   - ./shared/gh-aw-poc-opencode.md
 engine:
