@@ -259,7 +259,7 @@ jobs:
               elapsed=$((elapsed + 10))
               if [ "$((elapsed % 60))" -eq 0 ] && kill -0 "$review_pid" 2>/dev/null; then
                 bytes="$(wc -c < "$RUNNER_TEMP/review-events.jsonl")"
-                echo "AI review attempt ${attempt}: ${elapsed}s elapsed, ${bytes} bytes buffered."
+                echo "AI review still running (attempt ${attempt}, ${elapsed}s elapsed, ${bytes} bytes buffered)."
               fi
             done
             wait "$review_pid"
