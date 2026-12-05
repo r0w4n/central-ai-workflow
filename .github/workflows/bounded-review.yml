@@ -18,6 +18,10 @@ on:
       setup:
         type: boolean
         default: false
+      auto_merge:
+        description: Explicit consumer opt-in to trusted native squash merge
+        type: boolean
+        default: false
     secrets:
       OPENCODE_GO_API_KEY:
         required: true
@@ -224,6 +228,10 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   final:
     name: Report final independent review or escalation
+    outputs:
+      merge_candidate: ${{ steps.final.outputs.merge_candidate }}
+      head: ${{ steps.final.outputs.head }}
+      base: ${{ steps.final.outputs.base }}
     needs: [prepare1, review1, revise1, prepare2, review2, revise2, prepare3, review3]
     if: always() && github.run_attempt == 1 && (needs.prepare1.result == 'failure' || needs.prepare1.outputs.comment_id != '')
     runs-on: ubuntu-latest
@@ -236,6 +244,7 @@ jobs:
           path: automation
           persist-credentials: false
       - name: Revalidate final result and publish status
+        id: final
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
@@ -243,6 +252,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
+          AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
           FINAL_HEAD: ${{ needs.review3.outputs.reviewed_head || needs.review2.outputs.reviewed_head || needs.review1.outputs.reviewed_head }}
           FINAL_BASE: ${{ needs.review3.outputs.reviewed_base || needs.review2.outputs.reviewed_base || needs.review1.outputs.reviewed_base }}
           FINAL_DECISION: ${{ needs.review3.outputs.decision || needs.review2.outputs.decision || needs.review1.outputs.decision }}
@@ -250,3 +260,56 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py final
+
+  merge:
+    name: Trusted automatic squash merge
+    needs: [final, prepare1, review1, prepare2, review2, prepare3, review3]
+    if: always() && !cancelled() && github.run_attempt == 1 && inputs.auto_merge && needs.final.result == 'success' && needs.final.outputs.merge_candidate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Verify trusted merge code
+        env:
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+      - name: Mint scoped publication App token
+        id: merge-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Recheck review, CI, protection and exact head before native merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          FINAL_HEAD: ${{ needs.final.outputs.head }}
+          FINAL_BASE: ${{ needs.final.outputs.base }}
+          REVIEW1: ${{ toJSON(needs.review1) }}
+          REVIEW2: ${{ toJSON(needs.review2) }}
+          REVIEW3: ${{ toJSON(needs.review3) }}
+          REQUEST1: ${{ needs.prepare1.outputs.comment_id }}
+          REQUEST2: ${{ needs.prepare2.outputs.comment_id }}
+          REQUEST3: ${{ needs.prepare3.outputs.comment_id }}
+        run: python3 automation/scripts/adversarial-review/merge.py

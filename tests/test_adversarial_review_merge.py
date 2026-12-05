@@ -1,0 +1,185 @@
+"""Fail-closed regression tests for the trusted automatic merge gate."""
+import importlib.util
+import json
+import os
+import sys
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+review = load("merge_review_policy", "scripts/adversarial-review/review.py")
+with patch.dict(sys.modules, {"review": review}):
+    merge = load("trusted_merge_gate", "scripts/adversarial-review/merge.py")
+
+HEAD, BASE, COMMIT, DIGEST = "a"*40, "b"*40, "c"*40, "d"*64
+SKIPPED = {"result": "skipped", "outputs": {}}
+PASS = {"result": "success", "outputs": {"decision": "ready", "reviewed_head": HEAD,
+        "reviewed_base": BASE, "reviewed_context_digest": DIGEST, "review_claim_id": "51"}}
+ENV = {"GITHUB_REPOSITORY": "r0w4n/example", "PR_NUMBER": "42", "APPROVED_BASE": "main",
+       "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "AUTO_MERGE_ENABLED": "true",
+       "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "FINAL_HEAD": HEAD,
+       "FINAL_BASE": BASE, "REQUIRED_CHECKS": '["CI"]', "REVIEW1": json.dumps(PASS),
+       "REVIEW2": json.dumps(SKIPPED), "REVIEW3": json.dumps(SKIPPED),
+       "REQUEST1": "50", "REQUEST2": "", "REQUEST3": "", "MERGE_TOKEN": "test"}
+NATIVE = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False, "merged": False,
+          "mergeStateStatus": "CLEAN", "viewerCanMergeAsAdmin": False, "reviewDecision": None}
+PR = {"number": 42, "state": "open", "merged": False, "draft": False,
+      "mergeable": True, "mergeable_state": "clean", "labels": [],
+      "user": {"type": "Bot", "login": ENV["AUTOMATION_PR_AUTHOR"]},
+      "head": {"sha": HEAD, "ref": "ai/issue-3", "repo": {"full_name": ENV["GITHUB_REPOSITORY"]}},
+      "base": {"sha": BASE, "ref": "main", "repo": {"full_name": ENV["GITHUB_REPOSITORY"]}}}
+
+class MergeGateTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(os.environ, ENV))
+
+    def test_latest_review_only(self):
+        self.assertEqual(merge.selected_review(), (1, HEAD, BASE, DIGEST, "51", "50"))
+        for later in ({"result": "failure"}, {"result": "cancelled"},
+                      {"result": "success", "outputs": {}},
+                      {"result": "success", "outputs": {"decision": "revise"}}):
+            with patch.dict(os.environ, {"REVIEW2": json.dumps(later)}):
+                with self.assertRaises(ValueError):
+                    merge.selected_review()
+        with patch.dict(os.environ, {"REVIEW3": json.dumps(PASS), "REQUEST3": "60"}):
+            self.assertEqual(merge.selected_review()[0], 3)
+        with patch.dict(os.environ, {"FINAL_BASE": COMMIT}):
+            with self.assertRaises(ValueError):
+                merge.selected_review()
+
+    def test_opt_in_and_rerun(self):
+        for change in ({"AUTO_MERGE_ENABLED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}):
+            with patch.dict(os.environ, change), patch.object(merge, "app_api") as api:
+                with self.assertRaises(ValueError):
+                    merge.merge_candidate()
+                api.assert_not_called()
+
+    def test_native_checks(self):
+        merge.check_native(NATIVE, HEAD, BASE)
+        for change in ({"headRefOid": COMMIT}, {"baseRefOid": COMMIT}, {"isDraft": True},
+                       {"merged": True}, {"mergeStateStatus": "BLOCKED"},
+                       {"viewerCanMergeAsAdmin": True}, {"viewerCanMergeAsAdmin": None},
+                       {"reviewDecision": "CHANGES_REQUESTED"}):
+            with self.assertRaises(ValueError):
+                merge.check_native({**NATIVE, **change}, HEAD, BASE)
+        rules = [{"type": "required_status_checks", "parameters": {
+            "strict_required_status_checks_policy": True, "required_status_checks": [{"context": "CI"}]}}]
+        with patch.object(review, "pages", return_value=[rules]):
+            merge.native_strict_checks(NATIVE, ["CI"])
+            with self.assertRaises(ValueError):
+                merge.native_strict_checks(NATIVE, ["CI", "security"])
+        with patch.object(review, "pages", return_value=[[]]):
+            with self.assertRaises(ValueError):
+                merge.native_strict_checks(NATIVE, ["CI"])
+            legacy = {"requiresStatusChecks": True, "requiresStrictStatusChecks": True,
+                      "requiredStatusCheckContexts": ["CI"]}
+            merge.native_strict_checks({**NATIVE, "baseRef": {"branchProtectionRule": legacy}}, ["CI"])
+
+    def test_live_candidate(self):
+        with patch.object(review, "check_pr", return_value={}), patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
+            merge.assert_live_candidate(PR, HEAD, BASE)
+            for change in ({"draft": True}, {"mergeable": None}, {"mergeable_state": "behind"},
+                           {"labels": [{"name": "ai-no-merge"}]}, {"state": "closed"},
+                           {"user": {"type": "User"}}, {"head": {**PR["head"], "sha": COMMIT}}):
+                with self.assertRaises(ValueError):
+                    merge.assert_live_candidate({**PR, **change}, HEAD, BASE)
+        with patch.object(review, "check_pr", return_value={}), patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": COMMIT}}):
+            with self.assertRaises(ValueError):
+                merge.assert_live_candidate(PR, HEAD, BASE)
+
+    def test_human_veto(self):
+        human = {"type": "User", "login": "owner"}
+        change = {"id": 1, "user": human, "state": "CHANGES_REQUESTED"}
+        with patch.object(review, "pages", return_value=[[change]]):
+            with self.assertRaises(ValueError):
+                merge.human_veto(PR)
+        with patch.object(review, "pages", return_value=[[change, {**change, "id": 2, "state": "APPROVED"}]]):
+            merge.human_veto(PR)
+
+    def test_verdict_and_discussion_are_bound_to_run(self):
+        bot = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42"}
+        request = {**bot, "body": review.chain_marker("review", 1, HEAD, BASE) +
+                   "\nIndependent review requested by the trusted workflow."}
+        claim = {**bot, "body": review.marker("50") +
+                 f"\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n"}
+        def verify(req, verdict, digest):
+            with patch.object(review, "api", side_effect=[req, verdict]), \
+                 patch.object(review, "review_context", return_value={}), \
+                 patch.object(review, "context_digest", return_value=digest), \
+                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]):
+                merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
+        verify(request, claim, DIGEST)
+        for req, verdict, digest in (({**request, "body": "forged"}, claim, DIGEST),
+                    (request, {**claim, "body": claim["body"].replace("pass", "incomplete")}, DIGEST),
+                    (request, claim, COMMIT*2)):
+            with self.assertRaises(ValueError):
+                verify(req, verdict, digest)
+
+        for newer in (
+            {"id": 52, "user": {"login": "r0w4n", "type": "User"},
+             "body": "/ai review", "issue_url": bot["issue_url"]},
+            {**bot, "id": 52, "body": review.marker("80") + "\n### Independent AI review: fail"},
+        ):
+            with patch.object(review, "api", side_effect=[request, claim]), \
+                 patch.object(review, "review_context", return_value={}), \
+                 patch.object(review, "context_digest", return_value=DIGEST), \
+                 patch.object(review, "pages", return_value=[[{**claim, "id": 51}, newer]]):
+                with self.assertRaisesRegex(ValueError, "superseded"):
+                    merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
+
+    def test_native_merge_called_once_only_after_checks(self):
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(merge, "assert_live_candidate", return_value={}), \
+             patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
+             patch.object(review, "api", return_value={"status": "ahead", "behind_by": 0,
+                                                      "merge_base_commit": {"sha": BASE}}), \
+             patch.object(merge, "native_pr", return_value=NATIVE), \
+             patch.object(merge, "native_strict_checks"), \
+             patch.object(review, "required_checks_green", side_effect=[True, True]), \
+             patch.object(merge, "app_api", return_value={"merged": True, "sha": COMMIT}) as api:
+            self.assertEqual(merge.merge_candidate(), (COMMIT, HEAD, BASE))
+            api.assert_called_once_with("repos/r0w4n/example/pulls/42/merge", "-X", "PUT",
+                                        "-f", "sha=" + HEAD, "-f", "merge_method=squash")
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(merge, "assert_live_candidate", return_value={}), \
+             patch.object(merge, "verify_context"), \
+             patch.object(review, "required_checks_green", return_value=False), \
+             patch.object(merge, "app_api") as api:
+            with self.assertRaises(ValueError):
+                merge.merge_candidate()
+            api.assert_not_called()
+
+    def test_final_human_veto_and_strict_protection_are_rechecked(self):
+        comparison = {"status": "ahead", "behind_by": 0,
+                      "merge_base_commit": {"sha": BASE}}
+        for gate, side_effect in (("human_veto", [None, ValueError("new human change request")]),
+                                  ("native_strict_checks", [None, ValueError("protection changed")])):
+            with patch.object(review, "pr", return_value=PR), \
+                 patch.object(merge, "assert_live_candidate", return_value={}), \
+                 patch.object(merge, "verify_context"), \
+                 patch.object(review, "api", return_value=comparison), \
+                 patch.object(merge, "native_pr", return_value=NATIVE), \
+                 patch.object(merge, "human_veto"), \
+                 patch.object(merge, "native_strict_checks"), \
+                 patch.object(review, "required_checks_green", return_value=True), \
+                 patch.object(merge, "app_api") as api:
+                with patch.object(merge, gate, side_effect=side_effect):
+                    with self.assertRaises(ValueError):
+                        merge.merge_candidate()
+                api.assert_not_called()
+
+if __name__ == "__main__":
+    unittest.main()

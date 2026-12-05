@@ -103,13 +103,16 @@ class ChainTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.verify(p, c, command_event, command_env, {**origin, "body": "cancel", "updated_at": "b"})
 
-    def test_workflow_has_fixed_dag_and_no_merge(self):
+    def test_workflow_has_fixed_dag_and_separate_merge_gate(self):
         workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
         self.assertEqual(workflow.count("uses: ./.github/workflows/adversarial-review.yml"), 3)
         self.assertEqual(workflow.count("uses: ./.github/workflows/opencode-ai-task.yml"), 2)
         self.assertNotIn("revise3:", workflow)
         self.assertNotIn("gh pr merge", workflow)
         self.assertNotIn("merge_pull_request", workflow)
+        self.assertIn("auto_merge:", workflow)
+        self.assertIn("needs.final.outputs.merge_candidate", workflow)
+        self.assertEqual(workflow.count("scripts/adversarial-review/merge.py"), 1)
         self.assertIn("needs.revise2.outputs.revision_head", workflow)
         self.assertIn("needs.review3.outputs.decision", workflow)
 
