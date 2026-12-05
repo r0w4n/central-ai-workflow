@@ -91,6 +91,8 @@ and Checks API metadata; it never downloads upstream artifacts, restores their
 caches, checks out their branches, or executes their code. Mandatory check names
 and triggering CI workflow names remain consumer-owned. The central checkout is
 its immutable reusable-workflow SHA with persisted credentials disabled.
+The open eligible PR and its current head/base are themselves the durable review
+obligation: losing a separate registration event cannot erase that work.
 
 ## Retry and interruption policy
 
@@ -140,11 +142,13 @@ Release order:
    comment `/ai review` or dispatch its review. Record PR open time, CI completion
    event, controller run, reservation, worker run, exact head/base and published
    verdict. Require all five links, not just HTTP success.
-3. Deliberately suppress the initial review wake-up for another fixture PR
-   (test-only CI workflow completion ordering, without disabling protections).
-   Complete a second configured CI workflow or push a harmless base documentation
-   commit. Require discovery and an independent verdict with no manual command
-   and without waiting for cron. Record the suppressed and recovery events.
+3. Start with no active controller. On another fixture PR, cancel the first
+   CI-triggered controller while it is **queued**, before its job starts. Verify
+   that it created no reservation. Let a second configured CI workflow complete;
+   require discovery and an independent verdict with no manual command and no
+   intervening cron run. Record the cancelled zero-job controller, the subsequent
+   CI event and the recovery chain. If cancellation arrives after registration,
+   discard that trial; it does not demonstrate missed-registration recovery.
 4. Deliver duplicate wake-ups while the worker runs and after it completes.
    Require one effective review per snapshot, no conflicting publications, and
    no reset of the attempt budget. A repeated dispatch of the same reservation
