@@ -109,7 +109,7 @@ jobs:
   prepare2:
     name: Round 2 - wait for mandatory CI and pin head
     needs: [revise1]
-    if: needs.revise1.result == 'success' && needs.revise1.outputs.revision_head != ''
+    if: always() && !cancelled() && (needs.revise1.result == 'success' || needs.revise1.result == 'failure') && needs.revise1.outputs.revision_head != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -138,7 +138,7 @@ jobs:
   review2:
     name: Round 2 - independent review
     needs: prepare2
-    if: needs.prepare2.result == 'success' && needs.prepare2.outputs.comment_id != ''
+    if: always() && !cancelled() && needs.prepare2.result == 'success' && needs.prepare2.outputs.comment_id != ''
     uses: ./.github/workflows/adversarial-review.yml
     with:
       pr_number: ${{ inputs.pr_number }}
@@ -154,7 +154,7 @@ jobs:
   revise2:
     name: Round 2 - revise P0/P1 findings
     needs: review2
-    if: needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
+    if: always() && !cancelled() && needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
     permissions:
       contents: write
       issues: write
@@ -179,7 +179,7 @@ jobs:
   prepare3:
     name: Round 3 - wait for mandatory CI and pin head
     needs: [revise2]
-    if: needs.revise2.result == 'success' && needs.revise2.outputs.revision_head != ''
+    if: always() && !cancelled() && (needs.revise2.result == 'success' || needs.revise2.result == 'failure') && needs.revise2.outputs.revision_head != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -208,7 +208,7 @@ jobs:
   review3:
     name: Round 3 - independent review
     needs: prepare3
-    if: needs.prepare3.result == 'success' && needs.prepare3.outputs.comment_id != ''
+    if: always() && !cancelled() && needs.prepare3.result == 'success' && needs.prepare3.outputs.comment_id != ''
     uses: ./.github/workflows/adversarial-review.yml
     with:
       pr_number: ${{ inputs.pr_number }}

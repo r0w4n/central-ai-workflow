@@ -517,5 +517,15 @@ STATUS_DRY_RUN=1 STATUS=ready-for-review REPOSITORY=r0w4n/example PR_NUMBER=42 \
 check "ready-for-review keeps merging manual" "grep -q 'ready for your functional review and merge approval' '$tmp/ready.md'"
 
 echo
+
+# A CI-only retry reserves the original CI run; stale events cannot launch
+# another coding agent, and a completed failed retry is escalated.
+OUT="$(env GATE_EPISODE_STATUS=ci-retry GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" GATE_HEAD_RELATION=identical GATE_CI_RETRY_COMPLETE=false GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS=Browser GATE_ISSUE_STATUS_CATEGORY=started bash "$here/remediation-authorise.sh")"
+check "reserved CI retry ignores stale failure events" "grep -q 'action=skip' <<<\"$OUT\" && grep -q 'bounded CI retry is not complete' <<<\"$OUT\""
+OUT="$(env GATE_EPISODE_STATUS=ci-retry GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" GATE_HEAD_RELATION=identical GATE_CI_RETRY_COMPLETE=true GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS=Browser GATE_ISSUE_STATUS_CATEGORY=started bash "$here/remediation-authorise.sh")"
+check "failed CI-only retry escalates without a second model call" "grep -q 'action=escalate' <<<\"$OUT\""
+OUT="$(env GATE_EPISODE_STATUS=ci-retry GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" GATE_HEAD_RELATION=identical GATE_CI_RETRY_COMPLETE=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_ISSUE_STATUS_CATEGORY=started GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_REVISION_STATUS='' GATE_RECOVERY_CHECKPOINT=false bash "$here/remediation-authorise.sh")"
+check "successful CI-only retry closes through normal verification" "grep -q 'action=close-episode' <<<\"$OUT\""
+
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

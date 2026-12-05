@@ -19,7 +19,7 @@ STATUS_DRY_RUN="${STATUS_DRY_RUN:-0}"
 
 require_numeric "$PR_NUMBER" || { echo "invalid PR number" >&2; exit 1; }
 require_numeric "$COMMENT_ID" || { echo "invalid comment ID" >&2; exit 1; }
-case "$STATUS" in accepted|completed|failed|rejected) ;; *) echo "invalid revision status" >&2; exit 1 ;; esac
+case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci) ;; *) echo "invalid revision status" >&2; exit 1 ;; esac
 
 {
   echo "<!-- central-ai-revision comment=${COMMENT_ID} status=${STATUS} run=${RUN_ID} -->"
@@ -46,6 +46,12 @@ case "$STATUS" in accepted|completed|failed|rejected) ;; *) echo "invalid revisi
         head -c 6000 "$SUMMARY_FILE"
         echo
       fi
+      ;;
+    checkpoint-pending-ci)
+      [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "missing checkpoint commit" >&2; exit 1; }
+      echo "### Central AI revision checkpoint published — CI validation pending"
+      echo
+      echo "Trusted publication preserved commit [`${COMMIT_SHA:0:12}`](https://github.com/${REPOSITORY}/commit/${COMMIT_SHA}). Local validation did not complete successfully; this is not a completed revision or a passing test result. Check CI on that exact commit and independently review the requested changes before accepting it. No automatic merge."
       ;;
     failed)
       echo "### Central AI revision failed"
