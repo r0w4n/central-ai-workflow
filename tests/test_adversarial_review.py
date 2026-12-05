@@ -292,6 +292,49 @@ class ReviewTests(unittest.TestCase):
                 review.gh("repos/example/example/issues/1/comments", "-X", "POST")
             self.assertEqual(call.call_count, 1)
 
+    def test_publication_reports_schema_failure_without_accepting_verdict(self):
+        p = {**self.p, "changed_files": 1}
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
+               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/unused"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=p), \
+             patch.object(review, "check_pr", return_value=self.issue), \
+             patch.object(review, "assert_comment"), patch.object(review, "review_context"), \
+             patch.object(review, "context_digest", return_value="digest"), \
+             patch.object(review, "pages", return_value=[[{"filename": "file.py"}]]), \
+             patch.object(review.Path, "read_text", return_value='{"bad": true}'), \
+             patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "result validation: Invalid review schema"):
+                review.publish()
+            self.assertIn("No verdict was accepted", finish.call_args.args[2])
+            self.assertIn("Invalid review schema", finish.call_args.args[2])
+
+    def test_published_head_waits_for_propagation_and_refuses_newer_head(self):
+        import subprocess
+        script = path.parents[1] / "opencode-ai-task/verify-published-head.sh"
+        for heads, expected_status, expected_calls in [
+            (["a" * 40, "b" * 40], 0, 2),
+            (["c" * 40, "b" * 40], 1, 1),
+            (["a" * 40] * 5, 1, 5),
+        ]:
+            with self.subTest(heads=heads), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                queue = root / "heads"
+                queue.write_text("\n".join(heads) + "\n")
+                gh = root / "gh"
+                gh.write_text('#!/bin/bash\nhead -n 1 "$HEAD_QUEUE"\nsed -i "1d" "$HEAD_QUEUE"\n')
+                gh.chmod(0o755)
+                sleep = root / "sleep"
+                sleep.write_text("#!/bin/bash\nexit 0\n")
+                sleep.chmod(0o755)
+                env = {**os.environ, "PATH": temp + ":" + os.environ["PATH"],
+                       "BASE_SHA": "a" * 40, "PR_NUMBER": "42",
+                       "REPOSITORY": "r0w4n/example", "HEAD_QUEUE": str(queue)}
+                run = subprocess.run(["bash", str(script), "b" * 40], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, expected_status, run.stderr)
+                self.assertEqual(len(heads) - len(queue.read_text().splitlines()), expected_calls)
+
     def test_provenance(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.issue):
             self.assertEqual(review.check_pr(self.p), self.issue)
