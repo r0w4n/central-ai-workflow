@@ -243,6 +243,42 @@ class ReviewTests(unittest.TestCase):
                 review.claim("123", "c" * 40)
             gh.assert_not_called()
 
+    def test_transient_reads_retry_but_permanent_errors_and_posts_do_not(self):
+        import subprocess
+        transient = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 503 PRIVATE_VALUE")
+        permanent = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 403 PRIVATE_VALUE")
+        with patch.object(review.subprocess, "check_output", side_effect=[transient, b"ok"]) as call, patch.object(review.time, "sleep"):
+            self.assertEqual(review.gh("repos/example"), b"ok")
+            self.assertEqual(call.call_count, 2)
+        for failure, args in ((permanent, ()), (transient, ("-X", "POST"))):
+            with patch.object(review.subprocess, "check_output", side_effect=failure) as call, patch.object(review.time, "sleep"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    review.gh("repos/example", *args)
+                self.assertEqual(call.call_count, 1)
+
+    def test_validation_diagnostics_are_specific_and_do_not_leak_model_text(self):
+        import subprocess
+        self.assertEqual(review.diagnostic(review.ReviewPolicyError("Invalid coverage")), "Invalid coverage")
+        self.assertEqual(review.diagnostic(ValueError("PRIVATE_MODEL_CONTENT")), "ValueError")
+        self.assertEqual(review.diagnostic(json.JSONDecodeError("PRIVATE_MODEL_CONTENT", "", 0)), "Invalid JSON data")
+        self.assertEqual(review.diagnostic(subprocess.CalledProcessError(1, ["PRIVATE_TOKEN"])), "GitHub API request failed")
+
+    def test_invalid_published_review_reports_validation_stage_without_accepting_verdict(self):
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
+               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/not-used"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
+             patch.object(review, "check_pr", return_value=self.issue), patch.object(review, "assert_comment"), \
+             patch.object(review, "review_context", return_value={}), patch.object(review, "context_digest", return_value="digest"), \
+             patch.object(review, "pages", return_value=[[{"filename": "a.py"}]]), \
+             patch.object(Path, "read_text", return_value='{"verdict":"PRIVATE_MODEL_CONTENT"}'), \
+             patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "Review validation failed"):
+                review.publish()
+        body = finish.call_args.args[2]
+        self.assertIn("review result schema: Invalid review schema", body)
+        self.assertNotIn("PRIVATE_MODEL_CONTENT", body)
+
     def test_stale_publication_is_labelled(self):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
                "REVIEW_JOB_RESULT": "success"}
