@@ -75,14 +75,24 @@ GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='Quality assurance / cod
 check "checks-passed with recorded failures does not close the episode" "grep -q 'episode stays open' <<<\"$OUT\""
 
 # Recovered green drafts are reviewed once, using the same bounded state.
-GATE_RECOVERY_CHECKPOINT=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean OUT="$(run_gate)"
+# Isolate every override: earlier negative tests deliberately leave pending
+# checks and other state set in this shell.
+run_recovery_gate() {
+  env GATE_RECOVERY_CHECKPOINT=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' \
+    GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean \
+    GATE_EPISODE_STATUS=none GATE_EPISODE_ATTEMPT=0 GATE_CURRENT_RUN_ID='' GATE_EPISODE_RUN_ID='' \
+    GATE_REVISION_STATUS='' "$@" bash "${here}/remediation-authorise.sh"
+}
+OUT="$(run_recovery_gate)"
 check "green recovered draft starts a completion review" "grep -q 'action=remediate' <<<\"$OUT\" && grep -q '^attempt=1$' <<<\"$OUT\""
-GATE_RECOVERY_CHECKPOINT=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_CURRENT_RUN_ID=901 GATE_EPISODE_RUN_ID=901 OUT="$(run_gate)"
+OUT="$(run_recovery_gate GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_CURRENT_RUN_ID=901 GATE_EPISODE_RUN_ID=901)"
 check "completion review can recheck its own authorisation" "grep -q 'action=remediate' <<<\"$OUT\" && grep -q '^attempt=1$' <<<\"$OUT\""
-GATE_RECOVERY_CHECKPOINT=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=3 OUT="$(run_gate)"
+OUT="$(run_recovery_gate GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=3)"
 check "recovery completion review respects its attempt ceiling" "grep -q 'action=escalate' <<<\"$OUT\""
-GATE_RECOVERY_CHECKPOINT=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_EPISODE_STATUS=completed GATE_EPISODE_ATTEMPT=1 OUT="$(run_gate)"
+OUT="$(run_recovery_gate GATE_EPISODE_STATUS=completed GATE_EPISODE_ATTEMPT=1)"
 check "completed recovery closes rather than starting another agent" "grep -q 'action=close-episode' <<<\"$OUT\""
+OUT="$(run_recovery_gate GATE_PENDING_CHECKS=1)"
+check "recovery cannot bypass pending CI checks" "grep -q 'action=skip' <<<\"$OUT\""
 # --- Ready-for-review readiness: mergeability and outstanding runs -------------
 # Regression: Rudiment PR #44 was announced ready for review while GitHub
 # reported the pull request unmergeable (mergeable=false, CONFLICTING) because
