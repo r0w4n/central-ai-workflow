@@ -1,17 +1,29 @@
 name: AI review routing
+run-name: 'AI review PR #${{ github.event.issue.number || github.event.inputs.pr_number }}'
 on:
-  pull_request_target:
-    types: [opened]
   issue_comment:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      expected_head:
+        type: string
+        required: true
+      expected_base:
+        type: string
+        required: true
+      reservation_id:
+        type: string
+        required: true
 permissions: {}
 jobs:
   chain:
     if: >-
-      (github.event_name == 'pull_request_target' && github.event.pull_request.user.login == 'central-ai-publisher[bot]' &&
-       github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'ai/issue-') &&
-       github.event.pull_request.base.ref == github.event.repository.default_branch && !github.event.pull_request.draft) ||
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && github.event.comment.body == '/ai review')
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && github.event.comment.body == '/ai review') ||
+      (github.event_name == 'workflow_dispatch' && github.event.sender.login == 'github-actions[bot]' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       contents: write
       issues: write
@@ -20,7 +32,7 @@ jobs:
       checks: read
     uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main
     with:
-      pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number) }}
+      pr_number: ${{ format('{0}', github.event.issue.number || github.event.inputs.pr_number) }}
       automation_pr_author: central-ai-publisher[bot]
       approved_base: ${{ github.event.repository.default_branch }}
       required_checks: '["CI"]'

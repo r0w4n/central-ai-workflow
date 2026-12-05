@@ -26,9 +26,13 @@ concurrency:
   queue: max
 jobs:
   reconcile:
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,6 +48,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           REVIEW_ROUTER: ${{ inputs.review_router }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
+          PYTHONUNBUFFERED: '1'
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/reconcile.py

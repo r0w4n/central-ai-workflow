@@ -1,0 +1,167 @@
+# Automatic independent review: incident #52
+
+## Established cause
+
+On 5 December 2026, Rudiment PR #197 opened at 14:36:07 UTC. Registration
+run [47531459412](https://github.com/r0w4n/Rudiment/actions/runs/47531459412)
+was created three seconds later and failed before any job ran. Its GitHub UI
+annotation states that GitHub restricts `pull_request_target` on public
+repositories by default and requires an applicable Actions policy to allow it.
+The [jobs API](https://api.github.com/repos/r0w4n/Rudiment/actions/runs/47531459412/jobs)
+returns zero jobs. The run has no referenced reusable workflows.
+
+This is an event-policy rejection, before expression/job evaluation, token
+issuance, checkout, Python registration, or workflow dispatch. Reusable workflow
+depth, YAML syntax, concurrency, missing Actions write permission, and model
+credentials do not explain this startup failure. They still need regression
+coverage; changing them cannot repair this rejected event.
+
+GitHub's [security guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+and [2 December enforcement announcement](https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/)
+document the applicable public-repository policy. The fix keeps that protection.
+
+## Recurrence and architectural causes
+
+| Priority | Finding | Evidence and consequence |
+| --- | --- | --- |
+| P1 | Automatic registration depended on an event forbidden by platform policy. | The same annotation is present on earlier [47514339836](https://github.com/r0w4n/Rudiment/actions/runs/47514339836) and [47519067396](https://github.com/r0w4n/Rudiment/actions/runs/47519067396). Separating registration from nested reusable calls retained the forbidden trigger. PR #197 reproduced it after that change. |
+| P1 | Recovery depended on an unobserved cron event. | Reconciliation workflow 441985447 was active but had **zero runs**, not failed jobs. No CI-completion or publication wake-up existed. Successful application CI therefore did not imply independent review had started. |
+| P1 | Reservation durability did not provide retry liveness. | The [old controller](https://github.com/r0w4n/central-ai-workflow/blob/dcbc2d5e119bb7dcfdb6b03ad7c9d7c67435ac57/scripts/adversarial-review/reconcile.py) reserved an attempt, dispatched once, and exited. A lost dispatch/failed worker needed a later sweep; a durable record alone could not resume it. |
+| P2 | An incomplete worker result suppressed automatic recovery as if it were a code verdict. | The [old policy](https://github.com/r0w4n/central-ai-workflow/blob/dcbc2d5e119bb7dcfdb6b03ad7c9d7c67435ac57/scripts/adversarial-review/recovery_policy.py) treated `incomplete` as terminal. A fresh read-only attempt is safe before any revision handoff, within the existing budget. |
+| P2 | Trigger restructuring was accepted without a live automatic lifecycle test. | Manual [recovery run 47545109621](https://github.com/r0w4n/Rudiment/actions/runs/47545109621) published a pass for head `64575a491cd52a437ec5d25e4aa21129df581eab` and base `ecc568d0da0dbdc8c91173b085888e1719cd8551`. That establishes that the worker path worked; it does not establish automatic registration or cron delivery. |
+
+## Investigation of the absent schedule
+
+Checked on 5 December 2026:
+
+- The file was introduced in [984ed77](https://github.com/r0w4n/Rudiment/commit/984ed77b72916b885eab7bd6ad9b69112a40cb0b),
+  merged onto `main`, and present in the base of PR #197. Its cron was
+  `2-59/5 * * * *`. Actionlint accepts the configuration. GitHub documents range
+  and step syntax and a minimum five-minute interval.
+- The [workflow record](https://api.github.com/repos/r0w4n/Rudiment/actions/workflows/441985447)
+  was active, created/updated at 12:36:28 UTC. Its unfiltered workflow-runs API
+  returned `total_count: 0`; the UI independently showed no runs. There was no
+  queued/running/failed reconciliation job to inspect.
+- The repository was public, not archived/disabled, with default branch `main`.
+  Actions was enabled. The read-only Actions policies query with inherited
+  policies included returned `total_count: 0`; no custom event policy explained
+  suppression of `schedule`.
+- Other schedules ran: [Dependency security at 15:46:26](https://github.com/r0w4n/Rudiment/actions/runs/47538126191),
+  [Performance at 12:13:32](https://github.com/r0w4n/Rudiment/actions/runs/47518495786),
+  and [Quality at 11:09:25](https://github.com/r0w4n/Rudiment/actions/runs/47513003223).
+  The actor that introduced the cron was the active owner, who also successfully
+  invoked manual review. Repository inactivity and an account-wide schedule
+  block are inconsistent with this evidence.
+
+**The platform's internal reason for not creating this particular scheduled run
+is not exposed by the available diagnostics.** GitHub documents delayed/dropped
+schedules, but that is a possibility, not an established cause here. There is no
+evidence justifying a speculative cron-syntax rewrite or security-policy change.
+The provable architectural defect is requiring that unobserved event for
+recovery. A GitHub Support investigation can use workflow ID 441985447 and the
+12:36–18:30 UTC observation interval; it is not needed to restore review liveness.
+
+## Target lifecycle and component decisions
+
+```mermaid
+stateDiagram-v2
+    [*] --> Discover: CI completion / base push / sweep
+    Discover --> WaitCI: eligible current PR
+    WaitCI --> Reserve: exact-head mandatory checks green
+    Reserve --> Observe: durable head + base + attempt, then dispatch
+    Observe --> Observe: active run / reservation visibility grace
+    Observe --> Reserve: absent or failed pre-handoff worker, attempt < 3
+    Observe --> Reviewed: exact snapshot code verdict
+    Observe --> Exception: 3 attempts exhausted / ambiguous revision handoff
+    Reviewed --> Discover: head or base changes
+```
+
+| Component | Decision |
+| --- | --- |
+| Consumer `ai-review-start.yml` | Remove. No separate PR-open registrar or privileged PR event. |
+| Consumer `ai-review-reconciliation.yml` | Retain as the **single** review discovery caller. Add consumer CI workflow completions and default-branch pushes; retain cron and operator dispatch as supplementary wake-ups. Ensure existing CI also runs when a draft becomes ready. |
+| Central `reconcile-review.yml` / `reconcile.py` | Retain one generic metadata controller. Observe accepted/ambiguous dispatches and worker outcomes in the same finite invocation. No new webhook service, database, custom queue, or self-dispatch chain. |
+| `adversarial-review.yml` consumer router | Retain automatic reservation-authorised dispatch and optional owner commands. Pin to the same immutable central release as the controller. |
+| `bounded-review.yml` | Retain per-PR serialisation, exact-SHA CI wait, independent review and bounded revision DAG. |
+| Central read-only reviewer and secure publisher | Retain credential isolation, artifact validation, fresh source/requirements verification and protected paths. OpenCode Go and provider selection are unchanged. |
+| Comment reservations and verdicts | Retain durable GitHub state keyed by head/base. A restart cannot reset attempts. Incomplete worker output permits bounded retry; it cannot approve code. |
+
+The controller treats `workflow_run` as a wake-up signal only. It scans live PRs
+and Checks API metadata; it never downloads upstream artifacts, restores their
+caches, checks out their branches, or executes their code. Mandatory check names
+and triggering CI workflow names remain consumer-owned. The central checkout is
+its immutable reusable-workflow SHA with persisted credentials disabled.
+The open eligible PR and its current head/base are themselves the durable review
+obligation: losing a separate registration event cannot erase that work.
+
+## Retry and interruption policy
+
+- One repository-wide controller at a time; native `queue: max`, cancellation
+  disabled. Every invocation scans current obligations, so duplicate wake-ups
+  are interchangeable. Review execution remains serialised separately per PR.
+- Check visibility may lag a completion event: poll for up to five minutes
+  without consuming a model attempt. Red/missing checks never authorise review.
+- Reserve before POST. Never blindly repeat a POST after an ambiguous response.
+  Observe active runs and comments every 30 seconds. A missing run waits the
+  existing 15-minute grace, then uses a **new** reservation, at most three for
+  that head/base. A failed/incomplete read-only worker follows the same budget.
+- Active runs are read across all queued/running/waiting states and pages, once
+  per scan. Durable completed verdicts suppress duplicate events for their own
+  head/base only. Worker preparation also consumes each immutable reservation
+  at most once under per-PR serialisation.
+- A revision handoff may already have pushed. Preserve the existing fail-closed
+  exception instead of replaying an ambiguous write. This change does not add
+  publication credentials to the controller or modify merge policy.
+- Three consecutive API scan failures stop as an infrastructure exception.
+  Observation has a 5h50 deadline inside a six-hour hosted job. Durable state
+  survives cancellation/timeouts; queued CI/push events or the sweep resume it.
+  The system cannot promise progress during a GitHub outage with no event
+  delivery; ordinary dispatch/worker recovery no longer needs cron delivery.
+
+## Validation and release gate
+
+Local verification: 63 Python regressions pass, central/example actionlint and
+the queue validator pass. Fault injection calls the real controller and policy
+with a simulated GitHub boundary: missing registration, accepted/lost dispatch
+response, no run after successful POST, failed worker, duplicate event,
+interrupted reservation, eventual check visibility, new head/base, red CI,
+fork/author/provenance rejection, API outage and wrong-ref refusal. Existing
+tests cover reservation replay, immutable origin and stale publication/handoff.
+
+These are **not live end-to-end evidence**. The manual PR #197 recovery and a
+successful test dispatch must not be reported as automatic acceptance.
+
+Release order:
+
+1. Review/merge the central fix and use its full tested commit SHA in both
+   consumer review callers. Ship the consumer workflow-only change: remove the
+   registrar; add actual CI workflow names and `main` push wake-ups. No policy
+   exemption, additional secret, or Rudiment application change is required.
+2. Create a small owner-authored issue for a harmless documentation change. Let
+   the normal implementation publisher create a fresh non-draft AI PR. Do not
+   comment `/ai review` or dispatch its review. Record PR open time, CI completion
+   event, controller run, reservation, worker run, exact head/base and published
+   verdict. Require all five links, not just HTTP success.
+3. Start with no active controller. On another fixture PR, cancel the first
+   CI-triggered controller while it is **queued**, before its job starts. Verify
+   that it created no reservation. Let a second configured CI workflow complete;
+   require discovery and an independent verdict with no manual command and no
+   intervening cron run. Record the cancelled zero-job controller, the subsequent
+   CI event and the recovery chain. If cancellation arrives after registration,
+   discard that trial; it does not demonstrate missed-registration recovery.
+4. Deliver duplicate wake-ups while the worker runs and after it completes.
+   Require one effective review per snapshot, no conflicting publications, and
+   no reset of the attempt budget. A repeated dispatch of the same reservation
+   must be consumed once.
+5. Push a harmless new commit to the fixture PR. Require a new exact-SHA review;
+   old approvals must be ignored. Also move its base and repeat. Change head
+   while a review is running and verify stale publication/handoff is refused.
+6. Fault-inject a dropped dispatch and failed pre-handoff worker in a controlled
+   acceptance environment. With cron unavailable, require recovery in the same
+   controller; drop all three and require one durable escalation. Restore all
+   test configuration and retain evidence links before marking #52 resolved.
+
+Native `workflow_run` reads its caller from the default branch. Therefore the
+production event-delivery acceptance steps require deployment of the consumer
+   caller; a feature-branch manual dispatch cannot substitute for them. Keep the
+incident open until those live gates are complete.
