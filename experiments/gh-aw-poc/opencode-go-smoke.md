@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 imports:
-  - github/gh-aw/.github/workflows/shared/opencode.md@v1.4.8
+  - ./shared/gh-aw-poc-opencode.md
 engine:
   id: opencode
   model: openai/glm-5.3-flash
