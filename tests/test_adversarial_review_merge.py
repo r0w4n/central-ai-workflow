@@ -118,7 +118,8 @@ class MergeGateTests(unittest.TestCase):
         def verify(req, verdict, digest):
             with patch.object(review, "api", side_effect=[req, verdict]), \
                  patch.object(review, "review_context", return_value={}), \
-                 patch.object(review, "context_digest", return_value=digest):
+                 patch.object(review, "context_digest", return_value=digest), \
+                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]):
                 merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         verify(request, claim, DIGEST)
         for req, verdict, digest in (({**request, "body": "forged"}, claim, DIGEST),
@@ -126,6 +127,18 @@ class MergeGateTests(unittest.TestCase):
                     (request, claim, COMMIT*2)):
             with self.assertRaises(ValueError):
                 verify(req, verdict, digest)
+
+        for newer in (
+            {"id": 52, "user": {"login": "r0w4n", "type": "User"},
+             "body": "/ai review", "issue_url": bot["issue_url"]},
+            {**bot, "id": 52, "body": review.marker("80") + "\n### Independent AI review: fail"},
+        ):
+            with patch.object(review, "api", side_effect=[request, claim]), \
+                 patch.object(review, "review_context", return_value={}), \
+                 patch.object(review, "context_digest", return_value=DIGEST), \
+                 patch.object(review, "pages", return_value=[[{**claim, "id": 51}, newer]]):
+                with self.assertRaisesRegex(ValueError, "superseded"):
+                    merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
 
     def test_native_merge_called_once_only_after_checks(self):
         with patch.object(review, "pr", return_value=PR), \
@@ -148,6 +161,25 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 merge.merge_candidate()
             api.assert_not_called()
+
+    def test_final_human_veto_and_strict_protection_are_rechecked(self):
+        comparison = {"status": "ahead", "behind_by": 0,
+                      "merge_base_commit": {"sha": BASE}}
+        for gate, side_effect in (("human_veto", [None, ValueError("new human change request")]),
+                                  ("native_strict_checks", [None, ValueError("protection changed")])):
+            with patch.object(review, "pr", return_value=PR), \
+                 patch.object(merge, "assert_live_candidate", return_value={}), \
+                 patch.object(merge, "verify_context"), \
+                 patch.object(review, "api", return_value=comparison), \
+                 patch.object(merge, "native_pr", return_value=NATIVE), \
+                 patch.object(merge, "human_veto"), \
+                 patch.object(merge, "native_strict_checks"), \
+                 patch.object(review, "required_checks_green", return_value=True), \
+                 patch.object(merge, "app_api") as api:
+                with patch.object(merge, gate, side_effect=side_effect):
+                    with self.assertRaises(ValueError):
+                        merge.merge_candidate()
+                api.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

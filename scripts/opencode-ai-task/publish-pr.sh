@@ -7,8 +7,8 @@
 #
 # Runs in the publish job from a TRUSTED checkout. GitHub credentials are
 # supplied via GIT_ASKPASS only; the token never appears in a remote URL or
-# Git configuration. If pull request creation fails after the push, the
-# pushed branch is deleted again so no orphaned branch remains.
+# Git configuration. An uncertain PR-create response never deletes published
+# work: a later fresh publisher reconciles the existing branch and PR.
 #
 # Inputs (environment):
 #   PUBLISH_WORK      working clone with the validated changes applied
@@ -237,6 +237,14 @@ if [ "${TASK_MODE}" != implementation ]; then
     bash "$(dirname "$0")/recheck-dependabot.sh"
   fi
 
+  if [ -n "${COMMENT_SHA256:-}" ]; then
+    # Revalidate immutable feedback after the untrusted worker has finished.
+    # Keep the Dependabot provenance recheck ahead of this shared content check.
+    comment_data="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not re-read revision request"
+    jq -e '.created_at != null and .created_at == .updated_at' <<<"$comment_data" >/dev/null || fail "revision request was edited"
+    [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
+  fi
+
   # The exact lease makes the PR-head check atomic with the push. Ordinary
   # revisions preserve ancestry; rebases may rewrite only the authorised PR
   # branch after reconstruction against the independently pinned target.
@@ -244,6 +252,12 @@ if [ "${TASK_MODE}" != implementation ]; then
     "--force-with-lease=refs/heads/${BRANCH}:${BASE_SHA}" \
     publish-origin "HEAD:refs/heads/${BRANCH}" ||
     fail "revision push was rejected because the PR branch changed"
+  # Record the confirmed side effect before any subsequent API or target check.
+  # The reporting job can recover without replaying the agent or the push.
+  NEW_HEAD="$(git -C "${PUBLISH_WORK}" rev-parse HEAD)"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "published_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+  fi
   # Catch a target update in the interval between the pre-push check and push.
   # Do not roll back a published branch: that could overwrite another writer.
   if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
@@ -264,11 +278,14 @@ if [ "${TASK_MODE}" != implementation ]; then
   cleanup
   echo "PR_URL=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
   echo "COMMIT_SHA=${NEW_HEAD}"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "publication_verified=true" >>"${GITHUB_OUTPUT}"
+  fi
   echo "::notice::Revision pushed to existing pull request #${PR_NUMBER}."
   exit 0
 fi
 
-# --- Create a new pull request; clean up its branch if creation fails ---------
+# --- Create a new pull request; preserve work after an uncertain response -----
 DRAFT_FLAG=(--draft)
 [ "${PR_DRAFT}" = "false" ] && DRAFT_FLAG=()
 if ! gh pr create ${DRAFT_FLAG[@]+"${DRAFT_FLAG[@]}"} \
@@ -277,14 +294,13 @@ if ! gh pr create ${DRAFT_FLAG[@]+"${DRAFT_FLAG[@]}"} \
     --head "${BRANCH}" \
     --title "ai: issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}" \
     --body-file "${PR_BODY_FILE}"; then
-  echo "::error::Pull request creation failed after the branch push."
-  if git -C "${PUBLISH_WORK}" push --no-verify publish-origin --delete "${BRANCH}" >/dev/null 2>&1; then
-    echo "::error::The pushed branch ${BRANCH} was deleted again so no orphaned branch remains."
-    echo "::error::The validated implementation is retained as the 'opencode-validated' artifact of this run; fix the cause and rerun the task (dedup will then allow a fresh branch)."
-  else
-    echo "::error::The branch ${BRANCH} could not be deleted automatically. Delete it manually: git push origin --delete ${BRANCH}"
+  echo "::warning::PR creation response was unsuccessful; verifying the remote side effect."
+  existing_pr="$(gh pr list --repo "${REPOSITORY}" --head "${BRANCH}" --base "${DEFAULT_BRANCH}" --state open --json url --jq '.[0].url // empty')" || existing_pr=""
+  if ! [[ "$existing_pr" =~ ^https://github\.com/${REPOSITORY}/pull/[0-9]+$ ]]; then
+    echo "::error::PR publication is pending reconciliation. The branch and opencode-validated artifact are preserved; do not rerun the coding agent."
+    exit 1
   fi
-  exit 1
+  echo "::notice::Recovered the existing pull request after an uncertain creation response."
 fi
 
 cleanup

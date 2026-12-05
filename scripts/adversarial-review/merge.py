@@ -122,6 +122,23 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
             "Final review comment is missing, changed or not a pass")
     require(policy.context_digest(policy.review_context(p, issue, request)) == digest,
             "Requirements or PR discussion changed since review")
+    # Review commands are intentionally excluded from the requirements digest.
+    # A later command or published claim supersedes this verdict even when it
+    # leaves the issue text and PR head unchanged.
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page]
+    require(any(c.get("id") == int(claim) and policy.trusted_claim(c, request)
+                for c in comments), "Final review claim is absent from PR discussion")
+    for comment in comments:
+        if type(comment.get("id")) is not int or comment["id"] <= int(claim):
+            continue
+        user = comment.get("user") or {}
+        owner_command = (user.get("login") == policy.OWNER and user.get("type") == "User"
+                         and (comment.get("body") or "").strip().startswith("/ai review"))
+        newer_claim = (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
+                       and (comment.get("body") or "").startswith(
+                           "<!-- central-ai-advisory-review comment="))
+        require(not owner_command and not newer_claim, "A newer independent review superseded this verdict")
 
 
 def human_veto(p):
@@ -158,7 +175,14 @@ def merge_candidate():
     issue = assert_live_candidate(p, sha, base)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     require(policy.required_checks_green(sha, required), "Mandatory CI changed before merge")
-    check_native(native_pr(), sha, base)
+    human_veto(p)
+    comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
+    require(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
+            and comparison.get("merge_base_commit", {}).get("sha") == base,
+            "Reviewed head no longer contains the approved base")
+    native = native_pr()
+    native_strict_checks(native, required)
+    check_native(native, sha, base)
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
                      "-f", "sha=" + sha, "-f", "merge_method=squash")
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
@@ -177,7 +201,7 @@ def main():
         commit, sha, base = merge_candidate()
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         # A timeout may be ambiguous; never retry a merge blindly.
-        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        reason = policy.diagnostic(exc)
         print("Automatic merge stopped:", reason, file=sys.stderr)
         report("### Automatic merge stopped — manual review required\n\n"
                + reason + ". Verify current PR state and checks; no automatic merge retry was requested.")

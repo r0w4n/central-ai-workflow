@@ -9,6 +9,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recovery_policy import verify_origin, terminal_evidence, reservation_consumed
+
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
 # Context is a bounded advisory input; source code is read from the local checkout.
@@ -16,12 +19,47 @@ MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
 ROOT = Path(__file__).resolve().parents[2]
 
+class ReviewPolicyError(ValueError):
+    """A diagnostic from a trusted, static policy check, not model text."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ReviewPolicyError(message)
+
+
+def diagnostic(exc):
+    # Never expose raw API responses, paths, or model-generated exception text.
+    if isinstance(exc, ReviewPolicyError):
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return "Invalid JSON data"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "GitHub API request timed out"
+    if isinstance(exc, subprocess.SubprocessError):
+        return "GitHub API request failed"
+    return type(exc).__name__
 
 def gh(endpoint, *args):
-    return subprocess.check_output(["gh", "api", endpoint, *args], timeout=60)
+    # Only replay reads or an identical PATCH; never blindly replay a POST.
+    method = args[args.index("-X") + 1] if "-X" in args else "GET"
+    attempts = 3 if method in ("GET", "PATCH") else 1
+    for attempt in range(attempts):
+        try:
+            return subprocess.check_output(["gh", "api", endpoint, *args], timeout=40, stderr=subprocess.PIPE)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == attempts:
+                raise
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or b""
+            if isinstance(detail, str):
+                detail = detail.encode()
+            transient = re.search(rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|temporary failure", detail, re.I)
+            if not transient or attempt + 1 == attempts:
+                raise
+        print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
+        time.sleep(2 ** attempt)
+    raise AssertionError("Unreachable retry state")
 
 def api(endpoint):
     return json.loads(gh(endpoint))
@@ -87,6 +125,12 @@ def assert_chain_origin(p):
         require(event.get("action") == "opened" and event.get("number") == p["number"]
                 and event.get("pull_request", {}).get("user", {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"],
                 "Not an authorised AI PR creation")
+    elif name == "workflow_dispatch":
+        inputs = event.get("inputs", {})
+        cid = inputs.get("reservation_id", "")
+        require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid recovery reservation")
+        reservation = api(f"{repo()}/issues/comments/{cid}")
+        verify_origin(p, event, os.environ, reservation)
     else:
         require(name == "issue_comment" and event.get("action") == "created"
                 and event.get("sender", {}).get("login") == OWNER
@@ -160,7 +204,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status) [^>\n]+) -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-start|recovery-escalated) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -328,7 +372,15 @@ def readable_context(context):
 
 
 def context_digest(context):
-    return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    # Contextual bot/third-party claims may finish or change during review.
+    # Only the issue and authorised requirement amendments invalidate it;
+    # head/base are independently verified at publication and handoff.
+    requirements = {k: context.get(k) for k in ("issue", "issue_number", "requirements_owner")}
+    for key in ("issue_comments", "pr_comments", "pr_reviews", "pr_review_comments"):
+        requirements[key] = [c for c in context.get(key, [])
+                             if c.get("author") == OWNER and c.get("author_type") == "User"
+                             and not (c.get("body") or "").strip().startswith("/ai review")]
+    return hashlib.sha256(json.dumps(requirements, sort_keys=True).encode()).hexdigest()
 
 
 def required_checks_green(sha, required):
@@ -360,6 +412,21 @@ def prepare_round():
     expected = os.environ.get("EXPECTED_HEAD")
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
+    if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+            require(event["inputs"]["expected_base"] == base, "Recovery base changed")
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if terminal_evidence(comments, p):
+            print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
+            return
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            reservation_id = event["inputs"]["reservation_id"]
+            if reservation_consumed(comments, p, reservation_id):
+                print("Automatic review suppressed: recovery reservation already consumed")
+                return
+            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->\nRecovery reservation consumed by the review chain."
+            gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.
@@ -482,13 +549,24 @@ def result(text, expected_paths):
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
-    if obj["verdict"] == "pass":
-        require(not blocking and not unmet and not unverified and not obj["limitations"]
-                and set(obj["coverage"]) == set(expected_paths),
-                "A pass requires complete coverage, met requirements and no blocking findings or limitations")
-    if obj["verdict"] == "changes_required":
-        require(blocking or unmet, "Changes required needs material evidence or an unmet requirement")
+    # Derive the actionable verdict from validated evidence. Never promote
+    # explicit model uncertainty or an unsupported defect claim to a pass.
+    # Malformed evidence still fails validation above.
+    if blocking or unmet:
+        obj["verdict"] = "changes_required"
+    elif (unverified or obj["limitations"] or set(obj["coverage"]) != set(expected_paths)
+          or obj["verdict"] != "pass"):
+        obj["verdict"] = "incomplete"
+    else:
+        obj["verdict"] = "pass"
     return obj
+
+def validate_local():
+    manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    paths = manifest["changed_paths"]
+    require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid changed-file inventory")
+    result(Path(sys.argv[3]).read_text(encoding="utf-8"), paths)
+
 
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
@@ -514,25 +592,32 @@ def publish():
         finish(cid, claim_id, stale)
         return
     obj = None
+    stage = "PR authorisation"
+    failure = "Unknown validation failure"
     try:
         issue = check_pr(p)
+        stage = "review request authorisation"
         assert_comment(p)
+        stage = "context verification"
         if context_digest(review_context(p, issue, cid)) != os.environ["REVIEW_CONTEXT_DIGEST"]:
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                    "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
             return
+        stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
+        stage = "review result schema"
         obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-        pass
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        failure = f"{stage}: {diagnostic(exc)}"
+        print(f"Review validation failed at {failure}", file=sys.stderr)
     if not same_snapshot(pr(), sha, base):
         finish(cid, claim_id, stale)
         return
     if obj is None:
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               "\n\nReview execution or validation failed. See the workflow log and retry with a new comment.")
-        raise ValueError("Review execution or validation failed")
+               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.")
+        raise ReviewPolicyError("Review validation failed")
     lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
     for criterion in obj["requirements"]:
         lines += ["", f"{criterion['status'].upper()}: {criterion['requirement']}",
@@ -582,8 +667,8 @@ def chain_decision(obj, expected_paths, round_number):
 
 if __name__ == "__main__":
     try:
-        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain}[sys.argv[1]]()
+        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain, "validate-local": validate_local}[sys.argv[1]]()
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
-        print("Review operation failed:", type(exc).__name__, str(exc) if isinstance(exc, ValueError) else "", file=sys.stderr)
+        print("Review operation failed:", diagnostic(exc), file=sys.stderr)
         sys.exit(1)

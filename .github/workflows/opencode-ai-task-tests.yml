@@ -43,10 +43,15 @@ jobs:
         # actionlint 1.7.12 predates GitHub's documented job.workflow_* fields
         # and the public-preview issues.status_changed activity type.
         # Ignore only those missing definitions; every other rule remains on.
-        run: >-
-          actionlint
-          -ignore 'property "workflow_(repository|sha|ref)" is not defined'
-          -ignore 'invalid activity type "status_changed" for "issues" Webhook event'
+        # queue: max is documented GitHub syntax (upstream actionlint #657).
+        # Validate its enum and cancellation combination separately; suppress
+        # only the obsolete parser's unknown-key diagnostic, not other syntax.
+        run: |
+          python3 scripts/check-workflow-queues.py .github/workflows/*.yml
+          actionlint \
+            -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
+            -ignore 'invalid activity type "status_changed" for "issues" Webhook event' \
+            -ignore 'unexpected key "queue" for "concurrency" section'
 
       - name: Check shell syntax
         run: |

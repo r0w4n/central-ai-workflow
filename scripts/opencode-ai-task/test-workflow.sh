@@ -144,8 +144,10 @@ assert_in "$here/remediation-authorise.sh" "merge conflicts block a ready-for-re
   'merge conflicts that must be resolved'
 assert_in "$here/remediation-gate.sh" "the gate re-verifies the head after listing check runs" \
   'head changed while check runs were being evaluated'
-assert_in "$workflow" "per-PR concurrency never cancels queued feedback" \
+assert_in "$workflow" "per-PR concurrency preserves running work" \
   "cancel-in-progress: false"
+assert_in "$workflow" "per-PR concurrency queues pending feedback explicitly" \
+  "queue: max"
 
 # --- Job permissions -----------------------------------------------------------
 block_contains() { # $1 = job name, $2 = pattern; reads the whole block
@@ -333,8 +335,10 @@ assert_not_in "$workflow" "publication step does not read artifact files from th
   'cat issue-title.txt'
 assert_in "$here/publish-pr.sh" "publication validates metadata before pushing" \
   "is missing from the validated artifact"
-assert_in "$here/publish-pr.sh" "publication cleans up the branch if PR creation fails" \
-  "no orphaned branch remains"
+assert_in "$here/publish-pr.sh" "uncertain publication preserves the validated candidate" \
+  "pending reconciliation"
+assert_not_in "$here/publish-pr.sh" "uncertain PR creation cannot delete published work" \
+  'publish-origin --delete'
 assert_not_in "$here/publish-pr.sh" "publish script keeps no token in remote URLs" \
   "x-access-token:.*@github"
 
@@ -414,8 +418,8 @@ assert_in "$workflow" "failed remediation status preserves the head SHA" \
   'HEAD_SHA="\$\{BASE_SHA\}"'
 assert_in "$here/fetch-remediation-context.sh" "job logs permit ANSI styling without passing escape codes to the agent" \
   '--allow-escape-sequences'
-assert_in "$here/fetch-remediation-context.sh" "browser QA failure artifacts are inspected" \
-  'gh run download'
+assert_not_in "$here/fetch-remediation-context.sh" "central does not interpret consumer artifact formats" \
+  'qa-browser-accessibility|error-context.md|Browser correctness and accessibility'
 assert_in "$here/remediation-gate.sh" "legacy missing head markers use the episode origin for comparison" \
   'COMPARE_BASE='
 

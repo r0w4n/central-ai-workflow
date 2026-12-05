@@ -83,7 +83,8 @@ cat >"$tmp/bin/gh" <<FAKEGH
 #!/bin/sh
 case "\$2" in
   repos/r0w4n/example/pulls/42) cat "$fixtures/pull-request.json" ;;
-  repos/r0w4n/example/issues/comments/9001) cat "$fixtures/comment.json" ;;
+  repos/r0w4n/example/issues/comments/9001)
+    jq --arg edited "\${FAKE_EDITED:-false}" 'if \$edited == "true" then .updated_at = "2026-12-02T12:00:00Z" else . end' "$fixtures/comment.json" ;;
   repos/r0w4n/example/issues/17) cat "$fixtures/issue.json" ;;
   *) echo "unexpected gh call: \$*" >&2; exit 1 ;;
 esac
@@ -96,6 +97,12 @@ OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=90
 check "realistic API payload authorises the revision" "grep -q '^proceed=true' <<<\"$OUT\""
 check "gate derives the linked issue" "grep -q '^issue_number=17$' <<<\"$OUT\""
 check "gate pins the exact current PR head" "grep -q '^base_sha=1111111111111111111111111111111111111111$' <<<\"$OUT\""
+check "gate pins the immutable feedback content" "grep -Eq '^comment_sha256=[0-9a-f]{64}$' <<<\"$OUT\""
+OUT="$(FAKE_EDITED=true PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=9001 \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n \
+  bash "${here}/revision-gate.sh")"
+check "edited feedback is refused before execution" "grep -q '^proceed=false reason=edited' <<<\"$OUT\""
 
 # --- Regression: Rudiment PR #44 comment 7241527578 (workflow run 46160288333) --
 # That valid multiline comment was rejected with "revision feedback is empty"

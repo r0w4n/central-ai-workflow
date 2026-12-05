@@ -44,6 +44,7 @@ on:
 concurrency:
   group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.comment_id }}
   cancel-in-progress: false
+  queue: max
 permissions: {}
 env:
   PR_NUMBER: ${{ inputs.pr_number }}
@@ -61,7 +62,8 @@ jobs:
       (inputs.auto_round == 0 && github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && format('{0}', github.event.issue.number) == inputs.pr_number && format('{0}', github.event.comment.id) == inputs.comment_id) ||
       (inputs.auto_round >= 1 && inputs.auto_round <= 3 &&
        ((github.event_name == 'pull_request_target' && github.event.action == 'opened' && format('{0}', github.event.pull_request.number) == inputs.pr_number) ||
-        (github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.sender.login == 'r0w4n' && github.event.issue.pull_request && format('{0}', github.event.issue.number) == inputs.pr_number)))
+        (github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.sender.login == 'r0w4n' && github.event.issue.pull_request && format('{0}', github.event.issue.number) == inputs.pr_number) ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.pr_number == inputs.pr_number)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -91,7 +93,7 @@ jobs:
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
-        run: cp automation/scripts/adversarial-review/parse_events.py "$RUNNER_TEMP/review-input/parse_events.py"
+        run: cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy}.py "$RUNNER_TEMP/review-input/"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
@@ -228,41 +230,78 @@ jobs:
           is blocking; missing evidence is not proof of a defect. Do not inflate severity.
           Return exactly one JSON object, no markdown or surrounding text:
           {"verdict":"pass|changes_required|incomplete","coverage":["exact changed path"],"requirements":[{"requirement":"specific acceptance criterion","source":"issue or comment ID/URL","status":"met|unmet|unverified","evidence":"specific evidence or reason verification is unavailable","correction":"actionable fix if unmet, otherwise empty"}],"findings":[{"severity":"critical|high|medium|low","path":"exact changed path","line":1,"evidence":"specific code evidence","impact":"concrete impact","correction":"actionable fix"}],"limitations":[]}
+          The trusted validator derives the actionable verdict from your evidence.
           Use pass only when all requirements are met, every changed file was
           reviewed, and no material defect or essential limitation remains.
           P2 and P3 findings are non-blocking unless a mandatory criterion is unmet.
-          Use changes_required for unmet requirements or P0/P1 findings. Use incomplete when the evidence
-          cannot support a complete review. Cite concrete evidence.
+          Use changes_required for unmet requirements or P0/P1 findings; otherwise
+          use incomplete for missing evidence. Cite concrete evidence. List only
+          limitations that prevent verification of a mandatory criterion or changed
+          file; routine review boundaries (not executing tests or relying on CI
+          evidence) are not themselves limitations.
+          Use the exact schema keys and enum values, integer positive line numbers,
+          unique exact manifest paths, at most 60 requirements, 30 findings and 20
+          limitations. Keep each field under 2000 characters (limitations under 1000)
+          and the entire JSON under 24000 UTF-8 bytes. An unmet criterion needs a
+          non-empty correction. Do not claim pass with limitations, unverified
+          criteria or incomplete coverage.
           PROMPT
           # Project-provided agent configuration and instruction files are disabled.
           # Only read/search tools are enabled. No PR code is executed.
           # Log periodic numeric progress without exposing untrusted model output.
           # Preserve the exit status for publication even if this step fails.
-          set +e
-          timeout 1800 env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" CENTRAL_AI_WORKFLOW=true AI_TASK_MODE=review OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl" &
-          review_pid=$!
-          elapsed=0
-          while kill -0 "$review_pid" 2>/dev/null; do
-            sleep 60
-            elapsed=$((elapsed + 1))
-            if kill -0 "$review_pid" 2>/dev/null; then
-              bytes="$(wc -c < "$RUNNER_TEMP/review-events.jsonl")"
-              echo "AI review still running (${elapsed}m elapsed, ${bytes} bytes of structured events buffered; event contents not logged)."
+          # Retry a schema failure once, on the same pinned snapshot, using
+          # the original read-only policy and a single total time budget.
+          deadline=$((SECONDS + 1800))
+          for attempt in 1 2; do
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then
+              echo "exit_code=124" >> "$GITHUB_OUTPUT"
+              exit 124
             fi
+            rm -f "$REVIEW_OUT/result.json"
+            set +e
+            timeout "$remaining" env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" CENTRAL_AI_WORKFLOW=true AI_TASK_MODE=review OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl" &
+            review_pid=$!
+            elapsed=0
+            while kill -0 "$review_pid" 2>/dev/null; do
+              sleep 10
+              elapsed=$((elapsed + 10))
+              if [ "$((elapsed % 60))" -eq 0 ] && kill -0 "$review_pid" 2>/dev/null; then
+                bytes="$(wc -c < "$RUNNER_TEMP/review-events.jsonl")"
+                echo "AI review still running (attempt ${attempt}, ${elapsed}s elapsed, ${bytes} bytes buffered)."
+              fi
+            done
+            wait "$review_pid"
+            status=$?
+            set -e
+            if [ "$status" -ne 0 ]; then
+              echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+              echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
+              exit "$status"
+            fi
+            # Event-policy violations are terminal; never retry prohibited tools.
+            python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
+            if validation_error="$(python3 "$REVIEW_WORKSPACE/../review-input/review.py" validate-local "$REVIEW_WORKSPACE/manifest.json" "$REVIEW_OUT/result.json" 2>&1)"; then
+              echo "exit_code=0" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # The validator emits static, sanitized diagnostics, never model text.
+            # Reject unexpected multiline output rather than replaying a traceback.
+            case "$validation_error" in
+              *$'\n'*) validation_error="Invalid review schema" ;;
+              "Review operation failed: "*) ;;
+              *) validation_error="Invalid review schema" ;;
+            esac
+            printf '%s\n' "$validation_error"
+            if [ "$attempt" -eq 2 ] || [ "$((deadline - SECONDS))" -lt 60 ]; then
+              echo "exit_code=1" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "::warning::Review schema invalid; retrying review only once within the original deadline."
+            printf '\nPrior attempt failed trusted validation: %s. Re-review the same evidence, correct that schema error and return incomplete when uncertain.\n' "$validation_error" >> "$RUNNER_TEMP/review-prompt"
           done
-          wait "$review_pid"
-          status=$?
-          set -e
-          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
-          if [ "$status" -eq 124 ]; then
-            echo "::error::Independent AI review timed out after 30 minutes; no verdict was produced."
-            exit 124
-          fi
-          if [ "$status" -ne 0 ]; then
-            echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
-            exit "$status"
-          fi
-          python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}

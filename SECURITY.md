@@ -116,7 +116,9 @@ write token must never be available to the model process.
   credentials and uses an exact expected-head lease after proving the new head
   descends from the pinned head; a concurrent update therefore fails instead
   of being overwritten. Initial mode creates one configured reviewable PR and
-  removes an orphan branch on failure.
+  preserves the validated branch after an uncertain PR-create response. It
+  reconciles an already-created PR before reporting failure; it never deletes
+  a branch merely because an API response failed.
   A preflight in the authorise stage checks the repository's Actions workflow
   permissions and fails closed before implementation when they would reject
   publication; when the API is unverifiable, it warns instead so manual
@@ -125,10 +127,34 @@ write token must never be available to the model process.
   failed redaction prevents upload.
 - Failure notification has issue-write permission only and is best-effort, so
   notification errors cannot conceal the original failure.
-- Native per-PR concurrency queues comments with cancellation disabled. A
+- Native per-PR concurrency uses `queue: max` with cancellation disabled.
+  GitHub's default single pending slot is not a durable feedback queue. A
   comment-ID marker prevents duplicate implementation and records accepted,
   completed, failed, or rejected status. Failed requests can be retried
   explicitly; completed requests cannot be replayed.
+
+Manual revision comments must have matching creation/update timestamps. Their
+body digest is pinned at authorisation and rechecked before execution and push.
+Review freshness includes owner requirements and amendments, not changing bot
+status messages or third-party discussion. A completed historical review handoff
+does not suppress an independent review of a newer head or base.
+
+Automatic review discovery runs from the trusted default branch after CI
+workflow completion or a base push, with cron as a supplement. Completion
+payloads are wake-up signals: no preceding workflow code, caches, or artifacts
+are executed. Live PR provenance, active owner issue, exact head/base and all
+configured checks are verified before reserving and dispatching. The controller
+has no App/model secrets or contents-write permission. It observes the existing
+three-attempt durable budget; incomplete read-only workers can retry before any
+revision handoff. It never replays an ambiguous revision publication. The default
+public-repository `pull_request_target` event policy remains intact.
+
+A remediation source run ID is diagnostic, never authority to rerun CI. The
+trusted notifier discovers the actual failed first-attempt workflow run on the
+authorised PR's exact head and branch, verifies its repository and PR/base
+association, and reserves it once before retrying only failed jobs. Successful
+wake-up events cannot redirect that retry, and a source event need not itself
+have failed to recover an independently verified CI failure.
 
 ## Central versus project policy
 

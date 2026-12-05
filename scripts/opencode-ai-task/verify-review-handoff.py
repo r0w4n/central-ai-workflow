@@ -7,6 +7,10 @@ import sys
 import subprocess
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recovery_policy import verify_origin
+
 def require(ok):
     if not ok:
         raise ValueError("Invalid automatic review handoff")
@@ -34,6 +38,8 @@ def verify(p, c, event, env, live_origin=None):
                 live_origin["user"]["login"] == env["REQUIRED_AUTHOR"] and live_origin["user"]["type"] == "User" and
                 live_origin["issue_url"] == f"https://api.github.com/repos/{env['REPOSITORY']}/issues/{n}" and
                 live_origin["created_at"] == live_origin["updated_at"] and live_origin["body"].strip() == "/ai review")
+    elif env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+        verify_origin(p, event, env, live_origin)
     else:
         require(False)
     require(c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot" and
@@ -66,6 +72,11 @@ if __name__ == "__main__":
         if os.environ["GITHUB_EVENT_NAME"] == "issue_comment":
             cid = event["comment"]["id"]
             require(type(cid) is int and cid > 0)
+            origin = json.loads(subprocess.check_output(["gh", "api",
+                f"repos/{os.environ['REPOSITORY']}/issues/comments/{cid}"], timeout=30))
+        elif os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            cid = event.get("inputs", {}).get("reservation_id", "")
+            require(re.fullmatch(r"[1-9][0-9]*", cid))
             origin = json.loads(subprocess.check_output(["gh", "api",
                 f"repos/{os.environ['REPOSITORY']}/issues/comments/{cid}"], timeout=30))
         verify(json.loads(os.environ["PR_DATA"]), json.loads(os.environ["COMMENT_DATA"]), event, os.environ, origin)

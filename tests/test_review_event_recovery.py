@@ -1,0 +1,224 @@
+"""Fault injection through the real controller and policy; no network/model.
+
+These tests establish orchestration behavior, not hosted event delivery or an
+actual independent model verdict. Live acceptance is tracked separately.
+"""
+import copy
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import reconcile
+import review
+from test_adversarial_review_recovery import PR, HEAD, BASE, REPO
+
+
+class GitHub:
+    def __init__(self, delivery="success"):
+        self.p = copy.deepcopy(PR)
+        self.comments, self.runs, self.dispatches = [], [], []
+        self.now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        self.clock, self.sleeps, self.workers = 0, 0, 0
+        self.delivery, self.green = delivery, True
+
+    def comment(self, body):
+        stamp = self.now.isoformat()
+        row = {"id": len(self.comments) + 1, "body": body,
+               "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+               "created_at": stamp, "updated_at": stamp}
+        self.comments.append(row)
+        return row
+
+    def api(self, endpoint):
+        if endpoint.endswith("/pulls/42"):
+            return copy.deepcopy(self.p)
+        if endpoint.endswith("/issues/3"):
+            return {"state": "open", "body": "Implement the requested change", "user": {"login": "r0w4n"}}
+        if "/issues/comments/" in endpoint:
+            return copy.deepcopy(next(c for c in self.comments if str(c["id"]) == endpoint.rsplit("/", 1)[1]))
+        raise AssertionError(endpoint)
+
+    def pages(self, endpoint):
+        if "/pulls?" in endpoint:
+            return [[copy.deepcopy(self.p)]]
+        if "/comments?" in endpoint:
+            return [copy.deepcopy(self.comments)]
+        if "/runs?status=" in endpoint:
+            state = endpoint.split("status=")[1].split("&")[0]
+            return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
+        if "/check-runs?" in endpoint:
+            sha = endpoint.split("/commits/")[1].split("/")[0]
+            return [{"check_runs": [{"name": "CI", "head_sha": sha, "status": "completed",
+                                     "conclusion": "success" if self.green else "failure"}]}]
+        raise AssertionError(endpoint)
+
+    def gh(self, endpoint, *args):
+        if endpoint.endswith("/comments"):
+            return json.dumps(self.comment(next(x[5:] for x in args if x.startswith("body=")))).encode()
+        if endpoint.endswith("/dispatches"):
+            self.dispatches.append(args)
+            if self.delivery == "lost":
+                # A successful HTTP response does not guarantee a run exists.
+                return b""
+            if self.delivery == "error":
+                raise subprocess.TimeoutExpired("gh", 40)
+            self.runs.append({"status": "queued", "event": "workflow_dispatch",
+                              "display_title": "AI review PR #42"})
+            if self.delivery == "accepted-response-lost":
+                raise subprocess.TimeoutExpired("gh", 40)
+            return b""
+        raise AssertionError(endpoint)
+
+    def sleep(self, seconds):
+        self.sleeps += 1
+        self.clock += seconds
+        self.now += timedelta(seconds=seconds)
+        if self.runs:
+            self.runs = []
+            self.workers += 1
+            if self.delivery != "worker-failed":
+                sha, base = self.p["head"]["sha"], self.p["base"]["sha"]
+                request = self.comment(f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={sha} base={base} -->")
+                self.comment(f"<!-- central-ai-advisory-review comment={request['id']} -->\n"
+                             "### Independent AI review: pass\n\n```text\nCoverage: a.py\n```")
+
+
+class EventRecovery(unittest.TestCase):
+    def test_duplicate_delivered_reservation_prepares_only_one_real_round(self):
+        hub = GitHub()
+        reservation = hub.comment(f"<!-- central-ai-chain-recovery run=10 attempt=1 head={HEAD} base={BASE} -->")
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            output = Path(tmp) / "output"
+            event.write_text(json.dumps({"sender": {"login": "github-actions[bot]", "type": "Bot"},
+                "inputs": {"pr_number": "42", "expected_head": HEAD, "expected_base": BASE,
+                           "reservation_id": str(reservation["id"])}}))
+            env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main", "PR_NUMBER": "42",
+                "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "11",
+                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(output), "REQUIRED_CHECKS": '["CI"]',
+                "AUTO_ROUND": "1", "EXPECTED_HEAD": HEAD}
+            with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
+                    patch.object(review, "pages", side_effect=hub.pages), \
+                    patch.object(review, "gh", side_effect=hub.gh), contextlib.redirect_stdout(io.StringIO()):
+                review.prepare_round()
+                review.prepare_round()
+            self.assertEqual(output.read_text().count("comment_id="), 1)
+            self.assertEqual(sum("chain-recovery-start" in c["body"] for c in hub.comments), 1)
+            self.assertEqual(sum("chain-review run=" in c["body"] for c in hub.comments), 1)
+
+    def run_controller(self, hub):
+        env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+               "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "10",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_run",
+               "REQUIRED_CHECKS": '["CI"]', "REVIEW_ROUTER": "adversarial-review.yml"}
+        with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
+                patch.object(review, "pages", side_effect=hub.pages), \
+                patch.object(review, "gh", side_effect=hub.gh), \
+                patch.object(reconcile.time, "monotonic", side_effect=lambda: hub.clock), \
+                patch.object(reconcile.time, "sleep", side_effect=hub.sleep), \
+                patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(io.StringIO()):
+            dates.now.side_effect = lambda _: hub.now
+            reconcile.watch()
+
+    def test_ci_wakes_missing_registration_then_duplicate_is_noop(self):
+        hub = GitHub()
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+        self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
+
+    def test_lost_dispatch_and_worker_failure_are_bounded_without_cron(self):
+        for mode in ("lost", "error", "worker-failed"):
+            with self.subTest(mode=mode):
+                hub = GitHub(mode)
+                self.run_controller(hub)
+                self.assertEqual(len(hub.dispatches), 3)
+                self.assertEqual(sum("recovery-escalated head=" in c["body"] for c in hub.comments), 1)
+                self.run_controller(hub)
+                self.assertEqual(len(hub.dispatches), 3)
+
+    def test_ambiguous_accepted_response_does_not_duplicate_review(self):
+        hub = GitHub("accepted-response-lost")
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+
+    def test_restart_honors_persisted_reservation_grace(self):
+        hub = GitHub()
+        hub.comment(f"<!-- central-ai-chain-recovery run=9 attempt=1 head={HEAD} base={BASE} -->")
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+        self.assertGreaterEqual(hub.sleeps, 30)
+        self.assertTrue(any("attempt=2 head=" in c["body"] for c in hub.comments))
+
+    def test_new_head_or_base_cannot_inherit_verdict(self):
+        for part in ("head", "base"):
+            with self.subTest(part=part):
+                hub = GitHub()
+                self.run_controller(hub)
+                hub.p[part]["sha"] = "c" * 40
+                self.run_controller(hub)
+                self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
+
+    def test_red_ci_and_ineligible_prs_do_not_spend_attempts(self):
+        for change in ("red", "draft", "fork", "author", "provenance"):
+            with self.subTest(change=change):
+                hub = GitHub()
+                if change == "red": hub.green = False
+                if change == "draft": hub.p["draft"] = True
+                if change == "fork": hub.p["head"]["repo"]["full_name"] = "other/fork"
+                if change == "author": hub.p["user"]["login"] = "other"
+                if change == "provenance": hub.p["body"] = ""
+                self.run_controller(hub)
+                self.assertEqual(hub.dispatches, [])
+
+    def test_check_api_eventual_visibility_needs_no_second_event(self):
+        hub = GitHub()
+        hub.green = False
+        sleep = hub.sleep
+        def settle(seconds):
+            sleep(seconds)
+            hub.green = True
+        hub.sleep = settle
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+
+    def test_closed_source_issue_does_not_turn_into_an_api_outage(self):
+        hub = GitHub()
+        api = hub.api
+        def closed(endpoint):
+            value = api(endpoint)
+            if endpoint.endswith("/issues/3"):
+                value["state"] = "closed"
+            return value
+        hub.api = closed
+        self.run_controller(hub)
+        self.assertEqual((hub.dispatches, hub.sleeps), ([], 0))
+
+    def test_repeated_api_failure_stops_and_wrong_ref_is_rejected(self):
+        hub = GitHub()
+        hub.pages = lambda _: (_ for _ in ()).throw(subprocess.TimeoutExpired("gh", 40))
+        with self.assertRaisesRegex(SystemExit, "Three consecutive"):
+            self.run_controller(hub)
+        self.assertEqual(hub.sleeps, 2)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+                "AUTOMATION_PR_AUTHOR": "bot", "REQUIRED_CHECKS": '["CI"]',
+                "REVIEW_ROUTER": "router.yml", "GITHUB_REF": "refs/pull/42/merge"}):
+            with self.assertRaisesRegex(ValueError, "default branch"):
+                reconcile.scan()
+
+
+if __name__ == "__main__":
+    unittest.main()

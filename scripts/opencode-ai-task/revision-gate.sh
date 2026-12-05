@@ -20,6 +20,12 @@ require_numeric "$COMMENT_ID" || fail "comment_id must be numeric"
 PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" || fail "could not read pull request #${PR_NUMBER}"
 COMMENT_DATA="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not read comment ${COMMENT_ID}"
 
+# A comment ID is stable, its body is not. Pin the original body in every mode.
+if ! jq -e '.created_at != null and .created_at == .updated_at' <<<"${COMMENT_DATA}" >/dev/null; then
+  echo "proceed=false reason=edited or unverifiable revision comment acknowledge=public"
+  exit 0
+fi
+
 COMMENT_PR_NUMBER="$(jq -r '.issue_url | split("/") | last' <<<"${COMMENT_DATA}")"
 [ "$COMMENT_PR_NUMBER" = "$PR_NUMBER" ] || {
   echo "proceed=false reason=comment does not belong to pull request #${PR_NUMBER}"
@@ -85,7 +91,5 @@ if grep -q '^proceed=true' <<<"$DECISION"; then
   echo "comment_id=${COMMENT_ID}"
   echo "branch=${BRANCH}"
   echo "base_sha=$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
-  if [ "${GATE_AUTO_HANDOFF_VERIFIED}" = true ]; then
-    echo "comment_sha256=$(jq -j .body <<<"${COMMENT_DATA}" | sha256sum | cut -d ' ' -f 1)"
-  fi
+  echo "comment_sha256=$(jq -j .body <<<"${COMMENT_DATA}" | sha256sum | cut -d ' ' -f 1)"
 fi

@@ -1,0 +1,54 @@
+name: Reconcile missing independent AI reviews (reusable)
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        type: string
+        required: true
+      approved_base:
+        type: string
+        required: true
+      required_checks:
+        type: string
+        required: true
+      review_router:
+        type: string
+        default: adversarial-review.yml
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+  actions: write
+  checks: read
+concurrency:
+  group: review-reconcile-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+jobs:
+  reconcile:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Reconcile eligible exact-head review obligations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          REVIEW_ROUTER: ${{ inputs.review_router }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/reconcile.py

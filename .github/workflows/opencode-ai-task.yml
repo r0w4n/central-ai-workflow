@@ -128,6 +128,7 @@ permissions:
 concurrency:
   group: opencode-ai-task-${{ github.repository }}-${{ (inputs.task_mode == 'implementation' && inputs.issue_number) || inputs.pr_number }}
   cancel-in-progress: false
+  queue: max
 
 env:
   AUTHORISED_USER: r0w4n
@@ -394,7 +395,7 @@ jobs:
             fi
             EXISTING_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([^ ]*\).*/\1/p' <<<"${EXISTING_BODY}" | head -n 1)"
           fi
-          if [ "${EXISTING_STATUS}" = completed ] || [ "${EXISTING_STATUS}" = rejected ] || [ "${EXISTING_STATUS}" = checkpoint-pending-ci ]; then
+          if [ "${EXISTING_STATUS}" = completed ] || [ "${EXISTING_STATUS}" = rejected ] || [ "${EXISTING_STATUS}" = checkpoint-pending-ci ] || [ "${EXISTING_STATUS}" = published-pending-reconciliation ]; then
             PROCEED=false
             REASON="comment ${COMMENT_ID} was already processed (${EXISTING_STATUS})"
           elif [ -n "${EXISTING_STATUS}" ] && { [ "${AUTO_REVIEW_ROUND}" != 0 ] || { [ "${EVENT_NAME}" != workflow_dispatch ] && [ "${EVENT_RUN_ATTEMPT}" -le 1 ]; }; }; then
@@ -535,6 +536,7 @@ jobs:
           TRUSTED_SCRIPTS="${RUNNER_TEMP}/trusted-opencode-ai-task"
           rm -rf "${TRUSTED_SCRIPTS}"
           cp -R automation/scripts/opencode-ai-task "${TRUSTED_SCRIPTS}"
+          cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
           mkdir -p "${RUNNER_TEMP}/trusted-config"
           cp automation/config/models.conf "${RUNNER_TEMP}/trusted-config/models.conf"
           chmod -R u+w automation
@@ -592,9 +594,7 @@ jobs:
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash "${TRUSTED_SCRIPTS}/revision-gate.sh")"
             grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Revision authorisation no longer holds."; exit 1; }
-            if [ "${AUTO_REVIEW_ROUND}" != 0 ]; then
-              [ "$(sed -n 's/^comment_sha256=//p' <<<"${GATE_OUT}")" = "${COMMENT_SHA256}" ] || exit 1
-            fi
+            [ "$(sed -n 's/^comment_sha256=//p' <<<"${GATE_OUT}")" = "${COMMENT_SHA256}" ] || exit 1
             [ "$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}")" = "${BASE_SHA}" ] || {
               echo "::error::PR head changed after authorisation; refusing to overwrite it."
               exit 1
@@ -663,10 +663,8 @@ jobs:
             COMMENT_DATA_FILE="${RUNNER_TEMP}/revision-comment.json"
             gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" >"${PR_DATA_FILE}"
             gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" >"${COMMENT_DATA_FILE}"
-            if [ "${AUTO_REVIEW_ROUND}" != 0 ]; then
-              [ "$(jq -j .body "${COMMENT_DATA_FILE}" | sha256sum | cut -d ' ' -f 1)" = "${COMMENT_SHA256}" ] || exit 1
-              [ "$(jq -r .head.sha "${PR_DATA_FILE}")" = "${BASE_SHA}" ] || exit 1
-            fi
+            [ "$(jq -j .body "${COMMENT_DATA_FILE}" | sha256sum | cut -d ' ' -f 1)" = "${COMMENT_SHA256}" ] || exit 1
+            [ "$(jq -r .head.sha "${PR_DATA_FILE}")" = "${BASE_SHA}" ] || exit 1
             {
               echo "# Original issue"
               cat "${ISSUE_SPEC_FILE}"
@@ -877,7 +875,7 @@ jobs:
           mv "${context_file}" "${INSTRUCTIONS_FILE}"
           cat >>"${INSTRUCTIONS_FILE}" <<'EOF'
 
-          The central shell guard caps ordinary commands (including temporary diagnostics) at 60 seconds. For a legitimate focused project-owned check that needs longer, prefix the shell command with a separate first line "# ai-project-check: <specific reason>" (maximum five minutes, not for exploratory reproductions or blocked locators). After two unsuccessful attempts at the same command with unchanged tracked evidence, the guard refuses further executions; investigate the input path, make a specific fix, or report the blocker instead of varying the command to evade the limit. In the last five minutes write the summary with the file editing tool; Git writes are never permitted. Run focused checks in the foreground with their actual exit status (do not background long commands or hide failures behind pipelines). If a focused check passes, do not run broader suites merely to confirm that CI will select it; inspect the CI configuration instead. Any unresolved guard blocker means validation is unverified. Keep scratch files and generated diagnostic artifacts outside the target checkout in RUNNER_TEMP. Preserve real regression tests and do not hide failures from PR CI.
+          The central shell guard caps ordinary commands (including temporary diagnostics) at 60 seconds. For a legitimate focused project-owned check that needs longer, prefix the shell command with a separate first line "# ai-project-check: <specific reason>" (maximum five minutes, not for exploratory reproductions or blocked locators). After two unsuccessful attempts at the same command with unchanged tracked evidence, the guard refuses further executions; investigate the input path, make a specific fix, or report the blocker instead of varying the command to evade the limit. In the last five minutes write the summary with the file editing tool; Git writes are never permitted. Run focused checks in the foreground with their actual exit status (do not background long commands or hide failures behind pipelines). Before validation, identify focused commands required by the task and checks owned by PR CI. If a focused check passes, do not run broader suites merely to confirm that CI will select it; inspect the CI configuration instead. If a required focused check legitimately needs more than 60 seconds, use the explicit project-check marker before its first execution. Report deferred CI checks as not run, never as passed. Any unresolved guard blocker means validation is unverified; a successful focused check cannot erase an unrelated current-source failure. Keep scratch files and generated diagnostic artifacts outside the target checkout in RUNNER_TEMP. Preserve real regression tests and do not hide failures from PR CI.
           EOF
           # Give OpenCode only the credential required by the selected provider.
           # A missing Codex API key is a hard error, never a fallback to free.
@@ -1078,6 +1076,8 @@ jobs:
     name: D. Publish initial PR or revision
     outputs:
       target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
+      published_head: ${{ steps.publish_result.outputs.published_head }}
+      publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
       revision_head: ${{ steps.revision_complete.outputs.revision_head }}
       revision_recorded: ${{ steps.revision_complete.outputs.recorded }}
     runs-on: ubuntu-latest
@@ -1181,9 +1181,8 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
-          [[ "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'select(.state == "open") | .head.sha')"
-          [ "$current" = "$COMMIT_SHA" ]
+          . automation/scripts/opencode-ai-task/lib.sh
+          verify_published_head "$COMMIT_SHA" "$BASE_SHA"
           if [ "${{ needs.implement.result }}" = success ]; then
             status=completed
           else
@@ -1208,6 +1207,8 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
+          . automation/scripts/opencode-ai-task/lib.sh
+          verify_published_head "$COMMIT_SHA" "$BASE_SHA"
           STATUS=completed HEAD_SHA="${COMMIT_SHA}" EPISODE_SHA="${EPISODE_SHA}" \
             ATTEMPT="${ATTEMPT}" MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
             FAILED_CHECKS="${FAILED_CHECKS}" \
@@ -1216,7 +1217,7 @@ jobs:
 
   notify:
     outputs:
-      revision_head: ${{ steps.no_change_revision.outputs.revision_head }}
+      revision_head: ${{ steps.reconcile_publication.outputs.revision_head || steps.no_change_revision.outputs.revision_head }}
     name: Report task failure or no-change diagnosis
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1264,6 +1265,47 @@ jobs:
           AUTOMATION_SHA: ${{ job.workflow_sha }}
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Reconcile a published revision or remediation without rerunning the agent
+        id: reconcile_publication
+        if: needs.publish.outputs.published_head != '' && needs.publish.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PUBLISHED_HEAD: ${{ needs.publish.outputs.published_head }}
+          PUBLICATION_VERIFIED: ${{ needs.publish.outputs.publication_verified }}
+          IMPLEMENT_RESULT: ${{ needs.implement.result }}
+          DIAGNOSTIC_INCOMPLETE: ${{ needs.implement.outputs.diagnostic_incomplete }}
+        run: |
+          set -euo pipefail
+          . automation/scripts/opencode-ai-task/lib.sh
+          [[ "$PUBLISHED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$PUBLICATION_VERIFIED" = true ] && verify_published_head "$PUBLISHED_HEAD" "$BASE_SHA"; then
+            if [ "$TASK_MODE" = revision ]; then
+              status=checkpoint-pending-ci
+              if [ "$IMPLEMENT_RESULT" = success ]; then status=completed; fi
+              STATUS="$status" COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
+              if [ "$status" = completed ] || [ "$DIAGNOSTIC_INCOMPLETE" = true ]; then
+                echo "revision_head=$PUBLISHED_HEAD" >> "$GITHUB_OUTPUT"
+              fi
+            elif [ "$TASK_MODE" = remediation ]; then
+              if [ "$IMPLEMENT_RESULT" = success ]; then
+                STATUS=completed HEAD_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/remediation-status.sh
+              else
+                echo "::notice::Remediation checkpoint published; await CI on the new head."
+              fi
+            fi
+            echo "::notice::Recovered publication reporting; no new agent or push."
+          else
+            echo "::warning::A trusted push occurred but final verification did not complete; do not replay automatically."
+            if [ "$TASK_MODE" = revision ]; then
+              STATUS=published-pending-reconciliation COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
+            elif [ "$TASK_MODE" = remediation ]; then
+              STATUS=escalated HEAD_SHA="$PUBLISHED_HEAD" REASON="A trusted push succeeded but final verification is unresolved. Inspect the current head and CI rather than rerunning the agent." bash automation/scripts/opencode-ai-task/remediation-status.sh
+            fi
+            exit 1
+          fi
       - name: Download no-change remediation diagnosis
         if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
         uses: actions/download-artifact@v7
@@ -1291,7 +1333,7 @@ jobs:
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
-            if grep -q '^proceed=true.*action=remediate$' <<<"${GATE_OUT}" &&
+            if grep -Eq '^proceed=true.*action=(remediate|close-episode)$' <<<"${GATE_OUT}" &&
                grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
               STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
                 bash automation/scripts/opencode-ai-task/remediation-status.sh
@@ -1309,7 +1351,7 @@ jobs:
           echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
 
       - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true'
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1359,7 +1401,7 @@ jobs:
             exit 1
           fi
       - name: Record failed revision on the pull request
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1369,7 +1411,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh
       - name: Dispatch bounded conflict recovery after a revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && inputs.caller_workflow != ''
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && needs.publish.outputs.published_head == '' && inputs.caller_workflow != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}

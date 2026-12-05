@@ -38,17 +38,41 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review.result(json.dumps(self.valid), ["a.py"])["verdict"], "pass")
 
     def test_incomplete_and_blocking_cannot_pass(self):
-        for change in ({"coverage": []}, {"limitations": ["missing context"]},
-                       {"findings": [{"severity": "high", "path": "a.py", "line": 1,
-                                      "evidence": "bug", "impact": "crash", "correction": "fix"}]}):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                review.result(json.dumps({**self.valid, **change}), ["a.py"])
+        finding = {"severity": "high", "path": "a.py", "line": 1,
+                   "evidence": "bug", "impact": "crash", "correction": "fix"}
+        for change, expected in (
+            ({"coverage": []}, "incomplete"),
+            ({"limitations": ["missing context"]}, "incomplete"),
+            ({"findings": [finding]}, "changes_required"),
+            ({"findings": [finding], "coverage": []}, "changes_required"),
+            ({"verdict": "incomplete"}, "incomplete"),
+            ({"verdict": "changes_required"}, "incomplete"),
+        ):
+            with self.subTest(change=change):
+                obj = review.result(json.dumps({**self.valid, **change}), ["a.py"])
+                self.assertEqual(obj["verdict"], expected)
+                decision, _ = review.chain_decision(obj, ["a.py"], 1)
+                self.assertEqual(decision, "revise" if expected == "changes_required" else "escalate")
+
+    def test_pr182_contradictory_pass_retains_evidence(self):
+        obj = {**self.valid, "limitations": ["mandatory mobile criterion not verified"],
+               "requirements": [{**self.criterion, "status": "unverified"}]}
+        validated = review.result(json.dumps(obj), ["a.py"])
+        self.assertEqual(validated["verdict"], "incomplete")
+        self.assertEqual(validated["limitations"], obj["limitations"])
+        self.assertEqual(validated["requirements"], obj["requirements"])
+        self.assertEqual(review.chain_decision(validated, ["a.py"], 1), ("escalate", {}))
 
     def test_requirements_gate(self):
-        for criteria in ([], [{**self.criterion, "status": "unverified"}],
-                         [{**self.criterion, "status": "unmet", "correction": "Implement it"}]):
-            with self.subTest(criteria=criteria), self.assertRaises(ValueError):
-                review.result(json.dumps({**self.valid, "requirements": criteria}), ["a.py"])
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**self.valid, "requirements": []}), ["a.py"])
+        for criteria, expected in (
+            ([{**self.criterion, "status": "unverified"}], "incomplete"),
+            ([{**self.criterion, "status": "unmet", "correction": "Implement it"}], "changes_required"),
+        ):
+            with self.subTest(criteria=criteria):
+                self.assertEqual(review.result(json.dumps({**self.valid, "requirements": criteria}),
+                                               ["a.py"])["verdict"], expected)
         absent = {**self.criterion, "status": "unmet", "correction": "Implement missing feature"}
         payload = {**self.valid, "verdict": "changes_required", "requirements": [absent]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "changes_required")
@@ -88,6 +112,11 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(ctx["pr_review_comments"][0]["body"], "Inline feedback")
             self.assertEqual(ctx["issue_comments"][0]["author"], "r0w4n")
             initial = review.context_digest(ctx)
+            noise = {**ctx, "pr_comments": ctx["pr_comments"] + [
+                {"author": "github-actions[bot]", "author_type": "Bot", "body": "Preview updated"},
+                {"author": "someone-else", "author_type": "User", "body": "Untrusted new comment"}]}
+            self.assertEqual(initial, review.context_digest(noise))
+            self.assertEqual(initial, review.context_digest({**ctx, "pr_description": "Bot summary updated"}))
             pr_comments[-1]["body"] = review.marker("456") + "\nPrior review completed"
             pr_comments[-2]["body"] = review.marker("123") + "\nReview completed"
             self.assertEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))
@@ -126,7 +155,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_malformed_and_unknown_file(self):
         for value in ("not JSON", json.dumps({**self.valid, "coverage": ["b.py"]}),
-                      json.dumps({**self.valid, "verdict": "changes_required"})):
+                      json.dumps({**self.valid, "verdict": "unknown"})):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 review.result(value, ["a.py"])
 
@@ -226,7 +255,15 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("permission", config)
         self.assertNotIn("tools", config)
         self.assertIn("timeout-minutes: 35", workflow)
-        self.assertIn("timeout 1800 env -i", workflow)
+        # Both attempts share the original 30-minute budget and stripped environment.
+        self.assertIn('deadline=$((SECONDS + 1800))', workflow)
+        self.assertIn('remaining=$((deadline - SECONDS))', workflow)
+        self.assertIn('timeout "$remaining" env -i', workflow)
+        self.assertIn('for attempt in 1 2; do', workflow)
+        self.assertIn('validation_error="$(python3', workflow)
+        self.assertIn('Prior attempt failed trusted validation: %s', workflow)
+        self.assertIn('validate-local "$REVIEW_WORKSPACE/manifest.json"', workflow)
+        self.assertIn('[ "$((deadline - SECONDS))" -lt 60 ]', workflow)
         self.assertIn('echo "exit_code=$status" >> "$GITHUB_OUTPUT"', workflow)
         self.assertIn("AI review still running", workflow)
         self.assertIn("REVIEW_EXIT_CODE: ${{ needs.review.outputs.exit_code }}", workflow)
@@ -242,6 +279,42 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 review.claim("123", "c" * 40)
             gh.assert_not_called()
+
+    def test_transient_reads_retry_but_permanent_errors_and_posts_do_not(self):
+        import subprocess
+        transient = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 503 PRIVATE_VALUE")
+        permanent = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 403 PRIVATE_VALUE")
+        with patch.object(review.subprocess, "check_output", side_effect=[transient, b"ok"]) as call, patch.object(review.time, "sleep"):
+            self.assertEqual(review.gh("repos/example"), b"ok")
+            self.assertEqual(call.call_count, 2)
+        for failure, args in ((permanent, ()), (transient, ("-X", "POST"))):
+            with patch.object(review.subprocess, "check_output", side_effect=failure) as call, patch.object(review.time, "sleep"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    review.gh("repos/example", *args)
+                self.assertEqual(call.call_count, 1)
+
+    def test_validation_diagnostics_are_specific_and_do_not_leak_model_text(self):
+        import subprocess
+        self.assertEqual(review.diagnostic(review.ReviewPolicyError("Invalid coverage")), "Invalid coverage")
+        self.assertEqual(review.diagnostic(ValueError("PRIVATE_MODEL_CONTENT")), "ValueError")
+        self.assertEqual(review.diagnostic(json.JSONDecodeError("PRIVATE_MODEL_CONTENT", "", 0)), "Invalid JSON data")
+        self.assertEqual(review.diagnostic(subprocess.CalledProcessError(1, ["PRIVATE_TOKEN"])), "GitHub API request failed")
+
+    def test_invalid_published_review_reports_validation_stage_without_accepting_verdict(self):
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
+               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/not-used"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
+             patch.object(review, "check_pr", return_value=self.issue), patch.object(review, "assert_comment"), \
+             patch.object(review, "review_context", return_value={}), patch.object(review, "context_digest", return_value="digest"), \
+             patch.object(review, "pages", return_value=[[{"filename": "a.py"}]]), \
+             patch.object(Path, "read_text", return_value='{"verdict":"PRIVATE_MODEL_CONTENT"}'), \
+             patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "Review validation failed"):
+                review.publish()
+        body = finish.call_args.args[2]
+        self.assertIn("review result schema: Invalid review schema", body)
+        self.assertNotIn("PRIVATE_MODEL_CONTENT", body)
 
     def test_stale_publication_is_labelled(self):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
