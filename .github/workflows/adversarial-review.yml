@@ -40,6 +40,7 @@ on:
 concurrency:
   group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.comment_id }}
   cancel-in-progress: false
+  queue: max
 permissions: {}
 env:
   PR_NUMBER: ${{ inputs.pr_number }}

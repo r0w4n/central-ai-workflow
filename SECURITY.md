@@ -116,7 +116,9 @@ write token must never be available to the model process.
   credentials and uses an exact expected-head lease after proving the new head
   descends from the pinned head; a concurrent update therefore fails instead
   of being overwritten. Initial mode creates one configured reviewable PR and
-  removes an orphan branch on failure.
+  preserves the validated branch after an uncertain PR-create response. It
+  reconciles an already-created PR before reporting failure; it never deletes
+  a branch merely because an API response failed.
   A preflight in the authorise stage checks the repository's Actions workflow
   permissions and fails closed before implementation when they would reject
   publication; when the API is unverifiable, it warns instead so manual
@@ -125,10 +127,17 @@ write token must never be available to the model process.
   failed redaction prevents upload.
 - Failure notification has issue-write permission only and is best-effort, so
   notification errors cannot conceal the original failure.
-- Native per-PR concurrency queues comments with cancellation disabled. A
+- Native per-PR concurrency uses `queue: max` with cancellation disabled.
+  GitHub's default single pending slot is not a durable feedback queue. A
   comment-ID marker prevents duplicate implementation and records accepted,
   completed, failed, or rejected status. Failed requests can be retried
   explicitly; completed requests cannot be replayed.
+
+Manual revision comments must have matching creation/update timestamps. Their
+body digest is pinned at authorisation and rechecked before execution and push.
+Review freshness includes owner requirements and amendments, not changing bot
+status messages or third-party discussion. A completed historical review handoff
+does not suppress an independent review of a newer head or base.
 
 ## Central versus project policy
 

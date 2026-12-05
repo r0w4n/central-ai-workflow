@@ -81,11 +81,11 @@ FAKEGH
 chmod +x "$tmp/bin/gh"
 OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example HEAD_SHA="${SHA}" CONTEXT_DIR="$tmp/browser" \
   bash "${here}/fetch-remediation-context.sh")"
-check "browser artifact includes the named Playwright failure" \
-  "grep -q 'tempo popover exceeds 320px' '$tmp/browser/remediation-context.md'"
-check "browser error context includes the actual bounds" \
-  "grep -q 'Received: 320.36' '$tmp/browser/remediation-context.md'"
-check "untrusted extracted artifacts are removed before redaction" \
+check "consumer check names use the same generic log path" \
+  "grep -q 'Browser correctness tests failed' '$tmp/browser/remediation-context.md'"
+check "central does not infer or download consumer report formats" \
+  "! grep -q 'tempo popover exceeds 320px' '$tmp/browser/remediation-context.md'"
+check "no consumer artifacts were extracted" \
   "[ ! -e '$tmp/browser/qa-artifact-7999' ]"
 
 # A check-run listing API failure must not fabricate failures: it aborts with

@@ -112,6 +112,11 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(ctx["pr_review_comments"][0]["body"], "Inline feedback")
             self.assertEqual(ctx["issue_comments"][0]["author"], "r0w4n")
             initial = review.context_digest(ctx)
+            noise = {**ctx, "pr_comments": ctx["pr_comments"] + [
+                {"author": "github-actions[bot]", "author_type": "Bot", "body": "Preview updated"},
+                {"author": "someone-else", "author_type": "User", "body": "Untrusted new comment"}]}
+            self.assertEqual(initial, review.context_digest(noise))
+            self.assertEqual(initial, review.context_digest({**ctx, "pr_description": "Bot summary updated"}))
             pr_comments[-1]["body"] = review.marker("456") + "\nPrior review completed"
             pr_comments[-2]["body"] = review.marker("123") + "\nReview completed"
             self.assertEqual(initial, review.context_digest(review.review_context(self.p, self.issue, "123")))

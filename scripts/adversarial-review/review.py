@@ -372,7 +372,15 @@ def readable_context(context):
 
 
 def context_digest(context):
-    return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    # Contextual bot/third-party claims may finish or change during review.
+    # Only the issue and authorised requirement amendments invalidate it;
+    # head/base are independently verified at publication and handoff.
+    requirements = {k: context.get(k) for k in ("issue", "issue_number", "requirements_owner")}
+    for key in ("issue_comments", "pr_comments", "pr_reviews", "pr_review_comments"):
+        requirements[key] = [c for c in context.get(key, [])
+                             if c.get("author") == OWNER and c.get("author_type") == "User"
+                             and not (c.get("body") or "").strip().startswith("/ai review")]
+    return hashlib.sha256(json.dumps(requirements, sort_keys=True).encode()).hexdigest()
 
 
 def required_checks_green(sha, required):

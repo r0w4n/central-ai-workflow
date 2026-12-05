@@ -294,7 +294,7 @@ check "malformed metadata fails the publication" "[ '$MMRC' -ne 0 ]"
 check "malformed metadata fails before any push" \
   "! grep -q 'push' '$tmp/gh-calls.log'"
 
-# --- failed PR creation deletes the pushed branch (no orphan) -----------------
+# --- failed PR creation preserves the pushed branch --------------------------
 # Restore valid metadata (the previous case wrote a malformed one).
 printf '{"task_mode": "implementation", "issue_number": "5", "pr_number": 0, "comment_id": 0, "branch": "ai/issue-5", "base_sha": "%s", "commit_count": 1, "complexity": "medium", "model": "test", "automation_sha": "%s", "validated": "true"}' "$BASE_SHA" "$AUTOMATION_SHA" \
   >"$tmp/e2e-validated/meta.json"
@@ -303,6 +303,7 @@ cat >"$tmp/fake-bin/gh" <<FAKEGH
 echo "\$@" >>"$tmp/gh-calls2.log"
 case "\$1 \$2" in
   "pr create"*) echo "gh: could not create PR" >&2; exit 1 ;;
+  "pr list"*) exit 0 ;;
   *)            echo '{}' ;;
 esac
 FAKEGH
@@ -313,10 +314,25 @@ PUBLISH_WORK="$PUBLISH_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
   bash "$here/publish-pr.sh" >"$tmp/prfail.out" 2>"$tmp/prfail.err" && PFRC=0 || PFRC=$?
 check "PR creation failure fails the publication" "[ '$PFRC' -ne 0 ]"
-check "failed PR creation deletes the pushed branch (no orphan)" \
-  "! git -C '$BARE3' show-ref --verify -q refs/heads/ai/issue-5"
+check "failed PR creation preserves the branch for publication recovery" \
+  "git -C '$BARE3' show-ref --verify -q refs/heads/ai/issue-5"
 check "recovery path is reported" \
   "grep -q 'opencode-validated' '$tmp/prfail.out' '$tmp/prfail.err' 2>/dev/null"
+
+cat >"$tmp/fake-bin/gh" <<'FAKEGH'
+#!/bin/sh
+case "$1 $2" in
+  "pr create") exit 1 ;;
+  "pr list"|"pr view") echo 'https://github.com/r0w4n/Rudiment/pull/42' ;;
+  *) exit 1 ;;
+esac
+FAKEGH
+PUBLISH_WORK="$PUBLISH_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
+  BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
+  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
+  bash "$here/publish-pr.sh" >"$tmp/prrecover.out" 2>"$tmp/prrecover.err" && PFRC=0 || PFRC=$?
+check "lost PR-create response recovers the existing PR" "[ '$PFRC' -eq 0 ]"
+check "recovered PR retains its branch" "git -C '$BARE3' show-ref --verify -q refs/heads/ai/issue-5"
 
 # Duplicates: same issue with existing branch and open PR must be skipped.
 cat >"$tmp/fake-bin/gh" <<FAKEGH

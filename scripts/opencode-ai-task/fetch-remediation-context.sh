@@ -91,36 +91,6 @@ while IFS=$'\t' read -r CHECK_NAME CHECK_ID CHECK_URL CHECK_CONCLUSION; do
     fi
     rm -f "${CONTEXT_DIR}/job-${CHECK_ID}-error.txt"
 
-    # Browser QA's console output only exposes its last server requests.
-    # The artifact contains Playwright failures; read bounded text only.
-    if [[ "${CHECK_NAME}" == "Browser correctness and accessibility" &&
-          "${CHECK_URL}" =~ /actions/runs/([0-9]+) ]]; then
-      QA_RUN_ID="${BASH_REMATCH[1]}"
-      QA_DIR="${CONTEXT_DIR}/qa-artifact-${CHECK_ID}"
-      mkdir -p "${QA_DIR}"
-      if gh run download "${QA_RUN_ID}" --repo "${REPOSITORY}" \
-        --name qa-browser-accessibility --dir "${QA_DIR}" \
-        2>"${CONTEXT_DIR}/artifact-${CHECK_ID}-error.txt"; then
-        echo "Browser QA artifact excerpts (untrusted data):"
-        echo
-        excerpt_count=0
-        while IFS= read -r -d '' report; do
-          [ "${excerpt_count}" -lt 4 ] || break
-          excerpt_count=$((excerpt_count + 1))
-          echo "Report: ${report#${QA_DIR}/}"
-          head -c 12000 "${report}" |
-            LC_ALL=C sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' |
-            sed 's/^/    /'
-          echo
-        done < <(find "${QA_DIR}" -type f \( -name 'latest.md' -o -name 'error-context.md' \) -print0 | sort -z)
-      else
-        echo "(browser QA artifact unavailable; review the linked Actions run)"
-      fi
-      # Do not retain untrusted extracted binaries for the redaction pass.
-      rm -rf "${QA_DIR}"
-      rm -f "${CONTEXT_DIR}/artifact-${CHECK_ID}-error.txt"
-      echo
-    fi
   } >>"${CONTEXT_FILE}"
 done <<<"${CHECK_ROWS}"
 

@@ -58,7 +58,9 @@ fi
 echo 'PASS: exact-head CI retry is reserved once; stale, foreign or previously retried runs rejected'
 # Check the new revision status cannot be confused with completion.
 STATUS_DRY_RUN=1 STATUS=checkpoint-pending-ci COMMENT_ID=5 COMMIT_SHA="$BASE_SHA" \
-  COMMENT_FILE="$tmp/revision.md" bash "$here/revision-status.sh" >/dev/null
+  COMMENT_FILE="$tmp/revision.md" bash "$here/revision-status.sh" >/dev/null 2>"$tmp/revision.stderr"
+test ! -s "$tmp/revision.stderr"
+grep -Fq '[`aaaaaaaaaaaa`]' "$tmp/revision.md"
 grep -q 'status=checkpoint-pending-ci' "$tmp/revision.md"
 grep -q 'Local validation did not complete successfully' "$tmp/revision.md"
 if STATUS_DRY_RUN=1 STATUS=checkpoint-pending-ci COMMENT_ID=5 COMMIT_SHA=invalid \

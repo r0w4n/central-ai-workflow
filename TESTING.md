@@ -23,7 +23,7 @@ model GitHub's documented `job.workflow_repository`, `job.workflow_sha`, and
 The regression suite covers authorisation, duplicate prevention, restricted
 artifact export, checksum and metadata integrity, protected paths, symlinks,
 submodules, traversal, malicious hooks and credential helpers, publication and
-orphan cleanup, failure notifications, diagnostic redaction, version drift,
+preservation/reconciliation after uncertain publication, failure notifications, diagnostic redaction, version drift,
 complexity/model selection, rejected models/configuration, central-versus-target
 checkout isolation, the optional consumer setup contract, the no-setup default,
 absence of project-specific production logic, and target repositories with
@@ -116,3 +116,13 @@ and continue).
 The dedicated CI workflow
 `.github/workflows/opencode-ai-task-tests.yml` runs shell syntax, actionlint, and
 every `test-*.sh` file on every pull request and on `main`.
+
+Run `python3 -m unittest discover -s tests -p 'test_*.py'` for review and queue
+policy regressions. `scripts/check-workflow-queues.py` validates the documented
+`concurrency.queue` enum and its cancellation constraint, which actionlint
+1.7.12 does not support (upstream issue #657). The CI exception suppresses only
+that unknown-key diagnostic, after the dedicated validation has passed.
+Recovery tests cover newer snapshots after historical completed handoffs;
+publication tests cover lost PR-create responses without branch deletion;
+revision tests reject edited comments and pin their body digest. Generic CI
+context tests reject assumptions about consumer-specific report artifacts.

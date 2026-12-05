@@ -1,6 +1,7 @@
 """Offline recovery state and trust boundary regressions."""
 import sys
 import unittest
+import copy
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
@@ -62,6 +63,17 @@ class Recovery(unittest.TestCase):
         self.assertTrue(policy.reservation_consumed([start], PR, "5"))
         self.assertFalse(policy.reservation_consumed([start], PR, "6"))
         self.assertFalse(policy.reservation_consumed([{**start, "user": {"login": "other", "type": "User"}}], PR, "5"))
+
+    def test_completed_handoff_does_not_suppress_new_snapshot(self):
+        handoff = comment(f"<!-- central-ai-chain-handoff run=11 attempt=1 round=1 head={HEAD} base={BASE} -->")
+        completed = comment("<!-- central-ai-chain-status run=11 -->")
+        newer = copy.deepcopy(PR)
+        newer["head"]["sha"] = "c" * 40
+        self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
+        self.assertEqual(policy.decide(newer, [handoff], [], NOW), ("unsafe-handoff", 0))
+        newer = copy.deepcopy(PR)
+        newer["base"]["sha"] = "d" * 40
+        self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
 
     def test_isolated_runtime_has_policy_module(self):
         root = Path(__file__).resolve().parents[1]

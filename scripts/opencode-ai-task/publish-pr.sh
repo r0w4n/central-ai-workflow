@@ -7,8 +7,8 @@
 #
 # Runs in the publish job from a TRUSTED checkout. GitHub credentials are
 # supplied via GIT_ASKPASS only; the token never appears in a remote URL or
-# Git configuration. If pull request creation fails after the push, the
-# pushed branch is deleted again so no orphaned branch remains.
+# Git configuration. An uncertain PR-create response never deletes published
+# work: a later fresh publisher reconciles the existing branch and PR.
 #
 # Inputs (environment):
 #   PUBLISH_WORK      working clone with the validated changes applied
@@ -204,6 +204,13 @@ verify_live_target() {
 
 # --- Push only the approved task branch --------------------------------------
 if [ "${TASK_MODE}" != implementation ]; then
+  if [ -n "${COMMENT_SHA256:-}" ]; then
+    # Revalidate immutable feedback after the untrusted worker has finished.
+    # This closes the edit race between authorisation, execution and push.
+    comment_data="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not re-read revision request"
+    jq -e '.created_at != null and .created_at == .updated_at' <<<"$comment_data" >/dev/null || fail "revision request was edited"
+    [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
+  fi
   # Revalidate the mutable PR state immediately before the authenticated push.
   PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" || fail "could not re-read pull request #${PR_NUMBER}"
   [ "$(jq -r '.state // ""' <<<"${PR_DATA}")" = open ] || fail "pull request is no longer open"
@@ -277,7 +284,7 @@ if [ "${TASK_MODE}" != implementation ]; then
   exit 0
 fi
 
-# --- Create a new pull request; clean up its branch if creation fails ---------
+# --- Create a new pull request; preserve work after an uncertain response -----
 DRAFT_FLAG=(--draft)
 [ "${PR_DRAFT}" = "false" ] && DRAFT_FLAG=()
 if ! gh pr create ${DRAFT_FLAG[@]+"${DRAFT_FLAG[@]}"} \
@@ -286,14 +293,13 @@ if ! gh pr create ${DRAFT_FLAG[@]+"${DRAFT_FLAG[@]}"} \
     --head "${BRANCH}" \
     --title "ai: issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}" \
     --body-file "${PR_BODY_FILE}"; then
-  echo "::error::Pull request creation failed after the branch push."
-  if git -C "${PUBLISH_WORK}" push --no-verify publish-origin --delete "${BRANCH}" >/dev/null 2>&1; then
-    echo "::error::The pushed branch ${BRANCH} was deleted again so no orphaned branch remains."
-    echo "::error::The validated implementation is retained as the 'opencode-validated' artifact of this run; fix the cause and rerun the task (dedup will then allow a fresh branch)."
-  else
-    echo "::error::The branch ${BRANCH} could not be deleted automatically. Delete it manually: git push origin --delete ${BRANCH}"
+  echo "::warning::PR creation response was unsuccessful; verifying the remote side effect."
+  existing_pr="$(gh pr list --repo "${REPOSITORY}" --head "${BRANCH}" --base "${DEFAULT_BRANCH}" --state open --json url --jq '.[0].url // empty')" || existing_pr=""
+  if ! [[ "$existing_pr" =~ ^https://github\.com/${REPOSITORY}/pull/[0-9]+$ ]]; then
+    echo "::error::PR publication is pending reconciliation. The branch and opencode-validated artifact are preserved; do not rerun the coding agent."
+    exit 1
   fi
-  exit 1
+  echo "::notice::Recovered the existing pull request after an uncertain creation response."
 fi
 
 cleanup

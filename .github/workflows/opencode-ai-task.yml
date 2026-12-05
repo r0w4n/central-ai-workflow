@@ -128,6 +128,7 @@ permissions:
 concurrency:
   group: opencode-ai-task-${{ github.repository }}-${{ (inputs.task_mode == 'implementation' && inputs.issue_number) || inputs.pr_number }}
   cancel-in-progress: false
+  queue: max
 
 env:
   AUTHORISED_USER: r0w4n
@@ -593,9 +594,7 @@ jobs:
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash "${TRUSTED_SCRIPTS}/revision-gate.sh")"
             grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Revision authorisation no longer holds."; exit 1; }
-            if [ "${AUTO_REVIEW_ROUND}" != 0 ]; then
-              [ "$(sed -n 's/^comment_sha256=//p' <<<"${GATE_OUT}")" = "${COMMENT_SHA256}" ] || exit 1
-            fi
+            [ "$(sed -n 's/^comment_sha256=//p' <<<"${GATE_OUT}")" = "${COMMENT_SHA256}" ] || exit 1
             [ "$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}")" = "${BASE_SHA}" ] || {
               echo "::error::PR head changed after authorisation; refusing to overwrite it."
               exit 1
@@ -664,10 +663,8 @@ jobs:
             COMMENT_DATA_FILE="${RUNNER_TEMP}/revision-comment.json"
             gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" >"${PR_DATA_FILE}"
             gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" >"${COMMENT_DATA_FILE}"
-            if [ "${AUTO_REVIEW_ROUND}" != 0 ]; then
-              [ "$(jq -j .body "${COMMENT_DATA_FILE}" | sha256sum | cut -d ' ' -f 1)" = "${COMMENT_SHA256}" ] || exit 1
-              [ "$(jq -r .head.sha "${PR_DATA_FILE}")" = "${BASE_SHA}" ] || exit 1
-            fi
+            [ "$(jq -j .body "${COMMENT_DATA_FILE}" | sha256sum | cut -d ' ' -f 1)" = "${COMMENT_SHA256}" ] || exit 1
+            [ "$(jq -r .head.sha "${PR_DATA_FILE}")" = "${BASE_SHA}" ] || exit 1
             {
               echo "# Original issue"
               cat "${ISSUE_SPEC_FILE}"
