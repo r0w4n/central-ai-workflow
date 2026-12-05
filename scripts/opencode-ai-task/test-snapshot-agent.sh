@@ -25,12 +25,14 @@ cat >"$tmp/bin/opencode" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]
+[ "${CENTRAL_AI_WORKFLOW:-}" = true ]
+[ "${AI_TASK_MODE:-}" = "${TASK_MODE:-implementation}" ]
 [ -z "$(git remote)" ]
 [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]
 if git switch -c unwanted; then exit 1; fi
 if git remote add origin https://github.com/example/example.git; then exit 1; fi
 if printf 'corrupt' >.git/HEAD; then exit 1; fi
-echo implemented >source.txt
+echo "implemented-${AI_TASK_MODE}" >source.txt
 if git add source.txt; then exit 1; fi
 git diff -- source.txt | grep -q implemented
 MOCK
@@ -41,5 +43,18 @@ bash "$here/capture-implementation.sh"
 [ "$(git rev-parse HEAD^)" = "$BASE_SHA" ]
 [ "$(git rev-list --count "$BASE_SHA"..HEAD)" -eq 1 ]
 [ -z "$(git status --porcelain)" ]
-grep -qx implemented source.txt
-echo 'PASS: initial agent cannot mutate target Git state; trusted capture retains pinned base'
+grep -qx implemented-implementation source.txt
+for mode in revision remediation; do
+  export TASK_MODE="$mode" PR_NUMBER=182
+  export BASE_SHA="$(git rev-parse HEAD)"
+  PATH="$tmp/bin:$PATH" GH_TOKEN=fake GITHUB_TOKEN=fake bash "$here/run-snapshot-agent.sh" || exit 1
+  # Restore the unchanged file to exercise the legitimate no-change path.
+  git restore source.txt
+  bash "$here/capture-implementation.sh"
+  [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]
+  echo "$mode" >source.txt
+  bash "$here/capture-implementation.sh"
+  [ "$(git rev-parse HEAD^)" = "$BASE_SHA" ]
+  [ -z "$(git status --porcelain)" ]
+done
+echo 'PASS: coding agents cannot mutate target Git state; trusted capture retains pinned base'

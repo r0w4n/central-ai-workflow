@@ -22,6 +22,8 @@ exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind "$INSTRUCTIONS_FILE" "$INSTRUCTIONS_FILE" \
   --unsetenv GH_TOKEN --unsetenv GITHUB_TOKEN \
   --unsetenv GITHUB_ENV --unsetenv GITHUB_OUTPUT --unsetenv GITHUB_PATH \
+  --setenv CENTRAL_AI_WORKFLOW true \
+  --setenv AI_TASK_MODE "${TASK_MODE:-implementation}" \
   --setenv GIT_OPTIONAL_LOCKS 0 \
   --chdir "$GITHUB_WORKSPACE" \
   "$(command -v opencode)" "$@"
