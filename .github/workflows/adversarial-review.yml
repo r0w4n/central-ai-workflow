@@ -32,6 +32,10 @@ on:
         value: ${{ jobs.authorise.outputs.sha }}
       reviewed_base:
         value: ${{ jobs.authorise.outputs.base }}
+      reviewed_context_digest:
+        value: ${{ jobs.authorise.outputs.context_digest }}
+      review_claim_id:
+        value: ${{ jobs.authorise.outputs.claim_id }}
     secrets:
       OPENCODE_GO_API_KEY:
         required: false

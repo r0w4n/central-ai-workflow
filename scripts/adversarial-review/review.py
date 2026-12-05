@@ -395,17 +395,21 @@ def final_chain():
              SHA.fullmatch(sha) and SHA.fullmatch(base) and
              same_snapshot(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
-    # No merge API call exists in this phase. The latest independently reviewed
-    # snapshot must still match even to announce readiness.
-    status = ("passed - draft requires owner readiness" if p.get("draft") else "ready for human merge review") if ready else "escalated to human"
+    # Only the separate trusted merge job receives a merge credential.
+    candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true" and p.get("draft") is False)
+    status = ("passed - draft requires owner readiness" if p.get("draft") else
+              "eligible for trusted merge gate" if candidate else "ready for human merge review") if ready else "escalated to human"
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n"
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
-               "P2/P3 findings are advisory. No automatic merge was performed."
+               "P2/P3 findings are advisory. " + ("The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
                if ready else
                "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
                "Inspect the review and revision comments and the Actions run before restarting. No automatic merge was performed."))
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+    if candidate:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"merge_candidate=true\nhead={sha}\nbase={base}\n")
 
 
 def authorise():
