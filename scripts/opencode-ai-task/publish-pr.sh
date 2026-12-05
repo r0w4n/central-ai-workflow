@@ -204,13 +204,6 @@ verify_live_target() {
 
 # --- Push only the approved task branch --------------------------------------
 if [ "${TASK_MODE}" != implementation ]; then
-  if [ -n "${COMMENT_SHA256:-}" ]; then
-    # Revalidate immutable feedback after the untrusted worker has finished.
-    # This closes the edit race between authorisation, execution and push.
-    comment_data="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not re-read revision request"
-    jq -e '.created_at != null and .created_at == .updated_at' <<<"$comment_data" >/dev/null || fail "revision request was edited"
-    [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
-  fi
   # Revalidate the mutable PR state immediately before the authenticated push.
   PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" || fail "could not re-read pull request #${PR_NUMBER}"
   [ "$(jq -r '.state // ""' <<<"${PR_DATA}")" = open ] || fail "pull request is no longer open"
@@ -242,6 +235,14 @@ if [ "${TASK_MODE}" != implementation ]; then
       fail "Dependabot revision conflicts with approved target; use native rebase first"
     bash "$(dirname "$0")/preserve-dependabot-update.sh" "${PUBLISH_WORK}"
     bash "$(dirname "$0")/recheck-dependabot.sh"
+  fi
+
+  if [ -n "${COMMENT_SHA256:-}" ]; then
+    # Revalidate immutable feedback after the untrusted worker has finished.
+    # Keep the Dependabot provenance recheck ahead of this shared content check.
+    comment_data="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not re-read revision request"
+    jq -e '.created_at != null and .created_at == .updated_at' <<<"$comment_data" >/dev/null || fail "revision request was edited"
+    [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
   fi
 
   # The exact lease makes the PR-head check atomic with the push. Ordinary
