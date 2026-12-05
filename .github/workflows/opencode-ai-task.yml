@@ -811,7 +811,7 @@ jobs:
           3. Inspect the current implementation and history. Make only the focused changes requested; preserve unrelated and previously approved work.
           4. Run focused consumer-owned checks after meaningful changes. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test, including a clean-base comparison. If a check fails, retry it at most once after a specific fix and spend at most 5 minutes diagnosing it. Report whether it reproduces on a clean, freshly built base; never infer that from a stale build.
           5. Leave edited files for trusted capture. Report any merge-conflict requirement to the trusted workflow; do not attempt to rebase, merge, stage or commit.
-          6. Write a concise summary, validation results and limitations to ${PR_SUMMARY_FILE}.
+          6. Write a concise summary, validation results and limitations to ${PR_SUMMARY_FILE}. If no change is needed, verify the requested feedback against the current implementation and run focused checks. Include the exact line "Revision review: complete" only if all requested requirements are met and validation succeeded; otherwise report outstanding work.
 
           Reserve the last 5 minutes of this 35-minute agent budget to summarize. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
 
@@ -903,7 +903,7 @@ jobs:
             echo "::error::Agent did not finish on the authorised branch"
             exit 1
           }
-          # Leave dirty/no-commit work to the normal fail-closed export check.
+          # Only trusted capture can produce commits; no-change reports require a clean tree.
           if [ -z "$(git status --porcelain)" ] &&
              [ "$(git rev-list --count "${BASE_SHA}..${BRANCH}")" -eq 0 ]; then
             DIAG="${RUNNER_TEMP}/remediation-diagnosis"
@@ -1293,7 +1293,7 @@ jobs:
         run: |
           set -euo pipefail
           current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'select(.state == "open") | .head.sha')"
-          if [ "$current" = "$BASE_SHA" ] && [ -s "${RUNNER_TEMP}/remediation-diagnosis/summary.md" ]; then
+          if [ "$current" = "$BASE_SHA" ] && grep -Fxq "Revision review: complete" "${RUNNER_TEMP}/remediation-diagnosis/summary.md"; then
             STATUS=completed NO_CHANGES=1 COMMIT_SHA="$BASE_SHA" SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
               bash automation/scripts/opencode-ai-task/revision-status.sh
           else
