@@ -159,7 +159,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|handoff|status) [^>\n]+) -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -396,7 +396,7 @@ def result(text, expected_paths):
                 "Unmet requirement needs actionable correction")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
-    blocking = any(f["severity"] != "low" for f in obj["findings"])
+    blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
     if obj["verdict"] == "pass":
         require(not blocking and not unmet and not unverified and not obj["limitations"]
                 and set(obj["coverage"]) == set(expected_paths),

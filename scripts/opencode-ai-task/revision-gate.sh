@@ -70,6 +70,13 @@ export GATE_PR_AUTHOR GATE_PR_AUTOMATION_MARKER GATE_COMMENT_AUTHOR GATE_COMMENT
 export GATE_COMMENT_BODY GATE_TRIGGER_ACTOR GATE_ISSUE_NUMBER GATE_ISSUE_STATE GATE_ISSUE_AUTHOR
 export GATE_ISSUE_BODY_NONEMPTY GATE_ISSUE_STATUS_CATEGORY
 
+GATE_AUTO_HANDOFF_VERIFIED=false
+if [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
+  PR_DATA="$PR_DATA" COMMENT_DATA="$COMMENT_DATA" python3 "$(dirname "$0")/verify-review-handoff.py" ||
+    fail "automatic review handoff failed provenance or scope validation"
+  GATE_AUTO_HANDOFF_VERIFIED=true
+fi
+export GATE_AUTO_HANDOFF_VERIFIED
 DECISION="$(bash "$(dirname "$0")/authorise-revision.sh")"
 echo "$DECISION"
 if grep -q '^proceed=true' <<<"$DECISION"; then
@@ -78,4 +85,7 @@ if grep -q '^proceed=true' <<<"$DECISION"; then
   echo "comment_id=${COMMENT_ID}"
   echo "branch=${BRANCH}"
   echo "base_sha=$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
+  if [ "${GATE_AUTO_HANDOFF_VERIFIED}" = true ]; then
+    echo "comment_sha256=$(jq -j .body <<<"${COMMENT_DATA}" | sha256sum | cut -d ' ' -f 1)"
+  fi
 fi

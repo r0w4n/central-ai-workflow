@@ -48,6 +48,7 @@ fi
 # From here on the requester may be the authorised human; comment-content
 # problems are answered publicly. Everything before this point is a
 # repository-provenance problem and is ignored silently.
+if [ "${GATE_AUTO_HANDOFF_VERIFIED:-false}" != true ]; then
 [ "${GATE_COMMENT_USER_TYPE:-}" = User ] || deny "revision author must be a human GitHub user"
 [ "$(lowercase "${GATE_COMMENT_AUTHOR:-}")" = "$(lowercase "$required_author")" ] ||
   deny "revision author is not authorised"
@@ -84,6 +85,8 @@ esac
 
 [ -n "${FEEDBACK}" ] && printf '%s' "${FEEDBACK}" | grep -q '[^[:space:]]' ||
   deny "revision feedback is empty" public
+
+fi
 
 [ "${GATE_ISSUE_STATE:-}" = open ] || deny "linked issue is not open" public
 [ "$(lowercase "${GATE_ISSUE_AUTHOR:-}")" = "$(lowercase "$required_author")" ] ||

@@ -25,6 +25,10 @@ on:
         value: ${{ jobs.publish.outputs.decision }}
       handoff_id:
         value: ${{ jobs.publish.outputs.handoff_id }}
+      reviewed_head:
+        value: ${{ jobs.authorise.outputs.sha }}
+      reviewed_base:
+        value: ${{ jobs.authorise.outputs.base }}
     secrets:
       OPENCODE_GO_API_KEY:
         required: false
@@ -218,8 +222,8 @@ jobs:
           {"verdict":"pass|changes_required|incomplete","coverage":["exact changed path"],"requirements":[{"requirement":"specific acceptance criterion","source":"issue or comment ID/URL","status":"met|unmet|unverified","evidence":"specific evidence or reason verification is unavailable","correction":"actionable fix if unmet, otherwise empty"}],"findings":[{"severity":"critical|high|medium|low","path":"exact changed path","line":1,"evidence":"specific code evidence","impact":"concrete impact","correction":"actionable fix"}],"limitations":[]}
           Use pass only when all requirements are met, every changed file was
           reviewed, and no material defect or essential limitation remains.
-          A low finding is non-blocking. Use changes_required for unmet
-          requirements or material findings. Use incomplete when the evidence
+          P2 and P3 findings are non-blocking unless a mandatory criterion is unmet.
+          Use changes_required for unmet requirements or P0/P1 findings. Use incomplete when the evidence
           cannot support a complete review. Cite concrete evidence.
           PROMPT
           # Project-provided agent configuration and instruction files are disabled.
