@@ -20,6 +20,8 @@ jobs:
         with:
           version: v1.4.6
       - name: Compile candidate without repository mutation
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p .github/workflows/shared
@@ -28,9 +30,10 @@ jobs:
           gh aw compile gh-aw-opencode-go-smoke --dry-run
           test -s .github/workflows/gh-aw-opencode-go-smoke.lock.yml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          name: gh-aw-poc-compiled
+          name: gh-aw-poc-unapproved-lock-diagnostic
           path: .github/workflows/gh-aw-opencode-go-smoke.lock.yml
           include-hidden-files: true
           retention-days: 3
-          if-no-files-found: error
+          if-no-files-found: warn
