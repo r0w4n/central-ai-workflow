@@ -139,6 +139,16 @@ Review freshness includes owner requirements and amendments, not changing bot
 status messages or third-party discussion. A completed historical review handoff
 does not suppress an independent review of a newer head or base.
 
+Automatic review discovery runs from the trusted default branch after CI
+workflow completion or a base push, with cron as a supplement. Completion
+payloads are wake-up signals: no preceding workflow code, caches, or artifacts
+are executed. Live PR provenance, active owner issue, exact head/base and all
+configured checks are verified before reserving and dispatching. The controller
+has no App/model secrets or contents-write permission. It observes the existing
+three-attempt durable budget; incomplete read-only workers can retry before any
+revision handoff. It never replays an ambiguous revision publication. The default
+public-repository `pull_request_target` event policy remains intact.
+
 ## Central versus project policy
 
 Projects control their code, `AGENTS.md`, issue specifications, and QA

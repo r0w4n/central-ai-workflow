@@ -88,7 +88,9 @@ def terminal_evidence(comments, p):
         if not m or m[1] not in ids:
             continue
         body = c.get("body") or ""
-        if re.search(r"^### Independent AI review: (?:pass|changes_required|incomplete)$", body, re.M) and "\n```text\nCoverage:" in body:
+        # An incomplete worker result is not a code verdict. A fresh read-only
+        # worker may safely retry it within the existing reservation budget.
+        if re.search(r"^### Independent AI review: (?:pass|changes_required)$", body, re.M) and "\n```text\nCoverage:" in body:
             return "verdict"
     return ""
 

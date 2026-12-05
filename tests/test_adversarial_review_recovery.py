@@ -6,7 +6,6 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
 import recovery_policy as policy
-from reconcile import event_target
 
 HEAD, BASE = "a"*40, "b"*40
 REPO = "r0w4n/example"
@@ -28,16 +27,6 @@ def decide(comments=(), runs=()):
     return policy.decide(PR, comments, runs, NOW)
 
 class Recovery(unittest.TestCase):
-    def test_immediate_event_is_pinned(self):
-        event = {"action": "opened", "pull_request": PR}
-        self.assertEqual(event_target("pull_request_target", event), (42, HEAD))
-        self.assertIsNone(event_target("schedule", {}))
-        for action in ("synchronize", "closed"):
-            with self.assertRaises(ValueError):
-                event_target("pull_request_target", {**event, "action": action})
-        with self.assertRaises(ValueError):
-            event_target("pull_request_target", {**event, "pull_request": {**PR, "head": {"sha": "bad"}}})
-
     def test_missing_startup_failure_and_abandoned_review(self):
         self.assertEqual(decide(), ("dispatch", 1))
         self.assertEqual(decide(runs=[{"status":"completed","conclusion":"startup_failure"}]), ("dispatch",1))
@@ -53,6 +42,7 @@ class Recovery(unittest.TestCase):
     def test_terminal_outcomes_and_untrusted_markers(self):
         verdict = comment("<!-- central-ai-advisory-review comment=5 -->\n### Independent AI review: pass\nReviewed commit\n\n```text\nCoverage: 1 file", 6)
         self.assertEqual(decide([request(), verdict]), ("verdict", 0))
+        self.assertEqual(decide([request(), {**verdict, "body": verdict["body"].replace(": pass", ": incomplete")}]), ("dispatch", 1))
         handoff = comment(f"<!-- central-ai-chain-handoff run=11 attempt=1 round=1 head={HEAD} base={BASE} -->")
         self.assertEqual(decide([handoff]), ("unsafe-handoff", 0))
         self.assertEqual(decide([handoff, comment("<!-- central-ai-chain-status run=11 -->")]), ("revision-handoff",0))

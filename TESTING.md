@@ -126,3 +126,12 @@ Recovery tests cover newer snapshots after historical completed handoffs;
 publication tests cover lost PR-create responses without branch deletion;
 revision tests reject edited comments and pin their body digest. Generic CI
 context tests reject assumptions about consumer-specific report artifacts.
+
+`test_review_event_recovery.py` exercises the real discovery/observation loop
+with fault-injected GitHub responses and a simulated clock, including lost POST
+responses, dispatches that create no run, failed workers, persisted reservations,
+duplicate events, exact-head/base invalidation, eventual check visibility and
+bounded outages. It makes no claim about hosted GitHub event delivery or model
+execution. [REVIEW-RECOVERY.md](REVIEW-RECOVERY.md) records the root cause and the
+required live unattended acceptance gates; YAML validation, a dispatch response,
+or manual `/ai review` alone cannot close that incident.

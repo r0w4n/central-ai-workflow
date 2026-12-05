@@ -425,6 +425,16 @@ pinned OpenCode CLI before releasing a new immutable workflow SHA.
 
 ## Independent adversarial AI review diagnostics
 
+Install `examples/reconcile-review.yml` alongside the review router in
+`examples/bounded-review.yml` (consumer filename `adversarial-review.yml`). Pin
+both to the same reviewed full central commit SHA. Consumer CI workflow
+completions and default-branch pushes discover eligible AI PRs automatically;
+cron is supplementary. Remove the old `pull_request_target` registration caller.
+The controller observes dispatch and worker outcomes with a durable three-attempt
+budget for each head/base. See [incident analysis, recovery policy and live
+acceptance gates](REVIEW-RECOVERY.md). OpenCode Go and provider independence are
+preserved.
+
 An authorised `/ai review` on an eligible AI-generated PR starts an advisory,
 read-only review. The reviewer command has a **30-minute timeout** inside a
 35-minute Actions job, with numeric progress logged approximately once a minute
@@ -441,5 +451,6 @@ outcomes are not individual test-case reports. Missing metadata is labelled
 unavailable, not treated as failed CI; owner-authored PR feedback can clarify
 the original acceptance criteria without replacing them.
 
-Fix the cause shown in Actions before submitting a fresh `/ai review` comment.
+Automatic pre-handoff recovery retries incomplete workers within its budget.
+An owner can still submit a fresh `/ai review` after an exceptional escalation.
 Reviews never change code or merge PRs automatically.
