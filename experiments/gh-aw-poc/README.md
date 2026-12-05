@@ -4,17 +4,19 @@ Tracking issue: #54. **Uncompiled candidate, not production automation.** Nothin
 
 ## Why this route
 
-The upstream OpenCode sample uses an OpenAI-compatible inference family; the OpenCode Go GLM-5.3 Flash API exposes Chat Completions at `https://opencode.ai/inference/go/openai/v1/chat/completions`. The candidate maps the existing repository secret `OPENCODE_GO_API_KEY` to the proxy's OpenAI credential and configures its base URL. This must be verified; custom-engine support for the override is not guaranteed. The upstream v1.4.8 release is an immutable prerelease, not a production recommendation. Confirm the import resolves at that release and review the imported harness before execution.
+The upstream OpenCode sample uses an OpenAI-compatible inference family; the OpenCode Go GLM-5.3 Flash API exposes Chat Completions at `https://opencode.ai/inference/go/openai/v1/chat/completions`. The candidate maps the existing repository secret `OPENCODE_GO_API_KEY` to the proxy's OpenAI credential and configures its base URL. This must be verified; custom-engine support for the override is not guaranteed. The upstream v1.4.6 release is an immutable prerelease, not a production recommendation. The upstream engine at this tag used the Responses adapter for OpenAI inference; this pilot vendors that definition and changes the OpenAI transport to Chat Completions. Upstream blob d8f534cb52669cddcc86682984971dc803991e27. Verify the local import and compiler-generated proxy configuration before inference.
 
 ## Compile on the PoC branch
 
 ```sh
-gh extension install github/gh-aw --pin v1.4.8
+gh extension install github/gh-aw --pin v1.4.6
+mkdir -p .github/workflows/shared
+cp experiments/gh-aw-poc/opencode-engine.md .github/workflows/shared/gh-aw-poc-opencode.md
 cp experiments/gh-aw-poc/opencode-go-smoke.md .github/workflows/gh-aw-opencode-go-smoke.md
-gh aw compile gh-aw-opencode-go-smoke
+gh aw compile gh-aw-opencode-go-smoke --dry-run
 ```
 
-Inspect the generated `.lock.yml` before committing. Check compiler help and use its strict/security validation for this release. If the custom engine rejects `model-provider`, `engine.env`, or the custom endpoint, investigate its supported proxy target configuration rather than disabling isolation. Ensure the actual key remains in the proxy sidecar and fallback is disabled. Verify the secret exists via repository Actions settings; do not expose its value. No additional production credentials should be granted to the agent.
+The branch also contains a credential-free compiler check that uploads the dry-run lock as an artifact. Inspect the generated `.lock.yml` before committing. Check compiler help and use its strict/security validation for this release. If the custom engine rejects `model-provider`, `engine.env`, or the custom endpoint, investigate its supported proxy target configuration rather than disabling isolation. Ensure the actual key remains in the proxy sidecar and fallback is disabled. Verify the secret exists via repository Actions settings; do not expose its value. No additional production credentials should be granted to the agent.
 
 GitHub requires a workflow to be registered on the default branch before it can be manually dispatched, even with a branch ref. Do not merge the candidate or any compiled workflow without owner review. Once a reviewed manual-only lock is registered, run `gh aw run gh-aw-opencode-go-smoke --ref poc/gh-aw-opencode-go`, then inspect the run. No issue label or automatic trigger is needed.
 
