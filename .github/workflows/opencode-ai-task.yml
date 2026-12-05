@@ -1335,7 +1335,7 @@ jobs:
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
-            if grep -Eq '^proceed=true.*action=(remediate|close-episode)
+            if grep -Eq '^proceed=true.*action=(remediate|close-episode)$' <<<"${GATE_OUT}" &&
                grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
               STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
                 bash automation/scripts/opencode-ai-task/remediation-status.sh
@@ -1413,106 +1413,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh
       - name: Dispatch bounded conflict recovery after a revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && inputs.caller_workflow != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          # The remediation gate independently verifies a dirty, authorised
-          # PR and enforces the existing per-episode attempt limit.
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
-            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
-      - name: Comment on the source issue
-        if: needs.authorise.outputs.task_mode == 'implementation'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          IMPLEMENT_RESULT: ${{ needs.implement.result }}
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-          PUBLISH_RESULT: ${{ needs.publish.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash automation/scripts/opencode-ai-task/notify-failure.sh
- <<<"${GATE_OUT}" &&
-               grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
-              STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
-                bash automation/scripts/opencode-ai-task/remediation-status.sh
-              exit 0
-            fi
-          fi
-          if [ "${REMEDIATION_EVENT}" = checks-failed ] &&
-             SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
-            exit 0
-          fi
-          STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-            REASON="No safe patch was produced; no eligible first-attempt CI retry remains. Human review required." \
-            SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
-            bash automation/scripts/opencode-ai-task/remediation-status.sh
-          echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
-
-      - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ "${ATTEMPT}" -ge "${REMEDIATION_MAX_ATTEMPTS}" ] 2>/dev/null && [ -n "${REMEDIATION_MAX_ATTEMPTS}" ]; then
-            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-              bash automation/scripts/opencode-ai-task/remediation-status.sh
-            echo "::notice::Remediation limit reached for PR #${PR_NUMBER}; escalated to a human."
-            exit 0
-          fi
-          STATUS=failed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-            bash automation/scripts/opencode-ai-task/remediation-status.sh
-          if [ -z "${CALLER_WORKFLOW}" ]; then
-            echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
-            exit 0
-          fi
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,dry_run:"false"}}' |
-            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
-          echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
-      - name: Download no-change revision report
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.outputs.diagnosis_only == 'true' && needs.implement.result == 'success'
-        uses: actions/download-artifact@v7
-        with:
-          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
-          path: ${{ runner.temp }}/remediation-diagnosis
-      - name: Record validated no-change revision
-        id: no_change_revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.outputs.diagnosis_only == 'true' && needs.implement.result == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'select(.state == "open") | .head.sha')"
-          if [ "$current" = "$BASE_SHA" ] && grep -Fxq "Revision review: complete" "${RUNNER_TEMP}/remediation-diagnosis/summary.md"; then
-            STATUS=completed NO_CHANGES=1 COMMIT_SHA="$BASE_SHA" SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
-              bash automation/scripts/opencode-ai-task/revision-status.sh
-            echo "revision_head=${BASE_SHA}" >>"${GITHUB_OUTPUT}"
-          else
-            STATUS=failed bash automation/scripts/opencode-ai-task/revision-status.sh
-            exit 1
-          fi
-      - name: Record failed revision on the pull request
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          STATUS: failed
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash automation/scripts/opencode-ai-task/revision-status.sh
-      - name: Dispatch bounded conflict recovery after a revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && inputs.caller_workflow != ''
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && needs.publish.outputs.published_head == '' && inputs.caller_workflow != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
