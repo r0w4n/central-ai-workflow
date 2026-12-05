@@ -1,0 +1,117 @@
+"""Regression tests for the bounded, trusted reviewer/reviser handoff."""
+import copy
+import importlib.util
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, ROOT / file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+review = load("chain_review", "scripts/adversarial-review/review.py")
+gate = load("handoff_gate", "scripts/opencode-ai-task/verify-review-handoff.py")
+HEAD, BASE = "a" * 40, "b" * 40
+FINDING = {"severity": "high", "path": "a.py", "line": 1, "evidence": "bad",
+           "impact": "failure", "correction": "fix"}
+CRITERION = {"requirement": "feature", "source": "issue #3", "status": "met",
+             "evidence": "test", "correction": ""}
+RESULT = {"verdict": "pass", "coverage": ["a.py"], "requirements": [CRITERION],
+          "findings": [], "limitations": []}
+
+class ChainTests(unittest.TestCase):
+    def test_priority_threshold_and_budget(self):
+        for severity in ("critical", "high"):
+            obj = {**RESULT, "verdict": "changes_required",
+                   "findings": [{**FINDING, "severity": severity}, {**FINDING, "severity": "medium"}]}
+            review.result(json.dumps(obj), ["a.py"])
+            for round_number in (1, 2):
+                decision, work = review.chain_decision(obj, ["a.py"], round_number)
+                self.assertEqual(decision, "revise")
+                self.assertEqual(len(work["findings"]), 1)
+                self.assertIn(work["findings"][0]["priority"], ("P0", "P1"))
+            self.assertEqual(review.chain_decision(obj, ["a.py"], 3), ("escalate", {}))
+        for severity in ("medium", "low"):
+            obj = {**RESULT, "findings": [{**FINDING, "severity": severity}]}
+            self.assertEqual(review.result(json.dumps(obj), ["a.py"])["verdict"], "pass")
+            self.assertEqual(review.chain_decision(obj, ["a.py"], 3), ("ready", {}))
+
+    def test_unmet_criteria_and_incomplete_evidence(self):
+        obj = {**RESULT, "verdict": "changes_required",
+               "requirements": [{**CRITERION, "status": "unmet", "correction": "implement"}]}
+        decision, work = review.chain_decision(obj, ["a.py"], 1)
+        self.assertEqual(decision, "revise")
+        self.assertEqual(work["requirements"][0]["priority"], "P1")
+        for change in ({"verdict": "incomplete"}, {"coverage": []}, {"limitations": ["unknown"]},
+                       {"requirements": [{**CRITERION, "status": "unverified"}]}):
+            self.assertEqual(review.chain_decision({**RESULT, **change}, ["a.py"], 1), ("escalate", {}))
+
+    def test_required_ci_fails_closed(self):
+        good = {"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "r0w4n/example"}):
+            for rows, expected in (([good], True), ([], False),
+                    ([{**good, "head_sha": BASE}], False),
+                    ([{**good, "conclusion": "skipped"}], False),
+                    ([good, {**good, "status": "in_progress"}], False)):
+                with patch.object(review, "pages", return_value=[{"check_runs": rows}]):
+                    self.assertEqual(review.required_checks_green(HEAD, ["CI"]), expected)
+            with self.assertRaises(ValueError):
+                review.required_checks_green(HEAD, [])
+
+    def test_handoff_exact_provenance_and_scope(self):
+        env = {"PR_NUMBER": "42", "COMMENT_ID": "5", "AUTO_REVIEW_ROUND": "1",
+               "REPOSITORY": "r0w4n/example", "APPROVED_BASE_BRANCH": "main",
+               "EXPECTED_PR_AUTHOR": "central-ai-publisher[bot]", "REQUIRED_AUTHOR": "r0w4n",
+               "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "pull_request_target"}
+        p = {"number": 42, "state": "open", "merged": False,
+             "base": {"ref": "main", "sha": BASE},
+             "head": {"ref": "ai/issue-3", "repo": {"full_name": env["REPOSITORY"]}, "sha": HEAD},
+             "user": {"login": env["EXPECTED_PR_AUTHOR"]}}
+        event = {"action": "opened", "number": 42, "pull_request": {"user": p["user"]}}
+        marker = f"<!-- central-ai-chain-handoff run=10 attempt=1 round=1 head={HEAD} base={BASE} -->"
+        work = {"findings": [{**FINDING, "priority": "P1"}], "requirements": []}
+        c = {"id": 5, "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+             "created_at": "a", "updated_at": "a", "body": marker + "\n" + json.dumps(work)}
+        gate.verify(p, c, event, env)
+        for changed in ({"AUTO_REVIEW_ROUND": "3"}, {"AUTO_REVIEW_ROUND": "2"},
+                        {"GITHUB_RUN_ID": "11"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"COMMENT_ID": "6"}):
+            with self.assertRaises(ValueError):
+                gate.verify(p, c, event, {**env, **changed})
+        for changed in ({"user": {"login": "r0w4n", "type": "User"}}, {"updated_at": "b"},
+                        {"issue_url": c["issue_url"] + "0"},
+                        {"body": marker + "\n" + json.dumps({"findings": [{**FINDING, "severity": "medium", "priority": "P2"}], "requirements": []})}):
+            with self.assertRaises(ValueError):
+                gate.verify(p, {**c, **changed}, event, env)
+        for key in ("head", "base"):
+            stale = copy.deepcopy(p)
+            stale[key]["sha"] = "c" * 40
+            with self.assertRaises(ValueError):
+                gate.verify(stale, c, event, env)
+        owner = {"login": "r0w4n", "type": "User"}
+        origin = {"id": 99, "user": owner, "body": "/ai review", "issue_url": c["issue_url"],
+                  "created_at": "a", "updated_at": "a"}
+        command_event = {"action": "created", "issue": {"number": 42, "pull_request": {"url": "pr"}},
+                         "sender": owner, "comment": origin}
+        command_env = {**env, "GITHUB_EVENT_NAME": "issue_comment"}
+        gate.verify(p, c, command_event, command_env, origin)
+        with self.assertRaises(ValueError):
+            gate.verify(p, c, command_event, command_env, {**origin, "body": "cancel", "updated_at": "b"})
+
+    def test_workflow_has_fixed_dag_and_no_merge(self):
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        self.assertEqual(workflow.count("uses: ./.github/workflows/adversarial-review.yml"), 3)
+        self.assertEqual(workflow.count("uses: ./.github/workflows/opencode-ai-task.yml"), 2)
+        self.assertNotIn("revise3:", workflow)
+        self.assertNotIn("gh pr merge", workflow)
+        self.assertNotIn("merge_pull_request", workflow)
+        self.assertIn("needs.revise2.outputs.revision_head", workflow)
+        self.assertIn("needs.review3.outputs.decision", workflow)
+
+if __name__ == "__main__":
+    unittest.main()

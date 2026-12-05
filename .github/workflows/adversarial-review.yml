@@ -65,7 +65,6 @@ jobs:
       pull-requests: write
       issues: read
       actions: read
-      checks: read
     outputs:
       sha: ${{ steps.authorise.outputs.sha }}
       base: ${{ steps.authorise.outputs.base }}

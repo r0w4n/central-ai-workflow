@@ -352,7 +352,8 @@ def prepare_round():
     check_pr(p)
     assert_chain_origin(p)
     require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
-    require(not p.get("draft"), "Draft PR requires human intervention")
+    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
+            "An automatically opened draft requires an explicit owner review command")
     number = auto_round()
     require(number in (1, 2, 3), "Invalid review round")
     sha, base = head(p), p["base"]["sha"]
@@ -372,7 +373,8 @@ def prepare_round():
     p = pr()
     check_pr(p)
     assert_chain_origin(p)
-    require(not p.get("draft") and same_snapshot(p, sha, base), "PR changed before review request")
+    require(same_snapshot(p, sha, base), "PR changed before review request")
+    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment", "PR became a draft")
     body = chain_marker("review", number, sha, base) + "\nIndependent review requested by the trusted workflow."
     require(not any(bot_comment(c) and c.get("body") == body
                     for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
@@ -390,12 +392,12 @@ def final_chain():
     sha, base = os.environ.get("FINAL_HEAD", ""), os.environ.get("FINAL_BASE", "")
     ready = (os.environ.get("FINAL_DECISION") == "ready" and
              os.environ.get("FINAL_RESULT") == "success" and
-             SHA.fullmatch(sha) and SHA.fullmatch(base) and not p.get("draft") and
+             SHA.fullmatch(sha) and SHA.fullmatch(base) and
              same_snapshot(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # No merge API call exists in this phase. The latest independently reviewed
     # snapshot must still match even to announce readiness.
-    status = "ready for human merge review" if ready else "escalated to human"
+    status = ("passed - draft requires owner readiness" if p.get("draft") else "ready for human merge review") if ready else "escalated to human"
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n"
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
@@ -412,8 +414,8 @@ def authorise():
     issue = check_pr(p)
     sha, base = head(p), p["base"]["sha"]
     if auto_round():
-        require(not p.get("draft"), "Draft PR cannot enter the automatic review chain")
-        require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])), "Mandatory CI not green")
+        require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
+                "An automatically opened draft requires an explicit owner review command")
     claim_id = claim(cid, sha)
     try:
         context = review_context(p, issue, cid)
@@ -568,7 +570,7 @@ def chain_decision(obj, expected_paths, round_number):
         if round_number < 3 and obj["verdict"] == "changes_required":
             return "revise", {"findings": findings, "requirements": unmet}
         return "escalate", {}
-    if (obj["verdict"] != "incomplete" and set(obj["coverage"]) == set(expected_paths)
+    if (obj["verdict"] == "pass" and set(obj["coverage"]) == set(expected_paths)
             and all(c["status"] == "met" for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}

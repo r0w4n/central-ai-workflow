@@ -397,7 +397,7 @@ jobs:
           if [ "${EXISTING_STATUS}" = completed ] || [ "${EXISTING_STATUS}" = rejected ]; then
             PROCEED=false
             REASON="comment ${COMMENT_ID} was already processed (${EXISTING_STATUS})"
-          elif [ -n "${EXISTING_STATUS}" ] && [ "${EVENT_NAME}" != workflow_dispatch ] && [ "${EVENT_RUN_ATTEMPT}" -le 1 ]; then
+          elif [ -n "${EXISTING_STATUS}" ] && { [ "${AUTO_REVIEW_ROUND}" != 0 ] || { [ "${EVENT_NAME}" != workflow_dispatch ] && [ "${EVENT_RUN_ATTEMPT}" -le 1 ]; }; }; then
             PROCEED=false
             REASON="comment ${COMMENT_ID} already has a revision run; use manual retry after a failure"
           elif [ "${DRY_RUN}" = true ]; then

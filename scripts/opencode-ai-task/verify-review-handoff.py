@@ -4,13 +4,14 @@ import json
 import os
 import re
 import sys
+import subprocess
 from pathlib import Path
 
 def require(ok):
     if not ok:
         raise ValueError("Invalid automatic review handoff")
 
-def verify(p, c, event, env):
+def verify(p, c, event, env, live_origin=None):
     n, round_number = env["PR_NUMBER"], env["AUTO_REVIEW_ROUND"]
     require(re.fullmatch(r"[1-9][0-9]*", n) and round_number in ("1", "2"))
     require(str(p["number"]) == n and p["state"] == "open" and not p["merged"])
@@ -29,6 +30,10 @@ def verify(p, c, event, env):
                 event["comment"]["user"]["type"] == "User" and
                 event["comment"]["user"]["login"] == env["REQUIRED_AUTHOR"] and
                 event["comment"]["body"].strip() == "/ai review")
+        require(isinstance(live_origin, dict) and live_origin["id"] == event["comment"]["id"] and
+                live_origin["user"]["login"] == env["REQUIRED_AUTHOR"] and live_origin["user"]["type"] == "User" and
+                live_origin["issue_url"] == f"https://api.github.com/repos/{env['REPOSITORY']}/issues/{n}" and
+                live_origin["created_at"] == live_origin["updated_at"] and live_origin["body"].strip() == "/ai review")
     else:
         require(False)
     require(c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot" and
@@ -56,8 +61,14 @@ def verify(p, c, event, env):
 
 if __name__ == "__main__":
     try:
-        verify(json.loads(os.environ["PR_DATA"]), json.loads(os.environ["COMMENT_DATA"]),
-               json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()), os.environ)
-    except (ValueError, KeyError, TypeError, OSError):
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        origin = None
+        if os.environ["GITHUB_EVENT_NAME"] == "issue_comment":
+            cid = event["comment"]["id"]
+            require(type(cid) is int and cid > 0)
+            origin = json.loads(subprocess.check_output(["gh", "api",
+                f"repos/{os.environ['REPOSITORY']}/issues/comments/{cid}"], timeout=30))
+        verify(json.loads(os.environ["PR_DATA"]), json.loads(os.environ["COMMENT_DATA"]), event, os.environ, origin)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         print("Automatic review handoff refused.", file=sys.stderr)
         sys.exit(1)
