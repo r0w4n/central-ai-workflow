@@ -59,10 +59,59 @@ def check_pr(p):
             "Linked issue is not active and authorised")
     return issue
 
+def auto_round():
+    value = os.environ.get("AUTO_ROUND", "0")
+    require(value in ("0", "1", "2", "3"), "Invalid review round")
+    return int(value)
+
+
+def chain_marker(kind, round_number, sha, base):
+    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch(r"[1-9][0-9]*", run) and re.fullmatch(r"[1-9][0-9]*", attempt),
+            "Invalid chain identity")
+    require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid chain snapshot")
+    require(kind in ("review", "handoff") and round_number in (1, 2, 3), "Invalid chain stage")
+    return f"<!-- central-ai-chain-{kind} run={run} attempt={attempt} round={round_number} head={sha} base={base} -->"
+
+
+def bot_comment(c):
+    user = c.get("user") or {}
+    return user.get("login") == "github-actions[bot]" and user.get("type") == "Bot" and c.get("issue_url", "").endswith("/issues/" + os.environ["PR_NUMBER"])
+
+
+def assert_chain_origin(p):
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    name = os.environ["GITHUB_EVENT_NAME"]
+    if name == "pull_request_target":
+        require(event.get("action") == "opened" and event.get("number") == p["number"]
+                and event.get("pull_request", {}).get("user", {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"],
+                "Not an authorised AI PR creation")
+    else:
+        require(name == "issue_comment" and event.get("action") == "created"
+                and event.get("sender", {}).get("login") == OWNER
+                and event.get("issue", {}).get("number") == p["number"]
+                and bool(event.get("issue", {}).get("pull_request")), "Unauthorised chain trigger")
+        original = event.get("comment", {})
+        require(type(original.get("id")) is int, "Missing owner command")
+        live = api(f"{repo()}/issues/comments/{original['id']}")
+        require((live.get("user") or {}).get("login") == OWNER and
+                (live.get("user") or {}).get("type") == "User" and
+                live.get("issue_url", "").endswith("/issues/" + str(p["number"])) and
+                live.get("created_at") == live.get("updated_at") and
+                live.get("body", "").strip() == "/ai review", "Invalid owner review command")
+
+
 def assert_comment(p):
     cid = os.environ["COMMENT_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
     c = api(f"{repo()}/issues/comments/{cid}")
+    if auto_round():
+        assert_chain_origin(p)
+        require(head(p) == os.environ["EXPECTED_HEAD"], "Chain head changed")
+        expected = chain_marker("review", auto_round(), head(p), p["base"]["sha"])
+        require(bot_comment(c) and c.get("body") == expected + "\nIndependent review requested by the trusted workflow.",
+                "Untrusted chain review request")
+        return cid
     require(os.environ["TRIGGER_ACTOR"].lower() == OWNER and
             c["user"]["login"].lower() == OWNER and c["user"]["type"] == "User",
             "Only authorised human can request review")
@@ -110,7 +159,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|handoff|status) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -406,7 +455,8 @@ def publish():
         if criterion["correction"]:
             lines.append(f"Correction: {criterion['correction']}")
     for f in obj["findings"]:
-        lines += ["", f"{f['severity'].upper()}: {f['path']}:{f['line']}",
+        priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}[f["severity"]]
+        lines += ["", f"{priority} ({f['severity'].upper()}): {f['path']}:{f['line']}",
                   f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]
     if not obj["findings"]:
         lines += ["", "No findings reported."]
@@ -415,7 +465,34 @@ def publish():
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
-           + "Advisory only. No code or merge status was changed. A human decides the next step.")
+           + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
+              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step."))
+    if auto_round():
+        decision, work = chain_decision(obj, expected, auto_round())
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            if decision == "revise":
+                require(same_snapshot(pr(), sha, base), "Review became stale before handoff")
+                payload = json.dumps(work, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
+                body = chain_marker("handoff", auto_round(), sha, base) + "\n" + payload
+                row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
+                require(type(row.get("id")) is int and row["id"] > 0, "Missing handoff comment ID")
+                output.write(f"handoff_id={row['id']}\n")
+            output.write(f"decision={decision}\n")
+
+
+def chain_decision(obj, expected_paths, round_number):
+    require(round_number in (1, 2, 3), "Invalid round")
+    findings = [{**f, "priority": {"critical": "P0", "high": "P1"}[f["severity"]]}
+                for f in obj["findings"] if f["severity"] in ("critical", "high")]
+    unmet = [{**c, "priority": "P1"} for c in obj["requirements"] if c["status"] == "unmet"]
+    if findings or unmet:
+        if round_number < 3 and obj["verdict"] == "changes_required":
+            return "revise", {"findings": findings, "requirements": unmet}
+        return "escalate", {}
+    if (obj["verdict"] != "incomplete" and set(obj["coverage"]) == set(expected_paths)
+            and all(c["status"] == "met" for c in obj["requirements"]) and not obj["limitations"]):
+        return "ready", {}
+    return "escalate", {}
 
 
 if __name__ == "__main__":
