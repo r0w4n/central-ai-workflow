@@ -3,10 +3,23 @@
 import json
 import os
 import re
+from pathlib import Path
 from datetime import datetime, timezone
 
 import review
 from recovery_policy import eligible, decide
+
+def event_target(event_name, event):
+    if event_name != "pull_request_target":
+        return None
+    p = event.get("pull_request") or {}
+    if event.get("action") not in ("opened", "ready_for_review", "reopened") or type(p.get("number")) is not int:
+        raise ValueError("Invalid immediate review event")
+    sha = (p.get("head") or {}).get("sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Invalid immediate event head")
+    return p["number"], sha
+
 
 def scan():
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -26,7 +39,9 @@ def scan():
         return [r for status in ("queued", "in_progress", "waiting", "pending", "requested")
                 for page in review.pages(f"{endpoint}/actions/workflows/{router}/runs?status={status}&per_page=100")
                 for r in page["workflow_runs"]]
-    prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    target = event_target(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()))
+    prs = ([review.api(f"{endpoint}/pulls/{target[0]}")] if target else
+           [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page])
     for candidate in prs:
         if not eligible(candidate, repository, base, author):
             continue
@@ -38,6 +53,8 @@ def scan():
                 continue
             review.check_pr(p)
             sha, base_sha = p["head"]["sha"], p["base"]["sha"]
+            if target and sha != target[1]:
+                continue
             comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
             action, attempt = decide(p, comments, active_runs(), datetime.now(timezone.utc))
             print(f"PR #{n}: {action}")
@@ -50,7 +67,10 @@ def scan():
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
                 continue
-            if action != "dispatch" or not review.required_checks_green(sha, required):
+            # The immediate trigger may queue a review before CI completes; the
+            # bounded chain performs its own mandatory exact-head CI wait.
+            # Recovery scans do not spend attempts while CI is red or missing.
+            if action != "dispatch" or (not target and not review.required_checks_green(sha, required)):
                 continue
             if not review.same_snapshot(review.pr(), sha, base_sha):
                 continue

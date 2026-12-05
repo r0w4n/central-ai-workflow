@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
 import recovery_policy as policy
+from reconcile import event_target
 
 HEAD, BASE = "a"*40, "b"*40
 REPO = "r0w4n/example"
@@ -26,6 +27,16 @@ def decide(comments=(), runs=()):
     return policy.decide(PR, comments, runs, NOW)
 
 class Recovery(unittest.TestCase):
+    def test_immediate_event_is_pinned(self):
+        event = {"action": "opened", "pull_request": PR}
+        self.assertEqual(event_target("pull_request_target", event), (42, HEAD))
+        self.assertIsNone(event_target("schedule", {}))
+        for action in ("synchronize", "closed"):
+            with self.assertRaises(ValueError):
+                event_target("pull_request_target", {**event, "action": action})
+        with self.assertRaises(ValueError):
+            event_target("pull_request_target", {**event, "pull_request": {**PR, "head": {"sha": "bad"}}})
+
     def test_missing_startup_failure_and_abandoned_review(self):
         self.assertEqual(decide(), ("dispatch", 1))
         self.assertEqual(decide(runs=[{"status":"completed","conclusion":"startup_failure"}]), ("dispatch",1))
