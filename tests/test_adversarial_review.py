@@ -38,17 +38,41 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review.result(json.dumps(self.valid), ["a.py"])["verdict"], "pass")
 
     def test_incomplete_and_blocking_cannot_pass(self):
-        for change in ({"coverage": []}, {"limitations": ["missing context"]},
-                       {"findings": [{"severity": "high", "path": "a.py", "line": 1,
-                                      "evidence": "bug", "impact": "crash", "correction": "fix"}]}):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                review.result(json.dumps({**self.valid, **change}), ["a.py"])
+        finding = {"severity": "high", "path": "a.py", "line": 1,
+                   "evidence": "bug", "impact": "crash", "correction": "fix"}
+        for change, expected in (
+            ({"coverage": []}, "incomplete"),
+            ({"limitations": ["missing context"]}, "incomplete"),
+            ({"findings": [finding]}, "changes_required"),
+            ({"findings": [finding], "coverage": []}, "changes_required"),
+            ({"verdict": "incomplete"}, "incomplete"),
+            ({"verdict": "changes_required"}, "incomplete"),
+        ):
+            with self.subTest(change=change):
+                obj = review.result(json.dumps({**self.valid, **change}), ["a.py"])
+                self.assertEqual(obj["verdict"], expected)
+                decision, _ = review.chain_decision(obj, ["a.py"], 1)
+                self.assertEqual(decision, "revise" if expected == "changes_required" else "escalate")
+
+    def test_pr182_contradictory_pass_retains_evidence(self):
+        obj = {**self.valid, "limitations": ["mandatory mobile criterion not verified"],
+               "requirements": [{**self.criterion, "status": "unverified"}]}
+        validated = review.result(json.dumps(obj), ["a.py"])
+        self.assertEqual(validated["verdict"], "incomplete")
+        self.assertEqual(validated["limitations"], obj["limitations"])
+        self.assertEqual(validated["requirements"], obj["requirements"])
+        self.assertEqual(review.chain_decision(validated, ["a.py"], 1), ("escalate", {}))
 
     def test_requirements_gate(self):
-        for criteria in ([], [{**self.criterion, "status": "unverified"}],
-                         [{**self.criterion, "status": "unmet", "correction": "Implement it"}]):
-            with self.subTest(criteria=criteria), self.assertRaises(ValueError):
-                review.result(json.dumps({**self.valid, "requirements": criteria}), ["a.py"])
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**self.valid, "requirements": []}), ["a.py"])
+        for criteria, expected in (
+            ([{**self.criterion, "status": "unverified"}], "incomplete"),
+            ([{**self.criterion, "status": "unmet", "correction": "Implement it"}], "changes_required"),
+        ):
+            with self.subTest(criteria=criteria):
+                self.assertEqual(review.result(json.dumps({**self.valid, "requirements": criteria}),
+                                               ["a.py"])["verdict"], expected)
         absent = {**self.criterion, "status": "unmet", "correction": "Implement missing feature"}
         payload = {**self.valid, "verdict": "changes_required", "requirements": [absent]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "changes_required")
@@ -126,7 +150,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_malformed_and_unknown_file(self):
         for value in ("not JSON", json.dumps({**self.valid, "coverage": ["b.py"]}),
-                      json.dumps({**self.valid, "verdict": "changes_required"})):
+                      json.dumps({**self.valid, "verdict": "unknown"})):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 review.result(value, ["a.py"])
 
@@ -231,6 +255,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('remaining=$((deadline - SECONDS))', workflow)
         self.assertIn('timeout "$remaining" env -i', workflow)
         self.assertIn('for attempt in 1 2; do', workflow)
+        self.assertIn('validation_error="$(python3', workflow)
+        self.assertIn('Prior attempt failed trusted validation: %s', workflow)
         self.assertIn('validate-local "$REVIEW_WORKSPACE/manifest.json"', workflow)
         self.assertIn('[ "$((deadline - SECONDS))" -lt 60 ]', workflow)
         self.assertIn('echo "exit_code=$status" >> "$GITHUB_OUTPUT"', workflow)
