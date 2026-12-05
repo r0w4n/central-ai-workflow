@@ -57,7 +57,8 @@ jobs:
       (inputs.auto_round == 0 && github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && format('{0}', github.event.issue.number) == inputs.pr_number && format('{0}', github.event.comment.id) == inputs.comment_id) ||
       (inputs.auto_round >= 1 && inputs.auto_round <= 3 &&
        ((github.event_name == 'pull_request_target' && github.event.action == 'opened' && format('{0}', github.event.pull_request.number) == inputs.pr_number) ||
-        (github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.sender.login == 'r0w4n' && github.event.issue.pull_request && format('{0}', github.event.issue.number) == inputs.pr_number)))
+        (github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.sender.login == 'r0w4n' && github.event.issue.pull_request && format('{0}', github.event.issue.number) == inputs.pr_number) ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.pr_number == inputs.pr_number)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -87,7 +88,7 @@ jobs:
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
-        run: cp automation/scripts/adversarial-review/{parse_events,review}.py "$RUNNER_TEMP/review-input/"
+        run: cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy}.py "$RUNNER_TEMP/review-input/"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
