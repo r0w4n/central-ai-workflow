@@ -513,12 +513,16 @@ def result(text, expected_paths):
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
-    if obj["verdict"] == "pass":
-        require(not blocking and not unmet and not unverified and not obj["limitations"]
-                and set(obj["coverage"]) == set(expected_paths),
-                "A pass requires complete coverage, met requirements and no blocking findings or limitations")
-    if obj["verdict"] == "changes_required":
-        require(blocking or unmet, "Changes required needs material evidence or an unmet requirement")
+    # Derive the actionable verdict from validated evidence. Never promote
+    # explicit model uncertainty or an unsupported defect claim to a pass.
+    # Malformed evidence still fails validation above.
+    if blocking or unmet:
+        obj["verdict"] = "changes_required"
+    elif (unverified or obj["limitations"] or set(obj["coverage"]) != set(expected_paths)
+          or obj["verdict"] != "pass"):
+        obj["verdict"] = "incomplete"
+    else:
+        obj["verdict"] = "pass"
     return obj
 
 def validate_local():
