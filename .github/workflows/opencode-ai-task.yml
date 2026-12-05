@@ -1224,74 +1224,7 @@ jobs:
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
               bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
-            if grep -q '^proceed=true.*action=remediate            REASON="No safe reproducible change identified; human review is required. Automatic retries stopped." \
-            SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
-            bash automation/scripts/opencode-ai-task/remediation-status.sh
-          echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
-
-      - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ "${ATTEMPT}" -ge "${REMEDIATION_MAX_ATTEMPTS}" ] 2>/dev/null && [ -n "${REMEDIATION_MAX_ATTEMPTS}" ]; then
-            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-              bash automation/scripts/opencode-ai-task/remediation-status.sh
-            echo "::notice::Remediation limit reached for PR #${PR_NUMBER}; escalated to a human."
-            exit 0
-          fi
-          STATUS=failed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-            bash automation/scripts/opencode-ai-task/remediation-status.sh
-          if [ -z "${CALLER_WORKFLOW}" ]; then
-            echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
-            exit 0
-          fi
-          gh workflow run "${CALLER_WORKFLOW}" --repo "${REPOSITORY}" \
-            -f task_mode=remediation \
-            -f pr_number="${PR_NUMBER}" \
-            -f remediation_event="${REMEDIATION_EVENT}" \
-            -f remediation_max_attempts="${REMEDIATION_MAX_ATTEMPTS}" \
-            -f remediation_run_id="${REMEDIATION_RUN_ID}" \
-            -f dry_run=false
-          echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
-      - name: Record failed revision on the pull request
-        if: needs.authorise.outputs.task_mode == 'revision'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          STATUS: failed
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash automation/scripts/opencode-ai-task/revision-status.sh
-      - name: Dispatch bounded conflict recovery after a revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && inputs.caller_workflow != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          # The remediation gate independently verifies a dirty, authorised
-          # PR and enforces the existing per-episode attempt limit.
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
-            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
-      - name: Comment on the source issue
-        if: needs.authorise.outputs.task_mode == 'implementation'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          IMPLEMENT_RESULT: ${{ needs.implement.result }}
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-          PUBLISH_RESULT: ${{ needs.publish.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash automation/scripts/opencode-ai-task/notify-failure.sh
- <<<"${GATE_OUT}" &&
+            if grep -q '^proceed=true.*action=remediate$' <<<"${GATE_OUT}" &&
                grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
               STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
                 bash automation/scripts/opencode-ai-task/remediation-status.sh
@@ -1326,13 +1259,8 @@ jobs:
             echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
             exit 0
           fi
-          gh workflow run "${CALLER_WORKFLOW}" --repo "${REPOSITORY}" \
-            -f task_mode=remediation \
-            -f pr_number="${PR_NUMBER}" \
-            -f remediation_event="${REMEDIATION_EVENT}" \
-            -f remediation_max_attempts="${REMEDIATION_MAX_ATTEMPTS}" \
-            -f remediation_run_id="${REMEDIATION_RUN_ID}" \
-            -f dry_run=false
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,dry_run:"false"}}' |
+            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
           echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
       - name: Record failed revision on the pull request
         if: needs.authorise.outputs.task_mode == 'revision'
