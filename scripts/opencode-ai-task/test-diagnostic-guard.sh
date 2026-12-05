@@ -55,6 +55,25 @@ expect 75 guard "$cmd"
 printf 'corrected\n' >source.txt
 expect 0 guard "$cmd"
 echo 'PASS: fixed command can succeed without suppressing other failures'
+# Historical diagnostics are not silently discarded: without a successful
+# focused project check on the final patch they still block completion.
+rm -f "$AI_GUARD_STATE"/*.pending "$AI_GUARD_STATE"/*.project-pass
+expect 1 guard $'# ai-project-check: old build\nfalse'
+printf 'new final source\n' >source.txt
+expect 42 finish_diagnostic_attempt 0
+expect 0 guard $'# ai-project-check: fresh build\ntrue'
+expect 0 finish_diagnostic_attempt 0
+[ "$(find "$AI_GUARD_STATE" -name '*.pending' | wc -l)" -eq 1 ]
+expect 1 guard $'# ai-project-check: current failure\nfalse # current'
+expect 42 finish_diagnostic_attempt 0
+# A successful retry of the very same check clears its own record.
+cmd=$'# ai-project-check: current verification\ntest -e "$RUNNER_TEMP/verified"'
+expect 1 guard "$cmd"
+touch "$RUNNER_TEMP/verified"
+expect 0 guard "$cmd"
+# Unrelated current failures still block.
+expect 42 finish_diagnostic_attempt 0
+echo 'PASS: historical failures are auditable; current failures remain blocking'
 # Inspect production caps without waiting five minutes.
 mkdir -p "$tmp/mock-bin"
 cat >"$tmp/mock-bin/timeout" <<'MOCK'

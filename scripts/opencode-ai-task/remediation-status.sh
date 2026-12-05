@@ -58,7 +58,7 @@ checks_list() {
     in_progress)
       echo "### Automatic remediation in progress"
       echo
-      echo "OpenCode is automatically remediating failed CI checks on this pull request: **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**."
+      echo "OpenCode is automatically reviewing a recovered implementation or remediating failed CI checks: **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**."
       echo
       echo "#### Failing checks"
       echo
@@ -130,7 +130,10 @@ checks_list() {
     ready-for-review)
       echo "### Automatic remediation successful — ready for human review"
       echo
-      echo "All checks pass and the pull request merges cleanly after automatic remediation (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). The pull request is ready for your functional review and merge approval; nothing is merged automatically."
+      echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). The pull request is ready for your functional review and merge approval; nothing is merged automatically."
+      if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
+        echo; head -c 6000 "$SUMMARY_FILE"; echo
+      fi
       ;;
   esac
   if [ -n "$RUN_URL" ]; then

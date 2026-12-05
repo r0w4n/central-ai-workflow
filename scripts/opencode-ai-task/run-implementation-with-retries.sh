@@ -9,7 +9,7 @@ for attempt in 1 2 3; do
   prompt="$(cat "${INSTRUCTIONS_FILE}")"
   if [ "$attempt" -gt 1 ]; then
     prompt+=$'\n\n'
-    prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent exhausted its time limit. Do not repeat unchanged failing diagnostics."
+    prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent was interrupted or left unresolved validation. Inspect the diagnostic evidence and run the relevant focused checks on the final source; do not repeat unchanged failing diagnostics."
   fi
   echo "::notice::Initial implementation attempt $attempt of 3."
   rc=0
@@ -21,7 +21,15 @@ for attempt in 1 2 3; do
   # GNU timeout returns 124 on deadline or 137 if SIGKILL is required.
   # 137 can also indicate another SIGKILL (e.g. OOM), so only retry after
   # the same safe checkpoint checks, within the bounded attempt budget.
-  if { [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; } || [ "$attempt" -eq 3 ]; then
+  # Exit 42 is recoverable only when the diagnostic hook registered; a
+  # missing guard is an infrastructure/configuration failure, not agent work.
+  recoverable=false
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    recoverable=true
+  elif [ "$rc" -eq 42 ] && [ -n "${AI_GUARD_STATE:-}" ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
+    recoverable=true
+  fi
+  if [ "$recoverable" != true ] || [ "$attempt" -eq 3 ]; then
     exit "$rc"
   fi
   echo "::warning::Agent interrupted (exit ${rc}); attempting safe checkpoint before retry."

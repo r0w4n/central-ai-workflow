@@ -790,8 +790,8 @@ jobs:
           Required workflow:
           1. Create and switch to local branch ${BRANCH} from this checkout.
           2. Follow AGENTS.md and project guidance.
-          3. Reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
-          4. Fix the root cause of every listed failing check. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
+          3. For an incomplete recovery checkpoint, review every original issue acceptance criterion against the existing diff and the fresh PR CI results, even when there are no failing checks. Fix omissions only. If no change is needed, run focused verification and write a summary of the requirements checked; include the exact line "Completion review: complete" only when all requirements and focused validation are satisfied. Otherwise explain the unresolved work. For normal remediation, reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
+          4. Fix the root cause of every listed failing check and any confirmed original requirement omission. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
           5. Run the focused project checks that failed, plus directly affected neighbours, before finishing. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test.
           6. Check for merge conflicts against the pinned approved target commit ${TARGET_SHA} even if there are no failed CI checks (a dirty PR may not run CI). Resolve conflicts by rebasing onto that commit, preserving existing PR work; do not merge the target branch. Commit the finished change with linear history and a conventional commit referencing PR #${PR_NUMBER}.
           7. Write a concise summary to ${PR_SUMMARY_FILE}: the root cause, what you changed for each failing check, validation results, and anything uncertain. This summary is published on the pull request.
@@ -1161,7 +1161,9 @@ jobs:
       pull-requests: write
       contents: read
       actions: write
+      checks: read
     env:
+      EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
       PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
@@ -1211,6 +1213,24 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md"
+          # A successful no-change completion review is not a failed CI repair.
+          # Re-read live head/checks using the same authorised episode before
+          # recording readiness. Any uncertainty remains an escalation.
+          if [ "${REMEDIATION_EVENT}" = checks-passed ] &&
+             grep -Fxq 'Completion review: complete' "${SUMMARY_FILE}"; then
+            GATE_OUT="$(REMEDIATION_EVENT=checks-passed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
+              CURRENT_RUN_ID="${RUN_ID}" REPOSITORY="${REPOSITORY}" PR_NUMBER="${PR_NUMBER}" \
+              REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
+              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
+              bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
+            if grep -q '^proceed=true.*action=remediate$' <<<"${GATE_OUT}" &&
+               grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
+              STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
+                bash automation/scripts/opencode-ai-task/remediation-status.sh
+              exit 0
+            fi
+          fi
           STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
             REASON="No safe reproducible change identified; human review is required. Automatic retries stopped." \
             SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
@@ -1239,13 +1259,8 @@ jobs:
             echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
             exit 0
           fi
-          gh workflow run "${CALLER_WORKFLOW}" --repo "${REPOSITORY}" \
-            -f task_mode=remediation \
-            -f pr_number="${PR_NUMBER}" \
-            -f remediation_event=checks-failed \
-            -f remediation_max_attempts="${REMEDIATION_MAX_ATTEMPTS}" \
-            -f remediation_run_id="${REMEDIATION_RUN_ID}" \
-            -f dry_run=false
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,dry_run:"false"}}' |
+            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
           echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
       - name: Record failed revision on the pull request
         if: needs.authorise.outputs.task_mode == 'revision'
