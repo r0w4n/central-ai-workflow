@@ -56,7 +56,7 @@ MOCK
 chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH"
 jq -n --arg head "$BASE_SHA" --arg base "$TARGET_SHA" --arg branch "$BRANCH"   '{number:42,state:"open",merged:false,mergeable:true,user:{login:"dependabot[bot]",type:"Bot"},base:{ref:"main",sha:$base,repo:{full_name:"r0w4n/example"}},head:{ref:$branch,sha:$head,repo:{full_name:"r0w4n/example"}}}' >"$tmp/pr.json"
-jq -n '{id:123,issue_url:"https://api.github.com/repos/r0w4n/example/issues/42",user:{login:"r0w4n",type:"User"},body:"/ai revise Fix CI"}' >"$tmp/comment.json"
+jq -n '{id:123,created_at:"2026-12-01T12:00:00Z",updated_at:"2026-12-01T12:00:00Z",issue_url:"https://api.github.com/repos/r0w4n/example/issues/42",user:{login:"r0w4n",type:"User"},body:"/ai revise Fix CI"}' >"$tmp/comment.json"
 out="$(bash "$here/revision-router.sh")"
 grep -q '^proceed=true ' <<<"$out"
 grep -Fx 'pr_kind=dependabot' <<<"$out"
@@ -71,6 +71,12 @@ if env COMMENT_SHA256=wrong bash "$here/publish-pr.sh" >"$tmp/wrong-pin.log" 2>&
 fi
 grep -F "Dependabot authorisation pins no longer match" "$tmp/wrong-pin.log"
 [ "$(git --git-dir="$REMOTE_URL" rev-parse "refs/heads/$BRANCH")" = "$BASE_SHA" ]
+cp "$tmp/comment.json" "$tmp/original-comment.json"
+jq '.updated_at = "2026-12-02T12:00:00Z"' "$tmp/comment.json" >"$tmp/edited-comment.json"
+mv "$tmp/edited-comment.json" "$tmp/comment.json"
+reject bash "$here/publish-pr.sh"
+[ "$(git --git-dir="$REMOTE_URL" rev-parse "refs/heads/$BRANCH")" = "$BASE_SHA" ]
+cp "$tmp/original-comment.json" "$tmp/comment.json"
 bash "$here/publish-pr.sh"
 new="$(git --git-dir="$REMOTE_URL" rev-parse "refs/heads/$BRANCH")"
 [ "$new" != "$BASE_SHA" ]

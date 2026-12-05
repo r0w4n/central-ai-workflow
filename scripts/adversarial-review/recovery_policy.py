@@ -70,9 +70,17 @@ def terminal_evidence(comments, p):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed)."""
     rows = [c for c in comments if trusted(c, p)]
-    if any(HANDOFF.fullmatch(first(c)) for c in rows):
-        return "revision-handoff"
     head, base = p["head"]["sha"], p["base"]["sha"]
+    # An unfinished handoff may have pushed, even if its original snapshot is
+    # old. Reconcile it before replay. Completed handoffs only cover their own
+    # snapshot; they cannot suppress review after subsequent commits.
+    finished = {m[1] for c in rows if (m := re.fullmatch(
+        r"<!-- central-ai-chain-status run=([1-9][0-9]*) -->", first(c)))}
+    handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
+    if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
+        return "revision-handoff"
+    if any(first(c).endswith(f"head={head} base={base} -->") for c in handoffs):
+        return "revision-handoff"
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head and m[3] == base}
     for c in rows:

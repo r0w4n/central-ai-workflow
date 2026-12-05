@@ -51,7 +51,7 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|publi
       [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "missing checkpoint commit" >&2; exit 1; }
       echo "### Central AI revision checkpoint published — CI validation pending"
       echo
-      echo "Trusted publication preserved commit [`${COMMIT_SHA:0:12}`](https://github.com/${REPOSITORY}/commit/${COMMIT_SHA}). Local validation did not complete successfully; this is not a completed revision or a passing test result. Check CI on that exact commit and independently review the requested changes before accepting it. No automatic merge."
+      printf 'Trusted publication preserved commit [`%s`](https://github.com/%s/commit/%s). Local validation did not complete successfully; this is not a completed revision or a passing test result. Check CI on that exact commit and independently review the requested changes before accepting it.\n' "${COMMIT_SHA:0:12}" "$REPOSITORY" "$COMMIT_SHA"
       ;;
     published-pending-reconciliation)
       [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "missing published commit" >&2; exit 1; }
