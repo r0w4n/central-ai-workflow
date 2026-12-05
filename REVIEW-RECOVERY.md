@@ -120,6 +120,47 @@ obligation: losing a separate registration event cannot erase that work.
 
 ## Validation and release gate
 
+Live deployment used central [PR #53](https://github.com/r0w4n/central-ai-workflow/pull/53)
+and consumer [PR #198](https://github.com/r0w4n/Rudiment/pull/198), after owner
+approval and successful hosted checks. The first normal issue submission
+automatically produced [PR #200](https://github.com/r0w4n/Rudiment/pull/200),
+mandatory CI, and an independent [pass](https://github.com/r0w4n/Rudiment/pull/200#issuecomment-7443875565)
+for head `5f08a818f2c36f0e3f83d71fed63d7ba3f857778`. Four CI wake-ups completed
+with one reservation, request and verdict for that snapshot.
+
+For [PR #202](https://github.com/r0w4n/Rudiment/pull/202), the first controller
+[47559551429](https://github.com/r0w4n/Rudiment/actions/runs/47559551429) was
+deliberately cancelled before any step executed: GitHub allocated one cancelled
+job record, with an empty steps array, and the PR had no reservation. A later
+CI event started [47559763780](https://github.com/r0w4n/Rudiment/actions/runs/47559763780),
+which dispatched an independent [pass](https://github.com/r0w4n/Rudiment/pull/202#issuecomment-7444070760)
+and [final readiness](https://github.com/r0w4n/Rudiment/pull/202#issuecomment-7444089266)
+for head `348d12c92866f7b1af72be3e06453e84173250d6`. No cron run, owner review
+command or manually dispatched review was involved.
+
+### Additional P1 finding from the new-head probe
+
+Ordinary owner feedback automatically revised PR #200 to
+`077e1482c2c3e352f0fb39a02f34deeb30640602`. Its old pass was not inherited.
+The next CI run hit an npm registry HTTP 400 from the retired quick-audit
+endpoint. [Quality 47559573982](https://github.com/r0w4n/Rudiment/actions/runs/47559573982)
+failed; [Performance 47559574050](https://github.com/r0w4n/Rudiment/actions/runs/47559574050)
+succeeded. The Performance completion legitimately woke aggregate remediation,
+which detected the Quality failure. However, the source event's diagnostic run
+ID was then used as the CI retry target. The trusted retry gate required that
+successful Performance run to be failed and therefore rejected recovery.
+[Remediation 47560264851](https://github.com/r0w4n/Rudiment/actions/runs/47560264851)
+escalated after attempt one despite an eligible first-attempt Quality retry.
+
+This is another instance of treating a wake-up event as authoritative state.
+The central-only fix discovers actual failed first-attempt CI runs from live
+exact-head metadata. It validates repository, head repository, branch, PR/base
+association and run state, then preserves the existing sticky reservation and
+pre-POST revalidation. The diagnostic source ID no longer selects the target.
+No application code, security gate, retry budget or credential scope changes.
+The already-paused pre-fix episode needs a deliberate migration resume; normal
+new episodes use the corrected selection automatically.
+
 Local verification: 63 Python regressions pass, central/example actionlint and
 the queue validator pass. Fault injection calls the real controller and policy
 with a simulated GitHub boundary: missing registration, accepted/lost dispatch

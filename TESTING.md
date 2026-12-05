@@ -135,3 +135,9 @@ bounded outages. It makes no claim about hosted GitHub event delivery or model
 execution. [REVIEW-RECOVERY.md](REVIEW-RECOVERY.md) records the root cause and the
 required live unattended acceptance gates; YAML validation, a dispatch response,
 or manual `/ai review` alone cannot close that incident.
+
+`test-ci-retry.sh` also covers a successful source event waking remediation for
+a different failed workflow. Actual retry candidates come from paginated live
+exact-head runs; foreign repositories/branches/PRs, stale heads, successful or
+pending runs, and prior reruns are rejected. The sticky retry reservation remains
+single-use and records the actual failed run, not the source event's diagnostic ID.

@@ -149,6 +149,13 @@ three-attempt durable budget; incomplete read-only workers can retry before any
 revision handoff. It never replays an ambiguous revision publication. The default
 public-repository `pull_request_target` event policy remains intact.
 
+A remediation source run ID is diagnostic, never authority to rerun CI. The
+trusted notifier discovers the actual failed first-attempt workflow run on the
+authorised PR's exact head and branch, verifies its repository and PR/base
+association, and reserves it once before retrying only failed jobs. Successful
+wake-up events cannot redirect that retry, and a source event need not itself
+have failed to recover an independently verified CI failure.
+
 ## Central versus project policy
 
 Projects control their code, `AGENTS.md`, issue specifications, and QA
