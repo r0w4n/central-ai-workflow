@@ -13,7 +13,6 @@ engine:
   model-provider: openai
   env:
     OPENAI_BASE_URL: https://opencode.ai/inference/go/openai/v1
-    OPENAI_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
 network:
   allowed: [defaults, opencode.ai]
 sandbox:
