@@ -14,7 +14,10 @@ engine:
   runtime-id: opencode
   experimental: true
   provider:
-    name: github
+    name: openai
+    auth:
+      secret: OPENCODE_GO_API_KEY
+      strategy: api-key
   behaviors:
     secret-strategy: universal-llm-consumer
     capabilities:
