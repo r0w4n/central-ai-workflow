@@ -274,6 +274,24 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("review: incomplete", finish.call_args.args[2])
         self.assertNotIn("review: stale", finish.call_args.args[2])
 
+    def test_safe_validation_diagnostics(self):
+        self.assertEqual(review.safe_error(review.PolicyError("Invalid coverage")), "Invalid coverage")
+        self.assertEqual(review.safe_error(ValueError("untrusted\n::error::secret")), "ValueError")
+        self.assertEqual(review.safe_error(json.JSONDecodeError("invalid", "secret", 0)), "Invalid JSON")
+
+    def test_transient_reads_retry_but_post_does_not(self):
+        import subprocess
+        failure = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 503")
+        with patch.object(review.subprocess, "check_output", side_effect=[failure, b"ok"]) as call, \
+             patch.object(review.time, "sleep"):
+            self.assertEqual(review.gh("repos/example/example"), b"ok")
+            self.assertEqual(call.call_count, 2)
+        with patch.object(review.subprocess, "check_output", side_effect=failure) as call, \
+             patch.object(review.time, "sleep"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                review.gh("repos/example/example/issues/1/comments", "-X", "POST")
+            self.assertEqual(call.call_count, 1)
+
     def test_provenance(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.issue):
             self.assertEqual(review.check_pr(self.p), self.issue)

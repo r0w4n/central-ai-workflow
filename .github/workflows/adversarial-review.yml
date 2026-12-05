@@ -87,7 +87,9 @@ jobs:
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
-        run: cp automation/scripts/adversarial-review/parse_events.py "$RUNNER_TEMP/review-input/parse_events.py"
+        run: |
+          cp automation/scripts/adversarial-review/parse_events.py "$RUNNER_TEMP/review-input/parse_events.py"
+          cp automation/scripts/adversarial-review/review.py "$RUNNER_TEMP/review-input/review.py"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
@@ -229,6 +231,13 @@ jobs:
           P2 and P3 findings are non-blocking unless a mandatory criterion is unmet.
           Use changes_required for unmet requirements or P0/P1 findings. Use incomplete when the evidence
           cannot support a complete review. Cite concrete evidence.
+          Use exact manifest paths for coverage and finding locations. Keep the
+          JSON compact (maximum 24000 UTF-8 bytes); at most 60 requirements,
+          30 findings and 20 limitations. Each evidence, impact, requirement,
+          source and correction is at most 2000 characters; limitations at most
+          1000. A pass requires full coverage, every requirement met, and an
+          empty limitations array. A changes_required verdict requires a
+          blocking finding or an unmet requirement with an actionable correction.
           PROMPT
           # Project-provided agent configuration and instruction files are disabled.
           # Only read/search tools are enabled. No PR code is executed.
@@ -259,6 +268,9 @@ jobs:
             exit "$status"
           fi
           python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
+          # Validate against the pinned local manifest before publication.
+          # The fresh trusted publisher repeats validation against the live PR.
+          python3 -I "$REVIEW_WORKSPACE/../review-input/review.py" validate-local "$REVIEW_WORKSPACE/manifest.json" "$REVIEW_OUT/result.json"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}

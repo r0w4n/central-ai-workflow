@@ -1078,6 +1078,8 @@ jobs:
     name: D. Publish initial PR or revision
     outputs:
       target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
+      published_head: ${{ steps.publish_result.outputs.published_head }}
+      remediation_recorded: ${{ steps.remediation_complete.outputs.recorded }}
       revision_head: ${{ steps.revision_complete.outputs.revision_head }}
       revision_recorded: ${{ steps.revision_complete.outputs.recorded }}
     runs-on: ubuntu-latest
@@ -1182,8 +1184,7 @@ jobs:
           set -euo pipefail
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
           [[ "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'select(.state == "open") | .head.sha')"
-          [ "$current" = "$COMMIT_SHA" ]
+          bash automation/scripts/opencode-ai-task/verify-published-head.sh "$COMMIT_SHA"
           if [ "${{ needs.implement.result }}" = success ]; then
             status=completed
           else
@@ -1197,6 +1198,7 @@ jobs:
           echo "recorded=true" >>"${GITHUB_OUTPUT}"
 
       - name: Record completed remediation on the pull request
+        id: remediation_complete
         if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1208,11 +1210,13 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
+          bash automation/scripts/opencode-ai-task/verify-published-head.sh "$COMMIT_SHA"
           STATUS=completed HEAD_SHA="${COMMIT_SHA}" EPISODE_SHA="${EPISODE_SHA}" \
             ATTEMPT="${ATTEMPT}" MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
             FAILED_CHECKS="${FAILED_CHECKS}" \
             STATUS_COMMENT_ID="${STATUS_COMMENT_ID}" \
             bash automation/scripts/opencode-ai-task/remediation-status.sh
+          echo "recorded=true" >>"$GITHUB_OUTPUT"
 
   notify:
     outputs:
@@ -1308,8 +1312,29 @@ jobs:
             bash automation/scripts/opencode-ai-task/remediation-status.sh
           echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
 
+      - name: Reconcile a published commit whose status recording failed
+        if: needs.publish.outputs.published_head != '' && ((needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.revision_recorded != 'true') || (needs.authorise.outputs.task_mode == 'remediation' && needs.publish.outputs.remediation_recorded != 'true' && needs.implement.result == 'success'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ needs.publish.outputs.published_head }}
+          IMPLEMENT_RESULT: ${{ needs.implement.result }}
+        run: |
+          set -euo pipefail
+          echo "::notice::The commit was published; reconciling status without rerunning the coding agent."
+          bash automation/scripts/opencode-ai-task/verify-published-head.sh "$COMMIT_SHA"
+          if [ "$TASK_MODE" = revision ]; then
+            status=checkpoint-pending-ci
+            [ "$IMPLEMENT_RESULT" != success ] || status=completed
+            STATUS="$status" bash automation/scripts/opencode-ai-task/revision-status.sh
+          else
+            STATUS=completed HEAD_SHA="$COMMIT_SHA" MAX_ATTEMPTS="$REMEDIATION_MAX_ATTEMPTS" \
+              bash automation/scripts/opencode-ai-task/remediation-status.sh
+          fi
       - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true'
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1359,7 +1384,7 @@ jobs:
             exit 1
           fi
       - name: Record failed revision on the pull request
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

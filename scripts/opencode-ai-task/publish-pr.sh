@@ -261,6 +261,10 @@ if [ "${TASK_MODE}" != implementation ]; then
     echo "commit_sha=${NEW_HEAD}"
     echo "pr_url=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
   } >"${PUBLICATION_RESULT_FILE}"
+  # Record the durable publication independently of PR-comment reporting.
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "published_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+  fi
   cleanup
   echo "PR_URL=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
   echo "COMMIT_SHA=${NEW_HEAD}"
