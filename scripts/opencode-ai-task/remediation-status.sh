@@ -168,7 +168,7 @@ fi
 
 if [ -n "$STATUS_COMMENT_ID" ]; then
   require_numeric "$STATUS_COMMENT_ID" || { echo "::error::invalid status comment ID" >&2; exit 1; }
-  if ! gh api -X PATCH "repos/${REPOSITORY}/issues/comments/${STATUS_COMMENT_ID}" -F body=@"$COMMENT_FILE" >/dev/null; then
+  if ! patch_status_comment "repos/${REPOSITORY}/issues/comments/${STATUS_COMMENT_ID}" "$COMMENT_FILE"; then
     echo "::error::Could not update PR #${PR_NUMBER} remediation status (PATCH /issues/comments/${STATUS_COMMENT_ID}); this trusted job needs pull-requests: write for PR timeline comments." >&2
     exit 1
   fi
