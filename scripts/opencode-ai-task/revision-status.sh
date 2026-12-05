@@ -32,7 +32,9 @@ case "$STATUS" in accepted|completed|failed|rejected) ;; *) echo "invalid revisi
     completed)
       echo "### Central AI revision completed"
       echo
-      if [ -n "$COMMIT_SHA" ]; then
+      if [ "${NO_CHANGES:-0}" = 1 ]; then
+        echo "The agent completed its diagnostic run against the existing PR head without producing code changes. No commit was pushed and no new CI run was triggered; review the summary below."
+      elif [ -n "$COMMIT_SHA" ]; then
         echo "The requested changes were pushed to this PR in commit [\`${COMMIT_SHA:0:12}\`](https://github.com/${REPOSITORY}/commit/${COMMIT_SHA}). Existing checks and preview automation have been triggered again."
       else
         echo "The requested changes were pushed to this PR. Existing checks and preview automation have been triggered again."
