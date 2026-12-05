@@ -9,6 +9,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recovery_policy import verify_origin, terminal_evidence
+
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
 # Context is a bounded advisory input; source code is read from the local checkout.
@@ -122,6 +125,12 @@ def assert_chain_origin(p):
         require(event.get("action") == "opened" and event.get("number") == p["number"]
                 and event.get("pull_request", {}).get("user", {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"],
                 "Not an authorised AI PR creation")
+    elif name == "workflow_dispatch":
+        inputs = event.get("inputs", {})
+        cid = inputs.get("reservation_id", "")
+        require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid recovery reservation")
+        reservation = api(f"{repo()}/issues/comments/{cid}")
+        verify_origin(p, event, os.environ, reservation)
     else:
         require(name == "issue_comment" and event.get("action") == "created"
                 and event.get("sender", {}).get("login") == OWNER
@@ -195,7 +204,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status) [^>\n]+) -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-escalated) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -395,6 +404,14 @@ def prepare_round():
     expected = os.environ.get("EXPECTED_HEAD")
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
+    if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+            require(event["inputs"]["expected_base"] == base, "Recovery base changed")
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if terminal_evidence(comments, p):
+            print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
+            return
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.

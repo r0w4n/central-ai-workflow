@@ -39,7 +39,7 @@ concurrency:
 jobs:
   prepare1:
     name: Round 1 - wait for mandatory CI and pin head
-    if: github.run_attempt == 1 && ((github.event_name == 'pull_request_target' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.comment.body == '/ai review'))
+    if: github.run_attempt == 1 && ((github.event_name == 'pull_request_target' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.comment.body == '/ai review') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -61,7 +61,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           AUTO_ROUND: '1'
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.event.inputs.expected_head }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py prepare
