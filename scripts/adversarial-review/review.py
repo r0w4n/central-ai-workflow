@@ -16,12 +16,47 @@ MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
 ROOT = Path(__file__).resolve().parents[2]
 
+class ReviewPolicyError(ValueError):
+    """A diagnostic from a trusted, static policy check, not model text."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ReviewPolicyError(message)
+
+
+def diagnostic(exc):
+    # Never expose raw API responses, paths, or model-generated exception text.
+    if isinstance(exc, ReviewPolicyError):
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return "Invalid JSON data"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "GitHub API request timed out"
+    if isinstance(exc, subprocess.SubprocessError):
+        return "GitHub API request failed"
+    return type(exc).__name__
 
 def gh(endpoint, *args):
-    return subprocess.check_output(["gh", "api", endpoint, *args], timeout=60)
+    # Only replay reads or an identical PATCH; never blindly replay a POST.
+    method = args[args.index("-X") + 1] if "-X" in args else "GET"
+    attempts = 3 if method in ("GET", "PATCH") else 1
+    for attempt in range(attempts):
+        try:
+            return subprocess.check_output(["gh", "api", endpoint, *args], timeout=40, stderr=subprocess.PIPE)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == attempts:
+                raise
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or b""
+            if isinstance(detail, str):
+                detail = detail.encode()
+            transient = re.search(rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|temporary failure", detail, re.I)
+            if not transient or attempt + 1 == attempts:
+                raise
+        print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
+        time.sleep(2 ** attempt)
+    raise AssertionError("Unreachable retry state")
 
 def api(endpoint):
     return json.loads(gh(endpoint))
@@ -486,6 +521,13 @@ def result(text, expected_paths):
         require(blocking or unmet, "Changes required needs material evidence or an unmet requirement")
     return obj
 
+def validate_local():
+    manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    paths = manifest["changed_paths"]
+    require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid changed-file inventory")
+    result(Path(sys.argv[3]).read_text(encoding="utf-8"), paths)
+
+
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
@@ -510,25 +552,32 @@ def publish():
         finish(cid, claim_id, stale)
         return
     obj = None
+    stage = "PR authorisation"
+    failure = "Unknown validation failure"
     try:
         issue = check_pr(p)
+        stage = "review request authorisation"
         assert_comment(p)
+        stage = "context verification"
         if context_digest(review_context(p, issue, cid)) != os.environ["REVIEW_CONTEXT_DIGEST"]:
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                    "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
             return
+        stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
+        stage = "review result schema"
         obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-        pass
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        failure = f"{stage}: {diagnostic(exc)}"
+        print(f"Review validation failed at {failure}", file=sys.stderr)
     if not same_snapshot(pr(), sha, base):
         finish(cid, claim_id, stale)
         return
     if obj is None:
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               "\n\nReview execution or validation failed. See the workflow log and retry with a new comment.")
-        raise ValueError("Review execution or validation failed")
+               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.")
+        raise ReviewPolicyError("Review validation failed")
     lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
     for criterion in obj["requirements"]:
         lines += ["", f"{criterion['status'].upper()}: {criterion['requirement']}",
@@ -578,8 +627,8 @@ def chain_decision(obj, expected_paths, round_number):
 
 if __name__ == "__main__":
     try:
-        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain}[sys.argv[1]]()
+        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain, "validate-local": validate_local}[sys.argv[1]]()
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
-        print("Review operation failed:", type(exc).__name__, str(exc) if isinstance(exc, ValueError) else "", file=sys.stderr)
+        print("Review operation failed:", diagnostic(exc), file=sys.stderr)
         sys.exit(1)

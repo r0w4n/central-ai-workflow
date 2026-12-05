@@ -244,6 +244,12 @@ if [ "${TASK_MODE}" != implementation ]; then
     "--force-with-lease=refs/heads/${BRANCH}:${BASE_SHA}" \
     publish-origin "HEAD:refs/heads/${BRANCH}" ||
     fail "revision push was rejected because the PR branch changed"
+  # Record the confirmed side effect before any subsequent API or target check.
+  # The reporting job can recover without replaying the agent or the push.
+  NEW_HEAD="$(git -C "${PUBLISH_WORK}" rev-parse HEAD)"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "published_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+  fi
   # Catch a target update in the interval between the pre-push check and push.
   # Do not roll back a published branch: that could overwrite another writer.
   if [ "${PATCH_BASE}" != "${BASE_SHA}" ]; then
@@ -264,6 +270,9 @@ if [ "${TASK_MODE}" != implementation ]; then
   cleanup
   echo "PR_URL=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
   echo "COMMIT_SHA=${NEW_HEAD}"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "publication_verified=true" >>"${GITHUB_OUTPUT}"
+  fi
   echo "::notice::Revision pushed to existing pull request #${PR_NUMBER}."
   exit 0
 fi

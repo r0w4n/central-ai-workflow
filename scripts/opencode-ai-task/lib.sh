@@ -87,3 +87,44 @@ snapshot_patch_base() {
   if git -C "$root" merge-base --is-ancestor "$target" "$BASE_SHA"; then return 1; fi
   printf "%s\n" "$target"
 }
+
+# Confirm a just-pushed PR commit. The REST projection can lag behind Git.
+# Retry only a failed/empty read or the exact pre-push head; any other head
+# or closed PR is not ours to acknowledge as complete.
+verify_published_head() {
+  local expected="$1" previous="$2" current attempt
+  [[ "$expected" =~ ^[0-9a-f]{40}$ && "$previous" =~ ^[0-9a-f]{40}$ ]] || return 1
+  for attempt in 1 2 3 4; do
+    if current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'if .state == "open" then .head.sha else "closed" end' 2>/dev/null)"; then
+      [ "$current" = "$expected" ] && return 0
+      if [ -n "$current" ] && [ "$current" != "$previous" ]; then
+        echo "::warning::PR closed or moved to another head; publication cannot be acknowledged." >&2
+        return 1
+      fi
+    fi
+    if [ "$attempt" -lt 4 ]; then
+      echo "::notice::Waiting for PR API to observe the published head (attempt $attempt of 4)." >&2
+      sleep "$((2 ** attempt))"
+    fi
+  done
+  echo "::warning::Published head not confirmed by PR API after bounded retries." >&2
+  return 1
+}
+
+# PATCH of the same trusted status comment is idempotent. Never replay POST
+# blindly: a response may be lost after GitHub creates the comment.
+patch_status_comment() {
+  local endpoint="$1" file="$2" attempt detail
+  for attempt in 1 2 3; do
+    if detail="$(gh api -X PATCH "$endpoint" -F body=@"$file" 2>&1 >/dev/null)"; then
+      return 0
+    fi
+    if [ "$attempt" -eq 3 ] || ! grep -Eiq 'HTTP (429|500|502|503|504)([^0-9]|$)|connection reset|i/o timeout|temporary failure' <<<"$detail"; then
+      echo "::warning::Status comment PATCH failed; no further automatic PATCH retries." >&2
+      return 1
+    fi
+    echo "::notice::Retrying transient status comment PATCH failure (attempt $((attempt + 1)) of 3)." >&2
+    sleep "$((2 ** attempt))"
+  done
+  return 1
+}

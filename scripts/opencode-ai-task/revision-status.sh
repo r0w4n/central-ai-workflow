@@ -19,7 +19,7 @@ STATUS_DRY_RUN="${STATUS_DRY_RUN:-0}"
 
 require_numeric "$PR_NUMBER" || { echo "invalid PR number" >&2; exit 1; }
 require_numeric "$COMMENT_ID" || { echo "invalid comment ID" >&2; exit 1; }
-case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci) ;; *) echo "invalid revision status" >&2; exit 1 ;; esac
+case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|published-pending-reconciliation) ;; *) echo "invalid revision status" >&2; exit 1 ;; esac
 
 {
   echo "<!-- central-ai-revision comment=${COMMENT_ID} status=${STATUS} run=${RUN_ID} -->"
@@ -53,6 +53,12 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci) ;; *
       echo
       echo "Trusted publication preserved commit [`${COMMIT_SHA:0:12}`](https://github.com/${REPOSITORY}/commit/${COMMIT_SHA}). Local validation did not complete successfully; this is not a completed revision or a passing test result. Check CI on that exact commit and independently review the requested changes before accepting it. No automatic merge."
       ;;
+    published-pending-reconciliation)
+      [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "missing published commit" >&2; exit 1; }
+      echo "### Central AI revision published — reconciliation required"
+      echo
+      echo "The trusted push succeeded for commit [${COMMIT_SHA:0:12}](https://github.com/${REPOSITORY}/commit/${COMMIT_SHA}), but final verification or reporting did not complete. Do not replay this revision automatically. Confirm the current PR head and CI, then independently review the current changes. No merge was performed."
+      ;;
     failed)
       echo "### Central AI revision failed"
       echo
@@ -85,7 +91,7 @@ fi
 
 if [ -n "$STATUS_COMMENT_ID" ]; then
   require_numeric "$STATUS_COMMENT_ID" || { echo "::error::invalid status comment ID" >&2; exit 1; }
-  if ! gh api -X PATCH "repos/${REPOSITORY}/issues/comments/${STATUS_COMMENT_ID}" -F body=@"$COMMENT_FILE" >/dev/null; then
+  if ! patch_status_comment "repos/${REPOSITORY}/issues/comments/${STATUS_COMMENT_ID}" "$COMMENT_FILE"; then
     echo "::error::Could not update PR #${PR_NUMBER} revision status (PATCH /issues/comments/${STATUS_COMMENT_ID}); this trusted job needs pull-requests: write for PR timeline comments." >&2
     exit 1
   fi
