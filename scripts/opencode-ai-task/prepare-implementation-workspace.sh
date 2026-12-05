@@ -48,7 +48,51 @@ if [ "$conflict" = true ]; then
     # Require all three regular-file stages (no add/delete, rename or mode conflicts).
     stages="$(git --literal-pathspecs ls-files -u -- "$path" | awk '{print $1 ":" $3}')"
     case "$stages" in
-      100644:1\n100644:2\n100644:3'|100755:1\n100755:2\n100755:3') ;;
+      
+      *) echo "::error::Unsupported structural conflict" >&2; exit 1 ;;
+    esac
+    case "$(git --literal-pathspecs check-attr conflict-marker-size -- "$path")" in
+      *": conflict-marker-size: unspecified"|*": conflict-marker-size: 7") ;;
+      *) echo "::error::Unsupported conflict marker size" >&2; exit 1 ;;
+    esac
+    grep -Iq . "$path" && grep -qE "^<{7}( |$)" "$path" && grep -qE "^>{7}( |$)" "$path" || {
+      echo "::error::Unsupported non-text conflict" >&2; exit 1;
+    }
+  done < <(git diff --name-only --diff-filter=U -z)
+  [ "$count" -gt 0 ]
+  # Keep the conflict index and working files, but remove merge state so
+  # trusted capture will create a linear commit, never a merge commit.
+  git merge --quit
+  printf "%s\n" "$TARGET_SHA" >"$(git rev-parse --git-path central-conflict-target)"
+else
+  git switch -c "$BRANCH"
+fi
+while IFS= read -r remote; do
+  [ -z "$remote" ] || git remote remove "$remote"
+done < <(git remote)
+100644:1\n100644:2\n100644:3'|
+      *) echo "::error::Unsupported structural conflict" >&2; exit 1 ;;
+    esac
+    case "$(git --literal-pathspecs check-attr conflict-marker-size -- "$path")" in
+      *": conflict-marker-size: unspecified"|*": conflict-marker-size: 7") ;;
+      *) echo "::error::Unsupported conflict marker size" >&2; exit 1 ;;
+    esac
+    grep -Iq . "$path" && grep -qE "^<{7}( |$)" "$path" && grep -qE "^>{7}( |$)" "$path" || {
+      echo "::error::Unsupported non-text conflict" >&2; exit 1;
+    }
+  done < <(git diff --name-only --diff-filter=U -z)
+  [ "$count" -gt 0 ]
+  # Keep the conflict index and working files, but remove merge state so
+  # trusted capture will create a linear commit, never a merge commit.
+  git merge --quit
+  printf "%s\n" "$TARGET_SHA" >"$(git rev-parse --git-path central-conflict-target)"
+else
+  git switch -c "$BRANCH"
+fi
+while IFS= read -r remote; do
+  [ -z "$remote" ] || git remote remove "$remote"
+done < <(git remote)
+100755:1\n100755:2\n100755:3') ;;
       *) echo "::error::Unsupported structural conflict" >&2; exit 1 ;;
     esac
     case "$(git --literal-pathspecs check-attr conflict-marker-size -- "$path")" in
