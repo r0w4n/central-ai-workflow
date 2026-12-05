@@ -46,12 +46,25 @@ class Recovery(unittest.TestCase):
         self.assertEqual(decide([handoff, comment("<!-- central-ai-chain-status run=11 -->")]), ("revision-handoff",0))
         spoof = {**reservation(3), "user": {"login":"untrusted","type":"User"}}
         self.assertEqual(decide([spoof]), ("dispatch",1))
+    def test_replayed_reservation(self):
+        start = comment("<!-- central-ai-chain-recovery-start reservation=5 run=11 -->")
+        self.assertTrue(policy.reservation_consumed([start], PR, "5"))
+        self.assertFalse(policy.reservation_consumed([start], PR, "6"))
+        self.assertFalse(policy.reservation_consumed([{**start, "user": {"login": "other", "type": "User"}}], PR, "5"))
+
+    def test_isolated_runtime_has_policy_module(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("{parse_events,review,recovery_policy}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
+        self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
+
     def test_eligibility_and_dispatch_origin(self):
         env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE":"main", "AUTOMATION_PR_AUTHOR":PR["user"]["login"],
                "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_REF":"refs/heads/main","GITHUB_RUN_ATTEMPT":"1"}
         event = {"sender":{"login":"github-actions[bot]","type":"Bot"},
                  "inputs":{"pr_number":"42","expected_head":HEAD,"expected_base":BASE,"reservation_id":"5"}}
         policy.verify_origin(PR,event,env,reservation(1))
+        # A later round may legitimately have a new head; origin still binds to the original reservation.
+        policy.verify_origin({**PR, "head": {**PR["head"], "sha": "c"*40}}, event, env, reservation(1))
         for change in ({"GITHUB_REF":"refs/heads/other"},{"GITHUB_RUN_ATTEMPT":"2"}):
             with self.assertRaises(ValueError):
                 policy.verify_origin(PR,event,{**env,**change},reservation(1))

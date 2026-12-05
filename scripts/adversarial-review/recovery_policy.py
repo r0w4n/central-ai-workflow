@@ -52,11 +52,18 @@ def verify_origin(p, event, env, reservation):
           and sender.get("login") == "github-actions[bot]" and sender.get("type") == "Bot"
           and inputs.get("pr_number") == n and match is not None
           and trusted(reservation, p)
+          and bool(reservation.get("created_at"))
           and reservation.get("created_at") == reservation.get("updated_at")
           and str(reservation.get("id")) == inputs.get("reservation_id")
           and match[3] == inputs.get("expected_head") and match[4] == inputs.get("expected_base"))
     if not ok:
         raise ValueError("Invalid trusted recovery origin")
+
+
+def reservation_consumed(comments, p, reservation_id):
+    return any(trusted(c, p) and re.fullmatch(
+        rf"<!-- central-ai-chain-recovery-start reservation={re.escape(reservation_id)} run={NUM} -->", first(c))
+        for c in comments)
 
 
 def terminal_evidence(comments, p):
@@ -73,8 +80,6 @@ def terminal_evidence(comments, p):
         if not m or m[1] not in ids:
             continue
         body = c.get("body") or ""
-        if re.search(r"^### Independent AI review: (?:pass|changes_required|incomplete)$", body, re.M) and "\nCoverage:" in body:
-            return "verdict"
         if re.search(r"^### Independent AI review: (?:pass|changes_required|incomplete)$", body, re.M) and "\n```text\nCoverage:" in body:
             return "verdict"
     return ""

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from recovery_policy import verify_origin, terminal_evidence
+from recovery_policy import verify_origin, terminal_evidence, reservation_consumed
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -204,7 +204,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-escalated) [^>\n]+) -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-start|recovery-escalated) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -412,6 +412,13 @@ def prepare_round():
         if terminal_evidence(comments, p):
             print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
             return
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            reservation_id = event["inputs"]["reservation_id"]
+            if reservation_consumed(comments, p, reservation_id):
+                print("Automatic review suppressed: recovery reservation already consumed")
+                return
+            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->\nRecovery reservation consumed by the review chain."
+            gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.

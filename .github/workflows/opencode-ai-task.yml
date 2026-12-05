@@ -535,6 +535,7 @@ jobs:
           TRUSTED_SCRIPTS="${RUNNER_TEMP}/trusted-opencode-ai-task"
           rm -rf "${TRUSTED_SCRIPTS}"
           cp -R automation/scripts/opencode-ai-task "${TRUSTED_SCRIPTS}"
+          cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
           mkdir -p "${RUNNER_TEMP}/trusted-config"
           cp automation/config/models.conf "${RUNNER_TEMP}/trusted-config/models.conf"
           chmod -R u+w automation

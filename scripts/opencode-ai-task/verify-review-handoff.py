@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import verify_origin
 
 def require(ok):

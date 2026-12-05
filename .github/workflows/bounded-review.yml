@@ -224,7 +224,7 @@ jobs:
   final:
     name: Report final independent review or escalation
     needs: [prepare1, review1, revise1, prepare2, review2, revise2, prepare3, review3]
-    if: always() && github.run_attempt == 1 && needs.prepare1.result != 'skipped'
+    if: always() && github.run_attempt == 1 && (needs.prepare1.result == 'failure' || needs.prepare1.outputs.comment_id != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
