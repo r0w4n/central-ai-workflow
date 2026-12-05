@@ -25,6 +25,8 @@ jobs:
       approved_base: ${{ github.event.repository.default_branch }}
       required_checks: '["CI"]'
       setup: false
+      # Opt in only after live review/revision validation and native strict protection.
+      auto_merge: false
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
