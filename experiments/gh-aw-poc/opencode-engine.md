@@ -20,6 +20,7 @@ engine:
       strategy: api-key
   behaviors:
     secret-strategy: universal-llm-consumer
+    supported-env-var-keys: [OPENAI_API_KEY, CODEX_API_KEY, OPENAI_BASE_URL]
     capabilities:
       tools-allowlist: true
       web-fetch-fallback: true
@@ -152,6 +153,8 @@ engine:
         let baseURL;
         let apiKey;
         let selection = null;
+        if (process.env.AWF_REFLECT_ENABLED !== "1") throw new Error("PoC requires AWF credential isolation");
+        if (provider !== "openai" || selectedModel !== "openai/glm-5.3-flash" || routingRequired) throw new Error("PoC requires explicitly pinned Go model; no fallback");
         if (process.env.AWF_REFLECT_ENABLED === "1") {
           const result = await fetchAWFReflect({ logger: log });
           if (!result.ok || !result.reflectData) throw new Error("Unable to discover the OpenCode LLM endpoint from /reflect");
