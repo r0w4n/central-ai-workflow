@@ -38,7 +38,7 @@ require_numeric "$ATTEMPT" || { echo "invalid attempt" >&2; exit 1; }
 require_numeric "$MAX_ATTEMPTS" || { echo "invalid max attempts" >&2; exit 1; }
 require_numeric "$RUN_ID" || RUN_ID=0
 [ -n "${EPISODE_SHA}" ] || { echo "EPISODE_SHA is required" >&2; exit 1; }
-case "$STATUS" in in_progress | completed | failed | escalated | ready-for-review) ;;
+case "$STATUS" in in_progress | completed | failed | escalated | ready-for-review | ci-retry) ;;
   *) echo "invalid remediation status" >&2; exit 1 ;;
 esac
 
@@ -77,6 +77,11 @@ checks_list() {
         head -c 6000 "$SUMMARY_FILE"
         echo
       fi
+      ;;
+    ci-retry)
+      echo "### CI retry requested — no code changed"
+      echo
+      echo "The agent produced no safe patch. The original failed CI run (ID ${RUN_ID}) may be retried once on the same head. Local evidence is not a CI pass; if the retry fails, escalate without another coding-agent attempt."
       ;;
     failed)
       echo "### Automatic remediation attempt failed"

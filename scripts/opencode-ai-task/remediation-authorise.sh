@@ -121,7 +121,7 @@ esac
 
 # --- Episode bookkeeping -------------------------------------------------------
 STATUS="${GATE_EPISODE_STATUS:-none}"
-case "${STATUS}" in none | in_progress | completed | failed | escalated | ready-for-review) ;;
+case "${STATUS}" in none | in_progress | completed | failed | escalated | ready-for-review | ci-retry) ;;
   *) deny "stored remediation state is invalid (status=${STATUS})" ;;
 esac
 EPISODE_ATTEMPT="${GATE_EPISODE_ATTEMPT:-0}"
@@ -154,6 +154,15 @@ elif [ "${GATE_EPISODE_LAST_HEAD:-}" = "${HEAD_SHA}" ]; then
   SAME_HEAD=true
 elif [ "${RELATION}" = none ] && [ "${GATE_EPISODE_SHA:-}" = "${HEAD_SHA}" ]; then
   SAME_HEAD=true
+fi
+
+# A reserved retry is tied to a single original CI run and head. Do not
+# react to stale failure events while it is queued, running or not dispatched.
+if [ "$STATUS" = ci-retry ] && [ "$SAME_HEAD" = true ]; then
+  [ "${GATE_CI_RETRY_COMPLETE:-false}" = true ] || deny "bounded CI retry is not complete" silent
+  if [ "${GATE_REMEDIATION_EVENT}" = checks-failed ]; then
+    deny "bounded CI retry did not resolve the failure; human intervention required" public escalate
+  fi
 fi
 
 case "${GATE_REMEDIATION_EVENT}" in
@@ -250,7 +259,7 @@ case "${GATE_REMEDIATION_EVENT}" in
         fi
         allow "taking over a stale in-progress remediation state" silent
         ;;
-      completed | failed | ready-for-review)
+      completed | failed | ready-for-review | ci-retry)
         if [ "${SAME_HEAD}" = true ] || [ "${RELATION}" = ahead ]; then
           # Same failure chain: the previous push did not fix the checks, or
           # the previous attempt failed without pushing.

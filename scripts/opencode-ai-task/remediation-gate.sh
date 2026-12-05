@@ -77,18 +77,18 @@ STATE_MAX=""
 STATE_RUN_ID=""
 STATE_UPDATED_AT=0
 STATE_COMMENT_ID=""
-COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | [.id, .updated_at, .body] | @tsv')" || {
+COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | [.id, .updated_at, .body] | @tsv')" || {
   echo "::error::Could not list PR #${PR_NUMBER} comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
   exit 1
 }
 while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
   case "${COMMENT_BODY}" in
-    *"<!-- central-ai-remediation pr=${PR_NUMBER} "*) ;;
-    *"<!-- central-ai-revision "*)
+    "<!-- central-ai-remediation pr=${PR_NUMBER} "*) ;;
+    "<!-- central-ai-revision "*)
       # A revision status comment records whether a human-requested revision
       # run is still in flight (status=accepted): an outstanding revision must
       # block a ready-for-review declaration.
-      REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+      REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z-]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
       continue
       ;;
     *) continue ;;
@@ -164,7 +164,19 @@ if [ -n "${COMPARE_BASE}" ]; then
   fi
 fi
 
-DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
+CI_RETRY_COMPLETE=false
+if [ "$STATE_STATUS" = ci-retry ] && [ "$STATE_LAST_HEAD" = "$HEAD_SHA" ]; then
+  require_numeric "$STATE_RUN_ID" || fail "invalid reserved CI run ID"
+  RETRY="$(gh api "repos/${REPOSITORY}/actions/runs/${STATE_RUN_ID}")" || fail "could not verify reserved CI retry"
+  if jq -e --arg sha "$HEAD_SHA" --arg repo "$REPOSITORY" --arg pr "$PR_NUMBER" \
+    '.head_sha == $sha and .repository.full_name == $repo and .event == "pull_request" and
+     any(.pull_requests[]?; (.number | tostring) == $pr and .head.sha == $sha) and
+     .run_attempt >= 2 and .status == "completed"' <<<"$RETRY" >/dev/null; then
+    CI_RETRY_COMPLETE=true
+  fi
+fi
+
+DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_FAILED_CHECKS="${FAILED_CHECKS}" \
   GATE_RECOVERY_CHECKPOINT="${RECOVERY_CHECKPOINT}" \
   GATE_PR_STATE="$(jq -r '.state // ""' <<<"${PR_DATA}")" \
