@@ -1,0 +1,36 @@
+name: gh-aw PoC compile only
+on:
+  push:
+    branches: ['poc/gh-aw-opencode-go']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['experiments/gh-aw-poc/**', '.github/workflows/gh-aw-poc-compile.yml']
+permissions:
+  contents: read
+jobs:
+  compile:
+    if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'poc/gh-aw-opencode-go')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: github/gh-aw/actions/setup-cli@v1.4.6
+        with:
+          version: v1.4.6
+      - name: Compile candidate without repository mutation
+        run: |
+          set -euo pipefail
+          mkdir -p .github/workflows/shared
+          cp experiments/gh-aw-poc/opencode-engine.md .github/workflows/shared/gh-aw-poc-opencode.md
+          cp experiments/gh-aw-poc/opencode-go-smoke.md .github/workflows/gh-aw-opencode-go-smoke.md
+          gh aw compile gh-aw-opencode-go-smoke --dry-run
+          test -s .github/workflows/gh-aw-opencode-go-smoke.lock.yml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gh-aw-poc-compiled
+          path: .github/workflows/gh-aw-opencode-go-smoke.lock.yml
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: error
