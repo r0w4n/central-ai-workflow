@@ -82,6 +82,12 @@ checks_list() {
       echo "### CI retry requested — no code changed"
       echo
       echo "The agent produced no safe patch. The original failed CI run (ID ${RUN_ID}) may be retried once on the same head. Local evidence is not a CI pass; if the retry fails, escalate without another coding-agent attempt."
+      if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
+        echo
+        echo "#### Agent diagnosis (local evidence only)"
+        head -c 6000 "$SUMMARY_FILE"
+        echo
+      fi
       ;;
     failed)
       echo "### Automatic remediation attempt failed"
@@ -153,7 +159,7 @@ if [ "$STATUS_DRY_RUN" = 1 ]; then
 fi
 
 if [ -z "$STATUS_COMMENT_ID" ]; then
-  if ! STATUS_IDS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq ".[] | select(.body | contains(\"<!-- central-ai-remediation pr=${PR_NUMBER} \")) | .id")"; then
+  if ! STATUS_IDS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\" and .user.type == \"Bot\" and (.body | startswith(\"<!-- central-ai-remediation pr=${PR_NUMBER} \"))) | .id")"; then
     echo "::error::Could not list PR #${PR_NUMBER} timeline comments (GET /issues/${PR_NUMBER}/comments); this trusted job needs pull-requests: read." >&2
     exit 1
   fi

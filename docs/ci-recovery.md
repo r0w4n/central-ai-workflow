@@ -1,0 +1,10 @@
+# CI and revision recovery
+
+The diagnostic guard still fails the local agent step if validation is incomplete. It is never relaxed or replaced with an AI declaration of success.
+
+- Focused validation is the agent's responsibility; comprehensive regression suites belong in independent consumer CI. Do not launch unnecessary full suites or background commands merely to prove the runner selects a test.
+- If a failed revision yields a restricted checkpoint and trusted validation/publication succeeds, the PR comment records `checkpoint-pending-ci` with the published commit rather than incorrectly claiming nothing was published. Local validation remains unverified. A narrow registered-guard failure (model exited normally, guard returned 42) may continue the existing bounded review DAG using only the exact published head, after mandatory CI and independent review. Other interruptions stop the chain.
+- If remediation finds no safe changes and leaves the exact pinned working tree clean, retain its diagnosis even for that narrow guard failure. Trusted orchestration may reserve one retry of the original failed pull-request CI run on that same head, after rechecking PR/run provenance, attempt number and the trusted status comment. A failed retry escalates; stale events while it runs are ignored. No second model call is needed solely for that retry. API failure or unavailable evidence escalates rather than silently treating CI as green.
+- Existing permissions, diagnostic caps, sandbox, protected paths, exact-head publication lease and review/revision limits are unchanged. Neither a checkpoint nor a CI retry authorises an automatic merge. The Actions run may remain visibly failed due to the original local guard; the PR status provides the accurate publication outcome.
+
+Consumer integration must be verified against a live PR. Rerun API permission and workflow-run event delivery are not established by unit tests.

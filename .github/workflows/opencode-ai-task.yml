@@ -1247,6 +1247,7 @@ jobs:
       FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
       REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
+      REMEDIATION_EVENT: ${{ inputs.remediation_event }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
     steps:
       - name: Check out trusted central automation
@@ -1298,7 +1299,7 @@ jobs:
             fi
           fi
           if [ "${REMEDIATION_EVENT}" = checks-failed ] &&
-             bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
+             SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
             exit 0
           fi
           STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \

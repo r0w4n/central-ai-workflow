@@ -77,7 +77,7 @@ STATE_MAX=""
 STATE_RUN_ID=""
 STATE_UPDATED_AT=0
 STATE_COMMENT_ID=""
-COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | [.id, .updated_at, .body] | @tsv')" || {
+COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0])] | @tsv')" || {
   echo "::error::Could not list PR #${PR_NUMBER} comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
   exit 1
 }
