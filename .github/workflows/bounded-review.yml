@@ -1,0 +1,251 @@
+name: Bounded AI review and revision (reusable)
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      automation_pr_author:
+        type: string
+        required: true
+      approved_base:
+        type: string
+        required: true
+      required_checks:
+        description: JSON array of mandatory exact-head check names
+        type: string
+        required: true
+      setup:
+        type: boolean
+        default: false
+    secrets:
+      OPENCODE_GO_API_KEY:
+        required: true
+      OPENAI_API_KEY:
+        required: false
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+  checks: read
+  actions: read
+concurrency:
+  group: bounded-review-${{ github.repository }}-${{ inputs.pr_number }}
+  cancel-in-progress: false
+jobs:
+  prepare1:
+    name: Round 1 - wait for mandatory CI and pin head
+    if: github.run_attempt == 1 && ((github.event_name == 'pull_request_target' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.comment.body == '/ai review'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      comment_id: ${{ steps.prepare.outputs.comment_id }}
+      head: ${{ steps.prepare.outputs.head }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          AUTO_ROUND: '1'
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/review.py prepare
+  review1:
+    name: Round 1 - independent review
+    needs: prepare1
+    if: needs.prepare1.result == 'success' && needs.prepare1.outputs.comment_id != ''
+    uses: ./.github/workflows/adversarial-review.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ needs.prepare1.outputs.comment_id }}
+      expected_head: ${{ needs.prepare1.outputs.head }}
+      auto_round: 1
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base: ${{ inputs.approved_base }}
+      required_checks: ${{ inputs.required_checks }}
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  revise1:
+    name: Round 1 - revise P0/P1 findings
+    needs: review1
+    if: needs.review1.result == 'success' && needs.review1.outputs.decision == 'revise' && needs.review1.outputs.handoff_id != ''
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      checks: read
+    uses: ./.github/workflows/opencode-ai-task.yml
+    with:
+      task_mode: revision
+      auto_review_round: 1
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ needs.review1.outputs.handoff_id }}
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base_branch: ${{ inputs.approved_base }}
+      setup: ${{ inputs.setup }}
+      draft: false
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+  prepare2:
+    name: Round 2 - wait for mandatory CI and pin head
+    needs: [revise1]
+    if: needs.revise1.result == 'success' && needs.revise1.outputs.revision_head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      comment_id: ${{ steps.prepare.outputs.comment_id }}
+      head: ${{ steps.prepare.outputs.head }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          AUTO_ROUND: '2'
+          EXPECTED_HEAD: ${{ needs.revise1.outputs.revision_head }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/review.py prepare
+  review2:
+    name: Round 2 - independent review
+    needs: prepare2
+    if: needs.prepare2.result == 'success' && needs.prepare2.outputs.comment_id != ''
+    uses: ./.github/workflows/adversarial-review.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ needs.prepare2.outputs.comment_id }}
+      expected_head: ${{ needs.prepare2.outputs.head }}
+      auto_round: 2
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base: ${{ inputs.approved_base }}
+      required_checks: ${{ inputs.required_checks }}
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  revise2:
+    name: Round 2 - revise P0/P1 findings
+    needs: review2
+    if: needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      checks: read
+    uses: ./.github/workflows/opencode-ai-task.yml
+    with:
+      task_mode: revision
+      auto_review_round: 2
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ needs.review2.outputs.handoff_id }}
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base_branch: ${{ inputs.approved_base }}
+      setup: ${{ inputs.setup }}
+      draft: false
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+  prepare3:
+    name: Round 3 - wait for mandatory CI and pin head
+    needs: [revise2]
+    if: needs.revise2.result == 'success' && needs.revise2.outputs.revision_head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      comment_id: ${{ steps.prepare.outputs.comment_id }}
+      head: ${{ steps.prepare.outputs.head }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          AUTO_ROUND: '3'
+          EXPECTED_HEAD: ${{ needs.revise2.outputs.revision_head }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/review.py prepare
+  review3:
+    name: Round 3 - independent review
+    needs: prepare3
+    if: needs.prepare3.result == 'success' && needs.prepare3.outputs.comment_id != ''
+    uses: ./.github/workflows/adversarial-review.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ needs.prepare3.outputs.comment_id }}
+      expected_head: ${{ needs.prepare3.outputs.head }}
+      auto_round: 3
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base: ${{ inputs.approved_base }}
+      required_checks: ${{ inputs.required_checks }}
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  final:
+    name: Report final independent review or escalation
+    needs: [prepare1, review1, revise1, prepare2, review2, revise2, prepare3, review3]
+    if: always() && github.run_attempt == 1 && needs.prepare1.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Revalidate final result and publish status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          FINAL_HEAD: ${{ needs.review3.outputs.reviewed_head || needs.review2.outputs.reviewed_head || needs.review1.outputs.reviewed_head }}
+          FINAL_BASE: ${{ needs.review3.outputs.reviewed_base || needs.review2.outputs.reviewed_base || needs.review1.outputs.reviewed_base }}
+          FINAL_DECISION: ${{ needs.review3.outputs.decision || needs.review2.outputs.decision || needs.review1.outputs.decision }}
+          FINAL_RESULT: ${{ needs.review3.result != 'skipped' && needs.review3.result || needs.review2.result != 'skipped' && needs.review2.result || needs.review1.result }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/review.py final

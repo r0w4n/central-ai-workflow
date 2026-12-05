@@ -14,6 +14,9 @@ on:
       expected_head:
         type: string
         default: ''
+      required_checks:
+        type: string
+        default: '[]'
       automation_pr_author:
         required: true
         type: string
@@ -46,6 +49,7 @@ env:
   TRIGGER_ACTOR: ${{ github.actor }}
   AUTO_ROUND: ${{ inputs.auto_round }}
   EXPECTED_HEAD: ${{ inputs.expected_head }}
+  REQUIRED_CHECKS: ${{ inputs.required_checks }}
   OPENCODE_CLI_VERSION: '2.3.2'
 jobs:
   authorise:
@@ -61,6 +65,7 @@ jobs:
       pull-requests: write
       issues: read
       actions: read
+      checks: read
     outputs:
       sha: ${{ steps.authorise.outputs.sha }}
       base: ${{ steps.authorise.outputs.base }}

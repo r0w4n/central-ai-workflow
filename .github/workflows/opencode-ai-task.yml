@@ -381,7 +381,7 @@ jobs:
           BRANCH="$(sed -n 's/^branch=//p' <<<"${GATE_OUT}")"
           BASE_SHA="$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}")"
           if ! STATUS_IDS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --jq ".[] | select(.body | contains(\"<!-- central-ai-revision comment=${COMMENT_ID} \")) | .id")"; then
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and .user.type == \"Bot\" and (.body | startswith(\"<!-- central-ai-revision comment=${COMMENT_ID} \"))) | .id")"; then
             echo "::error::Could not list PR #${PR_NUMBER} timeline comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
             exit 1
           fi
@@ -953,7 +953,7 @@ jobs:
         if: steps.diagnosis.outputs.no_changes == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: opencode-remediation-diagnosis-${{ inputs.auto_review_round }}
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/remediation-diagnosis/summary.md
           if-no-files-found: error
           retention-days: 7
@@ -971,7 +971,7 @@ jobs:
         if: always() && steps.export.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: opencode-implementation-${{ inputs.auto_review_round }}
+          name: opencode-implementation${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ env.ARTIFACT_DIR }}
           retention-days: 7
 
@@ -1049,7 +1049,7 @@ jobs:
       - name: Download implementation artifact
         uses: actions/download-artifact@v7
         with:
-          name: opencode-implementation-${{ inputs.auto_review_round }}
+          name: opencode-implementation${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/opencode-implementation
       - name: Validate and re-export
         env:
@@ -1062,7 +1062,7 @@ jobs:
       - name: Upload validated artifact
         uses: actions/upload-artifact@v7
         with:
-          name: opencode-validated-${{ inputs.auto_review_round }}
+          name: opencode-validated${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/opencode-validated
           retention-days: 7
 
@@ -1122,7 +1122,7 @@ jobs:
       - name: Download validated artifact
         uses: actions/download-artifact@v7
         with:
-          name: opencode-validated-${{ inputs.auto_review_round }}
+          name: opencode-validated${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/opencode-validated
       - name: Apply and revalidate
         env:
@@ -1248,7 +1248,7 @@ jobs:
         if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
         uses: actions/download-artifact@v7
         with:
-          name: opencode-remediation-diagnosis-${{ inputs.auto_review_round }}
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/remediation-diagnosis
 
       - name: Escalate no-change remediation with agent diagnosis
@@ -1313,7 +1313,7 @@ jobs:
         if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.outputs.diagnosis_only == 'true' && needs.implement.result == 'success'
         uses: actions/download-artifact@v7
         with:
-          name: opencode-remediation-diagnosis-${{ inputs.auto_review_round }}
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/remediation-diagnosis
       - name: Record validated no-change revision
         id: no_change_revision
