@@ -62,6 +62,8 @@ printf '%s\n' "${!#}" >"$MOCK_STATE/prompt-$count"
 case "$MOCK_SCENARIO" in
   recover) [ "$count" -ge 2 ] && exit 0 || exit 124 ;;
   timeout|unsafe) exit 124 ;;
+  diagnostic) printf "registered\n" >"$AI_GUARD_STATE/loaded"; [ "$count" -ge 2 ] && exit 0 || exit 42 ;;
+  diagnostic_limit) printf "registered\n" >"$AI_GUARD_STATE/loaded"; exit 42 ;;
   error) exit 42 ;;
   *) exit 99 ;;
 esac
@@ -78,8 +80,11 @@ printf 'Original issue requirements\n' >"$tmp/original-spec.md"
 run_retry_case() {
   local scenario="$1" expected_rc="$2" expected_calls="$3" expected_checkpoints="$4"
   local state="$tmp/retry-$scenario" rc=0
-  mkdir -p "$state"
-  PATH="$tmp/mock-bin:$PATH" MOCK_STATE="$state" MOCK_SCENARIO="$scenario" \
+  mkdir -p "$state/guard"
+  # Only diagnostic scenarios simulate a registered hook; plain exit 42 is not retryable.
+  local guard_state=""
+  case "$scenario" in diagnostic|diagnostic_limit) guard_state="$state/guard" ;; esac
+  AI_GUARD_STATE="$guard_state" PATH="$tmp/mock-bin:$PATH" MOCK_STATE="$state" MOCK_SCENARIO="$scenario" \
     TRUSTED_SCRIPTS="$tmp/mock-trusted" BRANCH=ai/issue-7 BASE_SHA="$base" \
     SPEC_FILE="$tmp/original-spec.md" INSTRUCTIONS_FILE="$tmp/original-prompt.md" \
     PR_SUMMARY_FILE="$state/summary.md" MODEL=test-model MODEL_VARIANT=high \
@@ -102,6 +107,8 @@ run_retry_case recover 0 2 1
 run_retry_case timeout 124 3 2
 run_retry_case unsafe 124 1 1
 run_retry_case error 42 1 0
+run_retry_case diagnostic 0 2 1
+run_retry_case diagnostic_limit 42 3 2
 
 # Integration: real GNU timeout, real git checkpoint, and a deterministic
 # stand-in for OpenCode. Shorten only the test deadline, not production.

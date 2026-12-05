@@ -57,6 +57,13 @@ fi
 
 PR_BODY="$(jq -r '.body // ""' <<<"${PR_DATA}")"
 PR_MARKER=false
+RECOVERY_CHECKPOINT=false
+# Only an approved bot-authored, still-draft PR with the trusted checkpoint
+# wording can enter completion review; normal green drafts are unaffected.
+if [ "$(jq -r '.draft // false' <<<"${PR_DATA}")" = true ] &&
+   grep -Fq '**Incomplete recovery checkpoint.**' <<<"${PR_BODY}"; then
+  RECOVERY_CHECKPOINT=true
+fi
 if grep -qE '<!-- central-ai-generated-pr -->|Created automatically by OpenCode from issue #[0-9]+' <<<"${PR_BODY}"; then
   PR_MARKER=true
 fi
@@ -159,6 +166,7 @@ fi
 
 DECISION="$(GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_FAILED_CHECKS="${FAILED_CHECKS}" \
+  GATE_RECOVERY_CHECKPOINT="${RECOVERY_CHECKPOINT}" \
   GATE_PR_STATE="$(jq -r '.state // ""' <<<"${PR_DATA}")" \
   GATE_PR_MERGED="$(jq -r '.merged // false' <<<"${PR_DATA}")" \
   GATE_PR_BASE="$(jq -r '.base.ref // ""' <<<"${PR_DATA}")" \

@@ -21,8 +21,28 @@ start_diagnostic_attempt() {
 finish_diagnostic_attempt() {
   local rc="$1"
   [ -n "${AI_GUARD_STATE:-}" ] || return "$rc"
-  local pending=0
-  pending="$(find "$AI_GUARD_STATE" -maxdepth 1 -name '*.pending' -type f | wc -l)"
+  local pending=0 historical=0 evidence="" file recorded
+  # A stale blocker remains auditable. Only fresh successful project-check
+  # evidence can downgrade it, and current-source/legacy blockers fail closed.
+  if [ -n "${BASE_SHA:-}" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)" || evidence=""
+  fi
+  for file in "$AI_GUARD_STATE"/*.pending; do
+    [ -f "$file" ] || continue
+    recorded="$(head -n 1 "$file")"
+    if [[ "$recorded" =~ ^[0-9a-f]{64}$ ]] && [ -n "$evidence" ] &&
+       [ "$recorded" != "$evidence" ] && [ -f "$AI_GUARD_STATE/$evidence.project-pass" ]; then
+      historical=$((historical + 1))
+    else
+      pending=$((pending + 1))
+    fi
+  done
+  if [ "$historical" -gt 0 ]; then
+    echo "::notice::$historical historical diagnostic blocker(s) predate a successful project check on the final source; PR CI remains authoritative."
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      printf 'Historical diagnostic blockers: %s (subsequent project check on final source passed).\n' "$historical" >>"$GITHUB_STEP_SUMMARY"
+    fi
+  fi
   if [ ! -s "$AI_GUARD_STATE/loaded" ]; then
     echo '::error::Central diagnostic shell hook did not register; validation is unverified.'
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

@@ -22,6 +22,8 @@ key="$(printf '%s\0%s' "$PWD" "$identity" | sha256sum | cut -d' ' -f1)"
 evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)"
 attempt_file="$state/$key.$evidence.count"
 pending="$state/$key.pending"
+# Record the source evidence associated with each unresolved command.
+record_pending() { printf '%s\n%s\n' "$evidence" "$1" >"$pending"; }
 exec 9>"$state/$key.lock"
 if ! flock -n 9; then
   echo 'Diagnostic already running; wait for its result instead of starting a duplicate.' >&2
@@ -37,7 +39,7 @@ if (( remaining <= 0 )); then
         "$command" != *'<'* && "$command" != *'>'* ]]; then
     budget=15
   else
-    printf 'finalization window reached\n' >"$pending"
+    record_pending 'finalization window reached'
     echo 'Diagnostic budget exhausted; commit useful work and report unresolved validation now.' >&2
     exit 75
   fi
@@ -50,13 +52,13 @@ requested=$(( requested_ms / 1000 - 2 ))
 (( requested >= 1 )) || requested=1
 (( budget <= requested )) || budget="$requested"
 if (( budget <= 2 )); then
-  printf 'insufficient diagnostic time remaining\n' >"$pending"
+  record_pending 'insufficient diagnostic time remaining'
   echo 'Insufficient diagnostic time; report the blocker.' >&2
   exit 75
 fi
 count="$(cat "$attempt_file" 2>/dev/null || echo 0)"
 if (( count >= 2 )); then
-  printf 'repeated unsuccessful diagnostic\n' >"$pending"
+  record_pending 'repeated unsuccessful diagnostic'
   echo 'Diagnostic blocked after two unsuccessful attempts with unchanged tracked evidence. Make a specific fix or report the blocker.' >&2
   exit 75
 fi
@@ -65,11 +67,20 @@ rc=0
 timeout --kill-after=2s "$((budget - 2))s" "$shell" -c "$command" 9>&- || rc=$?
 if (( rc == 0 )); then
   rm -f "$pending" "$attempt_file"
+  # A successful explicitly identified project check can supersede older
+  # source evidence, not a failure on the same source. Do not credit checks
+  # that themselves changed the tracked patch.
+  if (( project_check == 1 )); then
+    final_evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)"
+    if [ "$final_evidence" = "$evidence" ]; then
+      touch "$state/$evidence.project-pass"
+    fi
+  fi
 else
   count=$((count + 1))
   printf '%s\n' "$count" >"$attempt_file"
   if (( rc == 124 || rc == 137 || count >= 2 || project_check == 1 )); then
-    printf 'diagnostic failed (exit %s; attempt %s)\n' "$rc" "$count" >"$pending"
+    record_pending "diagnostic failed (exit $rc; attempt $count)"
   fi
   echo "Guarded command exited $rc (unsuccessful attempt $count/2 for this evidence)." >&2
 fi

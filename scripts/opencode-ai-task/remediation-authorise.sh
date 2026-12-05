@@ -197,6 +197,27 @@ case "${GATE_REMEDIATION_EVENT}" in
       [ "$((NOW - UPDATED_AT))" -lt "${STALE_SECONDS}" ]; then
       deny "a remediation run is still in progress; readiness cannot be declared yet" silent
     fi
+    # A green recovered draft still needs completion review against its issue.
+    # Use the existing bounded episode state, not a new unbounded retry loop.
+    if [ "${GATE_RECOVERY_CHECKPOINT:-false}" = true ] &&
+       [ "${GATE_REVISION_STATUS:-}" != completed ]; then
+      case "${STATUS}" in
+        none) new_episode; allow "recovered draft requires completion review" silent ;;
+        in_progress)
+          if [ -n "${CURRENT_RUN}" ] && [ "${CURRENT_RUN}" = "${EPISODE_RUN}" ]; then
+            allow "recovery completion review recheck for the same run" silent
+          fi
+          if ! advance_attempt; then
+            deny "recovery completion review attempt limit reached" public escalate
+          fi
+          allow "taking over a stale recovery completion review" silent ;;
+        failed)
+          if ! advance_attempt; then
+            deny "recovery completion review attempt limit reached" public escalate
+          fi
+          allow "retrying recovery completion review" silent ;;
+      esac
+    fi
     case "${STATUS}" in
       none | escalated) deny "no open remediation episode to close" silent ;;
       ready-for-review) deny "remediation episode is already closed as ready for review" silent ;;
