@@ -118,7 +118,7 @@ its immutable reusable-workflow SHA with persisted credentials disabled.
 
 ## Validation and release gate
 
-Local verification: 62 Python regressions pass, central/example actionlint and
+Local verification: 63 Python regressions pass, central/example actionlint and
 the queue validator pass. Fault injection calls the real controller and policy
 with a simulated GitHub boundary: missing registration, accepted/lost dispatch
 response, no run after successful POST, failed worker, duplicate event,

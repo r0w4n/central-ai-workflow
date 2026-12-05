@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,8 @@ class GitHub:
             return copy.deepcopy(self.p)
         if endpoint.endswith("/issues/3"):
             return {"state": "open", "body": "Implement the requested change", "user": {"login": "r0w4n"}}
+        if "/issues/comments/" in endpoint:
+            return copy.deepcopy(next(c for c in self.comments if str(c["id"]) == endpoint.rsplit("/", 1)[1]))
         raise AssertionError(endpoint)
 
     def pages(self, endpoint):
@@ -91,6 +94,30 @@ class GitHub:
 
 
 class EventRecovery(unittest.TestCase):
+    def test_duplicate_delivered_reservation_prepares_only_one_real_round(self):
+        hub = GitHub()
+        reservation = hub.comment(f"<!-- central-ai-chain-recovery run=10 attempt=1 head={HEAD} base={BASE} -->")
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            output = Path(tmp) / "output"
+            event.write_text(json.dumps({"sender": {"login": "github-actions[bot]", "type": "Bot"},
+                "inputs": {"pr_number": "42", "expected_head": HEAD, "expected_base": BASE,
+                           "reservation_id": str(reservation["id"])}}))
+            env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main", "PR_NUMBER": "42",
+                "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "11",
+                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(output), "REQUIRED_CHECKS": '["CI"]',
+                "AUTO_ROUND": "1", "EXPECTED_HEAD": HEAD}
+            with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
+                    patch.object(review, "pages", side_effect=hub.pages), \
+                    patch.object(review, "gh", side_effect=hub.gh), contextlib.redirect_stdout(io.StringIO()):
+                review.prepare_round()
+                review.prepare_round()
+            self.assertEqual(output.read_text().count("comment_id="), 1)
+            self.assertEqual(sum("chain-recovery-start" in c["body"] for c in hub.comments), 1)
+            self.assertEqual(sum("chain-review run=" in c["body"] for c in hub.comments), 1)
+
     def run_controller(self, hub):
         env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
                "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "10",
