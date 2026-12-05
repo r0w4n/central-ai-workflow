@@ -158,6 +158,15 @@ if [ -z "${TREE_DIFF}" ]; then
   fail "the patch series produces no file changes"
 fi
 
+# Reconstructed PRs must not contain unresolved markers, even if a capture
+# artifact was produced outside the expected trusted execution path.
+if [ "$PATCH_BASE" != "$BASE_SHA" ]; then
+  diff_check="$(LC_ALL=C git -C "$WORK_DIR" diff --check "$PATCH_BASE" HEAD 2>&1 || true)"
+  if grep -q "leftover conflict marker" <<<"$diff_check"; then
+    fail "reconstructed PR contains conflict markers"
+  fi
+fi
+
 PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}" -- \
   .github/ .githooks/ scripts/opencode-ai-task/ || true)"
 if [ -n "${PROTECTED}" ]; then

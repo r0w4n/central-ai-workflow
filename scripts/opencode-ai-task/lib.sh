@@ -72,3 +72,18 @@ require_dependabot_identity() {
     [[ "${BRANCH:-}" =~ ^dependabot/[A-Za-z0-9._/-]+$ ]] &&
     git check-ref-format "refs/heads/$BRANCH" >/dev/null 2>&1
 }
+
+# Return the trusted snapshot ancestry base. The marker lives inside the
+# read-only Git directory during agent execution.
+snapshot_patch_base() {
+  local root="${1:-.}" marker target
+  marker="$(git -C "$root" rev-parse --absolute-git-dir)/central-conflict-target"
+  if [ ! -f "$marker" ]; then printf "%s\n" "$BASE_SHA"; return; fi
+  target="$(cat "$marker")"
+  [ "${PR_KIND:-ai}" = ai ] || return 1
+  case "${TASK_MODE:-implementation}" in revision|remediation) ;; *) return 1 ;; esac
+  [[ "$target" =~ ^[0-9a-f]{40}$ ]] && [ "$target" = "${TARGET_SHA:-}" ] || return 1
+  git -C "$root" merge-base "$BASE_SHA" "$target" >/dev/null || return 1
+  if git -C "$root" merge-base --is-ancestor "$target" "$BASE_SHA"; then return 1; fi
+  printf "%s\n" "$target"
+}

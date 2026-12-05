@@ -792,7 +792,7 @@ jobs:
           3. For an incomplete recovery checkpoint, review every original issue acceptance criterion against the existing diff and the fresh PR CI results, even when there are no failing checks. Fix omissions only. If no change is needed, run focused verification and write a summary of the requirements checked; include the exact line "Completion review: complete" only when all requirements and focused validation are satisfied. Otherwise explain the unresolved work. For normal remediation, reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
           4. Fix the root cause of every listed failing check and any confirmed original requirement omission. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
           5. Run the focused project checks that failed, plus directly affected neighbours, before finishing. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test.
-          6. Preserve the existing PR changes. Report any merge-conflict requirement to the trusted workflow; do not attempt to rebase, merge, stage or commit.
+          6. Preserve the existing PR changes. Resolve prepared text conflicts when explicitly indicated by the execution context; do not attempt to rebase, merge, stage or commit.
           7. Write a concise summary to ${PR_SUMMARY_FILE}: the root cause, what you changed for each failing check, validation results, and anything uncertain. This summary is published on the pull request.
 
           Reserve the last 5 minutes of this 35-minute agent budget to summarize. If a failure cannot be fixed within this run, leave the diagnosis in the summary and stop rerunning unchanged checks; repeated failures escalate to a human automatically.
@@ -810,7 +810,7 @@ jobs:
           2. Follow AGENTS.md and project guidance.
           3. Inspect the current implementation and history. Make only the focused changes requested; preserve unrelated and previously approved work.
           4. Run focused consumer-owned checks after meaningful changes. Do not repeatedly run the full browser suite; leave comprehensive regression checks to PR CI. Build fresh before any browser test, including a clean-base comparison. If a check fails, retry it at most once after a specific fix and spend at most 5 minutes diagnosing it. Report whether it reproduces on a clean, freshly built base; never infer that from a stale build.
-          5. Leave edited files for trusted capture. Report any merge-conflict requirement to the trusted workflow; do not attempt to rebase, merge, stage or commit.
+          5. Leave edited files for trusted capture. Resolve prepared text conflicts when explicitly indicated by the execution context; do not attempt to rebase, merge, stage or commit.
           6. Write a concise summary, validation results and limitations to ${PR_SUMMARY_FILE}. If no change is needed, verify the requested feedback against the current implementation and run focused checks. Include the exact line "Revision review: complete" only if all requested requirements are met and validation succeeded; otherwise report outstanding work.
 
           Reserve the last 5 minutes of this 35-minute agent budget to summarize. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
@@ -846,6 +846,13 @@ jobs:
           The trusted workflow exclusively manages branches, staging, commits, rebases,
           publication and cleanup. Do not perform Git writes or fetch from remotes.
           EOF
+          if [ -f "$(git rev-parse --git-path central-conflict-target)" ]; then
+            {
+              echo "Trusted conflict handoff: the workspace contains the complete pinned PR merged into target ${TARGET_SHA}, with unresolved text conflicts. HEAD is the pinned target, not the original PR head ${BASE_SHA}."
+              echo "Resolve all conflict markers in the following files, preserving both sides of the intended behaviour. Do not stage, commit or alter Git metadata. Then run focused validation and address the original requested task."
+              git diff --name-only --diff-filter=U
+            } >>"${context_file}"
+          fi
           cat "${INSTRUCTIONS_FILE}" >>"${context_file}"
           mv "${context_file}" "${INSTRUCTIONS_FILE}"
           cat >>"${INSTRUCTIONS_FILE}" <<'EOF'
@@ -904,7 +911,8 @@ jobs:
             exit 1
           }
           # Only trusted capture can produce commits; no-change reports require a clean tree.
-          if [ -z "$(git status --porcelain)" ] &&
+          if [ ! -e "$(git rev-parse --git-path central-conflict-target)" ] &&
+             [ -z "$(git status --porcelain)" ] &&
              [ "$(git rev-list --count "${BASE_SHA}..${BRANCH}")" -eq 0 ]; then
             DIAG="${RUNNER_TEMP}/remediation-diagnosis"
             mkdir -p "${DIAG}"

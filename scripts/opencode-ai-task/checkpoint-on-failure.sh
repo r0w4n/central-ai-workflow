@@ -19,6 +19,11 @@ require_numeric "${BRANCH#ai/issue-}" || {
   echo "::error::checkpoint must run at the target repository root" >&2
   exit 1
 }
+# An incomplete conflict resolution must never be published as a checkpoint.
+if [ -e "$(git rev-parse --git-path central-conflict-target)" ]; then
+  echo "::warning::Incomplete conflict resolution; retain the existing remote PR unchanged." >&2
+  exit 2
+fi
 current_branch="$(git symbolic-ref --quiet --short HEAD || true)"
 if [ -z "$current_branch" ] && [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
   git switch -c "$BRANCH"

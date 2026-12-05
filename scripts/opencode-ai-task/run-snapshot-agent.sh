@@ -5,7 +5,10 @@ set -euo pipefail
 : "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}" "${TRUSTED_SCRIPTS:?}" "${BASE_SHA:?}" "${BRANCH:?}" "${SPEC_FILE:?}" "${INSTRUCTIONS_FILE:?}"
 command -v bwrap >/dev/null || { echo "::error::Required snapshot sandbox missing"; exit 1; }
 [ "$(git -C "$GITHUB_WORKSPACE" symbolic-ref --short HEAD)" = "$BRANCH" ]
-git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$BASE_SHA" HEAD
+. "$(dirname "$0")/lib.sh"
+patch_base="$(snapshot_patch_base "$GITHUB_WORKSPACE")"
+git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$patch_base" HEAD
+[ "$patch_base" = "$BASE_SHA" ] || [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$patch_base" ]
 [ -z "$(git -C "$GITHUB_WORKSPACE" remote)" ]
 [ -d "$GITHUB_WORKSPACE/.git" ] && [ ! -L "$GITHUB_WORKSPACE/.git" ]
 # Permit toolchain caches and scratch output; protect the target Git directory,
