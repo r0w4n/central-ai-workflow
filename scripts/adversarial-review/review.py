@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 OWNER = "r0w4n"
@@ -59,10 +60,59 @@ def check_pr(p):
             "Linked issue is not active and authorised")
     return issue
 
+def auto_round():
+    value = os.environ.get("AUTO_ROUND", "0")
+    require(value in ("0", "1", "2", "3"), "Invalid review round")
+    return int(value)
+
+
+def chain_marker(kind, round_number, sha, base):
+    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch(r"[1-9][0-9]*", run) and re.fullmatch(r"[1-9][0-9]*", attempt),
+            "Invalid chain identity")
+    require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid chain snapshot")
+    require(kind in ("review", "handoff") and round_number in (1, 2, 3), "Invalid chain stage")
+    return f"<!-- central-ai-chain-{kind} run={run} attempt={attempt} round={round_number} head={sha} base={base} -->"
+
+
+def bot_comment(c):
+    user = c.get("user") or {}
+    return user.get("login") == "github-actions[bot]" and user.get("type") == "Bot" and c.get("issue_url", "").endswith("/issues/" + os.environ["PR_NUMBER"])
+
+
+def assert_chain_origin(p):
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    name = os.environ["GITHUB_EVENT_NAME"]
+    if name == "pull_request_target":
+        require(event.get("action") == "opened" and event.get("number") == p["number"]
+                and event.get("pull_request", {}).get("user", {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"],
+                "Not an authorised AI PR creation")
+    else:
+        require(name == "issue_comment" and event.get("action") == "created"
+                and event.get("sender", {}).get("login") == OWNER
+                and event.get("issue", {}).get("number") == p["number"]
+                and bool(event.get("issue", {}).get("pull_request")), "Unauthorised chain trigger")
+        original = event.get("comment", {})
+        require(type(original.get("id")) is int, "Missing owner command")
+        live = api(f"{repo()}/issues/comments/{original['id']}")
+        require((live.get("user") or {}).get("login") == OWNER and
+                (live.get("user") or {}).get("type") == "User" and
+                live.get("issue_url", "").endswith("/issues/" + str(p["number"])) and
+                live.get("created_at") == live.get("updated_at") and
+                live.get("body", "").strip() == "/ai review", "Invalid owner review command")
+
+
 def assert_comment(p):
     cid = os.environ["COMMENT_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
     c = api(f"{repo()}/issues/comments/{cid}")
+    if auto_round():
+        assert_chain_origin(p)
+        require(head(p) == os.environ["EXPECTED_HEAD"], "Chain head changed")
+        expected = chain_marker("review", auto_round(), head(p), p["base"]["sha"])
+        require(bot_comment(c) and c.get("body") == expected + "\nIndependent review requested by the trusted workflow.",
+                "Untrusted chain review request")
+        return cid
     require(os.environ["TRIGGER_ACTOR"].lower() == OWNER and
             c["user"]["login"].lower() == OWNER and c["user"]["type"] == "User",
             "Only authorised human can request review")
@@ -110,7 +160,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -281,11 +331,91 @@ def context_digest(context):
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
+def required_checks_green(sha, required):
+    require(SHA.fullmatch(sha), "Invalid check head")
+    require(isinstance(required, list) and 0 < len(required) <= 50 and
+            all(isinstance(n, str) and n.strip() for n in required) and
+            len(set(required)) == len(required), "Invalid required check configuration")
+    rows = [r for page in pages(f"{repo()}/commits/{sha}/check-runs?per_page=100&filter=latest")
+            for r in page["check_runs"]]
+    # If the same name occurs more than once, fail closed unless all are green.
+    for name in required:
+        matched = [r for r in rows if r.get("name") == name and r.get("head_sha") == sha]
+        if not matched or any(r.get("status") != "completed" or r.get("conclusion") != "success"
+                              for r in matched):
+            return False
+    return True
+
+
+def prepare_round():
+    p = pr()
+    check_pr(p)
+    assert_chain_origin(p)
+    require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
+    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
+            "An automatically opened draft requires an explicit owner review command")
+    number = auto_round()
+    require(number in (1, 2, 3), "Invalid review round")
+    sha, base = head(p), p["base"]["sha"]
+    expected = os.environ.get("EXPECTED_HEAD")
+    require((number == 1 and not expected) or expected == sha,
+            "PR head moved outside the review chain")
+    required = json.loads(os.environ["REQUIRED_CHECKS"])
+    # A fresh revision triggers CI via the App token. Wait for all configured
+    # mandatory checks, not merely for the currently visible set to be green.
+    deadline = time.monotonic() + 900
+    while True:
+        require(same_snapshot(pr(), sha, base), "PR changed while waiting for checks")
+        if required_checks_green(sha, required):
+            break
+        require(time.monotonic() < deadline, "Required checks did not all pass; review chain stopped")
+        time.sleep(15)
+    p = pr()
+    check_pr(p)
+    assert_chain_origin(p)
+    require(same_snapshot(p, sha, base), "PR changed before review request")
+    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment", "PR became a draft")
+    body = chain_marker("review", number, sha, base) + "\nIndependent review requested by the trusted workflow."
+    require(not any(bot_comment(c) and c.get("body") == body
+                    for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                    for c in page), "Review round already requested")
+    row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
+    require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"comment_id={row['id']}\nhead={sha}\n")
+
+
+def final_chain():
+    p = pr()
+    check_pr(p)
+    assert_chain_origin(p)
+    sha, base = os.environ.get("FINAL_HEAD", ""), os.environ.get("FINAL_BASE", "")
+    ready = (os.environ.get("FINAL_DECISION") == "ready" and
+             os.environ.get("FINAL_RESULT") == "success" and
+             SHA.fullmatch(sha) and SHA.fullmatch(base) and
+             same_snapshot(p, sha, base) and
+             required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
+    # No merge API call exists in this phase. The latest independently reviewed
+    # snapshot must still match even to announce readiness.
+    status = ("passed - draft requires owner readiness" if p.get("draft") else "ready for human merge review") if ready else "escalated to human"
+    body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n"
+            f"### Bounded AI review: {status}\n\n"
+            + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
+               "P2/P3 findings are advisory. No automatic merge was performed."
+               if ready else
+               "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
+               "Inspect the review and revision comments and the Actions run before restarting. No automatic merge was performed."))
+    gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+
+
 def authorise():
     p = pr()
     cid = assert_comment(p)
     issue = check_pr(p)
     sha, base = head(p), p["base"]["sha"]
+    if auto_round():
+        require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
+                "An automatically opened draft requires an explicit owner review command")
     claim_id = claim(cid, sha)
     try:
         context = review_context(p, issue, cid)
@@ -347,7 +477,7 @@ def result(text, expected_paths):
                 "Unmet requirement needs actionable correction")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
-    blocking = any(f["severity"] != "low" for f in obj["findings"])
+    blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
     if obj["verdict"] == "pass":
         require(not blocking and not unmet and not unverified and not obj["limitations"]
                 and set(obj["coverage"]) == set(expected_paths),
@@ -406,7 +536,8 @@ def publish():
         if criterion["correction"]:
             lines.append(f"Correction: {criterion['correction']}")
     for f in obj["findings"]:
-        lines += ["", f"{f['severity'].upper()}: {f['path']}:{f['line']}",
+        priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}[f["severity"]]
+        lines += ["", f"{priority} ({f['severity'].upper()}): {f['path']}:{f['line']}",
                   f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]
     if not obj["findings"]:
         lines += ["", "No findings reported."]
@@ -415,12 +546,39 @@ def publish():
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
-           + "Advisory only. No code or merge status was changed. A human decides the next step.")
+           + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
+              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step."))
+    if auto_round():
+        decision, work = chain_decision(obj, expected, auto_round())
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            if decision == "revise":
+                require(same_snapshot(pr(), sha, base), "Review became stale before handoff")
+                payload = json.dumps(work, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
+                body = chain_marker("handoff", auto_round(), sha, base) + "\n" + payload
+                row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
+                require(type(row.get("id")) is int and row["id"] > 0, "Missing handoff comment ID")
+                output.write(f"handoff_id={row['id']}\n")
+            output.write(f"decision={decision}\n")
+
+
+def chain_decision(obj, expected_paths, round_number):
+    require(round_number in (1, 2, 3), "Invalid round")
+    findings = [{**f, "priority": {"critical": "P0", "high": "P1"}[f["severity"]]}
+                for f in obj["findings"] if f["severity"] in ("critical", "high")]
+    unmet = [{**c, "priority": "P1"} for c in obj["requirements"] if c["status"] == "unmet"]
+    if findings or unmet:
+        if round_number < 3 and obj["verdict"] == "changes_required":
+            return "revise", {"findings": findings, "requirements": unmet}
+        return "escalate", {}
+    if (obj["verdict"] == "pass" and set(obj["coverage"]) == set(expected_paths)
+            and all(c["status"] == "met" for c in obj["requirements"]) and not obj["limitations"]):
+        return "ready", {}
+    return "escalate", {}
 
 
 if __name__ == "__main__":
     try:
-        {"authorise": authorise, "publish": publish}[sys.argv[1]]()
+        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain}[sys.argv[1]]()
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", type(exc).__name__, str(exc) if isinstance(exc, ValueError) else "", file=sys.stderr)

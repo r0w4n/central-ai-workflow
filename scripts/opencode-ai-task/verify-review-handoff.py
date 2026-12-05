@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Validate a review-chain handoff before the existing revision pipeline may run."""
+import json
+import os
+import re
+import sys
+import subprocess
+from pathlib import Path
+
+def require(ok):
+    if not ok:
+        raise ValueError("Invalid automatic review handoff")
+
+def verify(p, c, event, env, live_origin=None):
+    n, round_number = env["PR_NUMBER"], env["AUTO_REVIEW_ROUND"]
+    require(re.fullmatch(r"[1-9][0-9]*", n) and round_number in ("1", "2"))
+    require(str(p["number"]) == n and p["state"] == "open" and not p["merged"])
+    require(p["base"]["ref"] == env["APPROVED_BASE_BRANCH"] and
+            p["head"]["repo"]["full_name"] == env["REPOSITORY"] and
+            p["user"]["login"] == env["EXPECTED_PR_AUTHOR"] and
+            re.fullmatch(r"ai/issue-[1-9][0-9]*", p["head"]["ref"]))
+    run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch(r"[1-9][0-9]*", run) and attempt == "1")
+    if env["GITHUB_EVENT_NAME"] == "pull_request_target":
+        require(event["action"] == "opened" and str(event["number"]) == n and
+                event["pull_request"]["user"]["login"] == env["EXPECTED_PR_AUTHOR"])
+    elif env["GITHUB_EVENT_NAME"] == "issue_comment":
+        require(event["action"] == "created" and str(event["issue"]["number"]) == n and
+                event["issue"].get("pull_request") and event["sender"]["login"] == env["REQUIRED_AUTHOR"] and
+                event["comment"]["user"]["type"] == "User" and
+                event["comment"]["user"]["login"] == env["REQUIRED_AUTHOR"] and
+                event["comment"]["body"].strip() == "/ai review")
+        require(isinstance(live_origin, dict) and live_origin["id"] == event["comment"]["id"] and
+                live_origin["user"]["login"] == env["REQUIRED_AUTHOR"] and live_origin["user"]["type"] == "User" and
+                live_origin["issue_url"] == f"https://api.github.com/repos/{env['REPOSITORY']}/issues/{n}" and
+                live_origin["created_at"] == live_origin["updated_at"] and live_origin["body"].strip() == "/ai review")
+    else:
+        require(False)
+    require(c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot" and
+            c["issue_url"] == f"https://api.github.com/repos/{env['REPOSITORY']}/issues/{n}" and
+            str(c["id"]) == env["COMMENT_ID"] and c["created_at"] == c["updated_at"])
+    head, base = p["head"]["sha"], p["base"]["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", head) and re.fullmatch(r"[0-9a-f]{40}", base))
+    marker, sep, payload = c["body"].partition("\n")
+    require(sep and marker == f"<!-- central-ai-chain-handoff run={run} attempt={attempt} round={round_number} head={head} base={base} -->")
+    require(len(payload.encode()) <= 40000)
+    obj = json.loads(payload)
+    require(isinstance(obj, dict) and set(obj) == {"findings", "requirements"})
+    findings, requirements = obj["findings"], obj["requirements"]
+    require(isinstance(findings, list) and isinstance(requirements, list) and
+            len(findings) <= 30 and len(requirements) <= 60 and bool(findings or requirements))
+    for f in findings:
+        require(isinstance(f, dict) and set(f) == {"severity", "priority", "path", "line", "evidence", "impact", "correction"} and
+                (f["priority"], f["severity"]) in (("P0", "critical"), ("P1", "high")) and
+                type(f["line"]) is int and f["line"] > 0 and
+                all(isinstance(f[k], str) and f[k].strip() for k in ("path", "evidence", "impact", "correction")))
+    for c in requirements:
+        require(isinstance(c, dict) and set(c) == {"requirement", "source", "status", "evidence", "correction", "priority"} and
+                c["priority"] == "P1" and c["status"] == "unmet" and
+                all(isinstance(c[k], str) and c[k].strip() for k in ("requirement", "source", "evidence", "correction")))
+
+if __name__ == "__main__":
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        origin = None
+        if os.environ["GITHUB_EVENT_NAME"] == "issue_comment":
+            cid = event["comment"]["id"]
+            require(type(cid) is int and cid > 0)
+            origin = json.loads(subprocess.check_output(["gh", "api",
+                f"repos/{os.environ['REPOSITORY']}/issues/comments/{cid}"], timeout=30))
+        verify(json.loads(os.environ["PR_DATA"]), json.loads(os.environ["COMMENT_DATA"]), event, os.environ, origin)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        print("Automatic review handoff refused.", file=sys.stderr)
+        sys.exit(1)

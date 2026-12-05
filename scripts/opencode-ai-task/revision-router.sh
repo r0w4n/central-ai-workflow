@@ -6,6 +6,7 @@ author="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '.user.login')"
 if [ "$author" != 'dependabot[bot]' ]; then
   exec bash "$here/revision-gate.sh"
 fi
+[ "${AUTO_REVIEW_ROUND:-0}" = 0 ] || { echo 'proceed=false reason=automatic review handoff is not supported for Dependabot acknowledge=silent'; exit 0; }
 decision="$(bash "$here/dependabot-revision-gate.sh")"
 if ! grep -q '^proceed=true ' <<<"$decision"; then
   printf '%s acknowledge=silent\n' "$decision"
