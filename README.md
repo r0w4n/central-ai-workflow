@@ -471,6 +471,8 @@ or automatic revisions return a ready PR to draft before agent work. The
 `draft` caller input remains accepted for compatibility but cannot bypass this
 handover. All actionable P0, P1, P2, and P3 findings require revision or a
 concrete evidenced challenge; unresolved findings exhaust into human review.
+Trusted draft transitions use a narrowly scoped publication App token; the
+default Actions token still reads the PR and verifies its exact snapshot.
 The reconciliation caller can also retry a failed ready handover from a
 trusted passing review claim, even if the final status job was cancelled
 before recording handover. Enable

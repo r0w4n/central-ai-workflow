@@ -53,8 +53,9 @@ published as a two-parent merge retaining the original PR head and target.
 `test_branch_lifecycle.py` checks draft transition after a pinned request,
 exact-snapshot handover and owner discussion freshness,
 draft and ready PR discovery, native update preconditions and confirmed-conflict
-handoff. Static checks cover event routing, per-PR
-concurrency, App publication, protected paths, failure status, the absence of
+handoff, and verifies that trusted draft transitions use the scoped App token
+after reading the PR with the Actions token. Static checks cover event routing,
+per-PR concurrency, App publication, protected paths, failure status, the absence of
 consumer build logic, and that the revision task spec receives the complete
 unmodified comment. `test-consumer-setup-actions.sh` exercises a revision head
 that predates its local setup action, nested local action resolution, exact

@@ -442,10 +442,21 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Mint scoped draft-transition token
+        if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode != 'implementation' && steps.decision.outputs.action == 'remediate' && steps.decision.outputs.pr_kind != 'dependabot' && inputs.dry_run == false
+        id: draft-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
       - name: Return ready PR to draft before agent work
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode != 'implementation' && steps.decision.outputs.action == 'remediate' && steps.decision.outputs.pr_kind != 'dependabot' && inputs.dry_run == false
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_TOKEN: ${{ steps.draft-token.outputs.token }}
           PR_NUMBER: ${{ steps.decision.outputs.pr_number }}
           EXPECTED_HEAD: ${{ steps.decision.outputs.base_sha }}
           EXPECTED_BASE: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}

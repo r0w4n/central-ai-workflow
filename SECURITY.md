@@ -15,6 +15,9 @@ write token must never be available to the model process.
   `job.workflow_repository` and `job.workflow_sha`. The verifier requires the
   reusable workflow ref to be a full immutable SHA and checks the checkout's
   actual `HEAD`. Implement snapshots these scripts before the agent runs.
+- Only trusted jobs receive the publication App token for draft transitions.
+  They verify the exact PR snapshot with the Actions token before using the
+  App token for the state change. The agent runner never receives that token.
 - Authorisation completes before any model or model secret is used. The
   `r0w4n` author/trigger policy is centrally owned. Implementations start only
   on an explicit Backlog -> Todo move of an authorised issue (or an explicit

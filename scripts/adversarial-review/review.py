@@ -496,7 +496,8 @@ def draft_for_review():
     if p.get("draft"):
         return
     subprocess.check_call(["gh", "pr", "ready", str(p["number"]), "--undo",
-                           "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40)
+                           "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
+                          env={**os.environ, "GH_TOKEN": os.environ["DRAFT_TOKEN"]})
     updated = pr()
     require(same_snapshot(updated, sha, base) and updated.get("draft") is True,
             "Draft transition result is uncertain")
