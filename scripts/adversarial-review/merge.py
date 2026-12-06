@@ -189,6 +189,44 @@ def human_veto(p):
     require("CHANGES_REQUESTED" not in latest.values(), "Outstanding human change request")
 
 
+
+def linked_issue_number(p, issue):
+    """Use the reviewed same-repository branch and issue, never arbitrary PR text."""
+    match = re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])
+    require(match and issue.get("number") == int(match[1]) and not issue.get("pull_request"),
+            "Reviewed issue does not match AI branch")
+    return int(match[1])
+
+
+def complete_issue(p, number, commit, original_body):
+    """Only close the verified issue after a confirmed default-branch merge."""
+    current = policy.api(f"{policy.repo()}/pulls/{p['number']}")
+    repository = policy.api(policy.repo())
+    require(current.get("merged") is True and current.get("merge_commit_sha") == commit
+            and current["base"]["ref"] == repository["default_branch"]
+            and current["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+            and current["head"]["sha"] == p["head"]["sha"],
+            "Cannot verify default-branch merge for issue closure")
+    endpoint = f"{policy.repo()}/issues/{number}"
+    issue = policy.api(endpoint)
+    require(linked_issue_number(current, issue) == number
+            and issue["user"]["login"].lower() == policy.OWNER,
+            "Issue is not the authorised linked issue")
+    if issue["state"] == "closed":
+        return "already closed"
+    require(issue["state"] == "open" and issue.get("body") == original_body,
+            "Issue requirements changed after review")
+    events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
+    require(not any(e.get("event") == "reopened"
+                    and (e.get("created_at") or "") >= current["merged_at"] for e in events),
+            "Issue was deliberately reopened after merge")
+    updated = app_api(endpoint, "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=completed")
+    require(updated.get("state") == "closed" and updated.get("state_reason") == "completed",
+            "GitHub did not confirm issue closure")
+    require(policy.api(endpoint).get("state") == "closed", "Issue closure could not be verified")
+    return "closed as completed"
+
+
 def merge_candidate():
     require(os.environ.get("AUTO_MERGE_ENABLED") == "true", "Auto-merge is not enabled")
     require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "A rerun cannot auto-merge")
@@ -228,11 +266,15 @@ def merge_candidate():
                     for c in comments if c.get("body")), "Automatic merge already attempted for this review")
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
               "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.")
+    linked = linked_issue_number(p, issue)
+    default_branch = policy.api(policy.repo())["default_branch"]
+    require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
-                     "-f", "sha=" + sha, "-f", "merge_method=squash")
+                     "-f", "sha=" + sha, "-f", "merge_method=squash",
+                     "-f", f"commit_message=Closes #{linked}")
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
             "GitHub did not confirm the merge")
-    return answer["sha"], sha, base
+    return answer["sha"], sha, base, p, linked, issue.get("body")
 
 
 def report(body):
@@ -276,7 +318,7 @@ def main():
             if any(trusted(c, p) and first_line(c) == marker for c in comments):
                 print("Native merge already attempted; manual inspection retains control")
                 return 0
-        commit, sha, base = merge_candidate()
+        commit, sha, base, p, linked, original_body = merge_candidate()
     except MergeDeferred as exc:
         reason = str(exc)
         print("Automatic merge deferred:", reason)
@@ -291,6 +333,15 @@ def main():
         return 1
     report(f"### Automatically squash-merged\n\nGitHub confirmed merge commit `{commit}` "
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")
+    try:
+        status = complete_issue(p, linked, commit, original_body)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        reason = policy.diagnostic(exc)
+        print("Post-merge issue closure failed:", reason, file=sys.stderr)
+        report(f"### Issue #{linked} closure needs attention\n\n"
+               f"Merge `{commit}` succeeded; issue closure was not verified. " + reason)
+        return 1
+    report(f"### Issue #{linked} {status}\n\nVerified after merge `{commit}`.")
     return 0
 
 
