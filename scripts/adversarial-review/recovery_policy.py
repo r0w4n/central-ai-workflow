@@ -25,7 +25,9 @@ def first(c):
 
 
 def eligible(p, repo, base, author):
-    return (p.get("state") == "open" and not p.get("draft") and not p.get("merged")
+    return (p.get("state") == "open" and not p.get("merged")
+            and "<!-- central-ai-checkpoint-pending -->" not in (p.get("body") or "")
+            and "**Incomplete recovery checkpoint.**" not in (p.get("body") or "")
             and (p.get("user") or {}).get("login") == author
             and p["base"]["ref"] == base
             and (p["head"].get("repo") or {}).get("full_name") == repo

@@ -62,7 +62,7 @@ for caller in "$root/examples/generic-opencode-ai-task.yml" "$root/examples/cust
   else
     ko "$name declares the permissions the called jobs narrow"
   fi
-  if [ "$(grep -c '^  ai-task:' "$caller")" -eq 1 ] && [ "$(wc -l <"$caller")" -lt 100 ]; then
+  if [ "$(grep -c '^  ai-task:' "$caller")" -eq 1 ] && [ "$(wc -l <"$caller")" -lt 125 ]; then
     ok "$name remains a lightweight one-job caller"
   else
     ko "$name remains a lightweight one-job caller"

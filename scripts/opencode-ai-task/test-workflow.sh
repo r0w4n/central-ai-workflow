@@ -511,8 +511,10 @@ assert_not_in "$workflow" "no automatic merge" "gh pr merge"
 assert_not_in "$workflow" "no marking PR ready for review" "gh pr ready"
 assert_not_in "$workflow" "no admin bypass flags" --admin
 assert_not_in "$workflow" "no unconstrained force pushes" "git push[^|]*--force([^ -]|[[:space:]])"
-assert_in "$here/publish-pr.sh" "revision push uses an exact expected-head lease" \
-  '--force-with-lease=refs/heads/\$\{BRANCH\}:\$\{BASE_SHA\}'
+assert_not_in "$here/publish-pr.sh" "revision push never force-pushes" \
+  'force-with-lease|git push[^|]*--force'
+assert_in "$here/publish-pr.sh" "conflict publication retains both parents" \
+  'commit-tree.*resolved_tree'
 assert_in "$here/publish-pr.sh" "revision publication preserves ancestry" \
   'merge-base --is-ancestor'
 assert_in "$here/publish-pr.sh" "revision mode updates without creating another PR" \
@@ -522,7 +524,7 @@ assert_in "$workflow" "revision mode requires App credentials" \
 assert_in "$workflow" "revision completion is recorded on the existing PR" \
   'Record completed revision on the pull request'
 assert_in "$here/publish-pr.sh" "pull requests are drafts by default" "DRAFT_FLAG=\(--draft\)"
-assert_in "$here/publish-pr.sh" "ready-for-review PRs are opt-in via PR_DRAFT" 'PR_DRAFT'
+assert_in "$here/publish-pr.sh" "ready-for-review requires trusted handover" 'agent PRs must be drafts until trusted handover'
 assert_in "$workflow" "draft input defaults to draft" "default: true"
 assert_in "$workflow" "optional GitHub App publication token" "create-github-app-token"
 assert_not_in "$workflow" "no pushes to the default branch" \

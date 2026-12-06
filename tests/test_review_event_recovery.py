@@ -173,11 +173,13 @@ class EventRecovery(unittest.TestCase):
                 self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
 
     def test_red_ci_and_ineligible_prs_do_not_spend_attempts(self):
-        for change in ("red", "draft", "fork", "author", "provenance"):
+        for change in ("red", "checkpoint", "fork", "author", "provenance"):
             with self.subTest(change=change):
                 hub = GitHub()
                 if change == "red": hub.green = False
-                if change == "draft": hub.p["draft"] = True
+                if change == "checkpoint":
+                    hub.p["draft"] = True
+                    hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
                 if change == "fork": hub.p["head"]["repo"]["full_name"] = "other/fork"
                 if change == "author": hub.p["user"]["login"] = "other"
                 if change == "provenance": hub.p["body"] = ""

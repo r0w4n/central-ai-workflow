@@ -154,9 +154,11 @@ used later in the same implementation job, so consumers must review their base
 setup action with the same care as any other code that runs alongside the
 agent.
 
-Publication defaults to a **draft** pull request. Callers may pass
-`draft: false` to publish the pull request ready for review; merging always
-remains a manual action. When callers also provide the optional
+Publication always starts as a **draft** pull request. The bounded review
+chain marks it ready only after required checks and review pass; merging
+remains subject to the configured human approval policy. The `draft` input is
+retained for caller compatibility but no longer permits ready publication.
+When callers also provide the optional
 `APP_ID` and `APP_PRIVATE_KEY` secrets for a GitHub App installed on
 the target repository (with contents: write and pull requests: write), the
 publish stage mints a
@@ -454,3 +456,47 @@ the original acceptance criteria without replacing them.
 Automatic pre-handoff recovery retries incomplete workers within its budget.
 An owner can still submit a fresh `/ai review` after an exceptional escalation.
 Reviews never change code or merge PRs automatically.
+
+### Draft ownership, base synchronization, and conflict recovery
+
+Agent-created PRs remain draft through implementation, CI, independent review,
+and agent revisions. The existing bounded-review final stage is the sole
+automatic handover: it rechecks the exact head, base, and required consumer CI,
+then uses the publication App to mark a successful PR ready. A failed or
+exhausted chain leaves the PR draft with its status on the PR. Accepted manual
+or automatic revisions return a ready PR to draft before agent work. The
+`draft` caller input remains accepted for compatibility but cannot bypass this
+handover. All actionable P0, P1, P2, and P3 findings require revision or a
+concrete evidenced challenge; unresolved findings exhaust into human review.
+
+To synchronize ready branches, install
+[the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
+review callers, all pinned to the same reviewed **full immutable central SHA**.
+Set the consumer's target branch, approved App bot login, and AI task caller
+filename there. The installed App needs contents and pull requests write;
+the caller also grants actions write for explicit conflict dispatch. The
+consumer owns its mandatory CI, previews, and branch protection. A base push,
+ready-for-review event, or scheduled reconciliation discovers open ready AI
+PRs. Per-PR queues exclude agent branch writes. GitHub's native update-branch
+operation makes a merge commit with an expected head; drafts and forks are
+skipped. The App-authored update triggers the consumer's PR checks. Review
+reconciliation then requires a fresh verdict for the new head and base.
+
+A confirmed conflict records the exact PR head and base in a trusted PR
+comment and dispatches the existing bounded remediation route. That route
+rechecks the marker after converting the PR to draft, prepares text conflicts
+for the agent, validates a restricted patch on fresh runners, and publishes a
+normal merge commit with the original PR head and target as parents. The
+result returns through consumer CI, adversarial review, and the same handover;
+it never merges automatically by virtue of conflict resolution. Unsupported
+or unresolved conflicts stay draft for manual repair. Use the caller's manual
+`remediation` dispatch for a retry after inspecting the PR status and current
+head; attempt limits remain in force.
+
+Roll out after the self-hosted bootstrap in issue #58 has been validated.
+First pin a reviewed central SHA in an isolated consumer repository and verify
+draft creation, App-triggered CI, ready handover, clean base updates, a
+deliberately conflicting update, fresh review, and manual approval. Then
+update each production caller to that same SHA. Older callers can continue to
+use the compatibility `draft` input while migrating, but ready publication
+will now require the bounded review caller and App credentials.

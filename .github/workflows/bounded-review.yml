@@ -42,9 +42,40 @@ concurrency:
   cancel-in-progress: false
   queue: max
 jobs:
+  start:
+    name: Return reviewed PR to agent ownership
+    if: github.run_attempt == 1 && ((github.event_name == 'pull_request_target' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.comment.body == '/ai review') || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Verify and return ready PR to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/adversarial-review/review.py draft
   prepare1:
     name: Round 1 - wait for mandatory CI and pin head
-    if: github.run_attempt == 1 && ((github.event_name == 'pull_request_target' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.comment.body == '/ai review') || github.event_name == 'workflow_dispatch')
+    needs: start
+    if: needs.start.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -87,7 +118,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise1:
-    name: Round 1 - revise P0/P1 findings
+    name: Round 1 - revise P0-P3 findings
     needs: review1
     if: needs.review1.result == 'success' && needs.review1.outputs.decision == 'revise' && needs.review1.outputs.handoff_id != ''
     permissions:
@@ -105,7 +136,7 @@ jobs:
       automation_pr_author: ${{ inputs.automation_pr_author }}
       approved_base_branch: ${{ inputs.approved_base }}
       setup: ${{ inputs.setup }}
-      draft: false
+      draft: true
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -157,7 +188,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise2:
-    name: Round 2 - revise P0/P1 findings
+    name: Round 2 - revise P0-P3 findings
     needs: review2
     if: always() && !cancelled() && needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
     permissions:
@@ -175,7 +206,7 @@ jobs:
       automation_pr_author: ${{ inputs.automation_pr_author }}
       approved_base_branch: ${{ inputs.approved_base }}
       setup: ${{ inputs.setup }}
-      draft: false
+      draft: true
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -228,10 +259,15 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   final:
     name: Report final independent review or escalation
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
     outputs:
       merge_candidate: ${{ steps.final.outputs.merge_candidate }}
       head: ${{ steps.final.outputs.head }}
       base: ${{ steps.final.outputs.base }}
+      handover: ${{ steps.final.outputs.handover }}
     needs: [prepare1, review1, revise1, prepare2, review2, revise2, prepare3, review3]
     if: always() && github.run_attempt == 1 && (needs.prepare1.result == 'failure' || needs.prepare1.outputs.comment_id != '')
     runs-on: ubuntu-latest
@@ -260,6 +296,26 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py final
+      - name: Mint handover App token
+        if: steps.final.outputs.handover == 'true'
+        id: handover-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+      - name: Mark verified PR ready for human review
+        if: steps.final.outputs.handover == 'true'
+        env:
+          GH_TOKEN: ${{ steps.handover-token.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          EXPECTED_HEAD: ${{ steps.final.outputs.head }}
+          EXPECTED_BASE: ${{ steps.final.outputs.base }}
+        run: python3 automation/scripts/adversarial-review/handover.py
 
   merge:
     name: Trusted automatic squash merge

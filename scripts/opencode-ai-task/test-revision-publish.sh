@@ -197,6 +197,7 @@ fi
 check "target rewrite rejection preserves PR head" "[ \"\$(git -C '$tmp/remote.git' rev-parse 'refs/heads/$BRANCH')\" = '$COMPETING_HEAD' ]"
 
 # A deleted target must likewise fail closed.
+git --git-dir="$tmp/remote.git" config receive.denyDeleteCurrent ignore
 git -C "$tmp/competitor" push -q origin --delete main
 if PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMBER=17 \
   BRANCH="$BRANCH" BASE_SHA="$COMPETING_HEAD" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
@@ -233,8 +234,9 @@ PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9004 ISSUE_NUMB
   REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$REBASE_WORK" ARTIFACT_DIR="$tmp/rebase-validated" \
   PUBLICATION_RESULT_FILE="$tmp/rebase-result" bash "$here/publish-pr.sh" >/dev/null
 REBASED_HEAD="$(git -C "$tmp/remote.git" rev-parse "refs/heads/$BRANCH")"
-check "rebased revision is published onto target" "git -C '$tmp/remote.git' merge-base --is-ancestor '$TARGET_SHA' '$REBASED_HEAD'"
-check "rebased PR series is linear" "[ -z \"\$(git -C '$tmp/remote.git' rev-list --merges '$TARGET_SHA..$REBASED_HEAD')\" ]"
+check "resolved revision retains original PR head" "git -C '$tmp/remote.git' merge-base --is-ancestor '$COMPETING_HEAD' '$REBASED_HEAD'"
+check "resolved revision retains target" "git -C '$tmp/remote.git' merge-base --is-ancestor '$TARGET_SHA' '$REBASED_HEAD'"
+check "resolved revision is a normal two-parent merge" "[ \"\$(git -C '$tmp/remote.git' rev-list --parents -n 1 '$REBASED_HEAD')\" = '$REBASED_HEAD $COMPETING_HEAD $TARGET_SHA' ]"
 check "published tree retains original PR and target changes" "[ \"\$(git -C '$tmp/remote.git' rev-parse '$REBASED_HEAD^{tree}')\" = '$EXPECTED_TREE' ]"
 check "advanced main remains untouched" "[ \"\$(git -C '$tmp/remote.git' rev-parse refs/heads/main)\" = '$ADVANCED_TARGET' ]"
 check "publication does not incorporate unvalidated newer target" "! git -C '$tmp/remote.git' merge-base --is-ancestor '$ADVANCED_TARGET' '$REBASED_HEAD'"

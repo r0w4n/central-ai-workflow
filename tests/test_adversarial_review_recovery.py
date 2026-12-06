@@ -87,7 +87,8 @@ class Recovery(unittest.TestCase):
                 policy.verify_origin(PR,bad,env,reservation(1))
         with self.assertRaises(ValueError):
             policy.verify_origin(PR,event,env,{**reservation(1),"updated_at":"edited"})
-        self.assertFalse(policy.eligible({**PR,"draft":True},REPO,"main",PR["user"]["login"]))
+        self.assertTrue(policy.eligible({**PR,"draft":True},REPO,"main",PR["user"]["login"]))
+        self.assertFalse(policy.eligible({**PR,"draft":True,"body":PR["body"]+"\n<!-- central-ai-checkpoint-pending -->"},REPO,"main",PR["user"]["login"]))
 
 if __name__ == "__main__":
     unittest.main()

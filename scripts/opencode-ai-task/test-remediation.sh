@@ -46,6 +46,7 @@ export GATE_STALE_SECONDS=7200
 # these being exported so temporary assignments reach the gate.
 export GATE_PR_MERGEABLE=''
 export GATE_PR_MERGEABLE_STATE=''
+export GATE_SYNC_CONFLICT_CONFIRMED=false
 export GATE_REVISION_STATUS=''
 export GATE_EPISODE_RUN_ID=''
 export GATE_CURRENT_RUN_ID=''
@@ -135,6 +136,10 @@ GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GA
 check "confirmed conflict without failing checks is actionable" "grep -q 'proceed=true' <<<\"\$OUT\""
 GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GATE_PR_MERGEABLE='' GATE_PR_MERGEABLE_STATE=unknown GATE_EPISODE_STATUS=none OUT="$(run_gate)"
 check "unknown mergeability without failing checks does not trigger recovery" "grep -q 'proceed=false' <<<\"\$OUT\""
+GATE_SYNC_CONFLICT_CONFIRMED=true GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=draft GATE_EPISODE_STATUS=none OUT="$(run_gate)"
+check "trusted exact-snapshot conflict remains actionable after draft transition" "grep -q 'proceed=true' <<<\"\$OUT\""
+GATE_SYNC_CONFLICT_CONFIRMED=false GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=draft GATE_EPISODE_STATUS=none OUT="$(run_gate)"
+check "draft state alone cannot claim a conflict" "grep -q 'proceed=false' <<<\"\$OUT\""
 # Restore the checks-failed baseline for the attempt-accounting tests below.
 GATE_REMEDIATION_EVENT=checks-failed
 GATE_FAILED_CHECKS='Quality assurance / code-and-unit|CodeQL (rust)'
