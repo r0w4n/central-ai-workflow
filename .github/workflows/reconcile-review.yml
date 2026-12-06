@@ -14,6 +14,10 @@ on:
       review_router:
         type: string
         default: adversarial-review.yml
+      sync_before_review:
+        description: Defer automated review until the branch contains the current base
+        type: boolean
+        default: false
       handover_recovery:
         description: Retry trusted pending handovers after transient publication failure
         type: boolean
@@ -179,6 +183,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           REVIEW_ROUTER: ${{ inputs.review_router }}
+          SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           PYTHONUNBUFFERED: '1'
         run: |

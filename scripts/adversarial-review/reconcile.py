@@ -58,6 +58,9 @@ def scan(wait_for_checks=False):
                 print(f"PR #{n}: skipped: {review.diagnostic(exc)}")
                 continue
             sha, base_sha = p["head"]["sha"], p["base"]["sha"]
+            if os.environ.get("SYNC_BEFORE_REVIEW") == "true" and not review.base_fresh(sha, base_sha):
+                print(f"PR #{n}: waiting for branch synchronization")
+                continue
             comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
             if not checkpoint_recovered(p, comments):
                 print(f"PR #{n}: recovery checkpoint still pending")

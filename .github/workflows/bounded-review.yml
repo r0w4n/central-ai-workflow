@@ -18,6 +18,9 @@ on:
       setup:
         type: boolean
         default: false
+      sync_before_review:
+        type: boolean
+        default: false
       auto_merge:
         description: Explicit consumer opt-in to trusted native squash merge
         type: boolean
@@ -67,6 +70,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           AUTO_ROUND: '1'
+          SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.event.inputs.expected_head }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"

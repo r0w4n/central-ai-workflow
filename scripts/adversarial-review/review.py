@@ -196,6 +196,12 @@ def finish(cid, claim_id, body):
     gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
 
 
+def base_fresh(sha, base):
+    status = api(f"{repo()}/compare/{base}...{sha}").get("status")
+    require(status in ("ahead", "identical", "behind", "diverged"), "Unknown branch comparison")
+    return status in ("ahead", "identical")
+
+
 def same_snapshot(p, sha, base):
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
 
@@ -410,6 +416,11 @@ def prepare_round():
     expected = os.environ.get("EXPECTED_HEAD")
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
+    if (number == 1 and os.environ.get("SYNC_BEFORE_REVIEW") == "true"
+            and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch")
+            and not base_fresh(sha, base)):
+        print("Automatic review deferred until branch synchronization")
+        return
     if number == 1:
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if not checkpoint_recovered(p, comments):
