@@ -76,7 +76,7 @@ class Lifecycle(unittest.TestCase):
                                                capture_output=True).returncode, 0)
             self.assertEqual(calls.read_text(), "")
 
-    def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
+    def test_discovery_excludes_drafts_forks_and_other_authors(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
                 {**PR, "number": 45, "user": {"login": "other"}}]
@@ -86,13 +86,35 @@ class Lifecycle(unittest.TestCase):
                    "GITHUB_OUTPUT": str(output)}
             with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42,43]", output.read_text())
+            self.assertIn("prs=[42]", output.read_text())
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
                                       "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
                     patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
             self.assertIn("prs=[]", output.read_text())
+
+            output.write_text("")
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
+                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "42"}), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42]", output.read_text())
+
+    def test_draft_at_execution_is_skipped_without_branch_mutation(self):
+        draft = {**PR, "draft": True}
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "api", return_value=draft) as api, \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+            gh.assert_not_called()
+            api.assert_called_once()
+
+    def test_draft_transition_after_discovery_blocks_current_snapshot(self):
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "api", return_value={**PR, "draft": True}), \
+                patch.object(sync.review, "gh") as gh:
+            with self.assertRaisesRegex(ValueError, "no longer eligible"):
+                sync.current("42")
+            gh.assert_not_called()
 
     def test_clean_merge_uses_exact_head_and_verifies_parents(self):
         clean = {**PR, "mergeable": True, "mergeable_state": "clean"}
