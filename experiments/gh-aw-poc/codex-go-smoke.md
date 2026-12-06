@@ -9,6 +9,18 @@ tools:
   github: false
 safe-outputs:
   create-issue: false
+  noop:
+    report-as-issue: false
+  report-missing-tool:
+    create-issue: false
+  report-missing-data:
+    create-issue: false
+  report-incomplete:
+    create-issue: false
+  report-failure-as-issue: false
+  report-failed-jobs: false
+observability:
+  otlp: false
 engine:
   id: codex
   model: glm-5.3-flash
