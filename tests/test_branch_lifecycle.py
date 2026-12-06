@@ -135,12 +135,10 @@ class Lifecycle(unittest.TestCase):
     def test_stale_pr_base_never_claims_current(self):
         # The PR API may still describe an earlier base after main advances.
         stale = {**PR, "mergeable": True}
-        actual = copy.deepcopy(stale)
-        actual["base"]["sha"] = NEW
-        merged = copy.deepcopy(actual)
+        merged = copy.deepcopy(stale)
         merged["head"]["sha"] = "d" * 40
         self.tip.return_value = NEW
-        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[stale, stale, actual, merged]), \
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[stale, stale, merged]), \
                 patch.object(sync.review, "api", side_effect=[stale, {"status": "diverged"},
                                                                {"parents": [{"sha": HEAD}, {"sha": NEW}]}]) as api, \
                 patch.object(sync.time, "sleep"), patch.object(sync.review, "gh") as gh:

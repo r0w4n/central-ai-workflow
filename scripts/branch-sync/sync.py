@@ -182,14 +182,13 @@ def run():
             if p["head"]["sha"] != head or base_tip() != base:
                 break
             # Mergeability belongs to the PR snapshot, not necessarily the current ref.
-            if p["base"]["sha"] != base:
-                time.sleep(min(2 ** settle, 10))
-                continue
-            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty":
+            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty" and p["base"]["sha"] == base:
                 outcome(n, "conflicted", f"head {head} against {base}")
                 report_conflict(p)
                 return
-            if p.get("mergeable") is True:
+            if p.get("mergeable") is True or p["base"]["sha"] != base:
+                # Native update-branch resolves the live base server-side and
+                # rejects conflicts; stale mergeability cannot authorize AI.
                 break
             time.sleep(min(2 ** settle, 10))
         else:
