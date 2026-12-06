@@ -79,6 +79,11 @@ including an opted-in native merge, complete a checkpoint remediation and
 verify review discovery after branch synchronization, advance the base for
 both a clean merge and a text conflict on draft and ready PRs, and
 verify exact-head CI/review plus manual approval on the resulting merge commits.
+Generate several overlapping CI completions while a review is active and
+confirm the reconciliation queue coalesces wake-ups, then verify a later
+completion resumes the exact-head merge after ready-for-review checks finish.
+Inspect the PR state, branch ancestry, latest required checks, review claim,
+and merge commit rather than relying on a green workflow conclusion alone.
 Local tests simulate the GitHub API and Git history; they do not prove hosted
 event delivery or branch-protection behavior.
 

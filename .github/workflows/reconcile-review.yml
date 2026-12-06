@@ -36,7 +36,8 @@ permissions:
 concurrency:
   group: review-reconcile-${{ github.repository }}
   cancel-in-progress: false
-  queue: max
+  # Every run rescans live PR state; older pending wake-ups add no information.
+  queue: single
 jobs:
   discover_handover:
     if: >-
@@ -168,7 +169,7 @@ jobs:
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v7
         with:

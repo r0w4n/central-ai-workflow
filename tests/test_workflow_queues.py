@@ -18,7 +18,14 @@ class QueueSchemaTests(unittest.TestCase):
                 queues.validate("concurrency:\n  group: writer\n  " + body + "\n")
 
     def test_delivery_queues_do_not_drop_pending_runs(self):
-        for name in ("opencode-ai-task", "adversarial-review", "bounded-review", "reconcile-review"):
+        for name in ("opencode-ai-task", "adversarial-review", "bounded-review"):
             text = (ROOT / ".github/workflows" / (name + ".yml")).read_text()
             queues.validate(text)
             self.assertIn("  queue: max\n", text)
+
+    def test_reconciliation_coalesces_redundant_wakeups(self):
+        text = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        queues.validate(text)
+        self.assertIn("group: review-reconcile-${{ github.repository }}\n  cancel-in-progress: false\n", text)
+        self.assertIn("  queue: single\n", text)
+        self.assertIn("timeout-minutes: 7", text)
