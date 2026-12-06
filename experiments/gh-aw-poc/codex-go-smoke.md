@@ -23,6 +23,7 @@ network:
 sandbox:
   agent:
     model-fallback: false
+    token-steering: false
 timeout-minutes: 10
 max-turns: 10
 ---
