@@ -13,6 +13,14 @@ from recovery_policy import pending_handover, trusted
 require = policy.require
 
 
+class MergeDeferred(ValueError):
+    """A live prerequisite may be satisfied by CI, branch sync, or a new review."""
+
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+
+
 def selected_review():
     if os.environ.get("MERGE_RECOVERY") == "true":
         p = policy.pr()
@@ -95,7 +103,8 @@ def check_native(native, sha, base):
             "Native PR snapshot changed")
     require(native.get("isDraft") is False and native.get("merged") is False,
             "Draft or merged PR")
-    require(native.get("mergeStateStatus") == "CLEAN", "GitHub merge state is not clean")
+    if native.get("mergeStateStatus") != "CLEAN":
+        raise MergeDeferred("mergeability", "GitHub merge state is not clean")
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
     require(native.get("reviewDecision") != "CHANGES_REQUESTED", "Human review requests changes")
@@ -115,14 +124,17 @@ def assert_live_candidate(p, sha, base):
             "Only non-draft, approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
+    if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
+        raise MergeDeferred("base", "Approved base moved since review")
     require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
-    require(p.get("mergeable") is True and p.get("mergeable_state") == "clean",
-            "GitHub mergeability is not clean")
+    if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
+        raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
     require(isinstance(p.get("labels"), list) and all(label.get("name", "").lower() != "ai-no-merge"
                 for label in p["labels"]), "Owner placed an auto-merge hold or labels unavailable")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
-    require(live["object"]["sha"] == base, "Approved base moved since review")
+    if live["object"]["sha"] != base:
+        raise MergeDeferred("base", "Approved base moved since review")
     return issue
 
 
@@ -185,7 +197,8 @@ def merge_candidate():
     issue = assert_live_candidate(p, sha, base)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     required = json.loads(os.environ["REQUIRED_CHECKS"])
-    require(policy.required_checks_green(sha, required), "Mandatory CI is not green on the reviewed head")
+    if not policy.required_checks_green(sha, required):
+        raise MergeDeferred("checks", "Mandatory CI is not green on the reviewed head")
     comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
     require(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
             and comparison.get("merge_base_commit", {}).get("sha") == base,
@@ -199,7 +212,8 @@ def merge_candidate():
     p = policy.pr()
     issue = assert_live_candidate(p, sha, base)
     verify_context(p, issue, number, sha, base, digest, claim, request)
-    require(policy.required_checks_green(sha, required), "Mandatory CI changed before merge")
+    if not policy.required_checks_green(sha, required):
+        raise MergeDeferred("checks", "Mandatory CI changed before merge")
     human_veto(p)
     comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
     require(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
@@ -227,6 +241,21 @@ def report(body):
               "-f", "body=" + prefix + body)
 
 
+def report_deferred(reason, detail):
+    p = policy.pr()
+    marker = (f"<!-- central-ai-merge-deferred head={p['head']['sha']} "
+              f"base={p['base']['sha']} reason={reason} -->")
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page]
+    if any(trusted(c, p) and first_line(c) == marker for c in comments):
+        return
+    next_step = {"checks": "Wait for the consumer's required checks on this exact head; reconciliation will retry.",
+                 "base": "Synchronize the AI branch with the new base, rerun CI, and obtain a fresh independent review.",
+                 "mergeability": "Check branch protection, CI, and conflicts. The next consumer event or scheduled scan will recheck the PR."}[reason]
+    policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+              "body=" + marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step)
+
+
 def main():
     try:
         if os.environ.get("MERGE_RECOVERY") == "true":
@@ -248,12 +277,17 @@ def main():
                 print("Native merge already attempted; manual inspection retains control")
                 return 0
         commit, sha, base = merge_candidate()
+    except MergeDeferred as exc:
+        reason = str(exc)
+        print("Automatic merge deferred:", reason)
+        report_deferred(exc.reason, reason)
+        return 0
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         # A timeout may be ambiguous; never retry a merge blindly.
         reason = policy.diagnostic(exc)
         print("Automatic merge stopped:", reason, file=sys.stderr)
-        report("### Automatic merge stopped — manual review required\n\n"
-               + reason + ". Verify current PR state and checks; no automatic merge retry was requested.")
+        report("### Automatic merge stopped — owner attention required\n\n"
+               + reason + ". Inspect the current PR state, checks, and review evidence before retrying.")
         return 1
     report(f"### Automatically squash-merged\n\nGitHub confirmed merge commit `{commit}` "
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")

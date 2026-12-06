@@ -7,9 +7,10 @@ from the reviewed Rudiment automation at commit
 `1722fe880607367c3dc694a3fc65d0a8e5b4cfa7`.
 
 The reusable workflow is [`.github/workflows/opencode-ai-task.yml`](.github/workflows/opencode-ai-task.yml).
-Consumers pin it by full commit SHA; a normal checkout always remains the
-consumer's repository, while trusted scripts are fetched separately from this
-repository at the exact SHA that defines the reusable job.
+Consumers normally follow protected central `main`; a reviewed full commit SHA
+is also supported for coordinated releases. A normal checkout always remains
+the consumer's repository, while trusted scripts are fetched separately from
+this repository at the immutable `job.workflow_sha` resolved for the run.
 
 ## Architecture and trust boundaries
 
@@ -22,7 +23,8 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
 1. **Authorise** supports two modes. Initial implementation starts only when
    the authorised human explicitly moves their own open issue from a Backlog
    status to a planned status (Todo) using GitHub's native issue statuses
-   (`issues.status_changed`); the gate revalidates the live issue (author,
+   (`issues.status_changed`), applies `ai-task`, or manually dispatches the
+   task. The gate revalidates the live issue (author,
    state, status, body, duplicate state), refuses GitHub's automatic
    transitions (creation, closing, reopening, linked pull requests and
    assignment-driven moves, correlated through the issue-event timeline), and
@@ -31,7 +33,8 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
    comment and verifies the human author, open PR state, Central AI
    provenance, automation PR author, approved base, same-repository
    `ai/issue-<n>` head, linked active issue, and exact current head SHA. The
-   central policy requires the authorised user `r0w4n`; no labels are used.
+   central policy requires the authorised user `r0w4n`; `ai-task` is a generic
+   supported trigger, configured in the consumer caller.
 2. **Implement** checks out the caller at the runner workspace root, so
    `$GITHUB_WORKSPACE` is the Git repository root, and the central workflow
    under a temporary `automation/` directory that is removed before the agent
@@ -54,12 +57,12 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
    re-runs validation. Initial mode pushes only `ai/issue-<n>` and opens one
    PR. Revision mode requires a GitHub App token, verifies the remote head still
    equals the pinned SHA, then uses an exact lease to append commits to the
-   same branch. It never merges or updates the default branch.
+   same branch. Publication never merges or updates the default branch.
    A failed implementation with a valid checkpoint is published only as a
    **draft recovery PR** after fresh-runner validation. A failed revision can
    append a validated checkpoint to the existing PR, preserving its history.
-   The original run still reports failure, and project checks must pass before
-   a human decides whether to merge.
+   The original run still reports failure. Project checks and a fresh
+   independent review must pass before any opted-in merge.
 5. **Notify** updates one comment-ID-keyed revision audit comment or reports an
    initial failure on the source issue.
 
@@ -73,7 +76,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and
 
 ## Selecting an AI model with issue labels
 
-Rudiment retains `ai-task` as the **only implementation trigger**. Add zero or
+Consumers may use `ai-task` as their **implementation trigger**. Add zero or
 one model label **before** applying `ai-task` to the issue:
 
 | Optional issue label | OpenCode model | Reasoning |
@@ -108,8 +111,9 @@ No label is required to use the GLM-5.3 Flash default.
 
 Copy the generic caller from
 [`examples/generic-opencode-ai-task.yml`](examples/generic-opencode-ai-task.yml)
-to `.github/workflows/opencode-ai-task.yml` in the target repository, replace
-`<CENTRAL_RELEASE_SHA>` with a reviewed 40-character commit SHA, and add the
+to `.github/workflows/opencode-ai-task.yml` in the target repository, follow
+protected central `main` as shown (or use a reviewed 40-character SHA for a
+coordinated release), and add the
 `OPENCODE_GO_API_KEY` Actions secret.
 
 The target repository owns its source, issues, `AGENTS.md`, development
@@ -156,7 +160,7 @@ agent.
 
 Publication always starts as a **draft** pull request. The bounded review
 chain marks it ready only after required checks and review pass; merging
-remains subject to the configured human approval policy. The `draft` input is
+remains subject to the consumer's branch protection and merge policy. The `draft` input is
 retained for caller compatibility but no longer permits ready publication.
 When callers also provide the optional
 `APP_ID` and `APP_PRIVATE_KEY` secrets for a GitHub App installed on
@@ -355,7 +359,8 @@ The status-driven lifecycle uses GitHub's native issue statuses:
 | In review | GitHub moves the issue itself when the AI pull request is published. |
 | Done | Set automatically when the pull request merges and closes the issue. |
 
-Labels, assignments, commands and manual steps are not required. To use a
+For status-driven callers, labels, assignments, commands and manual steps are
+not required. To use a
 GitHub Projects board, enable status sync on the project so board moves update
 the issue status; both paths produce the same `issues.status_changed` event.
 
@@ -379,7 +384,8 @@ Required:
   the authorisation preflight fails with remediation instructions when the API
   can detect they are missing.
 - Protect the default branch and require the target repository's own QA checks.
-- Pin the caller to a reviewed full central commit SHA.
+- Follow protected central `main` in every related caller, or update all
+  callers together to the same reviewed full central commit SHA.
 
 Recommended:
 
@@ -457,7 +463,9 @@ the original acceptance criteria without replacing them.
 
 Automatic pre-handoff recovery retries incomplete workers within its budget.
 An owner can still submit a fresh `/ai review` after an exceptional escalation.
-Reviews never change code or merge PRs automatically.
+The tokenless reviewer never changes code or merges PRs. A separate trusted
+gate may auto-merge an opted-in PR after exact-head CI, a passing independent
+review, current-base ancestry, human veto checks and native branch protection.
 
 ### Draft ownership, base synchronization, and conflict recovery
 
@@ -522,7 +530,7 @@ rechecks the marker and exact base before any draft transition, prepares text co
 for the agent, validates a restricted patch on fresh runners, and publishes a
 normal merge commit with the original PR head and target as parents. The
 result returns through consumer CI, adversarial review, and the same handover;
-it never merges automatically by virtue of conflict resolution. Unsupported
+conflict resolution alone never authorises a merge. Unsupported
 or unresolved conflicts stay draft for manual repair. Automatic conflict
 remediation retries retain the original head/base and stop if either changes.
 The target checkout is pinned to that authorised base; it cannot silently
@@ -531,13 +539,14 @@ Use the caller's manual
 `remediation` dispatch for a retry after inspecting the PR status and current
 head; attempt limits remain in force.
 
-Roll out after the self-hosted bootstrap in issue #58 has been validated.
-First pin a reviewed central SHA in an isolated consumer repository and verify
+Roll out in an isolated consumer repository following protected central `main`.
+Verify
 draft creation, App-triggered CI, ready handover, clean base updates, a
 deliberately conflicting update on a draft PR, cancellation after a passing
 review, a failed handover retry with optional automatic merge, a recovered
-checkpoint PR followed by base synchronization, fresh review, and manual
-approval. Then
-update each production caller to that same SHA. Older callers can continue to
+checkpoint PR followed by base synchronization and fresh review. Inspect the
+actual head, required checks, ancestry and merge commit, including a base move
+during the merge window. Then update production callers to protected central
+`main` together. Older callers can continue to
 use the compatibility `draft` input while migrating, but ready publication
 will now require the bounded review caller and App credentials.

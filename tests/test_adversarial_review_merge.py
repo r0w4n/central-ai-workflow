@@ -230,5 +230,38 @@ class MergeGateTests(unittest.TestCase):
                         merge.merge_candidate()
                 api.assert_not_called()
 
+    def test_transient_merge_state_is_deferred_once_per_snapshot(self):
+        with patch.object(review, "check_pr", return_value={}), \
+             patch.object(review, "assert_chain_origin"):
+            with self.assertRaisesRegex(merge.MergeDeferred, "mergeability") as raised:
+                merge.assert_live_candidate({**PR, "mergeable_state": "blocked"}, HEAD, BASE)
+            self.assertEqual(raised.exception.reason, "mergeability")
+            with self.assertRaisesRegex(merge.MergeDeferred, "base moved") as raised:
+                merge.assert_live_candidate({**PR, "base": {**PR["base"], "sha": COMMIT}}, HEAD, BASE)
+            self.assertEqual(raised.exception.reason, "base")
+        marker = (f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} "
+                  "reason=checks -->")
+        existing = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                    "body": marker + "\n### Automatic merge deferred"}
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(review, "pages", return_value=[[existing]]), \
+             patch.object(review, "gh") as publish:
+            merge.report_deferred("checks", "Mandatory CI is not green")
+            publish.assert_not_called()
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(review, "gh") as publish:
+            merge.report_deferred("checks", "Mandatory CI is not green")
+            self.assertIn(marker, publish.call_args.args[-1])
+
+    def test_deferred_gate_never_attempts_native_merge(self):
+        with patch.object(merge, "merge_candidate", side_effect=merge.MergeDeferred("checks", "CI pending")), \
+             patch.object(merge, "report_deferred") as report, \
+             patch.object(merge, "app_api") as api:
+            self.assertEqual(merge.main(), 0)
+            report.assert_called_once_with("checks", "CI pending")
+            api.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
