@@ -356,6 +356,7 @@ jobs:
     concurrency:
       group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: write

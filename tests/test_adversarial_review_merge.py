@@ -81,6 +81,12 @@ class MergeGateTests(unittest.TestCase):
                     merge.merge_candidate()
                 api.assert_not_called()
 
+    def test_merge_queue_preserves_pending_prs(self):
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        merge_job = workflow.split("\n  merge:\n", 1)[1]
+        self.assertIn("group: central-ai-merge-", merge_job)
+        self.assertIn("cancel-in-progress: false\n      queue: max", merge_job)
+
     def test_native_checks(self):
         merge.check_native(NATIVE, HEAD, BASE)
         for change in ({"headRefOid": COMMIT}, {"baseRefOid": COMMIT}, {"isDraft": True},
