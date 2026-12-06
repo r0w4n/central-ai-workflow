@@ -471,6 +471,8 @@ or automatic revisions return a ready PR to draft before agent work. The
 `draft` caller input remains accepted for compatibility but cannot bypass this
 handover. All actionable P0, P1, P2, and P3 findings require revision or a
 concrete evidenced challenge; unresolved findings exhaust into human review.
+Trusted draft transitions use a narrowly scoped publication App token; the
+default Actions token still reads the PR and verifies its exact snapshot.
 The reconciliation caller can also retry a failed ready handover from a
 trusted passing review claim, even if the final status job was cancelled
 before recording handover. Enable
@@ -485,24 +487,32 @@ also runs the existing native merge gate after handover. A durable merge
 attempt record prevents replay after an uncertain native merge. Recovered
 handover records written before this release remain eligible for ready
 handover only; they have no durable merge opt-in and cannot auto-merge on
-recovery. Pin the review, reconciliation, and sync callers to the same new
-immutable central SHA to enable the full recovery path. Recovered
+recovery. Consumers using the protected central `main` branch receive this
+path on new runs without changing caller references. Consumers using immutable
+SHA references should update the review, reconciliation, and sync callers
+together. Recovered
 implementation checkpoints become reviewable after a trusted
 ready-for-review remediation status; later branch updates require fresh CI
 and review but do not reinstate the historical checkpoint block.
 
 To synchronize AI branches, install
 [the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
-review callers, all pinned to the same reviewed **full immutable central SHA**.
+review callers, all using the protected central `main` branch or the same
+reviewed **full immutable central SHA**. GitHub resolves each reusable run to
+an immutable `job.workflow_sha`, which central checks before execution.
 Set the consumer's target branch, approved App bot login, and AI task caller
 filename there. The installed App needs contents and pull requests write;
 the caller also grants actions write for explicit conflict dispatch. The
 consumer owns its mandatory CI, previews, and branch protection. A base push,
-ready-for-review event, or scheduled reconciliation discovers open AI
+ready-for-review event, or completion of an AI task or review discovers open AI
 PRs, including drafts. Per-PR queues exclude agent branch writes. GitHub's
 native update-branch operation makes a merge commit with an expected head;
 forks are skipped. The App-authored update triggers the consumer's PR checks. Review
-reconciliation then requires a fresh verdict for the new head and base.
+reconciliation then requires a fresh verdict for the new head and base. Match
+the `workflow_run.workflows` names in the caller to the consumer's AI task and
+review router names. These completion events wake a deferred branch after
+active work ends; they carry no trusted code or authorization. An hourly
+schedule is a fallback for missed events, not the normal delivery path.
 
 A confirmed conflict records the exact PR head and base in a trusted PR
 comment and dispatches the existing bounded remediation route. That route

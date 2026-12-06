@@ -96,9 +96,18 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
+      - name: Mint scoped draft-transition token
+        id: draft-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
       - name: Verify and return ready PR to draft
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_TOKEN: ${{ steps.draft-token.outputs.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
