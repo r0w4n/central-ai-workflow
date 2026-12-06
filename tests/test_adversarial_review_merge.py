@@ -236,6 +236,9 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaisesRegex(merge.MergeDeferred, "mergeability") as raised:
                 merge.assert_live_candidate({**PR, "mergeable_state": "blocked"}, HEAD, BASE)
             self.assertEqual(raised.exception.reason, "mergeability")
+            with self.assertRaisesRegex(merge.MergeDeferred, "base moved") as raised:
+                merge.assert_live_candidate({**PR, "base": {**PR["base"], "sha": COMMIT}}, HEAD, BASE)
+            self.assertEqual(raised.exception.reason, "base")
         marker = (f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} "
                   "reason=checks -->")
         existing = {"user": {"login": "github-actions[bot]", "type": "Bot"},

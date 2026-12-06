@@ -124,6 +124,8 @@ def assert_live_candidate(p, sha, base):
             "Only non-draft, approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
+    if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
+        raise MergeDeferred("base", "Approved base moved since review")
     require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
     if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
         raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
