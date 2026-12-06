@@ -8,11 +8,18 @@ import sys
 from urllib.parse import quote
 
 import review as policy
+from recovery_policy import pending_handover, trusted
 
 require = policy.require
 
 
 def selected_review():
+    if os.environ.get("MERGE_RECOVERY") == "true":
+        p = policy.pr()
+        comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        record = pending_handover(p, comments)
+        require(record is not None and record["merge"] == "1", "No trusted automatic merge opt-in")
+        return int(record["round"]), record["head"], record["base"], record["digest"], record["claim"], record["request"]
     # A failed or missing later round must never inherit an earlier pass.
     for number in (3, 2, 1):
         row = json.loads(os.environ[f"REVIEW{number}"])
@@ -96,7 +103,14 @@ def check_native(native, sha, base):
 
 def assert_live_candidate(p, sha, base):
     issue = policy.check_pr(p)
-    policy.assert_chain_origin(p)
+    if os.environ.get("MERGE_RECOVERY") == "true":
+        comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        record = pending_handover(p, comments)
+        require(record is not None and record["merge"] == "1"
+                and record["head"] == sha and record["base"] == base,
+                "Trusted merge recovery record changed")
+    else:
+        policy.assert_chain_origin(p)
     require(p.get("draft") is False and p.get("user", {}).get("type") == "Bot",
             "Only non-draft, approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
@@ -114,12 +128,23 @@ def assert_live_candidate(p, sha, base):
 
 def verify_context(p, issue, number, sha, base, digest, claim, request):
     req = policy.api(f"{policy.repo()}/issues/comments/{request}")
-    expected = policy.chain_marker("review", number, sha, base) + "\nIndependent review requested by the trusted workflow."
-    require(policy.bot_comment(req) and req.get("body") == expected, "Untrusted final review request")
+    expected = (rf"<!-- central-ai-chain-review run=[1-9][0-9]* attempt=1 round={number} "
+                rf"head={sha} base={base} -->\nIndependent review requested by the trusted workflow\.")
+    if os.environ.get("MERGE_RECOVERY") != "true":
+        expected = re.escape(policy.chain_marker("review", number, sha, base) +
+                             "\nIndependent review requested by the trusted workflow.")
+    require(trusted(req, p) and bool(req.get("created_at"))
+            and req.get("created_at") == req.get("updated_at")
+            and re.fullmatch(expected, req.get("body") or ""), "Untrusted final review request")
     verdict = policy.api(f"{policy.repo()}/issues/comments/{claim}")
     prefix = policy.marker(request) + "\n### Independent AI review: pass\nReviewed commit: `" + sha + "` (base `" + base + "`)."
     require(policy.trusted_claim(verdict, request) and verdict.get("body", "").startswith(prefix + "\n"),
             "Final review comment is missing, changed or not a pass")
+    if os.environ.get("MERGE_RECOVERY") == "true":
+        from recovery_policy import REVIEW_READY
+        ready = REVIEW_READY.fullmatch((verdict.get("body") or "").splitlines()[-1])
+        require(ready and ready.groups() == (sha, base, str(number), digest, "1"),
+                "Passing claim lacks automatic merge authorisation")
     require(policy.context_digest(policy.review_context(p, issue, request)) == digest,
             "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
@@ -183,6 +208,12 @@ def merge_candidate():
     native = native_pr()
     native_strict_checks(native, required)
     check_native(native, sha, base)
+    attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    require(not any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == attempt
+                    for c in comments if c.get("body")), "Automatic merge already attempted for this review")
+    policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+              "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.")
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
                      "-f", "sha=" + sha, "-f", "merge_method=squash")
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
@@ -198,6 +229,24 @@ def report(body):
 
 def main():
     try:
+        if os.environ.get("MERGE_RECOVERY") == "true":
+            p = policy.pr()
+            if p.get("state") != "open" or p.get("merged"):
+                print("PR already closed; no merge recovery needed")
+                return 0
+            if p.get("draft"):
+                print("Handover is incomplete; merge recovery waits for a ready PR")
+                return 0
+            comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+            record = pending_handover(p, comments)
+            if record is None:
+                print("Review snapshot changed; no merge recovery needed")
+                return 0
+            marker = (f"<!-- central-ai-merge-attempt head={record['head']} "
+                      f"base={record['base']} claim={record['claim']} -->")
+            if any(trusted(c, p) and first_line(c) == marker for c in comments):
+                print("Native merge already attempted; manual inspection retains control")
+                return 0
         commit, sha, base = merge_candidate()
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         # A timeout may be ambiguous; never retry a merge blindly.
@@ -209,6 +258,10 @@ def main():
     report(f"### Automatically squash-merged\n\nGitHub confirmed merge commit `{commit}` "
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")
     return 0
+
+
+def first_line(comment):
+    return (comment.get("body") or "").split("\n", 1)[0]
 
 
 if __name__ == "__main__":

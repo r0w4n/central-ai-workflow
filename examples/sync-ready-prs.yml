@@ -1,6 +1,6 @@
 # Pin this caller and the AI task/review callers to the same reviewed central SHA.
 # Replace main with the consumer's target branch and the App login with its bot.
-name: Synchronize ready AI PRs
+name: Synchronize AI PRs
 on:
   push:
     branches: [main]

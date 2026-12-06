@@ -505,7 +505,7 @@ def final_chain():
     candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true")
     status = "passed; handover pending" if ready else "escalated to human"
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
-               f"claim={claim_id} round={round_number} digest={digest} -->\n" if ready else "")
+               f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n" if ready else "")
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
@@ -674,12 +674,17 @@ def publish():
     for limitation in obj["limitations"]:
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
+    decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
+    ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
+                    f"digest={os.environ['REVIEW_CONTEXT_DIGEST']} "
+                    f"merge={int(os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
+                    if decision == "ready" else "")
     finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
            + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
-              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step."))
+              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step.")
+           + ready_record)
     if auto_round():
-        decision, work = chain_decision(obj, expected, auto_round())
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
                 require(same_snapshot(pr(), sha, base), "Review became stale before handoff")

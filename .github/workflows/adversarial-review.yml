@@ -17,6 +17,9 @@ on:
       required_checks:
         type: string
         default: '[]'
+      auto_merge:
+        type: boolean
+        default: false
       automation_pr_author:
         required: true
         type: string
@@ -55,6 +58,7 @@ env:
   AUTO_ROUND: ${{ inputs.auto_round }}
   EXPECTED_HEAD: ${{ inputs.expected_head }}
   REQUIRED_CHECKS: ${{ inputs.required_checks }}
+  AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
   OPENCODE_CLI_VERSION: '2.3.2'
 jobs:
   authorise:

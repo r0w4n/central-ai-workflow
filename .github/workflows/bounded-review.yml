@@ -118,6 +118,7 @@ jobs:
       automation_pr_author: ${{ inputs.automation_pr_author }}
       approved_base: ${{ inputs.approved_base }}
       required_checks: ${{ inputs.required_checks }}
+      auto_merge: ${{ inputs.auto_merge }}
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -188,6 +189,7 @@ jobs:
       automation_pr_author: ${{ inputs.automation_pr_author }}
       approved_base: ${{ inputs.approved_base }}
       required_checks: ${{ inputs.required_checks }}
+      auto_merge: ${{ inputs.auto_merge }}
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -258,6 +260,7 @@ jobs:
       automation_pr_author: ${{ inputs.automation_pr_author }}
       approved_base: ${{ inputs.approved_base }}
       required_checks: ${{ inputs.required_checks }}
+      auto_merge: ${{ inputs.auto_merge }}
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -328,6 +331,7 @@ jobs:
           EXPECTED_CLAIM_ID: ${{ steps.final.outputs.claim_id }}
           EXPECTED_CONTEXT_DIGEST: ${{ steps.final.outputs.context_digest }}
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
+          EXPECTED_AUTO_MERGE: ${{ inputs.auto_merge && '1' || '0' }}
         run: python3 automation/scripts/adversarial-review/handover.py
 
   merge:

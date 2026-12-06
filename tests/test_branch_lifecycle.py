@@ -43,7 +43,12 @@ class Lifecycle(unittest.TestCase):
         recovery_workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         self.assertIn("group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}", recovery_workflow)
         self.assertIn("handover.py recover", recovery_workflow)
+        self.assertIn("merge.py", recovery_workflow)
+        self.assertIn("merge_prs", recovery_workflow)
+        self.assertIn("group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}", recovery_workflow)
+        self.assertIn("if: always() && needs.discover_handover.result == 'success'", recovery_workflow)
         self.assertIn("conflict_head:$head,conflict_base:$base", task)
+        self.assertIn("CONFLICT_TARGET_SHA: ${{ inputs.conflict_base }}", task)
 
     def test_revision_draft_transition_rechecks_head_before_mutating(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,8 +70,13 @@ class Lifecycle(unittest.TestCase):
             fixture.write_text(json.dumps(changed))
             self.assertNotEqual(subprocess.run(["bash", str(script)], env=env, capture_output=True).returncode, 0)
             self.assertEqual(calls.read_text(), "")
+            fixture.write_text(json.dumps(PR))
+            self.assertNotEqual(subprocess.run(["bash", str(script)],
+                                               env={**env, "EXPECTED_BASE_SHA": NEW},
+                                               capture_output=True).returncode, 0)
+            self.assertEqual(calls.read_text(), "")
 
-    def test_discovery_excludes_drafts_forks_and_other_authors(self):
+    def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
                 {**PR, "number": 45, "user": {"login": "other"}}]
@@ -76,7 +86,7 @@ class Lifecycle(unittest.TestCase):
                    "GITHUB_OUTPUT": str(output)}
             with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42]", output.read_text())
+            self.assertIn("prs=[42,43]", output.read_text())
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
                                       "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
@@ -133,6 +143,7 @@ class Lifecycle(unittest.TestCase):
         env = {**ENV, "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE,
                "EXPECTED_REQUEST_ID": "7", "EXPECTED_CLAIM_ID": "8",
                "EXPECTED_ROUND": "1", "EXPECTED_CONTEXT_DIGEST": "d" * 64,
+               "EXPECTED_AUTO_MERGE": "0",
                "REQUIRED_CHECKS": '["CI"]', "HANDOVER_TOKEN": "app-token"}
         issue_url = f"https://api.github.com/repos/{REPO}/issues/42"
         request = {"id": 7, "issue_url": issue_url, "created_at": "2026-12-06T09:00:00Z",
@@ -141,11 +152,11 @@ class Lifecycle(unittest.TestCase):
                    "body": f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->\nIndependent review requested by the trusted workflow."}
         claim = {"id": 8, "issue_url": issue_url,
                  "user": {"login": "github-actions[bot]", "type": "Bot"},
-                 "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file"}
+                 "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=0 -->"}
         status = {"id": 9, "issue_url": issue_url, "created_at": "2026-12-06T09:05:00Z",
                   "updated_at": "2026-12-06T09:05:00Z",
                   "user": {"login": "github-actions[bot]", "type": "Bot"},
-                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} -->"}
+                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
         rows = [request, claim, status]
         def api(endpoint):
             return {f"repos/{REPO}/issues/comments/7": request,
@@ -231,13 +242,28 @@ class Lifecycle(unittest.TestCase):
         status = {"id": 9, "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
                   "created_at": "2026-12-06T09:05:00Z", "updated_at": "2026-12-06T09:05:00Z",
                   "user": {"login": "github-actions[bot]", "type": "Bot"},
-                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} -->"}
+                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
                     patch.object(handover.review, "pages", side_effect=[[[draft]], [[status]]]):
                 handover.candidates()
-            self.assertEqual(output.read_text(), "prs=[42]\n")
+            self.assertEqual(output.read_text(), "prs=[42]\nmerge_prs=[]\n")
+            ready_claim = {"id": 8, "issue_url": status["issue_url"],
+                           "user": status["user"],
+                           "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n```\n<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=1 -->"}
+            output.write_text("")
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(handover.review, "pages", side_effect=[[[PR]], [[ready_claim]]]):
+                handover.candidates()
+            self.assertEqual(output.read_text(), "prs=[42]\nmerge_prs=[42]\n")
+            with patch.dict(os.environ, ENV), \
+                    patch.object(handover.review, "pr", return_value=draft), \
+                    patch.object(handover.review, "pages", return_value=[[ready_claim]]), \
+                    patch.object(handover, "handover") as retry:
+                handover.recover()
+                retry.assert_called_once()
+                self.assertEqual(os.environ["EXPECTED_AUTO_MERGE"], "1")
         with patch.dict(os.environ, ENV), \
                 patch.object(handover.review, "pr", return_value=draft), \
                 patch.object(handover.review, "pages", return_value=[[status]]), \

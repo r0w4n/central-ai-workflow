@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 import review
-from recovery_policy import pending_handover, trusted
+from recovery_policy import REVIEW_READY, pending_handover, trusted
 
 
 def comments_for(p):
@@ -22,26 +22,31 @@ def candidates():
     from recovery_policy import eligible
     rows = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
     found = []
+    merge = []
     for p in rows:
-        if (p.get("draft") and eligible(p, os.environ["GITHUB_REPOSITORY"], base, author)
-                and pending_handover(p, comments_for(p))):
+        metadata = pending_handover(p, comments_for(p)) if eligible(
+            p, os.environ["GITHUB_REPOSITORY"], base, author) else None
+        if metadata and (p.get("draft") or metadata["merge"] == "1"):
             found.append(p["number"])
+            if metadata["merge"] == "1":
+                merge.append(p["number"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("prs=" + json.dumps(found, separators=(",", ":")) + "\n")
+        output.write("merge_prs=" + json.dumps(merge, separators=(",", ":")) + "\n")
 
 
 def recover():
     p = review.pr()
-    if not p.get("draft"):
-        return
     metadata = pending_handover(p, comments_for(p))
     review.require(metadata is not None, "No trusted pending handover for current snapshot")
     os.environ.update({
         "EXPECTED_HEAD": metadata["head"], "EXPECTED_BASE": metadata["base"],
         "EXPECTED_REQUEST_ID": metadata["request"], "EXPECTED_CLAIM_ID": metadata["claim"],
         "EXPECTED_ROUND": metadata["round"], "EXPECTED_CONTEXT_DIGEST": metadata["digest"],
+        "EXPECTED_AUTO_MERGE": metadata["merge"],
     })
-    handover()
+    if p.get("draft"):
+        handover()
 
 
 def handover():
@@ -50,14 +55,16 @@ def handover():
     sha, base = os.environ["EXPECTED_HEAD"], os.environ["EXPECTED_BASE"]
     request_id, claim_id = os.environ["EXPECTED_REQUEST_ID"], os.environ["EXPECTED_CLAIM_ID"]
     round_number, digest = os.environ["EXPECTED_ROUND"], os.environ["EXPECTED_CONTEXT_DIGEST"]
+    auto_merge = os.environ["EXPECTED_AUTO_MERGE"]
     review.require(review.SHA.fullmatch(sha) and review.SHA.fullmatch(base)
                    and re.fullmatch(r"[0-9a-f]{64}", digest) and round_number in ("1", "2", "3")
                    and re.fullmatch(r"[1-9][0-9]*", request_id)
-                   and re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid handover evidence")
+                   and re.fullmatch(r"[1-9][0-9]*", claim_id)
+                   and auto_merge in ("0", "1"), "Invalid handover evidence")
     review.require(review.same_snapshot(p, sha, base), "PR changed after final review")
     rows = comments_for(p)
     review.require(pending_handover(p, rows) == {"head": sha, "base": base, "request": request_id,
-                   "claim": claim_id, "round": round_number, "digest": digest},
+                   "claim": claim_id, "round": round_number, "digest": digest, "merge": auto_merge},
                    "Trusted handover record changed")
     request = review.api(f"{review.repo()}/issues/comments/{request_id}")
     claim = review.api(f"{review.repo()}/issues/comments/{claim_id}")
@@ -72,11 +79,20 @@ def handover():
                    f"### Independent AI review: pass\nReviewed commit: `{sha}` (base `{base}`).\n")
                    and "\n```text\nCoverage:" in (claim.get("body") or ""),
                    "No trusted passing independent review for handover")
+    ready = REVIEW_READY.fullmatch((claim.get("body") or "").splitlines()[-1])
+    review.require((ready and ready.groups() == (sha, base, round_number, digest, auto_merge))
+                   or (not ready and auto_merge == "0" and any(
+                       "central-ai-handover-pending" in (c.get("body") or "") for c in rows if trusted(c, p))),
+                   "Passing claim lacks the authorised handover decision")
     review.require(not any((c.get("user") or {}).get("login") == review.OWNER
                            and (c.get("user") or {}).get("type") == "User"
-                           and (c.get("body") or "").strip() == "/ai review"
-                           and c.get("created_at", "") > request.get("created_at", "") for c in rows),
+                           and (c.get("body") or "").strip().startswith("/ai review")
+                           and type(c.get("id")) is int and c["id"] > int(request_id) for c in rows),
                    "A newer owner review request superseded this handover")
+    review.require(not any(type(c.get("id")) is int and c["id"] > int(claim_id)
+                           and trusted(c, p) and (c.get("body") or "").startswith(
+                               "<!-- central-ai-advisory-review comment=") for c in rows),
+                   "A newer independent review superseded this handover")
     review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
                    "Owner requirements or PR discussion changed after independent review")
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),

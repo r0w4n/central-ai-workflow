@@ -141,21 +141,28 @@ status messages or third-party discussion. A completed historical review handoff
 does not suppress an independent review of a newer head or base.
 
 Draft state marks agent ownership; the bounded review final job marks a
-verified PR ready using a scoped App token. The scheduled recovery job may
-retry that same transition from an immutable trusted pending record, after
+verified PR ready using a scoped App token. A passing review claim records
+the exact snapshot, context digest, and caller merge opt-in atomically with
+the verdict. The scheduled recovery job may retry handover from that claim
+or an immutable trusted pending record, after
 revalidating the exact head/base, passing review claim, owner discussion digest
 and required checks under the per-PR queue. Review preparation confirms work
 is needed before changing a ready PR to draft. Initial publication, automatic
 revision and conflict remediation cannot publish a ready PR. The task, handover
 and branch-sync jobs share a per-repository/per-PR queue. Branch synchronization
-rechecks open, same-repository, ready AI provenance under that queue and uses
+rechecks open, same-repository AI provenance, including drafts, under that queue and uses
 GitHub's native update-branch operation with the expected head. Only a
 confirmed dirty mergeability state dispatches conflict remediation; API
 uncertainty leaves the branch unchanged. The App-authored update wakes the
 consumer's CI and review obligations, while branch protection and human
 approval remain authoritative.
+Only a recorded caller opt-in permits recovered automatic merge. It uses the
+same fresh-runner native merge gate, protection checks and separate merge
+queue. A trusted pre-merge attempt marker prevents replay after an ambiguous
+merge result.
 Conflict remediation retry dispatches preserve the original authorised
-head/base; a changed snapshot fails its gate. Historical checkpoint markers
+head/base; a changed snapshot fails its gate before target pinning or agent
+execution. Historical checkpoint markers
 do not permanently suppress review after a trusted completion status.
 
 Automatic review discovery runs from the trusted default branch after CI

@@ -17,7 +17,6 @@ SHA = re.compile(r"[0-9a-f]{40}")
 def valid(p):
     return (eligible(p, os.environ["GITHUB_REPOSITORY"], os.environ["APPROVED_BASE"],
                      os.environ["AUTOMATION_PR_AUTHOR"])
-            and p.get("draft") is False
             and p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"])
 
 
@@ -39,10 +38,10 @@ def discover():
         if valid(p):
             numbers.append(p["number"])
         else:
-            print(f"PR #{p['number']} skipped: draft or unsupported provenance, branch, or repository")
+            print(f"PR #{p['number']} skipped: unsupported provenance, branch, or repository")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
-    print(f"Found {len(numbers)} ready AI pull requests")
+    print(f"Found {len(numbers)} AI pull requests for branch synchronization")
 
 
 def current(n):

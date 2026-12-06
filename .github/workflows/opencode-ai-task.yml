@@ -449,6 +449,7 @@ jobs:
           PR_NUMBER: ${{ steps.decision.outputs.pr_number }}
           EXPECTED_HEAD: ${{ steps.decision.outputs.base_sha }}
           EXPECTED_BASE: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+          EXPECTED_BASE_SHA: ${{ inputs.conflict_base }}
           EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
         run: bash automation/scripts/opencode-ai-task/return-to-draft.sh
 
@@ -459,12 +460,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
           DEPENDABOT_TARGET_SHA: ${{ steps.decision.outputs.dependabot_target_sha }}
+          CONFLICT_TARGET_SHA: ${{ inputs.conflict_base }}
         run: |
           set -euo pipefail
           TARGET_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${TARGET_BRANCH}" --jq '.object.sha')"
           [[ "${TARGET_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not pin approved target."; exit 1; }
           if [ -n "${DEPENDABOT_TARGET_SHA}" ] && [ "${TARGET_SHA}" != "${DEPENDABOT_TARGET_SHA}" ]; then
             echo "::error::Approved target changed during Dependabot authorisation"; exit 1
+          fi
+          if [ -n "${CONFLICT_TARGET_SHA}" ] && [ "${TARGET_SHA}" != "${CONFLICT_TARGET_SHA}" ]; then
+            echo "::error::Confirmed conflict target changed since authorisation"; exit 1
           fi
           echo "target_sha=${TARGET_SHA}" >>"${GITHUB_OUTPUT}"
 

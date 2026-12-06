@@ -52,7 +52,7 @@ refused without overwriting it. It also verifies that a resolved conflict is
 published as a two-parent merge retaining the original PR head and target.
 `test_branch_lifecycle.py` checks draft transition after a pinned request,
 exact-snapshot handover and owner discussion freshness,
-ready-PR discovery, native update preconditions and confirmed-conflict
+draft and ready PR discovery, native update preconditions and confirmed-conflict
 handoff. Static checks cover event routing, per-PR
 concurrency, App publication, protected paths, failure status, the absence of
 consumer build logic, and that the revision task spec receives the complete
@@ -63,9 +63,11 @@ setup action.
 
 Before release, exercise the new lifecycle in an isolated consumer repository:
 create a draft AI PR, pass CI and bounded review, observe App-authored ready
-handover, simulate a failed ready operation and verify reconciliation retries
-it without another AI review, complete a checkpoint remediation and verify
-review discovery, advance the base for both a clean merge and a text conflict, and
+handover, simulate cancellation after a passing claim and a failed ready
+operation and verify reconciliation retries without another AI review,
+including an opted-in native merge, complete a checkpoint remediation and
+verify review discovery after branch synchronization, advance the base for
+both a clean merge and a text conflict on draft and ready PRs, and
 verify exact-head CI/review plus manual approval on the resulting merge commits.
 Local tests simulate the GitHub API and Git history; they do not prove hosted
 event delivery or branch-protection behavior.

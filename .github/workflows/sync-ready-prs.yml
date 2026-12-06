@@ -1,4 +1,4 @@
-name: Synchronize ready AI pull requests (reusable)
+name: Synchronize AI pull requests (reusable)
 on:
   workflow_call:
     inputs:
