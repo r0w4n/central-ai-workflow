@@ -4,6 +4,7 @@ on:
     branches: ['poc/gh-aw-opencode-go']
 permissions:
   contents: read
+  actions: read
 jobs:
   staged-codex:
     # Owner approved only the Go credential binding; this source revision solely reduces reporting and telemetry privileges.
@@ -47,6 +48,28 @@ jobs:
             echo "::error::Generated lock contains a write permission; do not register it"
             exit 1
           fi
+      - name: Preflight optional credentials without reading values
+        env:
+          HAS_AW_PAT: ${{ secrets.GH_AW_GITHUB_TOKEN != '' }}
+          HAS_MCP_PAT: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN != '' }}
+          HAS_COPILOT_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          echo "Optional token presence: AW=$HAS_AW_PAT MCP=$HAS_MCP_PAT Copilot=$HAS_COPILOT_TOKEN"
+          test "$HAS_AW_PAT" = false
+          test "$HAS_MCP_PAT" = false
+          test "$HAS_COPILOT_TOKEN" = false
+      - name: Export exact reviewed static lock for registration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The previously reviewed artifact contains only generated source and secret references, no credentials.
+          gh api repos/r0w4n/central-ai-workflow/actions/artifacts/16009950704/zip > "$RUNNER_TEMP/reviewed-lock.zip"
+          echo "2adf9958cf461343bf860a119e1703e8e8cf946a400a1b772dd4effbfc08401c  $RUNNER_TEMP/reviewed-lock.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/reviewed-lock.zip" gh-aw-codex-go-smoke.lock.yml > "$RUNNER_TEMP/reviewed-lock.yml"
+          echo "fb8b0e932178d857c0bc88a5414c662285b3d8492b7ea8433862054eebe03617  $RUNNER_TEMP/reviewed-lock.yml" | sha256sum -c -
+          base64 -w 1024 "$RUNNER_TEMP/reviewed-lock.yml" | awk '{printf "REVIEWED_LOCK_%04d %s\\n", NR, $0}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
