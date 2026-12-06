@@ -158,11 +158,14 @@ class EventRecovery(unittest.TestCase):
         self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
         self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
 
-    def test_lost_dispatch_and_worker_failure_are_bounded_without_cron(self):
+    def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):
             with self.subTest(mode=mode):
                 hub = GitHub(mode)
-                self.run_controller(hub)
+                for _ in range(12):
+                    self.run_controller(hub)
+                    if any("recovery-escalated head=" in c["body"] for c in hub.comments):
+                        break
                 self.assertEqual(len(hub.dispatches), 3)
                 self.assertEqual(sum("recovery-escalated head=" in c["body"] for c in hub.comments), 1)
                 self.run_controller(hub)
@@ -176,7 +179,10 @@ class EventRecovery(unittest.TestCase):
     def test_restart_honors_persisted_reservation_grace(self):
         hub = GitHub()
         hub.comment(f"<!-- central-ai-chain-recovery run=9 attempt=1 head={HEAD} base={BASE} -->")
-        self.run_controller(hub)
+        for _ in range(4):
+            self.run_controller(hub)
+            if hub.dispatches:
+                break
         self.assertEqual(len(hub.dispatches), 1)
         self.assertGreaterEqual(hub.sleeps, 30)
         self.assertTrue(any("attempt=2 head=" in c["body"] for c in hub.comments))

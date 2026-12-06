@@ -428,12 +428,14 @@ pinned OpenCode CLI before releasing a new immutable workflow SHA.
 ## Independent adversarial AI review diagnostics
 
 Install `examples/reconcile-review.yml` alongside the review router in
-`examples/bounded-review.yml` (consumer filename `adversarial-review.yml`). Pin
-both to the same reviewed full central commit SHA. Consumer CI workflow
+`examples/bounded-review.yml` (consumer filename `adversarial-review.yml`).
+Use protected central `main` for both callers, or pin both to the same reviewed
+full central commit SHA and update them together. Consumer CI workflow
 completions and default-branch pushes discover eligible AI PRs automatically;
-cron is supplementary. Remove the old `pull_request_target` registration caller.
-The controller observes dispatch and worker outcomes with a durable three-attempt
-budget for each head/base. See [incident analysis, recovery policy and live
+the five-minute cron is a fallback. Pending wake-ups coalesce because each run
+rescans live PR state. The controller observes briefly; later events resume
+durable reservations within a three-attempt budget for each head/base. Remove
+the old `pull_request_target` registration caller. See [incident analysis, recovery policy and live
 acceptance gates](REVIEW-RECOVERY.md). OpenCode Go and provider independence are
 preserved.
 
