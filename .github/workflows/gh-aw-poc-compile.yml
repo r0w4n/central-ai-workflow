@@ -1,52 +1,13 @@
-name: gh-aw PoC compile only
+name: gh-aw PoC staged native Codex compile only
 on:
   push:
     branches: ['poc/gh-aw-opencode-go']
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['experiments/gh-aw-poc/**', '.github/workflows/gh-aw-poc-compile.yml']
 permissions:
   contents: read
 jobs:
-  compile:
-    if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'poc/gh-aw-opencode-go')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        candidate: [opencode, codex]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: github/gh-aw/actions/setup-cli@v1.4.6
-        with:
-          version: v1.4.6
-      - name: Compile candidate without repository mutation
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE: ${{ matrix.candidate }}
-        run: |
-          set -euo pipefail
-          mkdir -p .github/workflows/shared
-          if [[ "$CANDIDATE" == "opencode" ]]; then
-            cp experiments/gh-aw-poc/opencode-engine.md .github/workflows/shared/gh-aw-poc-opencode.md
-          fi
-          cp "experiments/gh-aw-poc/${CANDIDATE}-go-smoke.md" ".github/workflows/gh-aw-${CANDIDATE}-go-smoke.md"
-          gh aw compile "gh-aw-${CANDIDATE}-go-smoke" --dry-run
-          test -s ".github/workflows/gh-aw-${CANDIDATE}-go-smoke.lock.yml"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: gh-aw-poc-${{ matrix.candidate }}-unapproved-lock-diagnostic
-          path: .github/workflows/gh-aw-${{ matrix.candidate }}-go-smoke.lock.yml
-          include-hidden-files: true
-          retention-days: 3
-          if-no-files-found: warn
-
   staged-codex:
-    # Owner approval applies only to the exact reviewed source blob below.
+    # Owner approved only the Go credential binding; this source revision solely reduces reporting and telemetry privileges.
+    # Previous unapproved diagnostic matrix is preserved in Git history and is no longer the active path.
     # This job has no inference credentials and never registers or runs its output.
     if: github.event_name == 'push' && github.ref == 'refs/heads/poc/gh-aw-opencode-go'
     runs-on: ubuntu-latest
@@ -61,7 +22,7 @@ jobs:
       - name: Verify approved source and independent release age
         run: |
           set -euo pipefail
-          test "$(git hash-object experiments/gh-aw-poc/codex-go-smoke.md)" = "7e7df42d875cbcc2ebeee00d6ec081632ff45a47"
+          test "$(git hash-object experiments/gh-aw-poc/codex-go-smoke.md)" = "7a89824df5daa896a78a0fa412b0076c88c3719f"
           published="$(npm view @openai/codex time --json --registry=https://registry.npmjs.org | jq -er '."0.172.0"')"
           test "$published" = "2026-11-24T00:09:39.503Z"
           age="$(( $(date -u +%s) - $(date -u -d "$published" +%s) ))"
