@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Trusted native merge-commit synchronization for ready AI PRs."""
+"""Trusted native merge-commit synchronization for idle AI PRs."""
 import json
 import os
 import re
 import sys
 import time
 from pathlib import Path
+from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
 import review
-from recovery_policy import eligible
+from recovery_policy import eligible, active_for, REMEDIATION, trusted
 
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -52,6 +53,78 @@ def current(n):
     return p
 
 
+def active_task_for(runs, p):
+    issue = p["head"]["ref"].split("-")[-1]
+    for row in runs:
+        title = row.get("display_title") or ""
+        match = re.fullmatch(r"AI task (issue|PR) #([1-9][0-9]*)", title)
+        # Older callers have no structured run name. Defer conservatively.
+        if not match or (match[1] == "issue" and match[2] == issue) or (
+                match[1] == "PR" and match[2] == str(p["number"])):
+            return True
+    return False
+
+
+def busy(p):
+    # The sync job already holds the PR writer queue. Check review runs (which
+    # also have unlocked read-only stages) and initial implementation runs
+    # (which use the issue key) before touching a published draft.
+    task = os.environ["CALLER_WORKFLOW"]
+    router = os.environ.get("REVIEW_ROUTER", "adversarial-review.yml")
+    review.require(all(re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", f) for f in (task, router)),
+                   "Invalid workflow filename")
+    original = os.environ["GH_TOKEN"]
+    os.environ["GH_TOKEN"] = os.environ["ACTIONS_READ_TOKEN"]
+    try:
+        def runs(filename):
+            return [row for status in ("queued", "in_progress", "waiting", "pending", "requested")
+                    for page in review.pages(f"{review.repo()}/actions/workflows/{filename}/runs?status={status}&per_page=100")
+                    for row in page["workflow_runs"]]
+        return active_task_for(runs(task), p) or active_for(runs(router), p)
+    finally:
+        os.environ["GH_TOKEN"] = original
+
+
+def app_comment(c, p):
+    return ((c.get("user") or {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"]
+            and (c.get("user") or {}).get("type") == "Bot"
+            and c.get("issue_url") == f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{p['number']}")
+
+
+def reserve_conflict(p, comments):
+    # Reserve before dispatch to survive an ambiguous or lost API response.
+    # The remediation workflow owns the coding attempt budget; this separate
+    # budget bounds delivery retries when no worker takes the reservation.
+    n, head, base = p["number"], p["head"]["sha"], p["base"]["sha"]
+    records = [(c, REMEDIATION.fullmatch((c.get("body") or "").split("\n", 1)[0]))
+               for c in comments if trusted(c, p)]
+    states = [(c, m) for c, m in records if m and m[1] == str(n)]
+    if states:
+        _, latest = max(states, key=lambda row: row[0]["id"])
+        if latest[7] == head and latest[5] in ("escalated", "ci-retry"):
+            print(f"PR #{n}: remediation already paused for this head")
+            return False
+    prefix = f"<!-- central-ai-sync-dispatch pr={n} head={head} base={base} attempt="
+    reservations = [(c, re.fullmatch(re.escape(prefix) + r"([1-3]) -->", (c.get("body") or "").split("\n", 1)[0]))
+                    for c in comments if app_comment(c, p)]
+    reservations = [(c, m) for c, m in reservations if m]
+    attempt = max((int(m[1]) for _, m in reservations), default=0)
+    if reservations:
+        stamp = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c, _ in reservations)
+        if (datetime.now(timezone.utc) - stamp).total_seconds() < 900:
+            print(f"PR #{n}: conflict dispatch already reserved; waiting for delivery")
+            return False
+    if attempt >= 3:
+        marker = f"<!-- central-ai-sync-dispatch-exhausted pr={n} head={head} base={base} -->"
+        if not any(app_comment(c, p) and (c.get("body") or "").startswith(marker) for c in comments):
+            review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
+                      "body=" + marker + "\nConflict dispatch recovery exhausted; inspect remediation runs before retrying manually.")
+        return False
+    review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
+              "body=" + prefix + f"{attempt + 1} -->\nReserved bounded conflict remediation dispatch.")
+    return True
+
+
 def report_conflict(p):
     n, head, base = p["number"], p["head"]["sha"], p["base"]["sha"]
     marker = f"<!-- central-ai-sync-conflict pr={n} head={head} base={base} -->"
@@ -65,6 +138,8 @@ def report_conflict(p):
                   "body=" + marker + "\n### Automatic branch synchronization found a merge conflict\n\n"
                   "The PR remains unchanged. The conflict handoff can retry this exact head/base; "
                   "a maintainer can resolve it manually if needed.")
+    if not reserve_conflict(p, comments):
+        return
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"conflict=true\nhead={head}\nbase={base}\n")
 
@@ -83,6 +158,9 @@ def run():
                        "Unable to compare PR and base")
         if comparison["status"] in ("ahead", "identical"):
             print(f"PR #{n} already contains base {base}")
+            return
+        if busy(p):
+            print(f"PR #{n}: active AI work; defer synchronization")
             return
         for settle in range(6):
             p = current(n)

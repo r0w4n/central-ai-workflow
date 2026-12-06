@@ -80,10 +80,12 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Recheck and update ready PR
+      - name: Recheck and update idle AI PR
         id: sync
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
           PR_NUMBER: ${{ matrix.pr }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}

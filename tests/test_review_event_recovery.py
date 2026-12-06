@@ -132,6 +132,22 @@ class EventRecovery(unittest.TestCase):
             dates.now.side_effect = lambda _: hub.now
             reconcile.watch()
 
+    def test_behind_branch_does_not_reserve_review_until_synchronized(self):
+        hub = GitHub()
+        api = hub.api
+        status = "diverged"
+        def compare(endpoint):
+            if "/compare/" in endpoint:
+                return {"status": status}
+            return api(endpoint)
+        hub.api = compare
+        with patch.dict(os.environ, {"SYNC_BEFORE_REVIEW": "true"}):
+            self.run_controller(hub)
+            self.assertEqual(hub.dispatches, [])
+            status = "ahead"
+            self.run_controller(hub)
+            self.assertEqual(len(hub.dispatches), 1)
+
     def test_ci_wakes_missing_registration_then_duplicate_is_noop(self):
         hub = GitHub()
         self.run_controller(hub)
