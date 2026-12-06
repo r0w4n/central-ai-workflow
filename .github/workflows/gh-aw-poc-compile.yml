@@ -22,7 +22,7 @@ jobs:
       - name: Verify approved source and independent release age
         run: |
           set -euo pipefail
-          test "$(git hash-object experiments/gh-aw-poc/codex-go-smoke.md)" = "7a89824df5daa896a78a0fa412b0076c88c3719f"
+          test "$(git hash-object experiments/gh-aw-poc/codex-go-smoke.md)" = "8b5239ccf28e92d38ac10589dfa7e767f4e37738"
           published="$(npm view @openai/codex time --json --registry=https://registry.npmjs.org | jq -er '."0.172.0"')"
           test "$published" = "2026-11-24T00:09:39.503Z"
           age="$(( $(date -u +%s) - $(date -u -d "$published" +%s) ))"
@@ -38,6 +38,15 @@ jobs:
           # Approval is recorded in PR #55 and scoped to this source blob.
           gh aw compile gh-aw-codex-go-smoke --approve --strict --staged --validate --shellcheck --models
           test -s .github/workflows/gh-aw-codex-go-smoke.lock.yml
+      - name: Reject generated repository write permissions
+        run: |
+          set -euo pipefail
+          lock=.github/workflows/gh-aw-codex-go-smoke.lock.yml
+          # OIDC is separate from GitHub repository scopes and still requires review.
+          if grep -nE '^ +[a-z-]+: write([[:space:]]|$)' "$lock" | grep -vE '^[0-9]+: +id-token:'; then
+            echo "::error::Generated lock contains a write permission; do not register it"
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
