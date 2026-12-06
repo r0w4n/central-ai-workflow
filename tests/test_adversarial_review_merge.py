@@ -179,12 +179,12 @@ class MergeGateTests(unittest.TestCase):
         with patch.object(review, "api", side_effect=[merged, repo, issue, closed]), \
              patch.object(review, "pages", return_value=[[]]), \
              patch.object(merge, "app_api", return_value=closed) as api:
-            self.assertEqual(merge.complete_issue(PR, 3, COMMIT, "spec"), "closed as completed")
+            self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
             api.assert_called_once_with("repos/r0w4n/example/issues/3", "-X", "PATCH",
                                         "-f", "state=closed", "-f", "state_reason=completed")
         with patch.object(review, "api", side_effect=[merged, repo, closed]), \
              patch.object(merge, "app_api") as api:
-            self.assertEqual(merge.complete_issue(PR, 3, COMMIT, "spec"), "already closed")
+            self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "already closed")
             api.assert_not_called()
         for candidate, repository, linked in (
             ({**merged, "merged": False}, repo, issue),
@@ -195,13 +195,13 @@ class MergeGateTests(unittest.TestCase):
             with patch.object(review, "api", side_effect=[candidate, repository, linked]), \
                  patch.object(merge, "app_api") as api:
                 with self.assertRaises(ValueError):
-                    merge.complete_issue(PR, 3, COMMIT, "spec")
+                    merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
                 api.assert_not_called()
         with patch.object(review, "api", side_effect=[merged, repo, issue]), \
              patch.object(review, "pages", return_value=[[{"event": "reopened", "created_at": merged["merged_at"]}]]), \
              patch.object(merge, "app_api") as api:
             with self.assertRaisesRegex(ValueError, "reopened"):
-                merge.complete_issue(PR, 3, COMMIT, "spec")
+                merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             api.assert_not_called()
 
     def test_native_merge_called_once_only_after_checks(self):
@@ -216,17 +216,17 @@ class MergeGateTests(unittest.TestCase):
              patch.object(review, "gh"), \
              patch.object(review, "required_checks_green", side_effect=[True, True]), \
              patch.object(merge, "app_api", return_value={"merged": True, "sha": COMMIT}) as api:
-            self.assertEqual(merge.merge_candidate(), (COMMIT, HEAD, BASE, PR, 3, "spec"))
+            self.assertEqual(merge.merge_candidate(), (COMMIT, HEAD, BASE, PR, 3, merge.issue_body_digest("spec")))
             api.assert_called_once_with("repos/r0w4n/example/pulls/42/merge", "-X", "PUT",
                                         "-f", "sha=" + HEAD, "-f", "merge_method=squash", "-f", "commit_message=Closes #3")
         attempt = {"user": {"login": "github-actions[bot]", "type": "Bot"},
                    "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
                    "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->"}
         with patch.object(review, "pr", return_value=PR), \
-             patch.object(merge, "assert_live_candidate", return_value={}), \
+             patch.object(merge, "assert_live_candidate", return_value={"number": 3, "body": "spec"}), \
              patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
-             patch.object(review, "api", return_value={"status": "ahead", "behind_by": 0,
-                                                      "merge_base_commit": {"sha": BASE}}), \
+             patch.object(review, "api", side_effect=[{"status": "ahead", "behind_by": 0,
+                                                      "merge_base_commit": {"sha": BASE}}]*2 + [{"default_branch": "main"}]), \
              patch.object(merge, "native_pr", return_value=NATIVE), \
              patch.object(merge, "native_strict_checks"), \
              patch.object(review, "pages", return_value=[[attempt]]), \
