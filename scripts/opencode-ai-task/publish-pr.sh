@@ -15,8 +15,7 @@
 #   ARTIFACT_DIR      downloaded VALIDATED artifact (meta.json, patches/,
 #                     pr-summary.md, issue-title.txt)
 #   BRANCH, ISSUE_NUMBER, BASE_SHA, DEFAULT_BRANCH
-#   PR_DRAFT          "false" opens the pull request ready for review
-#                     (default: draft)
+#   PR_DRAFT          must be true; trusted bounded review owns handover
 #   USING_APP_TOKEN   "true" when GH_TOKEN is a GitHub App installation token;
 #                     adjusts the automation notes in the pull request body
 #   GH_TOKEN          write token (via askpass; not stored anywhere)
@@ -60,7 +59,7 @@ if [ "${TASK_MODE}" != implementation ]; then
     [ "${COMMENT_ID}" -gt 0 ] || fail "revision comment ID is missing"
   fi
 fi
-case "${PR_DRAFT}" in true|false) ;; *) fail "PR_DRAFT must be true or false" ;; esac
+case "${PR_DRAFT}" in true) ;; *) fail "agent PRs must be drafts until trusted handover" ;; esac
 case "${USING_APP_TOKEN}" in true|false) ;; *) fail "USING_APP_TOKEN must be true or false" ;; esac
 
 # --- Validate the artifact metadata BEFORE any push ---------------------------
@@ -122,6 +121,7 @@ SUMMARY="$(cat "${SUMMARY_FILE}")"
 if [ "${TASK_MODE}" = implementation ]; then
   {
   echo "<!-- central-ai-generated-pr -->"
+  if [ "${PR_CHECKPOINT:-false}" = true ]; then echo "<!-- central-ai-checkpoint-pending -->"; fi
   echo "## Summary"
   echo
   echo "${SUMMARY}"
@@ -131,11 +131,7 @@ if [ "${TASK_MODE}" = implementation ]; then
   echo "- Created automatically by OpenCode from issue #${ISSUE_NUMBER}."
   echo "- Complexity: \`${META_COMPLEXITY}\`; model: \`${META_MODEL:-unknown}\`."
   echo "- Central automation revision: \`${META_AUTOMATION_SHA}\`."
-  if [ "${PR_DRAFT}" = "true" ]; then
-    echo "- Draft pull request: nothing is merged, deployed or pushed to \`${DEFAULT_BRANCH}\` until you review and approve it."
-  else
-    echo "- Nothing is merged, deployed or pushed to \`${DEFAULT_BRANCH}\` until you review and approve it."
-  fi
+  echo "- Draft pull request: the trusted review handover marks this ready only after required checks and review pass."
   if [ "${USING_APP_TOKEN}" = "true" ]; then
     echo "- CI checks for this PR start automatically; the pull request was created with a GitHub App token."
   else
@@ -224,6 +220,17 @@ if [ "${TASK_MODE}" != implementation ]; then
     if git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${TARGET_SHA}" "${BASE_SHA}"; then
       fail "rebase target does not advance the existing PR"
     fi
+    # The validated artifact reconstructs the resolved tree on the pinned
+    # target. Publish that tree as a normal merge with the original PR head
+    # first and target second, retaining both histories. No consumer code or
+    # hook runs in this credentialed job.
+    resolved_tree="$(git -C "${PUBLISH_WORK}" rev-parse 'HEAD^{tree}')"
+    merge_commit="$(GIT_AUTHOR_NAME='central-ai-publisher' GIT_AUTHOR_EMAIL='central-ai-publisher@users.noreply.github.com' \
+      GIT_COMMITTER_NAME='central-ai-publisher' GIT_COMMITTER_EMAIL='central-ai-publisher@users.noreply.github.com' \
+      git -C "${PUBLISH_WORK}" commit-tree "${resolved_tree}" -p "${BASE_SHA}" -p "${TARGET_SHA}" \
+      -m "Merge ${DEFAULT_BRANCH} into ${BRANCH} after conflict resolution")" || fail "could not construct resolved merge commit"
+    git -C "${PUBLISH_WORK}" update-ref "refs/heads/${BRANCH}" "${merge_commit}" || fail "could not select resolved merge commit"
+    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${BASE_SHA}" HEAD || fail "merge commit lost PR history"
   fi
 
   if [ "${PR_KIND}" = dependabot ]; then
@@ -245,11 +252,9 @@ if [ "${TASK_MODE}" != implementation ]; then
     [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
   fi
 
-  # The exact lease makes the PR-head check atomic with the push. Ordinary
-  # revisions preserve ancestry; rebases may rewrite only the authorised PR
-  # branch after reconstruction against the independently pinned target.
+  # Every AI revision is a descendant of the original PR head. A normal
+  # non-force push atomically rejects a competing branch write.
   git -C "${PUBLISH_WORK}" push --no-verify \
-    "--force-with-lease=refs/heads/${BRANCH}:${BASE_SHA}" \
     publish-origin "HEAD:refs/heads/${BRANCH}" ||
     fail "revision push was rejected because the PR branch changed"
   # Record the confirmed side effect before any subsequent API or target check.
@@ -287,7 +292,6 @@ fi
 
 # --- Create a new pull request; preserve work after an uncertain response -----
 DRAFT_FLAG=(--draft)
-[ "${PR_DRAFT}" = "false" ] && DRAFT_FLAG=()
 if ! gh pr create ${DRAFT_FLAG[@]+"${DRAFT_FLAG[@]}"} \
     --repo "${REPOSITORY}" \
     --base "${DEFAULT_BRANCH}" \
@@ -311,11 +315,7 @@ PR_URL="$(gh pr view "${BRANCH}" --repo "${REPOSITORY}" --json url --jq '.url')"
   echo "pr_url=${PR_URL}"
 } >"${PUBLICATION_RESULT_FILE}"
 echo "PR_URL=${PR_URL}"
-if [ "${PR_DRAFT}" = "true" ]; then
-  echo "::notice::Draft pull request created: ${PR_URL}"
-else
-  echo "::notice::Pull request created ready for review: ${PR_URL}"
-fi
+echo "::notice::Draft pull request created: ${PR_URL}"
 if [ "${USING_APP_TOKEN}" != "true" ]; then
   echo "::notice::Its CI workflow runs are held for approval; approve them from the pull request page to start the repository checks."
 fi

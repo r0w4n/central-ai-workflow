@@ -1,0 +1,303 @@
+"""Policy tests for draft handover and native ready-branch synchronization."""
+import copy
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("branch_sync", ROOT / "scripts/branch-sync/sync.py")
+sync = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sync)
+spec = importlib.util.spec_from_file_location("trusted_handover", ROOT / "scripts/adversarial-review/handover.py")
+handover = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(handover)
+HEAD, BASE, NEW = "a" * 40, "b" * 40, "c" * 40
+REPO = "owner/example"
+PR = {"number": 42, "state": "open", "merged": False, "draft": False,
+      "user": {"login": "central-ai-publisher[bot]"},
+      "body": "<!-- central-ai-generated-pr -->",
+      "head": {"sha": HEAD, "ref": "ai/issue-3", "repo": {"full_name": REPO}},
+      "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}}}
+ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+       "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "PR_NUMBER": "42"}
+
+
+class Lifecycle(unittest.TestCase):
+    def test_branch_writers_and_handover_share_queue(self):
+        task = (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+        sync_workflow = (ROOT / ".github/workflows/sync-ready-prs.yml").read_text()
+        review_workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        self.assertIn("group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}", sync_workflow)
+        self.assertIn("group: central-ai-branch-${{ github.repository }}-${{ inputs.pr_number }}", review_workflow)
+        self.assertIn("group: central-ai-branch-${{ github.repository }}-", task)
+        self.assertIn("PR_DRAFT: 'true'", task)
+        self.assertIn("Return ready PR to draft before agent work", task)
+        self.assertIn("Dispatch bounded AI conflict remediation", sync_workflow)
+        self.assertLess(review_workflow.index("  prepare1:"), review_workflow.index("  draft1:"))
+        self.assertIn("needs.prepare1.outputs.comment_id != ''", review_workflow)
+        recovery_workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        self.assertIn("group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}", recovery_workflow)
+        self.assertIn("handover.py recover", recovery_workflow)
+        self.assertIn("merge.py", recovery_workflow)
+        self.assertIn("merge_prs", recovery_workflow)
+        self.assertIn("group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}", recovery_workflow)
+        self.assertIn("if: always() && needs.discover_handover.result == 'success'", recovery_workflow)
+        self.assertIn("conflict_head:$head,conflict_base:$base", task)
+        self.assertIn("CONFLICT_TARGET_SHA: ${{ inputs.conflict_base }}", task)
+
+    def test_revision_draft_transition_rechecks_head_before_mutating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "gh"
+            calls = Path(tmp) / "calls"
+            stub.write_text('#!/bin/sh\nif [ "$1" = api ]; then cat "$PR_FIXTURE"; else echo "$*" >> "$CALLS"; fi\n')
+            stub.chmod(0o755)
+            fixture = Path(tmp) / "pr.json"
+            env = {**os.environ, **ENV, "EXPECTED_PR_AUTHOR": ENV["AUTOMATION_PR_AUTHOR"],
+                   "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": "main", "PR_FIXTURE": str(fixture),
+                   "CALLS": str(calls), "PATH": tmp + os.pathsep + os.environ["PATH"]}
+            script = ROOT / "scripts/opencode-ai-task/return-to-draft.sh"
+            fixture.write_text(json.dumps(PR))
+            subprocess.run(["bash", str(script)], env=env, check=True)
+            self.assertIn("--undo", calls.read_text())
+            calls.write_text("")
+            changed = copy.deepcopy(PR)
+            changed["head"]["sha"] = NEW
+            fixture.write_text(json.dumps(changed))
+            self.assertNotEqual(subprocess.run(["bash", str(script)], env=env, capture_output=True).returncode, 0)
+            self.assertEqual(calls.read_text(), "")
+            fixture.write_text(json.dumps(PR))
+            self.assertNotEqual(subprocess.run(["bash", str(script)],
+                                               env={**env, "EXPECTED_BASE_SHA": NEW},
+                                               capture_output=True).returncode, 0)
+            self.assertEqual(calls.read_text(), "")
+
+    def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
+        rows = [PR, {**PR, "number": 43, "draft": True},
+                {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
+                {**PR, "number": 45, "user": {"login": "other"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+                   "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42,43]", output.read_text())
+            output.write_text("")
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
+                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[]", output.read_text())
+
+    def test_clean_merge_uses_exact_head_and_verifies_parents(self):
+        clean = {**PR, "mergeable": True, "mergeable_state": "clean"}
+        updated = copy.deepcopy(clean)
+        updated["head"]["sha"] = NEW
+        states = [clean, clean, clean, updated]
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=states), \
+                patch.object(sync.review, "api", side_effect=[clean, {"status": "diverged"},
+                                                               {"parents": [{"sha": HEAD}, {"sha": BASE}]}]), \
+                patch.object(sync.review, "gh", return_value=b"" ) as update:
+            sync.run()
+            self.assertIn("expected_head_sha=" + HEAD, update.call_args.args)
+
+    def test_confirmed_conflict_never_updates_branch(self):
+        dirty = {**PR, "mergeable": False, "mergeable_state": "dirty"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(Path(tmp) / "out")}), \
+                    patch.object(sync, "current", side_effect=[dirty, dirty]), \
+                    patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
+                    patch.object(sync.review, "pages", return_value=[[]]), \
+                    patch.object(sync.review, "gh", return_value=b"" ) as gh:
+                sync.run()
+                self.assertNotIn("update-branch", str(gh.call_args))
+                self.assertIn("conflict=true", (Path(tmp) / "out").read_text())
+
+    def test_unknown_mergeability_does_not_invoke_ai(self):
+        unknown = {**PR, "mergeable": None, "mergeable_state": "unknown"}
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", return_value=unknown), \
+                patch.object(sync.review, "api", side_effect=[unknown, {"status": "diverged"}]), \
+                patch.object(sync.time, "sleep"), patch.object(sync.review, "gh") as gh:
+            with self.assertRaises(ValueError):
+                sync.run()
+            gh.assert_not_called()
+
+    def test_stale_head_before_update_reconciles_without_write(self):
+        clean = {**PR, "mergeable": True}
+        moved = copy.deepcopy(clean)
+        moved["head"]["sha"] = NEW
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[clean, moved, moved]), \
+                patch.object(sync.review, "api", side_effect=[clean, {"status": "diverged"},
+                                                               {"status": "ahead"}]), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+            gh.assert_not_called()
+
+    def test_handover_requires_exact_snapshot_and_green_checks(self):
+        draft = {**PR, "draft": True}
+        env = {**ENV, "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE,
+               "EXPECTED_REQUEST_ID": "7", "EXPECTED_CLAIM_ID": "8",
+               "EXPECTED_ROUND": "1", "EXPECTED_CONTEXT_DIGEST": "d" * 64,
+               "EXPECTED_AUTO_MERGE": "0",
+               "REQUIRED_CHECKS": '["CI"]', "HANDOVER_TOKEN": "app-token"}
+        issue_url = f"https://api.github.com/repos/{REPO}/issues/42"
+        request = {"id": 7, "issue_url": issue_url, "created_at": "2026-12-06T09:00:00Z",
+                   "updated_at": "2026-12-06T09:00:00Z",
+                   "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "body": f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->\nIndependent review requested by the trusted workflow."}
+        claim = {"id": 8, "issue_url": issue_url,
+                 "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=0 -->"}
+        status = {"id": 9, "issue_url": issue_url, "created_at": "2026-12-06T09:05:00Z",
+                  "updated_at": "2026-12-06T09:05:00Z",
+                  "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
+        rows = [request, claim, status]
+        def api(endpoint):
+            return {f"repos/{REPO}/issues/comments/7": request,
+                    f"repos/{REPO}/issues/comments/8": claim}[endpoint]
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", side_effect=[draft, draft, PR]), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.review, "review_context", return_value={}), \
+                patch.object(handover.review, "context_digest", return_value="d" * 64), \
+                patch.object(handover.review, "required_checks_green", return_value=True), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            handover.handover()
+            ready.assert_called_once()
+            self.assertEqual(ready.call_args.kwargs["env"]["GH_TOKEN"], "app-token")
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.review, "review_context", return_value={}), \
+                patch.object(handover.review, "context_digest", return_value="e" * 64), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            with self.assertRaisesRegex(ValueError, "discussion changed"):
+                handover.handover()
+            ready.assert_not_called()
+        owner_command = {"id": 10, "created_at": "2026-12-06T09:03:00Z",
+                         "user": {"login": "r0w4n", "type": "User"}, "body": "/ai review"}
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows + [owner_command]]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            with self.assertRaisesRegex(ValueError, "superseded"):
+                handover.handover()
+            ready.assert_not_called()
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.review, "review_context", return_value={}), \
+                patch.object(handover.review, "context_digest", return_value="d" * 64), \
+                patch.object(handover.review, "required_checks_green", return_value=False), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            with self.assertRaisesRegex(ValueError, "Required checks"):
+                handover.handover()
+            ready.assert_not_called()
+
+    def test_review_draft_transition_requires_authorised_origin(self):
+        reviewed = {**PR, "draft": True}
+        request = {"body": f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->\nIndependent review requested by the trusted workflow.",
+                   "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/42"}
+        env = {**ENV, "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "11",
+               "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE, "REVIEW_REQUEST_ID": "7"}
+        with patch.dict(os.environ, env), \
+                patch.object(sync.review, "pr", side_effect=[PR, reviewed]), \
+                patch.object(sync.review, "check_pr"), \
+                patch.object(sync.review, "assert_chain_origin"), \
+                patch.object(sync.review, "api", return_value=request), \
+                patch.object(sync.review, "pages", return_value=[[]]), \
+                patch.object(sync.review.subprocess, "check_call") as draft:
+            sync.review.draft_for_review()
+            draft.assert_called_once()
+        with patch.dict(os.environ, env), \
+                patch.object(sync.review, "pr", return_value=PR), \
+                patch.object(sync.review, "check_pr"), \
+                patch.object(sync.review, "assert_chain_origin", side_effect=ValueError("untrusted")), \
+                patch.object(sync.review.subprocess, "check_call") as draft:
+            with self.assertRaises(ValueError):
+                sync.review.draft_for_review()
+            draft.assert_not_called()
+        with patch.dict(os.environ, {**env, "EXPECTED_HEAD": NEW}), \
+                patch.object(sync.review, "pr", return_value=PR), \
+                patch.object(sync.review, "check_pr"), \
+                patch.object(sync.review, "assert_chain_origin"), \
+                patch.object(sync.review.subprocess, "check_call") as draft:
+            with self.assertRaisesRegex(ValueError, "snapshot changed"):
+                sync.review.draft_for_review()
+            draft.assert_not_called()
+
+    def test_failed_handover_is_discovered_and_retried_from_trusted_status(self):
+        draft = {**PR, "draft": True}
+        status = {"id": 9, "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                  "created_at": "2026-12-06T09:05:00Z", "updated_at": "2026-12-06T09:05:00Z",
+                  "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(handover.review, "pages", side_effect=[[[draft]], [[status]]]):
+                handover.candidates()
+            self.assertEqual(output.read_text(), "prs=[42]\nmerge_prs=[]\n")
+            ready_claim = {"id": 8, "issue_url": status["issue_url"],
+                           "user": status["user"],
+                           "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n```\n<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=1 -->"}
+            output.write_text("")
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(handover.review, "pages", side_effect=[[[PR]], [[ready_claim]]]):
+                handover.candidates()
+            self.assertEqual(output.read_text(), "prs=[42]\nmerge_prs=[42]\n")
+            with patch.dict(os.environ, ENV), \
+                    patch.object(handover.review, "pr", return_value=draft), \
+                    patch.object(handover.review, "pages", return_value=[[ready_claim]]), \
+                    patch.object(handover, "handover") as retry:
+                handover.recover()
+                retry.assert_called_once()
+                self.assertEqual(os.environ["EXPECTED_AUTO_MERGE"], "1")
+        with patch.dict(os.environ, ENV), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "pages", return_value=[[status]]), \
+                patch.object(handover, "handover") as retry:
+            handover.recover()
+            retry.assert_called_once()
+            self.assertEqual(os.environ["EXPECTED_CONTEXT_DIGEST"], "d" * 64)
+            self.assertEqual(os.environ["EXPECTED_HEAD"], HEAD)
+        with patch.dict(os.environ, ENV), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "pages", return_value=[[{**status, "user": {"login": "other", "type": "User"}}]]), \
+                patch.object(handover, "handover") as retry:
+            with self.assertRaisesRegex(ValueError, "No trusted pending"):
+                handover.recover()
+            retry.assert_not_called()
+
+    def test_final_review_records_recoverable_handover_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {**ENV, "GITHUB_RUN_ID": "11", "GITHUB_OUTPUT": str(output),
+                   "FINAL_HEAD": HEAD, "FINAL_BASE": BASE, "FINAL_DECISION": "ready",
+                   "FINAL_RESULT": "success", "FINAL_REQUEST_ID": "7",
+                   "FINAL_CLAIM_ID": "8", "FINAL_ROUND": "1",
+                   "FINAL_CONTEXT_DIGEST": "d" * 64, "REQUIRED_CHECKS": '["CI"]'}
+            with patch.dict(os.environ, env), patch.object(sync.review, "pr", return_value=PR), \
+                    patch.object(sync.review, "check_pr"), \
+                    patch.object(sync.review, "assert_chain_origin"), \
+                    patch.object(sync.review, "required_checks_green", return_value=True), \
+                    patch.object(sync.review, "gh") as gh:
+                sync.review.final_chain()
+            self.assertIn("handover=true", output.read_text())
+            self.assertIn("context_digest=" + "d" * 64, output.read_text())
+            self.assertIn("central-ai-handover-pending", gh.call_args.args[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

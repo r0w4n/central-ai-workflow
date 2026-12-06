@@ -3,6 +3,7 @@ import re
 from datetime import datetime, timezone
 
 SHA = r"[0-9a-f]{40}"
+DIGEST = r"[0-9a-f]{64}"
 NUM = r"[1-9][0-9]*"
 MAX_ATTEMPTS = 3
 GRACE_SECONDS = 900
@@ -11,6 +12,9 @@ ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA})
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
+REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA}) -->")
+HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
+REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
 TITLE = re.compile(r"^AI review PR #([1-9][0-9]*)(?: |$)")
 
 
@@ -25,7 +29,7 @@ def first(c):
 
 
 def eligible(p, repo, base, author):
-    return (p.get("state") == "open" and not p.get("draft") and not p.get("merged")
+    return (p.get("state") == "open" and not p.get("merged")
             and (p.get("user") or {}).get("login") == author
             and p["base"]["ref"] == base
             and (p["head"].get("repo") or {}).get("full_name") == repo
@@ -34,6 +38,56 @@ def eligible(p, repo, base, author):
             and re.fullmatch(SHA, p["base"]["sha"]) is not None
             and ("<!-- central-ai-generated-pr -->" in (p.get("body") or "")
                  or re.search(r"Created automatically by OpenCode from issue #[0-9]+", p.get("body") or "") is not None))
+
+
+def checkpoint_recovered(p, comments):
+    body = p.get("body") or ""
+    if "<!-- central-ai-checkpoint-pending -->" not in body and "**Incomplete recovery checkpoint.**" not in body:
+        return True
+    # The original checkpoint marker is historical. A trusted completed
+    # remediation clears the initial incomplete state for this PR.
+    statuses = [(c["id"], m) for c in comments
+                if (m := REMEDIATION.fullmatch(first(c))) and trusted(c, p)
+                and int(m[1]) == p["number"] and type(c.get("id")) is int]
+    if not statuses:
+        return False
+    m = max(statuses, key=lambda row: row[0])[1]
+    # A successful repair clears the historical checkpoint condition for this
+    # PR. Later trusted branch synchronization creates a new head, which must
+    # receive fresh CI and review but is not an incomplete checkpoint again.
+    return m[5] == "ready-for-review"
+
+
+def pending_handover(p, comments):
+    """Return a trusted final status or atomic passing claim for this snapshot."""
+    records = []
+    for c in comments:
+        if (not trusted(c, p) or type(c.get("id")) is not int or c["id"] <= 0
+                or not c.get("created_at") or c.get("created_at") != c.get("updated_at")):
+            continue
+        lines = (c.get("body") or "").splitlines()
+        if len(lines) < 2 or not re.fullmatch(rf"<!-- central-ai-chain-status run={NUM} -->", lines[0]):
+            continue
+        m = HANDOVER_PENDING.fullmatch(lines[1])
+        if m and m[1] == p["head"]["sha"] and m[2] == p["base"]["sha"]:
+            records.append((c["id"], {"head": m[1], "base": m[2], "request": m[3], "claim": m[4],
+                                     "round": m[5], "digest": m[6], "merge": m[7] or "0"}))
+    for c in comments:
+        if not trusted(c, p):
+            continue
+        claim = CLAIM.fullmatch(first(c))
+        lines = (c.get("body") or "").splitlines()
+        if not claim or not lines or not lines[-1]:
+            continue
+        m = REVIEW_READY.fullmatch(lines[-1])
+        if (m and type(c.get("id")) is int and c["id"] > 0
+                and m[1] == p["head"]["sha"] and m[2] == p["base"]["sha"]
+                and (c.get("body") or "").startswith(first(c) + "\n### Independent AI review: pass\n")
+                and "\n```text\nCoverage:" in (c.get("body") or "")):
+            records.append((c["id"], {"head": m[1], "base": m[2], "request": claim[1],
+                                     "claim": str(c["id"]), "round": m[3],
+                                     "digest": m[4], "merge": m[5]}))
+    return max(records, key=lambda row: row[0])[1] if records else None
 
 
 def verify_origin(p, event, env, reservation):
