@@ -61,6 +61,15 @@ that predates its local setup action, nested local action resolution, exact
 restoration of an older head's action files, and failure when the caller has no
 setup action.
 
+For a hosted branch-sync trial, capture the authoritative target ref before
+and after the run. For every eligible open PR, verify that the target commit is
+an ancestor of the resulting head. Check the per-PR outcome in the job log:
+`updated` must name a two-parent merge commit, `current` must name the live
+target, and `deferred` or `conflicted` must be followed by the relevant
+completion event or bounded remediation. Rerun the controller on the same
+target and confirm it makes no new branch commits. A green workflow alone is
+not evidence that its PR branches became current.
+
 Before release, exercise the new lifecycle in an isolated consumer repository:
 create a draft AI PR, pass CI and bounded review, observe App-authored ready
 handover, simulate cancellation after a passing claim and a failed ready

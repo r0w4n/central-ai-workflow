@@ -60,6 +60,13 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("conflict_head:$head,conflict_base:$base", task)
         self.assertIn("CONFLICT_TARGET_SHA: ${{ inputs.conflict_base }}", task)
 
+    def test_example_uses_completion_wakeups_with_scheduled_fallback(self):
+        caller = (ROOT / "examples/sync-ready-prs.yml").read_text()
+        self.assertIn("workflows: [OpenCode AI task, Adversarial AI review routing]", caller)
+        self.assertIn("types: [completed]", caller)
+        self.assertIn("cron: '17 * * * *'", caller)
+        self.assertIn("if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", caller)
+
     def test_revision_draft_transition_rechecks_head_before_mutating(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "gh"
@@ -145,6 +152,35 @@ class Lifecycle(unittest.TestCase):
             sync.run()
             self.assertIn(f"/compare/{NEW}...{HEAD}", api.call_args_list[1].args[0])
             self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_two_rapid_base_advances_converge_without_rewriting_history(self):
+        first = {**PR, "mergeable": True}
+        middle = copy.deepcopy(first)
+        middle["head"]["sha"] = "d" * 40
+        final = copy.deepcopy(middle)
+        final["head"]["sha"] = "e" * 40
+        base = [BASE]
+        self.tip.side_effect = lambda: base[0]
+
+        def update(*args):
+            if base[0] == BASE:
+                base[0] = NEW
+            return b""
+
+        with patch.dict(os.environ, ENV), \
+                patch.object(sync, "current", side_effect=[first, first, middle,
+                                                            middle, middle, final]), \
+                patch.object(sync.review, "api", side_effect=[
+                    first, {"status": "diverged"},
+                    {"parents": [{"sha": HEAD}, {"sha": BASE}]},
+                    {"status": "diverged"},
+                    {"parents": [{"sha": middle["head"]["sha"]}, {"sha": NEW}]}
+                ]) as api, patch.object(sync.review, "gh", side_effect=update) as gh:
+            sync.run()
+        self.assertEqual(gh.call_count, 2)
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args_list[0].args)
+        self.assertIn("expected_head_sha=" + middle["head"]["sha"], gh.call_args_list[1].args)
+        self.assertIn(f"/compare/{NEW}...{middle['head']['sha']}", api.call_args_list[3].args[0])
 
     def test_authoritative_base_ref(self):
         with patch.dict(os.environ, ENV), patch.object(sync.review, "api", return_value={"object": {"sha": NEW}}) as api:
