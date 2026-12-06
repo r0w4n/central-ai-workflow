@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 
 import review
-from recovery_policy import eligible, decide
+from recovery_policy import eligible, checkpoint_recovered, decide
 
 # One finite controller observes its dispatches through to a durable outcome.
 # No cron tick, workflow_run recursion, or human comment is needed to advance
@@ -58,7 +58,13 @@ def scan(wait_for_checks=False):
                 print(f"PR #{n}: skipped: {review.diagnostic(exc)}")
                 continue
             sha, base_sha = p["head"]["sha"], p["base"]["sha"]
+            if os.environ.get("SYNC_BEFORE_REVIEW") == "true" and (base_sha != review.base_tip() or not review.base_fresh(sha, base_sha)):
+                print(f"PR #{n}: waiting for branch synchronization")
+                continue
             comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+            if not checkpoint_recovered(p, comments):
+                print(f"PR #{n}: recovery checkpoint still pending")
+                continue
             action, attempt = decide(p, comments, runs, datetime.now(timezone.utc))
             print(f"PR #{n}: {action}")
             if action in ("active", "grace"):

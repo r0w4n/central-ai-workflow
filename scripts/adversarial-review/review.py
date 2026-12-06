@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from recovery_policy import verify_origin, terminal_evidence, reservation_consumed
+from recovery_policy import verify_origin, terminal_evidence, reservation_consumed, checkpoint_recovered
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -194,6 +194,19 @@ def finish(cid, claim_id, body):
     endpoint = f"{repo()}/issues/comments/{claim_id}"
     require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
     gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
+
+
+def base_tip():
+    ref = os.environ["APPROVED_BASE"]
+    value = api(f"{repo()}/git/ref/heads/{ref}")["object"]["sha"]
+    require(SHA.fullmatch(value), "Invalid authoritative base SHA")
+    return value
+
+
+def base_fresh(sha, base):
+    status = api(f"{repo()}/compare/{base}...{sha}").get("status")
+    require(status in ("ahead", "identical", "behind", "diverged"), "Unknown branch comparison")
+    return status in ("ahead", "identical")
 
 
 def same_snapshot(p, sha, base):
@@ -404,19 +417,26 @@ def prepare_round():
     check_pr(p)
     assert_chain_origin(p)
     require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
-    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
-            "An automatically opened draft requires an explicit owner review command")
     number = auto_round()
     require(number in (1, 2, 3), "Invalid review round")
     sha, base = head(p), p["base"]["sha"]
     expected = os.environ.get("EXPECTED_HEAD")
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
+    if (number == 1 and os.environ.get("SYNC_BEFORE_REVIEW") == "true"
+            and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch")
+            and (base != base_tip() or not base_fresh(sha, base))):
+        print("Automatic review deferred until branch synchronization")
+        return
+    if number == 1:
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if not checkpoint_recovered(p, comments):
+            print("Review deferred until checkpoint recovery completes")
+            return
     if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if terminal_evidence(comments, p):
             print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
             return
@@ -441,7 +461,11 @@ def prepare_round():
     check_pr(p)
     assert_chain_origin(p)
     require(same_snapshot(p, sha, base), "PR changed before review request")
-    require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment", "PR became a draft")
+    if number == 1:
+        latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if not checkpoint_recovered(p, latest_comments):
+            print("Review deferred because checkpoint recovery changed")
+            return
     body = chain_marker("review", number, sha, base) + "\nIndependent review requested by the trusted workflow."
     require(not any(bot_comment(c) and c.get("body") == body
                     for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
@@ -449,7 +473,33 @@ def prepare_round():
     row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
     require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"comment_id={row['id']}\nhead={sha}\n")
+        output.write(f"comment_id={row['id']}\nhead={sha}\nbase={base}\n")
+
+
+def draft_for_review():
+    """Return an authorised chain to draft before independent review starts."""
+    p = pr()
+    check_pr(p)
+    assert_chain_origin(p)
+    require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
+    sha, base = head(p), p["base"]["sha"]
+    require(sha == os.environ["EXPECTED_HEAD"] and base == os.environ["EXPECTED_BASE"],
+            "Review snapshot changed before draft transition")
+    cid = os.environ["REVIEW_REQUEST_ID"]
+    require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid review request")
+    request = api(f"{repo()}/issues/comments/{cid}")
+    require(bot_comment(request) and request.get("body") ==
+            chain_marker("review", 1, sha, base) + "\nIndependent review requested by the trusted workflow.",
+            "Review request changed before draft transition")
+    comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    require(checkpoint_recovered(p, comments), "Checkpoint recovery changed before draft transition")
+    if p.get("draft"):
+        return
+    subprocess.check_call(["gh", "pr", "ready", str(p["number"]), "--undo",
+                           "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40)
+    updated = pr()
+    require(same_snapshot(updated, sha, base) and updated.get("draft") is True,
+            "Draft transition result is uncertain")
 
 
 def final_chain():
@@ -457,26 +507,38 @@ def final_chain():
     check_pr(p)
     assert_chain_origin(p)
     sha, base = os.environ.get("FINAL_HEAD", ""), os.environ.get("FINAL_BASE", "")
+    request_id = os.environ.get("FINAL_REQUEST_ID", "")
+    claim_id = os.environ.get("FINAL_CLAIM_ID", "")
+    digest = os.environ.get("FINAL_CONTEXT_DIGEST", "")
+    round_number = os.environ.get("FINAL_ROUND", "")
     ready = (os.environ.get("FINAL_DECISION") == "ready" and
              os.environ.get("FINAL_RESULT") == "success" and
              SHA.fullmatch(sha) and SHA.fullmatch(base) and
+             re.fullmatch(r"[1-9][0-9]*", request_id) and
+             re.fullmatch(r"[1-9][0-9]*", claim_id) and
+             re.fullmatch(r"[0-9a-f]{64}", digest) and round_number in ("1", "2", "3") and
              same_snapshot(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # Only the separate trusted merge job receives a merge credential.
-    candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true" and p.get("draft") is False)
-    status = ("passed - draft requires owner readiness" if p.get("draft") else
-              "eligible for trusted merge gate" if candidate else "ready for human merge review") if ready else "escalated to human"
-    body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n"
+    candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true")
+    status = "passed; handover pending" if ready else "escalated to human"
+    pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
+               f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n" if ready else "")
+    body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
-               "P2/P3 findings are advisory. " + ("The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
+               "No actionable P0-P3 findings remain. The handover step will recheck and mark the PR ready. "
+               + ("The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
                if ready else
                "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
                "Inspect the review and revision comments and the Actions run before restarting. No automatic merge was performed."))
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
-    if candidate:
+    if ready:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"merge_candidate=true\nhead={sha}\nbase={base}\n")
+            output.write(f"handover=true\nhead={sha}\nbase={base}\nrequest_id={request_id}\n"
+                         f"claim_id={claim_id}\ncontext_digest={digest}\nround={round_number}\n")
+            if candidate:
+                output.write("merge_candidate=true\n")
 
 
 def authorise():
@@ -484,9 +546,6 @@ def authorise():
     cid = assert_comment(p)
     issue = check_pr(p)
     sha, base = head(p), p["base"]["sha"]
-    if auto_round():
-        require(not p.get("draft") or os.environ["GITHUB_EVENT_NAME"] == "issue_comment",
-                "An automatically opened draft requires an explicit owner review command")
     claim_id = claim(cid, sha)
     try:
         context = review_context(p, issue, cid)
@@ -548,7 +607,7 @@ def result(text, expected_paths):
                 "Unmet requirement needs actionable correction")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
-    blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
+    blocking = bool(obj["findings"])
     # Derive the actionable verdict from validated evidence. Never promote
     # explicit model uncertainty or an unsupported defect claim to a pass.
     # Malformed evidence still fails validation above.
@@ -633,12 +692,17 @@ def publish():
     for limitation in obj["limitations"]:
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
+    decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
+    ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
+                    f"digest={os.environ['REVIEW_CONTEXT_DIGEST']} "
+                    f"merge={int(os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
+                    if decision == "ready" else "")
     finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
            + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
-              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step."))
+              if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step.")
+           + ready_record)
     if auto_round():
-        decision, work = chain_decision(obj, expected, auto_round())
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
                 require(same_snapshot(pr(), sha, base), "Review became stale before handoff")
@@ -652,8 +716,9 @@ def publish():
 
 def chain_decision(obj, expected_paths, round_number):
     require(round_number in (1, 2, 3), "Invalid round")
-    findings = [{**f, "priority": {"critical": "P0", "high": "P1"}[f["severity"]]}
-                for f in obj["findings"] if f["severity"] in ("critical", "high")]
+    priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
+    findings = [{**f, "priority": priority[f["severity"]]} for f in obj["findings"]]
+    findings.sort(key=lambda f: int(f["priority"][1]))
     unmet = [{**c, "priority": "P1"} for c in obj["requirements"] if c["status"] == "unmet"]
     if findings or unmet:
         if round_number < 3 and obj["verdict"] == "changes_required":
@@ -667,7 +732,8 @@ def chain_decision(obj, expected_paths, round_number):
 
 if __name__ == "__main__":
     try:
-        {"authorise": authorise, "publish": publish, "prepare": prepare_round, "final": final_chain, "validate-local": validate_local}[sys.argv[1]]()
+        {"authorise": authorise, "publish": publish, "prepare": prepare_round,
+         "draft": draft_for_review, "final": final_chain, "validate-local": validate_local}[sys.argv[1]]()
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", diagnostic(exc), file=sys.stderr)

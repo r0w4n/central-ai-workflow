@@ -57,7 +57,8 @@ def verify(p, c, event, env, live_origin=None):
             len(findings) <= 30 and len(requirements) <= 60 and bool(findings or requirements))
     for f in findings:
         require(isinstance(f, dict) and set(f) == {"severity", "priority", "path", "line", "evidence", "impact", "correction"} and
-                (f["priority"], f["severity"]) in (("P0", "critical"), ("P1", "high")) and
+                (f["priority"], f["severity"]) in (("P0", "critical"), ("P1", "high"),
+                                                       ("P2", "medium"), ("P3", "low")) and
                 type(f["line"]) is int and f["line"] > 0 and
                 all(isinstance(f[k], str) and f[k].strip() for k in ("path", "evidence", "impact", "correction")))
     for c in requirements:

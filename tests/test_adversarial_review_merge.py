@@ -43,6 +43,23 @@ class MergeGateTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.dict(os.environ, ENV))
 
+    def test_recovery_uses_durable_original_merge_opt_in(self):
+        bot = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42"}
+        claim = {**bot, "id": 51,
+                 "body": f"<!-- central-ai-advisory-review comment=50 -->\n"
+                         f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                         f"```text\nCoverage: 1 file\n```\n"
+                         f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={DIGEST} merge=1 -->"}
+        with patch.dict(os.environ, {"MERGE_RECOVERY": "true"}), \
+                patch.object(review, "pr", return_value=PR), \
+                patch.object(review, "pages", return_value=[[claim]]):
+            self.assertEqual(merge.selected_review(), (1, HEAD, BASE, DIGEST, "51", "50"))
+            denied = {**claim, "body": claim["body"].replace("merge=1", "merge=0")}
+            with patch.object(review, "pages", return_value=[[denied]]):
+                with self.assertRaisesRegex(ValueError, "opt-in"):
+                    merge.selected_review()
+
     def test_latest_review_only(self):
         self.assertEqual(merge.selected_review(), (1, HEAD, BASE, DIGEST, "51", "50"))
         for later in ({"result": "failure"}, {"result": "cancelled"},
@@ -118,7 +135,8 @@ class MergeGateTests(unittest.TestCase):
         bot = {"user": {"login": "github-actions[bot]", "type": "Bot"},
                "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42"}
         request = {**bot, "body": review.chain_marker("review", 1, HEAD, BASE) +
-                   "\nIndependent review requested by the trusted workflow."}
+                   "\nIndependent review requested by the trusted workflow.",
+                   "created_at": "2026-12-06T09:00:00Z", "updated_at": "2026-12-06T09:00:00Z"}
         claim = {**bot, "body": review.marker("50") +
                  f"\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n"}
         def verify(req, verdict, digest):
@@ -128,6 +146,13 @@ class MergeGateTests(unittest.TestCase):
                  patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]):
                 merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         verify(request, claim, DIGEST)
+        recovery_claim = {**claim, "body": claim["body"] +
+                          f"\n```text\nCoverage: 1 file\n```\n"
+                          f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={DIGEST} merge=1 -->"}
+        with patch.dict(os.environ, {"MERGE_RECOVERY": "true"}):
+            verify(request, recovery_claim, DIGEST)
+            with self.assertRaisesRegex(ValueError, "merge authorisation"):
+                verify(request, {**recovery_claim, "body": recovery_claim["body"].replace("merge=1", "merge=0")}, DIGEST)
         for req, verdict, digest in (({**request, "body": "forged"}, claim, DIGEST),
                     (request, {**claim, "body": claim["body"].replace("pass", "incomplete")}, DIGEST),
                     (request, claim, COMMIT*2)):
@@ -154,11 +179,29 @@ class MergeGateTests(unittest.TestCase):
                                                       "merge_base_commit": {"sha": BASE}}), \
              patch.object(merge, "native_pr", return_value=NATIVE), \
              patch.object(merge, "native_strict_checks"), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(review, "gh"), \
              patch.object(review, "required_checks_green", side_effect=[True, True]), \
              patch.object(merge, "app_api", return_value={"merged": True, "sha": COMMIT}) as api:
             self.assertEqual(merge.merge_candidate(), (COMMIT, HEAD, BASE))
             api.assert_called_once_with("repos/r0w4n/example/pulls/42/merge", "-X", "PUT",
                                         "-f", "sha=" + HEAD, "-f", "merge_method=squash")
+        attempt = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                   "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->"}
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(merge, "assert_live_candidate", return_value={}), \
+             patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
+             patch.object(review, "api", return_value={"status": "ahead", "behind_by": 0,
+                                                      "merge_base_commit": {"sha": BASE}}), \
+             patch.object(merge, "native_pr", return_value=NATIVE), \
+             patch.object(merge, "native_strict_checks"), \
+             patch.object(review, "pages", return_value=[[attempt]]), \
+             patch.object(review, "required_checks_green", return_value=True), \
+             patch.object(merge, "app_api") as api:
+            with self.assertRaisesRegex(ValueError, "already attempted"):
+                merge.merge_candidate()
+            api.assert_not_called()
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={}), \
              patch.object(merge, "verify_context"), \

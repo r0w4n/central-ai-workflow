@@ -1,0 +1,110 @@
+name: Synchronize AI pull requests (reusable)
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        type: string
+        required: true
+      approved_base:
+        type: string
+        required: true
+      caller_workflow:
+        description: Consumer AI task workflow filename for bounded conflict remediation
+        type: string
+        required: true
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: write
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_BASE: ${{ github.event.pull_request.base.ref }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/branch-sync/sync.py discover
+  sync:
+    needs: discover
+    if: needs.discover.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.prs) }}
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Mint scoped update token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Recheck and update idle AI PR
+        id: sync
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          PR_NUMBER: ${{ matrix.pr }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/branch-sync/sync.py run
+      - name: Dispatch bounded AI conflict remediation
+        if: steps.sync.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          CONFLICT_HEAD: ${{ steps.sync.outputs.head }}
+          CONFLICT_BASE: ${{ steps.sync.outputs.base }}
+        run: |
+          set -euo pipefail
+          [[ "$CALLER_WORKFLOW" =~ ^[A-Za-z0-9_.-]+\.yml$ ]]
+          jq -n --arg ref "$APPROVED_BASE" --arg pr "$PR_NUMBER" \
+            --arg head "$CONFLICT_HEAD" --arg base "$CONFLICT_BASE" \
+            '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:"3",conflict_head:$head,conflict_base:$base,dry_run:"false"}}' |
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -

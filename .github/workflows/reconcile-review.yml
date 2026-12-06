@@ -14,6 +14,19 @@ on:
       review_router:
         type: string
         default: adversarial-review.yml
+      sync_before_review:
+        description: Defer automated review until the branch contains the current base
+        type: boolean
+        default: false
+      handover_recovery:
+        description: Retry trusted pending handovers after transient publication failure
+        type: boolean
+        default: false
+    secrets:
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
 permissions:
   contents: read
   pull-requests: write
@@ -25,6 +38,129 @@ concurrency:
   cancel-in-progress: false
   queue: max
 jobs:
+  discover_handover:
+    if: >-
+      inputs.handover_recovery &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+      merge_prs: ${{ steps.discover.outputs.merge_prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/handover.py discover
+  recover_handover:
+    needs: discover_handover
+    if: needs.discover_handover.result == 'success' && needs.discover_handover.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJson(needs.discover_handover.outputs.prs || '[]') }}
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v3
+        id: handover-token
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+      - name: Retry trusted exact-snapshot handover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOVER_TOKEN: ${{ steps.handover-token.outputs.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/handover.py recover
+  recover_merge:
+    needs: [discover_handover, recover_handover]
+    if: always() && needs.discover_handover.result == 'success' && needs.discover_handover.outputs.merge_prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJson(needs.discover_handover.outputs.merge_prs || '[]') }}
+    concurrency:
+      group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v3
+        id: merge-token
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Resume opted-in native merge after handover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          MERGE_RECOVERY: 'true'
+          AUTO_MERGE_ENABLED: 'true'
+          PR_NUMBER: ${{ matrix.pr }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/merge.py
   reconcile:
     if: >-
       github.event_name == 'schedule' ||
@@ -47,6 +183,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           REVIEW_ROUTER: ${{ inputs.review_router }}
+          SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           PYTHONUNBUFFERED: '1'
         run: |
