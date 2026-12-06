@@ -204,6 +204,30 @@ class MergeGateTests(unittest.TestCase):
                 merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             api.assert_not_called()
 
+    def test_scheduled_closure_requires_trusted_matching_reservation(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_by": PR["user"], "merged_at": "2026-12-06T19:24:07Z"}
+        marker = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                  "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->\n"
+                          "Trusted merge gate reserved one native merge attempt.\n"
+                          f"<!-- central-ai-issue-close issue=3 body={merge.issue_body_digest('spec')} -->"}
+        for comment, events, expected in (
+            (marker, [], True),
+            ({**marker, "user": PR["user"]}, [], False),
+            ({**marker, "body": marker["body"].replace("issue=3", "issue=4")}, [], False),
+            (marker, [{"event": "reopened", "created_at": merged["merged_at"]}], False),
+        ):
+            with patch.object(review, "api", side_effect=[{"default_branch": "main"}, merged]), \
+                 patch.object(review, "pages", side_effect=[[[issue]], [[PR]], [[comment]], [events]]), \
+                 patch.object(merge, "complete_issue", return_value="closed as completed") as close:
+                self.assertEqual(merge.recover_issue_closures(), 0)
+                if expected:
+                    close.assert_called_once_with(merged, 3, COMMIT, merge.issue_body_digest("spec"))
+                else:
+                    close.assert_not_called()
+
     def test_native_merge_called_once_only_after_checks(self):
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={"number": 3, "body": "spec"}), \
