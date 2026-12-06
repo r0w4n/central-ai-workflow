@@ -71,7 +71,7 @@ def busy(p):
     # (which use the issue key) before touching a published draft.
     task = os.environ["CALLER_WORKFLOW"]
     router = os.environ.get("REVIEW_ROUTER", "adversarial-review.yml")
-    review.require(all(re.fullmatch(r"[A-Za-z0-9_.-]+\\.yml", f) for f in (task, router)),
+    review.require(all(re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", f) for f in (task, router)),
                    "Invalid workflow filename")
     original = os.environ["GH_TOKEN"]
     os.environ["GH_TOKEN"] = os.environ["ACTIONS_READ_TOKEN"]
@@ -96,7 +96,7 @@ def reserve_conflict(p, comments):
     # The remediation workflow owns the coding attempt budget; this separate
     # budget bounds delivery retries when no worker takes the reservation.
     n, head, base = p["number"], p["head"]["sha"], p["base"]["sha"]
-    records = [(c, REMEDIATION.fullmatch((c.get("body") or "").split("\\n", 1)[0]))
+    records = [(c, REMEDIATION.fullmatch((c.get("body") or "").split("\n", 1)[0]))
                for c in comments if trusted(c, p)]
     states = [(c, m) for c, m in records if m and m[1] == str(n)]
     if states:
@@ -105,7 +105,7 @@ def reserve_conflict(p, comments):
             print(f"PR #{n}: remediation already paused for this head")
             return False
     prefix = f"<!-- central-ai-sync-dispatch pr={n} head={head} base={base} attempt="
-    reservations = [(c, re.fullmatch(re.escape(prefix) + r"([1-3]) -->", (c.get("body") or "").split("\\n", 1)[0]))
+    reservations = [(c, re.fullmatch(re.escape(prefix) + r"([1-3]) -->", (c.get("body") or "").split("\n", 1)[0]))
                     for c in comments if app_comment(c, p)]
     reservations = [(c, m) for c, m in reservations if m]
     attempt = max((int(m[1]) for _, m in reservations), default=0)
@@ -118,10 +118,10 @@ def reserve_conflict(p, comments):
         marker = f"<!-- central-ai-sync-dispatch-exhausted pr={n} head={head} base={base} -->"
         if not any(app_comment(c, p) and (c.get("body") or "").startswith(marker) for c in comments):
             review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
-                      "body=" + marker + "\\nConflict dispatch recovery exhausted; inspect remediation runs before retrying manually.")
+                      "body=" + marker + "\nConflict dispatch recovery exhausted; inspect remediation runs before retrying manually.")
         return False
     review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
-              "body=" + prefix + f"{attempt + 1} -->\\nReserved bounded conflict remediation dispatch.")
+              "body=" + prefix + f"{attempt + 1} -->\nReserved bounded conflict remediation dispatch.")
     return True
 
 
