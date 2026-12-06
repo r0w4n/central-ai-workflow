@@ -1,0 +1,19 @@
+# Self-hosting bootstrap (issue #58, stage 1)
+
+This repository can use the same reusable issue implementation, revision and independent review entry points as a normal consumer. The three `ai-self-*.yml` callers use reviewed immutable central revision `65b3c4369182edeb4972258284d13d8cf7602f76`. Privileged events are routed from the default branch only. Review reconciliation consumes live check metadata, not candidate workflow artifacts. Central self-hosted PRs explicitly opt out of automatic merging.
+
+## Before activation
+
+- Review and merge the bootstrap manually. Do not enable native auto-merge for central or bypass protected main. Verify the repository's branch rules require the existing two regression checks and appropriate human review/merge control; the caller's `auto_merge: false` only disables the automated review chain's merge operation, not repository settings.
+- Create the `ai-task` label in this repository. Configure the existing approved publication App installation for this repository (bot login `central-ai-publisher[bot]`), with the permissions required by the existing trusted workflow. Configure repository secrets `APP_ID`, `APP_PRIVATE_KEY`, `OPENCODE_GO_API_KEY` and optionally `OPENAI_API_KEY`. Never expose these to candidate PR test workflows. Verify the App can publish ordinary approved changes; do not grant workflow-file modification rights as part of stage 1.
+- Check repository issue status support and the existing revision authorisation requirements. The implementation label gate and subsequent live issue status checks must both be satisfied. Existing CI is intentionally credential-free and uses `OpenCode AI task security regression tests` and `review-policy` as review gates.
+- Use a new, owner-authored, non-sensitive test issue requesting a small documentation change outside protected paths. On main, run the task caller with dry_run enabled first (manual recovery dispatch requires an active Todo or In progress issue), then exercise the explicit ai-task label trigger. Verify the bot opens the expected PR, CI passes, review reconciliation starts the independent review, and an owner feedback comment invokes the revision path. Check that no automatic merge takes place. Review and merge manually or close the test PR.
+- Update all three immutable pins together only after reviewing and testing a new central revision. If necessary restore the previous known-good pins or disable the self-hosted caller workflows from Actions; use manual recovery until the failure is understood.
+
+## Deliberate limitation — remaining work in #58
+
+The current trusted validator and agent instructions forbid modifications to `.github/`, `.githooks/`, and `scripts/opencode-ai-task/` (among other integrity restrictions). Stage 1 does not relax these boundaries and cannot implement issues that require editing those protected files. The existing automatic reviewer expects non-draft PRs; the new draft/handover lifecycle is separately tracked in #59.
+
+Stage 2 needs a reviewed, central-only protected-change proposal and publication policy that cannot be activated by untrusted issue content or consumers. Candidate workflow changes must be evaluated in an isolated, credential-free test repository or a separately trusted validation environment. Same-repository PRs containing modified workflow definitions must not be allowed to run with the central production model/App credentials. A draft alone is not a security boundary. Prefer an isolated proposal/approval mechanism over a blanket protected-path exemption. Any eventual permission to publish workflow-file changes must be separately reviewed, scoped, and tested, with ordinary consumers retaining their current denial policy. Do not activate dependent workflow-change issues until that capability is implemented and verified.
+
+No live smoke test or production credential configuration is performed by these caller changes.
