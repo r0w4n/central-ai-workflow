@@ -12,6 +12,10 @@ jobs:
     if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'poc/gh-aw-opencode-go')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [opencode, codex]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -22,18 +26,21 @@ jobs:
       - name: Compile candidate without repository mutation
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ matrix.candidate }}
         run: |
           set -euo pipefail
           mkdir -p .github/workflows/shared
-          cp experiments/gh-aw-poc/opencode-engine.md .github/workflows/shared/gh-aw-poc-opencode.md
-          cp experiments/gh-aw-poc/opencode-go-smoke.md .github/workflows/gh-aw-opencode-go-smoke.md
-          gh aw compile gh-aw-opencode-go-smoke --dry-run
-          test -s .github/workflows/gh-aw-opencode-go-smoke.lock.yml
+          if [[ "$CANDIDATE" == "opencode" ]]; then
+            cp experiments/gh-aw-poc/opencode-engine.md .github/workflows/shared/gh-aw-poc-opencode.md
+          fi
+          cp "experiments/gh-aw-poc/${CANDIDATE}-go-smoke.md" ".github/workflows/gh-aw-${CANDIDATE}-go-smoke.md"
+          gh aw compile "gh-aw-${CANDIDATE}-go-smoke" --dry-run
+          test -s ".github/workflows/gh-aw-${CANDIDATE}-go-smoke.lock.yml"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: gh-aw-poc-unapproved-lock-diagnostic
-          path: .github/workflows/gh-aw-opencode-go-smoke.lock.yml
+          name: gh-aw-poc-${{ matrix.candidate }}-unapproved-lock-diagnostic
+          path: .github/workflows/gh-aw-${{ matrix.candidate }}-go-smoke.lock.yml
           include-hidden-files: true
           retention-days: 3
           if-no-files-found: warn
