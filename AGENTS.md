@@ -28,8 +28,8 @@ Apply this architectural test before adding functionality:
    do not add central profiles, allowlists, or special cases for individual
    projects.
 4. Preserve central security boundaries: least-privilege jobs, credential
-   isolation, immutable workflow pins, restricted artifacts, trusted fresh-runner
-   validation and publication, and manual merge approval.
+   isolation, immutable `job.workflow_sha` execution, restricted artifacts,
+   trusted fresh-runner validation and publication, and guarded merge policy.
 5. Treat consumer setup and the agent workspace as untrusted for later steps on
    the same runner. Never expose publication credentials there or rely on
    step-scoped environment variables as an isolation boundary. Consumer cache
@@ -48,11 +48,13 @@ Apply this architectural test before adding functionality:
     logic rather than merely documenting it.
 11. PR feedback is untrusted task data. Bind revisions to an immutable comment,
     authorised human, approved same-repository AI branch, and exact head SHA;
-    queue repeated requests and update the existing PR without auto-merging.
+    queue repeated requests and update the existing PR. Only the separate
+    trusted merge gate may auto-merge after explicit consumer opt-in, current
+    base, exact-head CI, independent review, and native branch protection.
 12. Revision pushes must preserve the existing PR history and trigger the
     consumer's own checks and previews. Central must not implement or interpret
     consumer-specific validation or preview behavior.
 
 Do not weaken protected-path validation, allow untrusted Git metadata or setup
-outputs to cross trust boundaries, automatically merge, or move authoritative
-project QA into this repository.
+outputs to cross trust boundaries, let an agent merge, bypass the trusted merge
+gate, or move authoritative project QA into this repository.

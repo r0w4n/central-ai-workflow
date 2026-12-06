@@ -17,7 +17,7 @@
 #
 # Inputs (environment):
 #   GATE_REQUIRED_AUTHOR          Login allowed to author and trigger issues.
-#   GATE_TRIGGER                  status_changed | dispatch
+#   GATE_TRIGGER                  status_changed | labeled | dispatch
 #   GATE_ISSUE_STATE              Live issue state: "open" or "closed".
 #   GATE_ISSUE_AUTHOR             Live login of the user who created the issue.
 #   GATE_SENDER                   Login whose action produced the trigger.
@@ -68,7 +68,7 @@ issue_status_category="${GATE_ISSUE_STATUS_CATEGORY:-}"
 
 case "${trigger}" in
   status_changed | labeled | dispatch) ;;
-  *) echo "denied: GATE_TRIGGER must be status_changed or dispatch" >&2; exit 1 ;;
+  *) echo "denied: GATE_TRIGGER must be status_changed, labeled or dispatch" >&2; exit 1 ;;
 esac
 
 if [ -z "$issue_author" ] || [ -z "$sender" ]; then

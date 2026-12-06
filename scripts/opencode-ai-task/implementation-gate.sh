@@ -4,8 +4,8 @@
 # delegate the policy to the pure authorise.sh.
 #
 # Implementation starts are triggered by an explicit Backlog -> Todo status
-# change of an authorised issue (issues.status_changed events) or by an
-# explicit manual dispatch. This script fetches the LIVE issue, correlates the
+# change of an authorised issue (issues.status_changed events), an authorised
+# ai-task label event, or explicit manual dispatch. This script fetches the LIVE issue, correlates the
 # transition with the issue-event timeline to reject GitHub's automatic
 # assignment-driven transitions, and evaluates the pure policy on trusted
 # fields. Stale, delayed or redelivered events are refused because every
@@ -14,7 +14,7 @@
 # Inputs (environment):
 #   REPOSITORY                     owner/name (defaults to GITHUB_REPOSITORY)
 #   ISSUE_NUMBER                   issue to implement
-#   TRIGGER                        status_changed | dispatch
+#   TRIGGER                        status_changed | labeled | dispatch
 #   EVENT_STATUS_CATEGORY          category the event moved the issue to
 #   EVENT_STATUS_FROM_CATEGORY     category the event moved the issue from
 #   EVENT_ISSUE_UPDATED_AT         issue.updated_at of the event payload (ISO)
@@ -45,7 +45,7 @@ fail() { echo "::error::$1" >&2; exit 1; }
 
 case "${TRIGGER}" in
   status_changed | labeled | dispatch) ;;
-  *) fail "TRIGGER must be status_changed or dispatch" ;;
+  *) fail "TRIGGER must be status_changed, labeled or dispatch" ;;
 esac
 case "${ISSUE_NUMBER}" in
   '' | *[!0-9]*) fail "issue_number must be numeric" ;;
