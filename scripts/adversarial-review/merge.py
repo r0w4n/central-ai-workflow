@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Trusted opt-in merge gate. No consumer code, model, direct push or bypass."""
+import hashlib
 import json
 import os
 import re
@@ -198,7 +199,11 @@ def linked_issue_number(p, issue):
     return int(match[1])
 
 
-def complete_issue(p, number, commit, original_body):
+def issue_body_digest(body):
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()
+
+
+def complete_issue(p, number, commit, body_digest):
     """Only close the verified issue after a confirmed default-branch merge."""
     current = policy.api(f"{policy.repo()}/pulls/{p['number']}")
     repository = policy.api(policy.repo())
@@ -214,7 +219,7 @@ def complete_issue(p, number, commit, original_body):
             "Issue is not the authorised linked issue")
     if issue["state"] == "closed":
         return "already closed"
-    require(issue["state"] == "open" and issue.get("body") == original_body,
+    require(issue["state"] == "open" and issue_body_digest(issue.get("body")) == body_digest,
             "Issue requirements changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
     require(not any(e.get("event") == "reopened"
@@ -260,21 +265,23 @@ def merge_candidate():
     native = native_pr()
     native_strict_checks(native, required)
     check_native(native, sha, base)
+    linked = linked_issue_number(p, issue)
+    default_branch = policy.api(policy.repo())["default_branch"]
+    require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
+    digest_body = issue_body_digest(issue.get("body"))
     attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     require(not any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == attempt
                     for c in comments if c.get("body")), "Automatic merge already attempted for this review")
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
-              "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.")
-    linked = linked_issue_number(p, issue)
-    default_branch = policy.api(policy.repo())["default_branch"]
-    require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
+              "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.\n"
+              + f"<!-- central-ai-issue-close issue={linked} body={digest_body} -->")
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
                      "-f", "sha=" + sha, "-f", "merge_method=squash",
                      "-f", f"commit_message=Closes #{linked}")
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
             "GitHub did not confirm the merge")
-    return answer["sha"], sha, base, p, linked, issue.get("body")
+    return answer["sha"], sha, base, p, linked, digest_body
 
 
 def report(body):
@@ -318,7 +325,7 @@ def main():
             if any(trusted(c, p) and first_line(c) == marker for c in comments):
                 print("Native merge already attempted; manual inspection retains control")
                 return 0
-        commit, sha, base, p, linked, original_body = merge_candidate()
+        commit, sha, base, p, linked, body_digest = merge_candidate()
     except MergeDeferred as exc:
         reason = str(exc)
         print("Automatic merge deferred:", reason)
@@ -334,7 +341,7 @@ def main():
     report(f"### Automatically squash-merged\n\nGitHub confirmed merge commit `{commit}` "
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")
     try:
-        status = complete_issue(p, linked, commit, original_body)
+        status = complete_issue(p, linked, commit, body_digest)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         reason = policy.diagnostic(exc)
         print("Post-merge issue closure failed:", reason, file=sys.stderr)
@@ -345,9 +352,60 @@ def main():
     return 0
 
 
+
+def recover_issue_closures():
+    """Scheduled recovery of interrupted post-merge closure, using trusted reservations."""
+    endpoint = policy.repo()
+    repository = policy.api(endpoint)
+    if repository["default_branch"] != os.environ["APPROVED_BASE"]:
+        return 0
+    failed = False
+    issues = [i for page in policy.pages(endpoint + "/issues?state=open&labels=ai-task&per_page=100") for i in page]
+    for issue in issues:
+        if issue.get("pull_request") or issue.get("user", {}).get("login", "").lower() != policy.OWNER:
+            continue
+        number = issue["number"]
+        owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
+        head = quote(f"{owner}:ai/issue-{number}", safe="")
+        prs = [p for page in policy.pages(endpoint + f"/pulls?state=closed&head={head}&per_page=100") for p in page]
+        for row in prs:
+            p = policy.api(endpoint + f"/pulls/{row['number']}")
+            if not (p.get("merged") is True
+                    and p.get("merged_by", {}).get("login", "").lower() == os.environ["AUTOMATION_PR_AUTHOR"].lower()
+                    and p.get("user", {}).get("login", "").lower() == os.environ["AUTOMATION_PR_AUTHOR"].lower()
+                    and p["head"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+                    and p["head"]["ref"] == f"ai/issue-{number}"
+                    and p["base"]["ref"] == repository["default_branch"]
+                    and p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]):
+                continue
+            comments = [c for page in policy.pages(endpoint + f"/issues/{p['number']}/comments?per_page=100") for c in page]
+            for comment in comments:
+                if not trusted(comment, p):
+                    continue
+                lines = (comment.get("body") or "").splitlines()
+                if len(lines) != 3 or not re.fullmatch(
+                        rf"<!-- central-ai-merge-attempt head={p['head']['sha']} base=[0-9a-f]{{40}} claim=[1-9][0-9]* -->", lines[0]):
+                    continue
+                marker = re.fullmatch(rf"<!-- central-ai-issue-close issue={number} body=([0-9a-f]{{64}}) -->", lines[2])
+                if not marker or marker[1] != issue_body_digest(issue.get("body")):
+                    continue
+                # Never override a deliberate reopening, even on a later scan.
+                events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
+                if any(e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"] for e in events):
+                    continue
+                try:
+                    status = complete_issue(p, number, p["merge_commit_sha"], marker[1])
+                    print(f"Issue #{number}: {status} after PR #{p['number']}")
+                except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                    print(f"Issue #{number} closure recovery failed: {policy.diagnostic(exc)}", file=sys.stderr)
+                    failed = True
+                break
+    return int(failed)
+
+
 def first_line(comment):
     return (comment.get("body") or "").split("\n", 1)[0]
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(recover_issue_closures() if sys.argv[1:] == ["recover-issues"] else main())
