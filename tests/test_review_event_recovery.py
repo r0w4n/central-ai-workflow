@@ -137,6 +137,8 @@ class EventRecovery(unittest.TestCase):
         api = hub.api
         status = "diverged"
         def compare(endpoint):
+            if "/git/ref/heads/" in endpoint:
+                return {"object": {"sha": hub.p["base"]["sha"]}}
             if "/compare/" in endpoint:
                 return {"status": status}
             return api(endpoint)

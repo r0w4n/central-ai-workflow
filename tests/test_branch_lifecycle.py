@@ -30,6 +30,10 @@ ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
 class Lifecycle(unittest.TestCase):
     def setUp(self):
         self.real_busy = sync.busy
+        self.real_base_tip = sync.base_tip
+        tip = patch.object(sync, "base_tip", return_value=BASE)
+        self.tip = tip.start()
+        self.addCleanup(tip.stop)
         worker = patch.object(sync, "busy", return_value=False)
         self.busy = worker.start()
         self.addCleanup(worker.stop)
@@ -128,6 +132,25 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
             self.assertTrue(updated["draft"])
 
+    def test_stale_pr_base_never_claims_current(self):
+        # The PR API may still describe an earlier base after main advances.
+        stale = {**PR, "mergeable": True}
+        merged = copy.deepcopy(stale)
+        merged["head"]["sha"] = "d" * 40
+        self.tip.return_value = NEW
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[stale, stale, merged]), \
+                patch.object(sync.review, "api", side_effect=[stale, {"status": "diverged"},
+                                                               {"parents": [{"sha": HEAD}, {"sha": NEW}]}]) as api, \
+                patch.object(sync.time, "sleep"), patch.object(sync.review, "gh") as gh:
+            sync.run()
+            self.assertIn(f"/compare/{NEW}...{HEAD}", api.call_args_list[1].args[0])
+            self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_authoritative_base_ref(self):
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "api", return_value={"object": {"sha": NEW}}) as api:
+            self.assertEqual(self.real_base_tip(), NEW)
+            api.assert_called_once_with(f"repos/{REPO}/git/ref/heads/main")
+
     def test_task_run_matching(self):
         for title in ("AI task issue #3", "AI task PR #42", "legacy run"):
             self.assertTrue(sync.active_task_for([{"display_title": title}], PR))
@@ -144,6 +167,14 @@ class Lifecycle(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(sync.review, "pages", side_effect=pages):
             self.assertTrue(self.real_busy(PR))
             self.assertEqual(os.environ["GH_TOKEN"], "app-token")
+
+    def test_completion_event_revisits_existing_prs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_EVENT_NAME": "workflow_run", "EVENT_ACTION": "completed", "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(sync.review, "pages", return_value=[[PR]]):
+                sync.discover()
+            self.assertIn("prs=[42]", output.read_text())
 
     def test_recent_conflict_reservation_and_escalation_suppress_dispatch(self):
         from datetime import datetime, timezone

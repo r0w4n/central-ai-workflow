@@ -30,7 +30,9 @@ def discover():
         review.require(os.environ["EVENT_ACTION"] == "ready_for_review" and
                        os.environ["EVENT_BASE"] == base, "Unexpected PR handover")
     else:
-        review.require(event in ("schedule", "workflow_dispatch"), "Unexpected sync event")
+        review.require(event in ("schedule", "workflow_dispatch", "workflow_run"), "Unexpected sync event")
+    if event == "workflow_run":
+        review.require(os.environ.get("EVENT_ACTION") == "completed", "Unexpected workflow completion event")
     prs = [p for page in review.pages(f"{review.repo()}/pulls?state=open&base={base}&per_page=100") for p in page]
     numbers = []
     for p in prs:
@@ -51,6 +53,17 @@ def current(n):
     review.require(str(p["number"]) == str(n) and SHA.fullmatch(p["head"]["sha"])
                    and SHA.fullmatch(p["base"]["sha"]), "Invalid PR snapshot")
     return p
+
+
+def base_tip():
+    return review.base_tip()
+
+
+def outcome(n, state, detail):
+    print(f"PR #{n}: {state}: {detail}")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            out.write(f"PR #{n}: **{state}** — {detail}\n")
 
 
 def active_task_for(runs, p):
@@ -148,33 +161,39 @@ def run():
     n = os.environ["PR_NUMBER"]
     review.require(re.fullmatch(r"[1-9][0-9]*", n), "Invalid PR number")
     if not valid(review.api(f"{review.repo()}/pulls/{n}")):
-        print(f"PR #{n} became ineligible before the branch queue; skipped")
+        outcome(n, "skipped", "PR no longer eligible")
         return
     for advance in range(3):
         p = current(n)
-        head, base = p["head"]["sha"], p["base"]["sha"]
+        head, base = p["head"]["sha"], base_tip()
         comparison = review.api(f"{review.repo()}/compare/{base}...{head}")
         review.require(comparison.get("status") in ("ahead", "identical", "behind", "diverged"),
                        "Unable to compare PR and base")
         if comparison["status"] in ("ahead", "identical"):
-            print(f"PR #{n} already contains base {base}")
+            if base_tip() != base:
+                continue
+            outcome(n, "current", f"contains authoritative base {base}")
             return
         if busy(p):
-            print(f"PR #{n}: active AI work; defer synchronization")
+            outcome(n, "deferred", "active AI work")
             return
         for settle in range(6):
             p = current(n)
-            if p["head"]["sha"] != head or p["base"]["sha"] != base:
+            if p["head"]["sha"] != head or base_tip() != base:
                 break
-            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty":
+            # Mergeability belongs to the PR snapshot, not necessarily the current ref.
+            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty" and p["base"]["sha"] == base:
+                outcome(n, "conflicted", f"head {head} against {base}")
                 report_conflict(p)
                 return
-            if p.get("mergeable") is True:
+            if p.get("mergeable") is True or p["base"]["sha"] != base:
+                # Native update-branch resolves the live base server-side and
+                # rejects conflicts; stale mergeability cannot authorize AI.
                 break
             time.sleep(min(2 ** settle, 10))
         else:
             raise review.ReviewPolicyError("Mergeability stayed unknown; retry on next reconciliation")
-        if p["head"]["sha"] != head or p["base"]["sha"] != base:
+        if p["head"]["sha"] != head or base_tip() != base:
             continue
         # This installation token is an App token, so the resulting push wakes
         # consumer PR checks and previews. GitHub rejects a stale expected head.
@@ -183,9 +202,10 @@ def run():
                       "-f", f"expected_head_sha={head}")
         except Exception:
             latest = current(n)
-            if latest["head"]["sha"] != head or latest["base"]["sha"] != base:
+            if latest["head"]["sha"] != head or base_tip() != base:
                 continue
-            if latest.get("mergeable") is False and latest.get("mergeable_state") == "dirty":
+            if latest["base"]["sha"] == base and latest.get("mergeable") is False and latest.get("mergeable_state") == "dirty":
+                outcome(n, "conflicted", f"head {head} against {base}")
                 report_conflict(latest)
                 return
             if advance < 2:
@@ -197,11 +217,15 @@ def run():
             if latest["head"]["sha"] != head:
                 commit = review.api(f"{review.repo()}/commits/{latest['head']['sha']}")
                 parents = {row["sha"] for row in commit["parents"]}
-                review.require(head in parents and base in parents,
+                new_base = base_tip()
+                # GitHub can merge a newer base after the request. Verify the old
+                # head is a parent and the result contains the pinned base.
+                review.require(len(parents) == 2 and head in parents and
+                               (base in parents or review.base_fresh(latest["head"]["sha"], base)),
                                "Updated head is not the expected normal merge commit")
-                if latest["base"]["sha"] != base:
+                if new_base != base:
                     break
-                print(f"PR #{n} updated with merge commit {latest['head']['sha']}")
+                outcome(n, "updated", f"merge commit {latest['head']['sha']}")
                 return
             time.sleep(3)
         else:

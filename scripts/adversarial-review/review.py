@@ -196,6 +196,13 @@ def finish(cid, claim_id, body):
     gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
 
 
+def base_tip():
+    ref = os.environ["APPROVED_BASE"]
+    value = api(f"{repo()}/git/ref/heads/{ref}")["object"]["sha"]
+    require(SHA.fullmatch(value), "Invalid authoritative base SHA")
+    return value
+
+
 def base_fresh(sha, base):
     status = api(f"{repo()}/compare/{base}...{sha}").get("status")
     require(status in ("ahead", "identical", "behind", "diverged"), "Unknown branch comparison")
@@ -418,7 +425,7 @@ def prepare_round():
             "PR head moved outside the review chain")
     if (number == 1 and os.environ.get("SYNC_BEFORE_REVIEW") == "true"
             and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch")
-            and not base_fresh(sha, base)):
+            and (base != base_tip() or not base_fresh(sha, base))):
         print("Automatic review deferred until branch synchronization")
         return
     if number == 1:
