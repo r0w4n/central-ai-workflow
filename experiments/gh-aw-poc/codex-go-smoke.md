@@ -8,6 +8,10 @@ permissions:
 tools:
   github: false
 safe-outputs:
+  report-issues: false
+  threat-detection:
+    report-as-issue: false
+    continue-on-error: false
   create-issue: false
   noop:
     report-as-issue: false
