@@ -11,6 +11,109 @@ Consumers pin it by full commit SHA; a normal checkout always remains the
 consumer's repository, while trusted scripts are fetched separately from this
 repository at the exact SHA that defines the reusable job.
 
+## Design principles
+
+The purpose of Central AI Workflow is to deliver the product owner's intended
+changes accurately, reliably and efficiently, with the least possible human
+involvement in software delivery mechanics. Automation is a means to that end,
+not a goal in itself. These principles govern design decisions, implementation
+and review across the central workflow and its consumer interfaces.
+
+1. **GitHub-native first.** Prefer supported, out-of-the-box GitHub capabilities
+   wherever they meet the requirements: Issues and native issue statuses,
+   reusable Actions, event triggers, concurrency and queues, check runs, draft
+   and ready PR states, native branch updates, rulesets and branch protection,
+   required checks, protected merging, native auto-merge where appropriate,
+   squash merging and automatic deletion of merged head branches. GitHub should
+   own its native lifecycle and enforce repository policy. Do not recreate
+   native functionality in scripts, agents or external infrastructure. Custom
+   orchestration is justified only for a demonstrable gap (for example, AI
+   interpretation, implementation, independent review or semantic conflict
+   resolution). Explain the gap and why the simpler native alternative is
+   insufficient. Verify platform availability and permissions in the consumer.
+
+2. **Hands-off delivery for the product owner.** The normal owner interaction
+   is to define the desired outcome and acceptance criteria, prioritise the
+   work, provide functional feedback and make genuine product or risk
+   decisions. The owner should not need to write or review code, manage Git
+   branches, manually trigger routine reviews, re-run failed jobs, resolve
+   conflicts, merge routine eligible consumer changes or clean up merged
+   branches. Automate the complete issue-to-delivery lifecycle within the
+   repository's approved policy. Human approval remains mandatory wherever
+   repository policy requires it; consumer auto-merge must be explicitly
+   authorised and must never bypass native protections. Escalate only when
+   automated recovery is exhausted, safety or evidence is uncertain, or an
+   actual product decision is required. Report the specific problem, evidence
+   and smallest actionable next step in plain language.
+
+3. **Reliability and recoverability by design.** Prefer deterministic,
+   idempotent, event-driven transitions with bounded retries, timeouts,
+   deduplication, per-PR serialization and reconciliation of missed events
+   or ambiguous API outcomes. Use GitHub as the authoritative source of live
+   state; revalidate the exact head, base, requirements and mandatory checks
+   before irreversible transitions. Never suppress a necessary recovery or
+   strand a PR because a review, checkpoint or handover only partially
+   completed. Preserve existing work and branch history; prefer native branch
+   updates and ordinary merge commits to history rewriting. Fail closed on
+   uncertain authorization or validation. Keep credentials and write
+   operations inside trusted least-privilege boundaries.
+
+4. **Efficiency and simplicity.** Minimise unnecessary agent calls, tokens,
+   context, runner minutes, duplicated tests and infrastructure. Use native
+   deterministic operations for mechanical work and reserve AI for tasks
+   requiring reasoning. Prefer focused agent checks and consumer-owned
+   comprehensive CI, reuse validated evidence only while it is current, and
+   avoid unbounded loops, repeated unchanged tests and speculative complexity.
+   Measure total delivery time and human effort, not merely agent runtime.
+
+5. **Accurate feature delivery.** The authorised issue, acceptance criteria
+   and owner-approved clarifications define the contract. Agents must implement
+   the requested behaviour without unrelated changes. Independent review must
+   verify the implementation against that contract and current CI evidence;
+   remediate concrete actionable P0–P3 findings within scope, or document an
+   evidenced challenge for independent adjudication. Do not silently discard
+   findings, claim success without evidence or compromise correctness for speed.
+   Revalidate changed snapshots before handover or merge. Consumer repositories
+   own application-specific build, test, preview and deployment policy.
+
+### Target lifecycle and definition of done
+
+The intended consumer lifecycle is an authorised issue, implementation on an
+isolated branch, draft PR, mandatory CI, bounded independent review and
+revision, verified ready-for-review handover, synchronization with the
+approved base, revalidation of any changed snapshot, and protected merge under
+the consumer's configured approval policy. Use GitHub's native merged-branch
+deletion where enabled. A stale or duplicate trigger must be a no-op, and
+recoverable partial transitions must resume safely without replaying successful
+side effects. A conflict requiring reasoning may invoke bounded AI remediation;
+native clean branch updates do not require an agent.
+
+An implementation is not done merely because a patch exists, a review passed
+on an old snapshot or a workflow run completed. It is done when acceptance
+criteria and mandatory quality gates are satisfied on the relevant snapshot,
+the lifecycle reaches the intended terminal state, and no routine operational
+work is left for the owner. An escalation must distinguish incomplete work from
+verified delivery. These are design targets, not a claim that every current
+workflow already implements them.
+
+### Maintenance and release of the central workflow
+
+The central workflow is shared delivery infrastructure, not an ordinary consumer.
+Keep its maintenance and recovery independent of the automation being repaired:
+use Codex or another independently operated maintainer for central workflow
+changes rather than depending on a potentially broken workflow to repair itself.
+Use reviewed PRs, manual approval for central changes, immutable release SHA
+pins, backward-compatible consumer interfaces, and a documented rollback path.
+Require regression tests for new transitions and their failure/recovery cases,
+and hosted end-to-end validation in an isolated consumer for changes affecting
+event delivery, permissions, concurrency, branch protection or publication
+before enabling them broadly. Never trade away security or correctness to
+reduce owner interaction.
+
+Assess proposed changes by whether they reduce routine owner interventions,
+improve successful unattended delivery and feature accuracy, reduce stuck PRs
+and recovery time, and use fewer resources for equivalent validated outcomes.
+
 ## Architecture and trust boundaries
 
 ```text
