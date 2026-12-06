@@ -231,9 +231,7 @@ check "no merge command was ever issued" \
 check "publication script removed the temporary remote" \
   "! git -C '$PUBLISH_WORK' remote | grep -q publish-origin"
 
-# ------------------------------- ready-for-review publication (PR_DRAFT=false) --
-# A caller that sets draft=false gets a ready-for-review PR, and App-token
-# publication replaces the held-for-approval automation note.
+# ------------------------------- direct ready publication is refused ----------
 BARE4="$tmp/ready-bare.git"
 git init -q --bare "$BARE4"
 READY_WORK="$tmp/ready-publish-work"
@@ -252,19 +250,10 @@ PUBLISH_WORK="$READY_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   PR_DRAFT=false USING_APP_TOKEN=true \
   PR_BODY_FILE="$tmp/ready-pr-body.md" \
   bash "$here/publish-pr.sh" >"$tmp/ready.out" 2>"$tmp/ready.err" && RRC=0 || RRC=$?
-check "ready-for-review publication succeeds" "[ '$RRC' -eq 0 ]"
-check "ready-for-review PR is not created as a draft" \
-  "! grep -q -- '--draft' '$tmp/gh-calls.log'"
-check "ready-for-review PR head is the task branch" \
-  "grep -q -- '--head ai/issue-5' '$tmp/gh-calls.log'"
-check "ready-for-review PR body omits the draft note" \
-  "! grep -q 'Draft pull request' '$tmp/ready-pr-body.md'"
-check "App-token PR body notes automatic CI checks" \
-  "grep -q 'GitHub App token' '$tmp/ready-pr-body.md'"
-check "App-token PR body omits the held-for-approval note" \
-  "! grep -q 'held for approval' '$tmp/ready-pr-body.md'"
-check "ready-for-review notice mentions the PR" \
-  "grep -q 'ready for review' '$tmp/ready.out'"
+check "direct ready publication refused" "[ '$RRC' -ne 0 ]"
+check "direct ready publication does not push" "! git --git-dir='$BARE4' show-ref --verify --quiet refs/heads/ai/issue-5"
+check "direct ready publication explains handover" \
+  "grep -q 'trusted handover' '$tmp/ready.err'"
 
 # --- invalid metadata is rejected before any push -----------------------------
 rm -rf "$tmp/badmeta-work"

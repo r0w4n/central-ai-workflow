@@ -39,6 +39,14 @@ on:
         required: false
         default: '3'
         type: string
+      conflict_head:
+        description: Exact PR head for a confirmed sync conflict
+        required: false
+        type: string
+      conflict_base:
+        description: Exact target head for a confirmed sync conflict
+        required: false
+        type: string
       dry_run:
         description: Run authorisation checks only
         required: false
@@ -77,6 +85,8 @@ jobs:
       comment_id: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}
       remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
+      conflict_head: ${{ inputs.conflict_head || '' }}
+      conflict_base: ${{ inputs.conflict_base || '' }}
       # Used to dispatch bounded automatic retries after a failed attempt.
       caller_workflow: opencode-ai-task.yml
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -85,10 +95,8 @@ jobs:
       # If this repository needs project-specific preparation, add a local
       # .github/actions/setup-ai-task/action.yml and opt in here.
       # setup: true
-      # draft defaults to true. Set false to publish ready-for-review PRs.
-      # An interrupted agent with a validated checkpoint always opens a
-      # draft recovery PR, regardless of this normal-publication preference.
-      # draft: false
+      # Initial PRs always start in draft. The bounded review chain marks
+      # successful work ready after required checks and review pass.
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       # Required for revision and remediation modes so branch pushes trigger

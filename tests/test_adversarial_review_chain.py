@@ -25,21 +25,23 @@ RESULT = {"verdict": "pass", "coverage": ["a.py"], "requirements": [CRITERION],
           "findings": [], "limitations": []}
 
 class ChainTests(unittest.TestCase):
-    def test_priority_threshold_and_budget(self):
-        for severity in ("critical", "high"):
-            obj = {**RESULT, "verdict": "changes_required",
-                   "findings": [{**FINDING, "severity": severity}, {**FINDING, "severity": "medium"}]}
-            review.result(json.dumps(obj), ["a.py"])
-            for round_number in (1, 2):
-                decision, work = review.chain_decision(obj, ["a.py"], round_number)
-                self.assertEqual(decision, "revise")
-                self.assertEqual(len(work["findings"]), 1)
-                self.assertIn(work["findings"][0]["priority"], ("P0", "P1"))
-            self.assertEqual(review.chain_decision(obj, ["a.py"], 3), ("escalate", {}))
-        for severity in ("medium", "low"):
+    def test_all_priorities_require_revision_with_bounded_budget(self):
+        for severity, priority in (("critical", "P0"), ("high", "P1"),
+                                   ("medium", "P2"), ("low", "P3")):
             obj = {**RESULT, "findings": [{**FINDING, "severity": severity}]}
-            self.assertEqual(review.result(json.dumps(obj), ["a.py"])["verdict"], "pass")
-            self.assertEqual(review.chain_decision(obj, ["a.py"], 3), ("ready", {}))
+            accepted = review.result(json.dumps(obj), ["a.py"])
+            self.assertEqual(accepted["verdict"], "changes_required")
+            for round_number in (1, 2):
+                decision, work = review.chain_decision(accepted, ["a.py"], round_number)
+                self.assertEqual(decision, "revise")
+                self.assertEqual([f["priority"] for f in work["findings"]], [priority])
+            self.assertEqual(review.chain_decision(accepted, ["a.py"], 3), ("escalate", {}))
+        mixed = {**RESULT, "findings": [{**FINDING, "severity": severity} for severity in
+                ("low", "high", "medium", "critical")]}
+        decision, work = review.chain_decision(review.result(json.dumps(mixed), ["a.py"]), ["a.py"], 1)
+        self.assertEqual(decision, "revise")
+        self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1", "P2", "P3"])
+        self.assertEqual(review.chain_decision(RESULT, ["a.py"], 1), ("ready", {}))
 
     def test_unmet_criteria_and_incomplete_evidence(self):
         obj = {**RESULT, "verdict": "changes_required",
@@ -85,7 +87,7 @@ class ChainTests(unittest.TestCase):
                 gate.verify(p, c, event, {**env, **changed})
         for changed in ({"user": {"login": "r0w4n", "type": "User"}}, {"updated_at": "b"},
                         {"issue_url": c["issue_url"] + "0"},
-                        {"body": marker + "\n" + json.dumps({"findings": [{**FINDING, "severity": "medium", "priority": "P2"}], "requirements": []})}):
+                        {"body": marker + "\n" + json.dumps({"findings": [{**FINDING, "severity": "medium", "priority": "P1"}], "requirements": []})}):
             with self.assertRaises(ValueError):
                 gate.verify(p, {**c, **changed}, event, env)
         for key in ("head", "base"):
@@ -100,6 +102,9 @@ class ChainTests(unittest.TestCase):
                          "sender": owner, "comment": origin}
         command_env = {**env, "GITHUB_EVENT_NAME": "issue_comment"}
         gate.verify(p, c, command_event, command_env, origin)
+        for severity, priority in (("critical", "P0"), ("medium", "P2"), ("low", "P3")):
+            scoped = {"findings": [{**FINDING, "severity": severity, "priority": priority}], "requirements": []}
+            gate.verify(p, {**c, "body": marker + "\n" + json.dumps(scoped)}, event, env)
         with self.assertRaises(ValueError):
             gate.verify(p, c, command_event, command_env, {**origin, "body": "cancel", "updated_at": "b"})
 

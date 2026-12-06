@@ -316,6 +316,27 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("review result schema: Invalid review schema", body)
         self.assertNotIn("PRIVATE_MODEL_CONTENT", body)
 
+    def test_ready_claim_is_durable_before_final_handover_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**self.env, "AUTO_ROUND": "1", "REVIEW_SHA": self.sha,
+                   "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
+                   "REVIEW_JOB_RESULT": "success", "REVIEW_CONTEXT_DIGEST": "d" * 64,
+                   "REVIEW_RESULT": "/not-used", "GITHUB_OUTPUT": str(Path(tmp) / "out"),
+                   "AUTO_MERGE_ENABLED": "true"}
+            with patch.dict(os.environ, env), \
+                 patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
+                 patch.object(review, "check_pr", return_value=self.issue), \
+                 patch.object(review, "assert_comment"), \
+                 patch.object(review, "review_context", return_value={}), \
+                 patch.object(review, "context_digest", return_value="d" * 64), \
+                 patch.object(review, "pages", return_value=[[{"filename": "a.py"}]]), \
+                 patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
+                 patch.object(review, "finish") as finish:
+                review.publish()
+            self.assertIn("central-ai-review-ready", finish.call_args.args[2])
+            self.assertIn("merge=1 -->", finish.call_args.args[2])
+            self.assertIn("decision=ready", Path(tmp, "out").read_text())
+
     def test_stale_publication_is_labelled(self):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
                "REVIEW_JOB_RESULT": "success"}

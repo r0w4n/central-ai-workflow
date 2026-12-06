@@ -48,13 +48,29 @@ pipeline accepts it with the full feedback preserved, and that multiline
 unknown commands keep the key=value deny protocol single-line.
 `test-revision-publish.sh` proves two consecutive comments add commits to one
 existing PR branch, no second PR is created, and a concurrent head update is
-refused without overwriting it. Static checks cover event routing, per-PR
+refused without overwriting it. It also verifies that a resolved conflict is
+published as a two-parent merge retaining the original PR head and target.
+`test_branch_lifecycle.py` checks draft transition after a pinned request,
+exact-snapshot handover and owner discussion freshness,
+draft and ready PR discovery, native update preconditions and confirmed-conflict
+handoff. Static checks cover event routing, per-PR
 concurrency, App publication, protected paths, failure status, the absence of
 consumer build logic, and that the revision task spec receives the complete
 unmodified comment. `test-consumer-setup-actions.sh` exercises a revision head
 that predates its local setup action, nested local action resolution, exact
 restoration of an older head's action files, and failure when the caller has no
 setup action.
+
+Before release, exercise the new lifecycle in an isolated consumer repository:
+create a draft AI PR, pass CI and bounded review, observe App-authored ready
+handover, simulate cancellation after a passing claim and a failed ready
+operation and verify reconciliation retries without another AI review,
+including an opted-in native merge, complete a checkpoint remediation and
+verify review discovery after branch synchronization, advance the base for
+both a clean merge and a text conflict on draft and ready PRs, and
+verify exact-head CI/review plus manual approval on the resulting merge commits.
+Local tests simulate the GitHub API and Git history; they do not prove hosted
+event delivery or branch-protection behavior.
 
 The status-driven implementation trigger has dedicated coverage.
 `test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo

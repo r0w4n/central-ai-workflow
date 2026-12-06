@@ -87,7 +87,33 @@ class Recovery(unittest.TestCase):
                 policy.verify_origin(PR,bad,env,reservation(1))
         with self.assertRaises(ValueError):
             policy.verify_origin(PR,event,env,{**reservation(1),"updated_at":"edited"})
-        self.assertFalse(policy.eligible({**PR,"draft":True},REPO,"main",PR["user"]["login"]))
+        self.assertTrue(policy.eligible({**PR,"draft":True},REPO,"main",PR["user"]["login"]))
+        checkpoint = {**PR,"draft":True,"body":PR["body"]+"\n<!-- central-ai-checkpoint-pending -->"}
+        self.assertTrue(policy.eligible(checkpoint,REPO,"main",PR["user"]["login"]))
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, []))
+        ready = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=10 head={HEAD} -->")
+        self.assertTrue(policy.checkpoint_recovered(checkpoint, [ready]))
+        failed = {**ready, "id": ready["id"] + 1,
+                  "body": ready["body"].replace("status=ready-for-review", "status=in_progress")}
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, [ready, failed]))
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, [{**ready, "user": {"login": "other", "type": "User"}}]))
+        self.assertTrue(policy.checkpoint_recovered({**checkpoint, "head": {**checkpoint["head"], "sha": "c"*40}}, [ready]))
+
+    def test_passing_claim_recovers_cancellation_before_final_status(self):
+        claim = comment(f"<!-- central-ai-advisory-review comment=7 -->\n"
+                        f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                        f"```text\nCoverage: 1 file\n```\n"
+                        f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=2 digest={'d'*64} merge=1 -->", id=8)
+        record = policy.pending_handover(PR, [claim])
+        self.assertEqual(record, {"head": HEAD, "base": BASE, "request": "7", "claim": "8",
+                                  "round": "2", "digest": "d"*64, "merge": "1"})
+        self.assertIsNone(policy.pending_handover(PR, [{**claim, "user": {"login": "other", "type": "User"}}]))
+        self.assertIsNone(policy.pending_handover({**PR, "head": {**PR["head"], "sha": "c"*40}}, [claim]))
+        old = comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                      f"<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} -->", id=9)
+        self.assertEqual(policy.pending_handover(PR, [old])["merge"], "0")
+        newer = {**claim, "id": 10, "body": claim["body"].replace("comment=7", "comment=9")}
+        self.assertEqual(policy.pending_handover(PR, [old, newer])["claim"], "10")
 
 if __name__ == "__main__":
     unittest.main()

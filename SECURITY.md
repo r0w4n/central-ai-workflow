@@ -91,9 +91,9 @@ write token must never be available to the model process.
   interrupted checkpoints. A missing or unusable sandbox fails closed.
   This is a Git-state integrity boundary, not a complete hostile-code or
   network sandbox: public GitHub network reads are not blocked, and the
-  implementation runner remains untrusted. Revision and remediation currently
-  retain their separate existing history handling, including approved rebases;
-  migrating these requires a trusted conflict-resolution design.
+  implementation runner remains untrusted. A conflict is prepared in the
+  tokenless agent snapshot; the trusted publisher turns its validated resolved
+  tree into a normal merge commit preserving the original PR history.
 - Only numbered binary `format-patch` files, bounded text metadata, and a
   checksum manifest cross the implementation boundary. No repository or Git
   directory is uploaded.
@@ -108,14 +108,15 @@ write token must never be available to the model process.
   text and resulting-tree checks, and regenerates the validated artifact.
 - `.github/`, `.githooks/`, `.gitmodules`, Git-internal paths, and the legacy
   `scripts/opencode-ai-task/` path are protected. Symlinks, submodules, path
-  traversal, malformed patches, merge commits, and metadata mismatches fail
-  closed.
+  traversal, malformed patches, unexpected merge commits in the patch series,
+  and metadata mismatches fail closed. A separate trusted publication step
+  creates the validated conflict-resolution merge commit.
 - Publication holds narrowly scoped `contents: write`, `issues: write`, and
   `pull-requests: write` permissions. It revalidates before authentication and
   supplies its token through `GIT_ASKPASS`. Revision mode requires App
-  credentials and uses an exact expected-head lease after proving the new head
+  credentials and uses a non-force push after proving the new head
   descends from the pinned head; a concurrent update therefore fails instead
-  of being overwritten. Initial mode creates one configured reviewable PR and
+  of being overwritten. Initial mode creates one draft PR and
   preserves the validated branch after an uncertain PR-create response. It
   reconciles an already-created PR before reporting failure; it never deletes
   a branch merely because an API response failed.
@@ -138,6 +139,31 @@ body digest is pinned at authorisation and rechecked before execution and push.
 Review freshness includes owner requirements and amendments, not changing bot
 status messages or third-party discussion. A completed historical review handoff
 does not suppress an independent review of a newer head or base.
+
+Draft state marks agent ownership; the bounded review final job marks a
+verified PR ready using a scoped App token. A passing review claim records
+the exact snapshot, context digest, and caller merge opt-in atomically with
+the verdict. The scheduled recovery job may retry handover from that claim
+or an immutable trusted pending record, after
+revalidating the exact head/base, passing review claim, owner discussion digest
+and required checks under the per-PR queue. Review preparation confirms work
+is needed before changing a ready PR to draft. Initial publication, automatic
+revision and conflict remediation cannot publish a ready PR. The task, handover
+and branch-sync jobs share a per-repository/per-PR queue. Branch synchronization
+rechecks open, same-repository AI provenance, including drafts, under that queue and uses
+GitHub's native update-branch operation with the expected head. Only a
+confirmed dirty mergeability state dispatches conflict remediation; API
+uncertainty leaves the branch unchanged. The App-authored update wakes the
+consumer's CI and review obligations, while branch protection and human
+approval remain authoritative.
+Only a recorded caller opt-in permits recovered automatic merge. It uses the
+same fresh-runner native merge gate, protection checks and separate merge
+queue. A trusted pre-merge attempt marker prevents replay after an ambiguous
+merge result.
+Conflict remediation retry dispatches preserve the original authorised
+head/base; a changed snapshot fails its gate before target pinning or agent
+execution. Historical checkpoint markers
+do not permanently suppress review after a trusted completion status.
 
 Automatic review discovery runs from the trusted default branch after CI
 workflow completion or a base push, with cron as a supplement. Completion
