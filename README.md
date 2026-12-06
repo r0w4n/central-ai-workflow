@@ -460,14 +460,27 @@ Reviews never change code or merge PRs automatically.
 ### Draft ownership, base synchronization, and conflict recovery
 
 Agent-created PRs remain draft through implementation, CI, independent review,
-and agent revisions. The existing bounded-review final stage is the sole
-automatic handover: it rechecks the exact head, base, and required consumer CI,
-then uses the publication App to mark a successful PR ready. A failed or
-exhausted chain leaves the PR draft with its status on the PR. Accepted manual
+and agent revisions. The bounded-review final stage initiates automatic
+handover: it rechecks the exact head, base, and required consumer CI,
+the immutable review request, the passing claim, and the current owner
+requirements/discussion digest, then uses the publication App to mark a
+successful PR ready. A redundant or stale review trigger leaves an already
+verified PR ready. A failed or exhausted chain leaves the PR draft with its
+status on the PR. Accepted manual
 or automatic revisions return a ready PR to draft before agent work. The
 `draft` caller input remains accepted for compatibility but cannot bypass this
 handover. All actionable P0, P1, P2, and P3 findings require revision or a
 concrete evidenced challenge; unresolved findings exhaust into human review.
+The reconciliation caller can also retry a failed ready handover from its
+trusted pending record without repeating the AI review. Enable
+`handover_recovery: true` and pass the same `APP_ID` and `APP_PRIVATE_KEY`
+secrets used by the bounded-review caller, as in
+[the example](examples/reconcile-review.yml). Existing callers keep their
+previous behavior until this opt-in is added. Recovery rechecks the exact
+snapshot, review claim, discussion digest, and mandatory checks under the
+same per-PR branch queue; a new owner request or changed evidence blocks it.
+Recovered implementation checkpoints become reviewable only after a trusted
+ready-for-review remediation status for their current head.
 
 To synchronize ready branches, install
 [the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
@@ -489,14 +502,17 @@ for the agent, validates a restricted patch on fresh runners, and publishes a
 normal merge commit with the original PR head and target as parents. The
 result returns through consumer CI, adversarial review, and the same handover;
 it never merges automatically by virtue of conflict resolution. Unsupported
-or unresolved conflicts stay draft for manual repair. Use the caller's manual
+or unresolved conflicts stay draft for manual repair. Automatic conflict
+remediation retries retain the original head/base and stop if either changes.
+Use the caller's manual
 `remediation` dispatch for a retry after inspecting the PR status and current
 head; attempt limits remain in force.
 
 Roll out after the self-hosted bootstrap in issue #58 has been validated.
 First pin a reviewed central SHA in an isolated consumer repository and verify
 draft creation, App-triggered CI, ready handover, clean base updates, a
-deliberately conflicting update, fresh review, and manual approval. Then
+deliberately conflicting update, a failed handover retry, a recovered checkpoint
+PR, fresh review, and manual approval. Then
 update each production caller to that same SHA. Older callers can continue to
 use the compatibility `draft` input while migrating, but ready publication
 will now require the bounded review caller and App credentials.

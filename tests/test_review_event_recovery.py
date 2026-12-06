@@ -186,6 +186,14 @@ class EventRecovery(unittest.TestCase):
                 self.run_controller(hub)
                 self.assertEqual(hub.dispatches, [])
 
+    def test_recovered_checkpoint_enters_review_discovery(self):
+        hub = GitHub()
+        hub.p["draft"] = True
+        hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
+        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=10 head={HEAD} -->")
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+
     def test_check_api_eventual_visibility_needs_no_second_event(self):
         hub = GitHub()
         hub.green = False

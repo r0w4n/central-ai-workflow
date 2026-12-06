@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from recovery_policy import verify_origin, terminal_evidence, reservation_consumed
+from recovery_policy import verify_origin, terminal_evidence, reservation_consumed, checkpoint_recovered
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -410,11 +410,15 @@ def prepare_round():
     expected = os.environ.get("EXPECTED_HEAD")
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
+    if number == 1:
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if not checkpoint_recovered(p, comments):
+            print("Review deferred until checkpoint recovery completes")
+            return
     if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if terminal_evidence(comments, p):
             print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
             return
@@ -439,6 +443,11 @@ def prepare_round():
     check_pr(p)
     assert_chain_origin(p)
     require(same_snapshot(p, sha, base), "PR changed before review request")
+    if number == 1:
+        latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if not checkpoint_recovered(p, latest_comments):
+            print("Review deferred because checkpoint recovery changed")
+            return
     body = chain_marker("review", number, sha, base) + "\nIndependent review requested by the trusted workflow."
     require(not any(bot_comment(c) and c.get("body") == body
                     for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
@@ -446,7 +455,7 @@ def prepare_round():
     row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
     require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"comment_id={row['id']}\nhead={sha}\n")
+        output.write(f"comment_id={row['id']}\nhead={sha}\nbase={base}\n")
 
 
 def draft_for_review():
@@ -456,6 +465,16 @@ def draft_for_review():
     assert_chain_origin(p)
     require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
     sha, base = head(p), p["base"]["sha"]
+    require(sha == os.environ["EXPECTED_HEAD"] and base == os.environ["EXPECTED_BASE"],
+            "Review snapshot changed before draft transition")
+    cid = os.environ["REVIEW_REQUEST_ID"]
+    require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid review request")
+    request = api(f"{repo()}/issues/comments/{cid}")
+    require(bot_comment(request) and request.get("body") ==
+            chain_marker("review", 1, sha, base) + "\nIndependent review requested by the trusted workflow.",
+            "Review request changed before draft transition")
+    comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    require(checkpoint_recovered(p, comments), "Checkpoint recovery changed before draft transition")
     if p.get("draft"):
         return
     subprocess.check_call(["gh", "pr", "ready", str(p["number"]), "--undo",
@@ -470,15 +489,24 @@ def final_chain():
     check_pr(p)
     assert_chain_origin(p)
     sha, base = os.environ.get("FINAL_HEAD", ""), os.environ.get("FINAL_BASE", "")
+    request_id = os.environ.get("FINAL_REQUEST_ID", "")
+    claim_id = os.environ.get("FINAL_CLAIM_ID", "")
+    digest = os.environ.get("FINAL_CONTEXT_DIGEST", "")
+    round_number = os.environ.get("FINAL_ROUND", "")
     ready = (os.environ.get("FINAL_DECISION") == "ready" and
              os.environ.get("FINAL_RESULT") == "success" and
              SHA.fullmatch(sha) and SHA.fullmatch(base) and
+             re.fullmatch(r"[1-9][0-9]*", request_id) and
+             re.fullmatch(r"[1-9][0-9]*", claim_id) and
+             re.fullmatch(r"[0-9a-f]{64}", digest) and round_number in ("1", "2", "3") and
              same_snapshot(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # Only the separate trusted merge job receives a merge credential.
     candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true")
     status = "passed; handover pending" if ready else "escalated to human"
-    body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n"
+    pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
+               f"claim={claim_id} round={round_number} digest={digest} -->\n" if ready else "")
+    body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
                "No actionable P0-P3 findings remain. The handover step will recheck and mark the PR ready. "
@@ -489,7 +517,8 @@ def final_chain():
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
     if ready:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"handover=true\nhead={sha}\nbase={base}\n")
+            output.write(f"handover=true\nhead={sha}\nbase={base}\nrequest_id={request_id}\n"
+                         f"claim_id={claim_id}\ncontext_digest={digest}\nround={round_number}\n")
             if candidate:
                 output.write("merge_candidate=true\n")
 

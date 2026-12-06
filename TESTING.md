@@ -50,7 +50,8 @@ unknown commands keep the key=value deny protocol single-line.
 existing PR branch, no second PR is created, and a concurrent head update is
 refused without overwriting it. It also verifies that a resolved conflict is
 published as a two-parent merge retaining the original PR head and target.
-`test_branch_lifecycle.py` checks draft transition, exact-snapshot handover,
+`test_branch_lifecycle.py` checks draft transition after a pinned request,
+exact-snapshot handover and owner discussion freshness,
 ready-PR discovery, native update preconditions and confirmed-conflict
 handoff. Static checks cover event routing, per-PR
 concurrency, App publication, protected paths, failure status, the absence of
@@ -62,7 +63,9 @@ setup action.
 
 Before release, exercise the new lifecycle in an isolated consumer repository:
 create a draft AI PR, pass CI and bounded review, observe App-authored ready
-handover, advance the base for both a clean merge and a text conflict, and
+handover, simulate a failed ready operation and verify reconciliation retries
+it without another AI review, complete a checkpoint remediation and verify
+review discovery, advance the base for both a clean merge and a text conflict, and
 verify exact-head CI/review plus manual approval on the resulting merge commits.
 Local tests simulate the GitHub API and Git history; they do not prove hosted
 event delivery or branch-protection behavior.

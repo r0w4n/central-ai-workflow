@@ -140,8 +140,12 @@ Review freshness includes owner requirements and amendments, not changing bot
 status messages or third-party discussion. A completed historical review handoff
 does not suppress an independent review of a newer head or base.
 
-Draft state marks agent ownership; the bounded review final job alone marks a
-verified PR ready using a scoped App token. Initial publication, automatic
+Draft state marks agent ownership; the bounded review final job marks a
+verified PR ready using a scoped App token. The scheduled recovery job may
+retry that same transition from an immutable trusted pending record, after
+revalidating the exact head/base, passing review claim, owner discussion digest
+and required checks under the per-PR queue. Review preparation confirms work
+is needed before changing a ready PR to draft. Initial publication, automatic
 revision and conflict remediation cannot publish a ready PR. The task, handover
 and branch-sync jobs share a per-repository/per-PR queue. Branch synchronization
 rechecks open, same-repository, ready AI provenance under that queue and uses
@@ -150,6 +154,9 @@ confirmed dirty mergeability state dispatches conflict remediation; API
 uncertainty leaves the branch unchanged. The App-authored update wakes the
 consumer's CI and review obligations, while branch protection and human
 approval remain authoritative.
+Conflict remediation retry dispatches preserve the original authorised
+head/base; a changed snapshot fails its gate. Historical checkpoint markers
+do not permanently suppress review after a trusted completion status.
 
 Automatic review discovery runs from the trusted default branch after CI
 workflow completion or a base push, with cron as a supplement. Completion

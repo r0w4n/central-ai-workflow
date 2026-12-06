@@ -88,7 +88,16 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.verify_origin(PR,event,env,{**reservation(1),"updated_at":"edited"})
         self.assertTrue(policy.eligible({**PR,"draft":True},REPO,"main",PR["user"]["login"]))
-        self.assertFalse(policy.eligible({**PR,"draft":True,"body":PR["body"]+"\n<!-- central-ai-checkpoint-pending -->"},REPO,"main",PR["user"]["login"]))
+        checkpoint = {**PR,"draft":True,"body":PR["body"]+"\n<!-- central-ai-checkpoint-pending -->"}
+        self.assertTrue(policy.eligible(checkpoint,REPO,"main",PR["user"]["login"]))
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, []))
+        ready = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=10 head={HEAD} -->")
+        self.assertTrue(policy.checkpoint_recovered(checkpoint, [ready]))
+        failed = {**ready, "id": ready["id"] + 1,
+                  "body": ready["body"].replace("status=ready-for-review", "status=in_progress")}
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, [ready, failed]))
+        self.assertFalse(policy.checkpoint_recovered(checkpoint, [{**ready, "user": {"login": "other", "type": "User"}}]))
+        self.assertFalse(policy.checkpoint_recovered({**checkpoint, "head": {**checkpoint["head"], "sha": "c"*40}}, [ready]))
 
 if __name__ == "__main__":
     unittest.main()

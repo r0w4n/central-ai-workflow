@@ -1395,7 +1395,7 @@ jobs:
             echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
             exit 0
           fi
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,dry_run:"false"}}' |
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" --arg head "${EXPECTED_CONFLICT_HEAD}" --arg base "${EXPECTED_CONFLICT_BASE}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,conflict_head:$head,conflict_base:$base,dry_run:"false"}}' |
             gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
           echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
       - name: Download no-change revision report
