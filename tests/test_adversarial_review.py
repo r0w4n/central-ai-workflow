@@ -93,7 +93,7 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(caught.exception))
 
     def test_missing_optional_correction_is_normalized_without_changing_evidence(self):
-        for status, expected in (("met", "pass"), ("unverified", "incomplete")):
+        for status, expected in (("met", "pass"), ("unverified", "incomplete"), ("advisory", "pass")):
             with self.subTest(status=status):
                 criterion = {**self.criterion, "status": status}
                 del criterion["correction"]
@@ -102,7 +102,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(actual, {**payload, "verdict": expected,
                                           "requirements": [{**criterion, "correction": ""}]})
                 self.assertEqual(review.chain_decision(actual, ["a.py"], 1)[0],
-                                 "ready" if status == "met" else "escalate")
+                                 "ready" if status in ("met", "advisory") else "escalate")
                 # Trusted publication parses the same raw result again.
                 self.assertEqual(review.result(json.dumps(actual), ["a.py"]), actual)
 
@@ -124,7 +124,7 @@ class ReviewTests(unittest.TestCase):
             ({"coverage": []}, "incomplete"),
             ({"findings": [{"severity": "low", "path": "a.py", "line": 1,
                             "evidence": "bug", "impact": "minor", "correction": "fix"}]},
-             "changes_required"),
+             "pass"),
         ):
             with self.subTest(change=change):
                 payload = {**self.valid, "requirements": [missing], **change}
@@ -232,6 +232,14 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("issue_number: 115", readable)
         self.assertLess(readable.index("Validate zero velocity"),
                         readable.index("Owner amendment"))
+
+    def test_repair_cannot_downgrade_requirement_to_advisory(self):
+        for status in ("unmet", "unverified", None):
+            before = {**self.criterion, "status": status, "correction": "fix" if status == "unmet" else ""}
+            after = {**before, "status": "advisory"}
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                review.validate_repair(json.dumps({**self.valid, "requirements": [before]}),
+                                       json.dumps({**self.valid, "requirements": [after]}), ["a.py"])
 
     def test_malformed_and_unknown_file(self):
         for value in ("not JSON", json.dumps({**self.valid, "coverage": ["b.py"]}),
