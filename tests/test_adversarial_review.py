@@ -82,6 +82,44 @@ class ReviewTests(unittest.TestCase):
         payload = {**self.valid, "verdict": "incomplete", "requirements": [unknown]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "incomplete")
 
+    def test_requirement_schema_diagnostic_is_precise_and_sanitized(self):
+        missing = {k: v for k, v in self.criterion.items() if k != "correction"}
+        with self.assertRaisesRegex(ValueError, r"requirements\[1\]: missing required fields: correction"):
+            review.result(json.dumps({**self.valid, "requirements": [self.criterion, missing]}), ["a.py"])
+        extra = {**self.criterion, "PRIVATE_UNTRUSTED_KEY": "PRIVATE_VALUE"}
+        with self.assertRaisesRegex(ValueError, r"requirements\[0\]: unexpected fields") as caught:
+            review.result(json.dumps({**self.valid, "requirements": [extra]}), ["a.py"])
+        self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_targeted_repair_preserves_evidence(self):
+        prior = {**self.valid, "requirements": [
+            {k: v for k, v in self.criterion.items() if k != "correction"}]}
+        self.assertEqual(review.validate_repair(json.dumps(prior), json.dumps(self.valid),
+                                                ["a.py"])["verdict"], "pass")
+        for changed in (
+            {**self.valid, "requirements": [{**self.criterion, "evidence": "invented"}]},
+            {**self.valid, "requirements": [self.criterion, self.criterion]},
+            {**self.valid, "coverage": []},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                review.validate_repair(json.dumps(prior), json.dumps(changed), ["a.py"])
+
+    def test_repair_cannot_remove_findings_or_promote_uncertainty(self):
+        finding = {"severity": "low", "path": "a.py", "line": 1,
+                   "evidence": "bug", "impact": "minor", "correction": "fix"}
+        old = {**self.valid, "verdict": "changes_required", "findings": [finding]}
+        with self.assertRaises(ValueError):
+            review.validate_repair(json.dumps(old), json.dumps(self.valid), ["a.py"])
+        changed = {**old, "findings": [{**finding, "severity": "medium"}]}
+        with self.assertRaises(ValueError):
+            review.validate_repair(json.dumps(old), json.dumps(changed), ["a.py"])
+        unknown = {**self.valid, "verdict": "incomplete"}
+        with self.assertRaisesRegex(ValueError, "cannot promote"):
+            review.validate_repair(json.dumps(unknown), json.dumps(self.valid), ["a.py"])
+        unknown_status = {**self.valid, "requirements": [{**self.criterion, "status": None}]}
+        with self.assertRaisesRegex(ValueError, "cannot resolve unknown"):
+            review.validate_repair(json.dumps(unknown_status), json.dumps(self.valid), ["a.py"])
+
     def test_discussion_and_context_digest(self):
         owner = {"login": "r0w4n", "type": "User"}
         bot = {"login": "github-actions[bot]", "type": "Bot"}
