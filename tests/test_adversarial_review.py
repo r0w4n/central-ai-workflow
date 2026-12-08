@@ -84,12 +84,54 @@ class ReviewTests(unittest.TestCase):
 
     def test_requirement_schema_diagnostic_is_precise_and_sanitized(self):
         missing = {k: v for k, v in self.criterion.items() if k != "correction"}
+        missing["status"] = "unmet"
         with self.assertRaisesRegex(ValueError, r"requirements\[1\]: missing required fields: correction"):
             review.result(json.dumps({**self.valid, "requirements": [self.criterion, missing]}), ["a.py"])
         extra = {**self.criterion, "PRIVATE_UNTRUSTED_KEY": "PRIVATE_VALUE"}
         with self.assertRaisesRegex(ValueError, r"requirements\[0\]: unexpected fields") as caught:
             review.result(json.dumps({**self.valid, "requirements": [extra]}), ["a.py"])
         self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_missing_optional_correction_is_normalized_without_changing_evidence(self):
+        for status, expected in (("met", "pass"), ("unverified", "incomplete")):
+            with self.subTest(status=status):
+                criterion = {**self.criterion, "status": status}
+                del criterion["correction"]
+                payload = {**self.valid, "requirements": [criterion]}
+                actual = review.result(json.dumps(payload), ["a.py"])
+                self.assertEqual(actual, {**payload, "verdict": expected,
+                                          "requirements": [{**criterion, "correction": ""}]})
+                self.assertEqual(review.chain_decision(actual, ["a.py"], 1)[0],
+                                 "ready" if status == "met" else "escalate")
+                # Trusted publication parses the same raw result again.
+                self.assertEqual(review.result(json.dumps(actual), ["a.py"]), actual)
+
+    def test_normalization_does_not_relax_required_fields_or_verdict(self):
+        missing = {k: v for k, v in self.criterion.items() if k != "correction"}
+        for criterion in (
+            {**missing, "status": "unmet"},
+            {**missing, "status": "unknown"},
+            {k: v for k, v in missing.items() if k != "evidence"},
+            {**missing, "correction": None},
+            {**missing, "correction": 42},
+            {**missing, "unexpected": "data"},
+        ):
+            with self.subTest(criterion=criterion), self.assertRaises(ValueError):
+                review.result(json.dumps({**self.valid, "requirements": [criterion]}), ["a.py"])
+        for change, expected in (
+            ({"verdict": "incomplete"}, "incomplete"),
+            ({"limitations": ["missing context"]}, "incomplete"),
+            ({"coverage": []}, "incomplete"),
+            ({"findings": [{"severity": "low", "path": "a.py", "line": 1,
+                            "evidence": "bug", "impact": "minor", "correction": "fix"}]},
+             "changes_required"),
+        ):
+            with self.subTest(change=change):
+                payload = {**self.valid, "requirements": [missing], **change}
+                self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], expected)
+        supplied = {**missing, "correction": "Retain this note"}
+        self.assertEqual(review.result(json.dumps({**self.valid, "requirements": [supplied]}),
+                                       ["a.py"])["requirements"], [supplied])
 
     def test_targeted_repair_preserves_evidence(self):
         prior = {**self.valid, "requirements": [
