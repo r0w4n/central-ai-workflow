@@ -600,6 +600,11 @@ def result(text, expected_paths):
     for index, criterion in enumerate(obj["requirements"]):
         prefix = f"requirements[{index}]"
         require(isinstance(criterion, dict), f"{prefix}: expected object")
+        # An absent correction is equivalent to the already permitted empty
+        # string only when no actionable correction is required. Apply the
+        # same normalization in local validation and trusted publication.
+        if criterion.get("status") in ("met", "unverified"):
+            criterion.setdefault("correction", "")
         keys = {"requirement", "source", "status", "evidence", "correction"}
         missing = sorted(keys - set(criterion))
         # Only trusted schema keys and counts may enter the logs or retry prompt.
