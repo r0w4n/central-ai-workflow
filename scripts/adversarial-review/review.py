@@ -597,15 +597,23 @@ def result(text, expected_paths):
         require(all(isinstance(finding[k], str) and 0 < len(finding[k]) <= 2000 for k in ("evidence", "impact", "correction")), "Invalid finding text")
     require(isinstance(obj["requirements"], list) and 0 < len(obj["requirements"]) <= 60,
             "Missing or oversized acceptance assessment")
-    for criterion in obj["requirements"]:
-        require(isinstance(criterion, dict) and set(criterion) ==
-                {"requirement", "source", "status", "evidence", "correction"}, "Invalid requirement assessment")
-        require(criterion["status"] in ("met", "unmet", "unverified"), "Invalid requirement status")
-        require(all(isinstance(criterion[k], str) and 0 < len(criterion[k]) <= 2000
-                    for k in ("requirement", "source", "evidence")), "Invalid requirement evidence")
-        require(isinstance(criterion["correction"], str) and len(criterion["correction"]) <= 2000
-                and (criterion["status"] != "unmet" or bool(criterion["correction"].strip())),
-                "Unmet requirement needs actionable correction")
+    for index, criterion in enumerate(obj["requirements"]):
+        prefix = f"requirements[{index}]"
+        require(isinstance(criterion, dict), f"{prefix}: expected object")
+        keys = {"requirement", "source", "status", "evidence", "correction"}
+        missing = sorted(keys - set(criterion))
+        # Only trusted schema keys and counts may enter the logs or retry prompt.
+        require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
+        require(set(criterion) == keys, f"{prefix}: unexpected fields (use only schema keys)")
+        require(criterion["status"] in ("met", "unmet", "unverified"),
+                f"{prefix}.status: expected met, unmet or unverified")
+        for key in ("requirement", "source", "evidence"):
+            require(isinstance(criterion[key], str) and 0 < len(criterion[key]) <= 2000,
+                    f"{prefix}.{key}: expected nonempty string of at most 2000 characters")
+        require(isinstance(criterion["correction"], str) and len(criterion["correction"]) <= 2000,
+                f"{prefix}.correction: expected string of at most 2000 characters (empty string allowed)")
+        require(criterion["status"] != "unmet" or bool(criterion["correction"].strip()),
+                f"{prefix}.correction: unmet requirement needs actionable correction")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     blocking = bool(obj["findings"])
@@ -621,11 +629,57 @@ def result(text, expected_paths):
         obj["verdict"] = "pass"
     return obj
 
+def validate_repair(previous, repaired, paths):
+    """A format repair must not silently discard prior assessments or findings."""
+    obj = result(repaired, paths)
+    old = json.loads(previous)
+    require(isinstance(old, dict), "Prior review is not an object")
+    # A repair must not turn explicit uncertainty or an invalid verdict into approval.
+    require(old.get("verdict") == "pass" or obj["verdict"] != "pass",
+            "Repair cannot promote a prior non-pass verdict")
+    for key in ("requirements", "findings"):
+        rows = old.get(key)
+        require(isinstance(rows, list) and len(rows) == len(obj[key]),
+                f"Repair must retain all prior {key}")
+        for i, (before, after) in enumerate(zip(rows, obj[key])):
+            require(isinstance(before, dict), f"Repair cannot verify prior {key}[{i}]")
+            for field, value in before.items():
+                if field not in after:
+                    continue  # extra schema keys are not part of the contract
+                # Preserve existing well-formed content. Only missing or malformed
+                # fields may be repaired; valid negative findings cannot disappear.
+                if field == "status":
+                    valid = value in ("met", "unmet", "unverified")
+                elif field == "severity":
+                    valid = value in ("critical", "high", "medium", "low")
+                elif field == "line":
+                    valid = type(value) is int and value > 0
+                elif field == "path":
+                    valid = isinstance(value, str) and value in paths
+                elif field == "correction":
+                    valid = isinstance(value, str) and len(value) <= 2000 and (
+                        bool(value.strip()) or (key == "requirements" and before.get("status") != "unmet"))
+                else:
+                    valid = isinstance(value, str) and 0 < len(value) <= 2000
+                require(not valid or after[field] == value,
+                        f"Repair changed existing {key}[{i}].{field}")
+            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified"):
+                require(after["status"] != "met", f"Repair cannot resolve unknown requirements[{i}].status as met")
+    for key in ("coverage", "limitations"):
+        require(isinstance(old.get(key), list) and old[key] == obj[key],
+                f"Repair must preserve prior {key}")
+    return obj
+
+
 def validate_local():
     manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
     paths = manifest["changed_paths"]
     require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid changed-file inventory")
-    result(Path(sys.argv[3]).read_text(encoding="utf-8"), paths)
+    candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
+    if len(sys.argv) == 5:
+        validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
+    else:
+        result(candidate, paths)
 
 
 def publish():
