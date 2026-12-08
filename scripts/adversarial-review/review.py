@@ -528,7 +528,7 @@ def final_chain():
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
-               "No actionable P0-P3 findings remain. The handover step will recheck and mark the PR ready. "
+               "No blocking P0/P1 findings remain; advisory findings and diagnostic gaps may remain. The handover step will recheck and mark the PR ready. "
                + ("The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
                if ready else
                "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
@@ -603,15 +603,15 @@ def result(text, expected_paths):
         # An absent correction is equivalent to the already permitted empty
         # string only when no actionable correction is required. Apply the
         # same normalization in local validation and trusted publication.
-        if criterion.get("status") in ("met", "unverified"):
+        if criterion.get("status") in ("met", "unverified", "advisory"):
             criterion.setdefault("correction", "")
         keys = {"requirement", "source", "status", "evidence", "correction"}
         missing = sorted(keys - set(criterion))
         # Only trusted schema keys and counts may enter the logs or retry prompt.
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
         require(set(criterion) == keys, f"{prefix}: unexpected fields (use only schema keys)")
-        require(criterion["status"] in ("met", "unmet", "unverified"),
-                f"{prefix}.status: expected met, unmet or unverified")
+        require(criterion["status"] in ("met", "unmet", "unverified", "advisory"),
+                f"{prefix}.status: expected met, unmet, unverified or advisory")
         for key in ("requirement", "source", "evidence"):
             require(isinstance(criterion[key], str) and 0 < len(criterion[key]) <= 2000,
                     f"{prefix}.{key}: expected nonempty string of at most 2000 characters")
@@ -621,7 +621,7 @@ def result(text, expected_paths):
                 f"{prefix}.correction: unmet requirement needs actionable correction")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
-    blocking = bool(obj["findings"])
+    blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
     # Derive the actionable verdict from validated evidence. Never promote
     # explicit model uncertainty or an unsupported defect claim to a pass.
     # Malformed evidence still fails validation above.
@@ -654,7 +654,7 @@ def validate_repair(previous, repaired, paths):
                 # Preserve existing well-formed content. Only missing or malformed
                 # fields may be repaired; valid negative findings cannot disappear.
                 if field == "status":
-                    valid = value in ("met", "unmet", "unverified")
+                    valid = value in ("met", "unmet", "unverified", "advisory")
                 elif field == "severity":
                     valid = value in ("critical", "high", "medium", "low")
                 elif field == "line":
@@ -668,8 +668,8 @@ def validate_repair(previous, repaired, paths):
                     valid = isinstance(value, str) and 0 < len(value) <= 2000
                 require(not valid or after[field] == value,
                         f"Repair changed existing {key}[{i}].{field}")
-            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified"):
-                require(after["status"] != "met", f"Repair cannot resolve unknown requirements[{i}].status as met")
+            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified", "advisory"):
+                require(after["status"] not in ("met", "advisory"), f"Repair cannot resolve unknown requirements[{i}].status as met or advisory")
     for key in ("coverage", "limitations"):
         require(isinstance(old.get(key), list) and old[key] == obj[key],
                 f"Repair must preserve prior {key}")
@@ -745,7 +745,7 @@ def publish():
             lines.append(f"Correction: {criterion['correction']}")
     for f in obj["findings"]:
         priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}[f["severity"]]
-        lines += ["", f"{priority} ({f['severity'].upper()}): {f['path']}:{f['line']}",
+        lines += ["", f"{priority} ({f['severity'].upper()}{' — ADVISORY' if priority in ('P2', 'P3') else ' — BLOCKING'}): {f['path']}:{f['line']}",
                   f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]
     if not obj["findings"]:
         lines += ["", "No findings reported."]
@@ -777,7 +777,8 @@ def publish():
 def chain_decision(obj, expected_paths, round_number):
     require(round_number in (1, 2, 3), "Invalid round")
     priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
-    findings = [{**f, "priority": priority[f["severity"]]} for f in obj["findings"]]
+    findings = [{**f, "priority": priority[f["severity"]]} for f in obj["findings"]
+                if f["severity"] in ("critical", "high")]
     findings.sort(key=lambda f: int(f["priority"][1]))
     unmet = [{**c, "priority": "P1"} for c in obj["requirements"] if c["status"] == "unmet"]
     if findings or unmet:
@@ -785,7 +786,7 @@ def chain_decision(obj, expected_paths, round_number):
             return "revise", {"findings": findings, "requirements": unmet}
         return "escalate", {}
     if (obj["verdict"] == "pass" and set(obj["coverage"]) == set(expected_paths)
-            and all(c["status"] == "met" for c in obj["requirements"]) and not obj["limitations"]):
+            and all(c["status"] in ("met", "advisory") for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}
 

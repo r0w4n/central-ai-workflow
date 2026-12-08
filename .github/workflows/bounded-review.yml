@@ -136,7 +136,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise1:
-    name: Round 1 - revise P0-P3 findings
+    name: Round 1 - revise blocking P0/P1 findings
     needs: review1
     if: needs.review1.result == 'success' && needs.review1.outputs.decision == 'revise' && needs.review1.outputs.handoff_id != ''
     permissions:
@@ -207,7 +207,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise2:
-    name: Round 2 - revise P0-P3 findings
+    name: Round 2 - revise blocking P0/P1 findings
     needs: review2
     if: always() && !cancelled() && needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
     permissions:

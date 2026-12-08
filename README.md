@@ -479,8 +479,10 @@ verified PR ready. A failed or exhausted chain leaves the PR draft with its
 status on the PR. Accepted manual
 or automatic revisions return a ready PR to draft before agent work. The
 `draft` caller input remains accepted for compatibility but cannot bypass this
-handover. All actionable P0, P1, P2, and P3 findings require revision or a
-concrete evidenced challenge; unresolved findings exhaust into human review.
+handover. P0/P1 findings and unmet blocking criteria require revision or a concrete
+evidenced challenge; unresolved blockers exhaust into human review. P2/P3
+findings and explicitly advisory diagnostic gaps remain visible without
+triggering automatic revision.
 Trusted draft transitions use a narrowly scoped publication App token; the
 default Actions token still reads the PR and verifies its exact snapshot.
 The reconciliation caller can also retry a failed ready handover from a
