@@ -82,7 +82,7 @@ PY
     fi
     ;;
   query)
-    [ "$#" -eq 2 ] || { echo "Supply one focused Graphify question."; exit 0; }
+    [ "$#" -eq 2 ] && [[ "$2" != -* ]] || { echo "Supply one focused Graphify question."; exit 0; }
     if ! current_graph; then
       echo "Graphify is unavailable or the source has changed; use normal source discovery."
       exit 0
@@ -95,7 +95,7 @@ PY
     (cd "$GITHUB_WORKSPACE" && env -i PATH=/usr/bin:/bin HOME="$scratch" \
       GRAPHIFY_OUT="$out" GRAPHIFY_BACKEND=none GRAPHIFY_NO_AUTO_REFRESH=1 \
       GRAPHIFY_QUERY_LOG_DISABLE=1 PYTHONDONTWRITEBYTECODE=1 \
-      timeout --kill-after=2s 25s "$cli" query --graph "$out/graph.json" --budget 1000 --depth 2 -- "$2") || rc=$?
+      timeout --kill-after=2s 25s "$cli" query "$2" --graph "$out/graph.json" --budget 1000 --depth 2) || rc=$?
     # Advisory telemetry only; never log the question or graph payload here.
     printf '%s\n' "$rc" >>"$RUNNER_TEMP/central-graphify-query-count"
     if [ "$rc" -ne 0 ]; then
