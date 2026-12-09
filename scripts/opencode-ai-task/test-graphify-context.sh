@@ -9,6 +9,18 @@ trap 'rm -rf "$tmp"' EXIT
 export GITHUB_WORKSPACE="$tmp/target" RUNNER_TEMP="$tmp/runner" TRUSTED_SCRIPTS="$here"
 export CENTRAL_GRAPHIFY_ENABLED=true
 mkdir -p "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+# Exercise the exact label policy used by the workflow before setup.
+issue="$tmp/issue.json"
+printf '%s\n' '{"labels":[]}' >"$issue"
+[ "$(bash "$script" resolve true "$issue")" = $'enabled=true\nreason=caller-enabled' ]
+[ "$(bash "$script" resolve false "$issue")" = $'enabled=false\nreason=caller-disabled' ]
+printf '%s\n' '{"labels":[{"name":"ai-task"},{"name":"no-graphify"}]}' >"$issue"
+[ "$(bash "$script" resolve true "$issue")" = $'enabled=false\nreason=no-graphify' ]
+[ "$(bash "$script" resolve false "$issue")" = $'enabled=false\nreason=caller-disabled' ]
+printf '%s\n' '{"labels":[{"name":"no-graphify-test"}],"body":"no-graphify"}' >"$issue"
+[ "$(bash "$script" resolve true "$issue")" = $'enabled=true\nreason=caller-enabled' ]
+printf '%s\n' '{"labels":null}' >"$issue"
+if bash "$script" resolve true "$issue"; then exit 1; fi
 cd "$GITHUB_WORKSPACE"
 git init -q
 git config user.email test@example.invalid

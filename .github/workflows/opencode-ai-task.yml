@@ -659,6 +659,7 @@ jobs:
           grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Authorisation no longer holds."; exit 1; }
 
       - name: Fetch trusted task context and select model
+        id: task_context
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -750,6 +751,13 @@ jobs:
           else
             cp "${ISSUE_SPEC_FILE}" "${SPEC_FILE}"
           fi
+          # Resolve once from original issue metadata, not PR comments or agent output.
+          GRAPHIFY_POLICY="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" resolve "${{ inputs.graphify }}" "${ISSUE_DATA_FILE}")"
+          GRAPHIFY_ENABLED="$(sed -n 's/^enabled=//p' <<<"${GRAPHIFY_POLICY}")"
+          GRAPHIFY_REASON="$(sed -n 's/^reason=//p' <<<"${GRAPHIFY_POLICY}")"
+          case "${GRAPHIFY_ENABLED}" in true|false) ;; *) exit 1 ;; esac
+          echo "graphify_enabled=${GRAPHIFY_ENABLED}" >>"${GITHUB_OUTPUT}"
+          printf '### Graphify policy\n\nEnabled: %s (%s)\n' "${GRAPHIFY_ENABLED}" "${GRAPHIFY_REASON}" >>"${GITHUB_STEP_SUMMARY}"
           # Comments cannot select models; policy is derived from the original issue only.
           SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_DATA_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
           MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
@@ -815,7 +823,7 @@ jobs:
           bash "${TRUSTED_SCRIPTS}/prepare-implementation-workspace.sh"
 
       - name: Prepare fresh Graphify context
-        if: inputs.graphify
+        if: steps.task_context.outputs.graphify_enabled == 'true'
         env:
           CENTRAL_GRAPHIFY_ENABLED: 'true'
         run: |
@@ -829,7 +837,7 @@ jobs:
         timeout-minutes: ${{ inputs.task_mode == 'implementation' && 110 || 35 }}
         working-directory: ${{ github.workspace }}
         env:
-          CENTRAL_GRAPHIFY_ENABLED: ${{ inputs.graphify }}
+          CENTRAL_GRAPHIFY_ENABLED: ${{ steps.task_context.outputs.graphify_enabled }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
@@ -965,7 +973,7 @@ jobs:
           fi
 
       - name: Summarize Graphify usage
-        if: always() && inputs.graphify && steps.agent.outcome != 'skipped'
+        if: always() && steps.task_context.outputs.graphify_enabled == 'true' && steps.agent.outcome != 'skipped'
         continue-on-error: true
         run: |
           count=0

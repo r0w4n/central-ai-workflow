@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Optional, run-local code graph. Never restore a previous run's graph.
 set -euo pipefail
+# Resolve the run's policy from trusted caller configuration and live issue labels.
+# Keep this decision outside the model and pin it for all local attempts.
+if [ "${1:-}" = resolve ]; then
+  [ "$#" -eq 3 ] || { echo "Expected caller opt-in and issue JSON" >&2; exit 2; }
+  case "$2" in true|false) ;; *) exit 2 ;; esac
+  jq -e '(.labels | type) == "array"' "$3" >/dev/null
+  if [ "$2" = false ]; then
+    printf 'enabled=false\nreason=caller-disabled\n'
+  elif jq -e 'any(.labels[]; .name == "no-graphify")' "$3" >/dev/null; then
+    printf 'enabled=false\nreason=no-graphify\n'
+  else
+    printf 'enabled=true\nreason=caller-enabled\n'
+  fi
+  exit 0
+fi
 [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ] || exit 0
 : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}" "${TRUSTED_SCRIPTS:?}"
 root="$RUNNER_TEMP/central-graphify"
