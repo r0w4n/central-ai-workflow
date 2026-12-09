@@ -12,6 +12,10 @@ is also supported for coordinated releases. A normal checkout always remains
 the consumer's repository, while trusted scripts are fetched separately from
 this repository at the immutable `job.workflow_sha` resolved for the run.
 
+## Optional code knowledge graph (Graphify)
+
+Copy [`examples/generic-graphify.yml`](examples/generic-graphify.yml) into a consumer's `.github/workflows/graphify.yml`. The consumer owns event triggers, concurrency and any `.graphifyignore` configuration; Central owns the generic indexing implementation and pinned Graphify version. The reusable job checks out the caller, requires only `contents: read`, receives no model secrets, performs deterministic code-only indexing, and uploads `graphify-<checkout SHA>` to the caller's Actions run for 30 days. No generated files are committed. PR events index the checked-out merge commit, not the PR head; verify provenance before use. A reviewed full Central commit SHA may replace `@main` for coordinated releases. This is an optional standalone workflow, not an agent integration or required QA gate. Agents do not yet consume these artifacts; future retrieval must match the actual workspace revision and treat graph contents as untrusted derived data. Validate a new consumer via its workflow run and inspect the graph, report and provenance artifact before enabling routine indexing. No token-saving claim is made without measurement.
+
 ## Architecture and trust boundaries
 
 ```text
