@@ -130,8 +130,13 @@ def assert_live_candidate(p, sha, base):
     require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
     if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
         raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
-    require(isinstance(p.get("labels"), list) and all(label.get("name", "").lower() != "ai-no-merge"
-                for label in p["labels"]), "Owner placed an auto-merge hold or labels unavailable")
+    for source, candidate in (("PR", p), ("linked issue", issue)):
+        labels = candidate.get("labels")
+        require(isinstance(labels, list)
+                and all(isinstance(label, dict) and isinstance(label.get("name"), str)
+                        for label in labels), f"{source} labels unavailable")
+        require(all(label["name"].lower() != "ai-no-merge" for label in labels),
+                f"Owner placed an auto-merge hold on {source}")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
     if live["object"]["sha"] != base:
