@@ -1,0 +1,21 @@
+name: Graphify code graph
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/graphify.yml'
+      - '.graphifyignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graphify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  index:
+    uses: r0w4n/central-ai-workflow/.github/workflows/graphify.yml@main
