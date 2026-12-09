@@ -95,6 +95,8 @@ jobs:
       # If this repository needs project-specific preparation, add a local
       # .github/actions/setup-ai-task/action.yml and opt in here.
       # setup: true
+      # Optional fresh code graph for coding agents (default false).
+      # graphify: true
       # Initial PRs always start in draft. The bounded review chain marks
       # successful work ready after required checks and review pass.
     secrets:
