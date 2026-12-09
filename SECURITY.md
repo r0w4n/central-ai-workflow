@@ -198,3 +198,8 @@ this repository and a reviewed central-main release or immutable caller pin.
 
 Report suspected vulnerabilities privately to the repository owner. Do not
 exercise a live exploit against production repositories or credentials.
+
+
+### Optional Graphify agent context
+
+Graphify is disabled unless a consumer explicitly opts in. The pinned CLI is installed before the model-secret step. Extraction runs with a cleared environment, isolated process/network namespaces and a read-only checkout; generated data and the CLI remain in runner scratch space, read-only to the coding agent. No Graphify hook or plugin is installed; no graph is published with implementation artifacts. Queries use bounded output and a cleared environment, and graph data is advisory and untrusted. A failed build or changed checkout cannot silently reuse the previous graph. Query-count telemetry is advisory and does not authorise any operation. Existing validation, publication and independent review controls are unchanged.

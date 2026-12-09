@@ -92,6 +92,11 @@ on:
         required: false
         default: false
         type: boolean
+      graphify:
+        description: Build a fresh code-only Graphify graph before each agent run
+        required: false
+        default: false
+        type: boolean
       draft:
         description: Deprecated compatibility input; initial pull requests always start in draft
         required: false
@@ -809,6 +814,14 @@ jobs:
           fi
           bash "${TRUSTED_SCRIPTS}/prepare-implementation-workspace.sh"
 
+      - name: Prepare fresh Graphify context
+        if: inputs.graphify
+        env:
+          CENTRAL_GRAPHIFY_ENABLED: 'true'
+        run: |
+          bash "${TRUSTED_SCRIPTS}/graphify-context.sh" install
+          bash "${TRUSTED_SCRIPTS}/graphify-context.sh" build
+
       - name: Implement the task
         id: agent
         # Initial implementations can resume locally twice; keep time for the
@@ -816,6 +829,7 @@ jobs:
         timeout-minutes: ${{ inputs.task_mode == 'implementation' && 110 || 35 }}
         working-directory: ${{ github.workspace }}
         env:
+          CENTRAL_GRAPHIFY_ENABLED: ${{ inputs.graphify }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
@@ -937,7 +951,11 @@ jobs:
           else
             start_diagnostic_attempt
             rc=0
-            bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")" || rc=$?
+            prompt="$(cat "${INSTRUCTIONS_FILE}")"
+            if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
+              prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
+            fi
+            bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
             guard_rc=0
             finish_diagnostic_attempt "$rc" || guard_rc=$?
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
@@ -945,6 +963,16 @@ jobs:
             fi
             exit "$guard_rc"
           fi
+
+      - name: Summarize Graphify usage
+        if: always() && inputs.graphify && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          count=0
+          if [ -f "${RUNNER_TEMP}/central-graphify-query-count" ] && [ ! -L "${RUNNER_TEMP}/central-graphify-query-count" ]; then
+            count="$(head -c 65536 "${RUNNER_TEMP}/central-graphify-query-count" | grep -cE '^[0-9]+$' || true)"
+          fi
+          printf '\nGraphify queries attempted (advisory agent telemetry): %s\n' "$count" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Capture successful coding-agent changes
         id: capture

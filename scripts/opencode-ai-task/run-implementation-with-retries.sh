@@ -5,8 +5,16 @@ set -euo pipefail
 : "${TRUSTED_SCRIPTS:?}" "${BRANCH:?}" "${BASE_SHA:?}" "${SPEC_FILE:?}" "${INSTRUCTIONS_FILE:?}" "${PR_SUMMARY_FILE:?}" "${MODEL:?}" "${MODEL_VARIANT:?}"
 source "$(dirname "$0")/diagnostic-session.sh"
 for attempt in 1 2 3; do
+  # A continuation starts from a new trusted checkpoint. Never reuse its
+  # predecessor's graph; rebuild outside the checkout before the agent runs.
+  if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ] && [ "$attempt" -gt 1 ]; then
+    bash "${TRUSTED_SCRIPTS}/graphify-context.sh" build
+  fi
   start_diagnostic_attempt
   prompt="$(cat "${INSTRUCTIONS_FILE}")"
+  if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
+    prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
+  fi
   if [ "$attempt" -gt 1 ]; then
     prompt+=$'\n\n'
     prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent was interrupted or left unresolved validation. Inspect the diagnostic evidence and run the relevant focused checks on the final source; do not repeat unchanged failing diagnostics."
