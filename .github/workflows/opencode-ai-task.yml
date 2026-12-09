@@ -92,6 +92,11 @@ on:
         required: false
         default: false
         type: boolean
+      graphify:
+        description: Build a fresh code-only Graphify graph before each agent run
+        required: false
+        default: false
+        type: boolean
       draft:
         description: Deprecated compatibility input; initial pull requests always start in draft
         required: false
@@ -809,6 +814,14 @@ jobs:
           fi
           bash "${TRUSTED_SCRIPTS}/prepare-implementation-workspace.sh"
 
+      - name: Prepare fresh Graphify context
+        if: inputs.graphify
+        env:
+          CENTRAL_GRAPHIFY_ENABLED: 'true'
+        run: |
+          bash "${TRUSTED_SCRIPTS}/graphify-context.sh" install
+          bash "${TRUSTED_SCRIPTS}/graphify-context.sh" build
+
       - name: Implement the task
         id: agent
         # Initial implementations can resume locally twice; keep time for the
@@ -816,6 +829,7 @@ jobs:
         timeout-minutes: ${{ inputs.task_mode == 'implementation' && 110 || 35 }}
         working-directory: ${{ github.workspace }}
         env:
+          CENTRAL_GRAPHIFY_ENABLED: ${{ inputs.graphify }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
@@ -937,7 +951,11 @@ jobs:
           else
             start_diagnostic_attempt
             rc=0
-            bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$(cat "${INSTRUCTIONS_FILE}")" || rc=$?
+            prompt="$(cat "${INSTRUCTIONS_FILE}")"
+            if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
+              prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
+            fi
+            bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
             guard_rc=0
             finish_diagnostic_attempt "$rc" || guard_rc=$?
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
@@ -945,6 +963,540 @@ jobs:
             fi
             exit "$guard_rc"
           fi
+
+      - name: Summarize Graphify usage
+        if: always() && inputs.graphify && steps.agent.outcome != 'skipped'
+        run: |
+          count=0
+          if [ -f "${RUNNER_TEMP}/central-graphify-query-count" ] && [ ! -L "${RUNNER_TEMP}/central-graphify-query-count" ]; then
+            count="$(grep -cE '^[0-9]+
+        id: capture
+        if: steps.agent.outcome == 'success'
+        run: bash "${TRUSTED_SCRIPTS}/capture-implementation.sh"
+
+      - name: Checkpoint interrupted agent work
+        id: checkpoint
+        if: always() && steps.agent.outcome == 'failure' && env.PR_KIND != 'dependabot'
+        timeout-minutes: 5
+        working-directory: ${{ github.workspace }}
+        run: bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"
+
+      - name: Preserve a no-change remediation diagnosis
+        id: diagnosis
+        if: always() && (steps.capture.outcome == 'success' || (env.TASK_MODE == 'remediation' && steps.agent.outputs.diagnostic_incomplete == 'true')) && env.TASK_MODE != 'implementation'
+        working-directory: ${{ github.workspace }}
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --abbrev-ref HEAD)" = "${BRANCH}" ] || {
+            echo "::error::Agent did not finish on the authorised branch"
+            exit 1
+          }
+          # Only trusted capture can produce commits; no-change reports require a clean tree.
+          if [ ! -e "$(git rev-parse --git-path central-conflict-target)" ] &&
+             [ -z "$(git status --porcelain)" ] &&
+             [ "$(git rev-parse HEAD)" = "${BASE_SHA}" ] &&
+             [ "$(git rev-list --count "${BASE_SHA}..${BRANCH}")" -eq 0 ]; then
+            DIAG="${RUNNER_TEMP}/remediation-diagnosis"
+            mkdir -p "${DIAG}"
+            if [ -s "${PR_SUMMARY_FILE}" ]; then
+              head -c 16000 "${PR_SUMMARY_FILE}" >"${DIAG}/summary.md"
+            else
+              if [ "${TASK_MODE}" = revision ]; then
+                echo "::error::No-change revision did not produce a summary"
+                exit 1
+              fi
+              printf 'The agent made no safe code changes and did not provide a detailed diagnosis.\n' >"${DIAG}/summary.md"
+            fi
+            bash "${TRUSTED_SCRIPTS}/redact.sh" "${DIAG}"
+            echo "no_changes=true" >>"${GITHUB_OUTPUT}"
+            echo "::notice::No safe patch produced. Trusted orchestration will decide whether a bounded CI retry is appropriate."
+          fi
+
+      - name: Upload no-change remediation diagnosis
+        id: upload_diagnosis
+        if: always() && steps.diagnosis.outputs.no_changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/remediation-diagnosis/summary.md
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Export changes as restricted artifact
+        id: export
+        if: always() && steps.diagnosis.outputs.no_changes != 'true' && ((steps.agent.outcome == 'success' && steps.capture.outcome == 'success') || steps.checkpoint.outcome == 'success')
+        working-directory: ${{ github.workspace }}
+        env:
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+        run: bash "${TRUSTED_SCRIPTS}/export-changes.sh"
+
+      - name: Upload implementation artifact
+        id: upload
+        if: always() && steps.export.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencode-implementation${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ env.ARTIFACT_DIR }}
+          retention-days: 7
+
+      - name: Collect and redact failure diagnostics
+        id: diagnostics
+        if: failure()
+        working-directory: ${{ github.workspace }}
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          DIAG="${RUNNER_TEMP}/opencode-diagnostics"
+          rm -rf "${DIAG}"
+          mkdir -p "${DIAG}"
+          if [ -d "$HOME/.local/share/opencode/log" ]; then
+            # shellcheck disable=SC2012
+            LATEST_LOG="$(ls -t "$HOME/.local/share/opencode/log/"*.log 2>/dev/null | head -n 1 || true)"
+            [ -z "${LATEST_LOG}" ] || tail -n 200 "${LATEST_LOG}" >"${DIAG}/opencode-log-tail.txt"
+          fi
+          git diff --name-only "${BASE_SHA}...HEAD" >"${DIAG}/changed-files.txt" 2>/dev/null || true
+          git status --porcelain >"${DIAG}/status.txt" 2>/dev/null || true
+          bash "${TRUSTED_SCRIPTS}/redact.sh" "${DIAG}"
+
+      - name: Upload failure diagnostics
+        if: failure() && steps.diagnostics.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencode-task-${{ needs.authorise.outputs.task_mode }}-${{ needs.authorise.outputs.issue_number }}-${{ needs.authorise.outputs.comment_id }}-diagnostics
+          path: ${{ runner.temp }}/opencode-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  validate:
+    name: C. Validate implementation artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [authorise, implement]
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.implement.outputs.artifact_ready == 'true'
+    permissions:
+      contents: read
+    env:
+      TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
+      ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
+      BRANCH: ${{ needs.authorise.outputs.branch }}
+      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
+      PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
+      COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
+      DEPENDABOT_REVISION_ENABLED: ${{ inputs.dependabot_revision_enabled }}
+    steps:
+      - name: Check out target repository at pinned base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.authorise.outputs.base_sha }}
+          path: target
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check out trusted central automation
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify trusted automation revision
+        env:
+          AUTOMATION_REPO: ${{ github.workspace }}/automation
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Download implementation artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-implementation${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/opencode-implementation
+      - name: Validate and re-export
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/opencode-implementation
+          TRUSTED_REPO: ${{ github.workspace }}/target
+          WORK_DIR: ${{ runner.temp }}/validate-work
+          VALIDATED_OUT: ${{ runner.temp }}/opencode-validated
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+        run: bash automation/scripts/opencode-ai-task/validate-changes.sh
+      - name: Upload validated artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencode-validated${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/opencode-validated
+          retention-days: 7
+
+  publish:
+    name: D. Publish initial PR or revision
+    outputs:
+      target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
+      published_head: ${{ steps.publish_result.outputs.published_head }}
+      publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
+      revision_head: ${{ steps.revision_complete.outputs.revision_head }}
+      revision_recorded: ${{ steps.revision_complete.outputs.recorded }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [authorise, implement, validate]
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.validate.result == 'success'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
+      ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
+      STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
+      BRANCH: ${{ needs.authorise.outputs.branch }}
+      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
+      PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
+      COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
+      DEPENDABOT_REVISION_ENABLED: ${{ inputs.dependabot_revision_enabled }}
+      REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
+      ATTEMPT: ${{ needs.authorise.outputs.attempt }}
+      EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
+      FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
+      DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+      PR_DRAFT: 'true'
+      PR_CHECKPOINT: ${{ needs.implement.result != 'success' && 'true' || 'false' }}
+    steps:
+      - name: Check out target repository at pinned base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.authorise.outputs.base_sha }}
+          path: target
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check out trusted central automation
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify trusted automation revision
+        env:
+          AUTOMATION_REPO: ${{ github.workspace }}/automation
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Download validated artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-validated${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/opencode-validated
+      - name: Apply and revalidate
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/opencode-validated
+          TRUSTED_REPO: ${{ github.workspace }}/target
+          WORK_DIR: ${{ runner.temp }}/publish-work
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          WORK="$(bash automation/scripts/opencode-ai-task/apply-validated.sh | sed -n 's/^WORK=//p')"
+          echo "PUBLISH_WORK=${WORK}" >>"${GITHUB_ENV}"
+      - name: Mint GitHub App publication token
+        id: app-token
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        if: env.APP_ID != '' && env.APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Push branch and publish task result
+        id: publish_result
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          USING_APP_TOKEN: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
+          REPOSITORY: ${{ github.repository }}
+          PUBLISH_WORK: ${{ env.PUBLISH_WORK }}
+          ARTIFACT_DIR: ${{ runner.temp }}/opencode-validated
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          PUBLICATION_RESULT_FILE: ${{ runner.temp }}/opencode-publication-result
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash automation/scripts/opencode-ai-task/publish-pr.sh
+      - name: Record completed revision on the pull request
+        id: revision_complete
+        if: needs.authorise.outputs.task_mode == 'revision' && (needs.implement.result == 'success' || needs.implement.outputs.checkpoint_ready == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUMMARY_FILE: ${{ runner.temp }}/opencode-validated/pr-summary.md
+          RESULT_FILE: ${{ runner.temp }}/opencode-publication-result
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
+          . automation/scripts/opencode-ai-task/lib.sh
+          verify_published_head "$COMMIT_SHA" "$BASE_SHA"
+          if [ "${{ needs.implement.result }}" = success ]; then
+            status=completed
+          else
+            status=checkpoint-pending-ci
+          fi
+          STATUS="$status" COMMIT_SHA="${COMMIT_SHA}" \
+            bash automation/scripts/opencode-ai-task/revision-status.sh
+          if [ "$status" = completed ] || [ "${{ needs.implement.outputs.diagnostic_incomplete }}" = true ]; then
+            echo "revision_head=${COMMIT_SHA}" >>"${GITHUB_OUTPUT}"
+          fi
+          echo "recorded=true" >>"${GITHUB_OUTPUT}"
+
+      - name: Record completed remediation on the pull request
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUMMARY_FILE: ${{ runner.temp }}/opencode-validated/pr-summary.md
+          RESULT_FILE: ${{ runner.temp }}/opencode-publication-result
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
+          . automation/scripts/opencode-ai-task/lib.sh
+          verify_published_head "$COMMIT_SHA" "$BASE_SHA"
+          STATUS=completed HEAD_SHA="${COMMIT_SHA}" EPISODE_SHA="${EPISODE_SHA}" \
+            ATTEMPT="${ATTEMPT}" MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
+            FAILED_CHECKS="${FAILED_CHECKS}" \
+            STATUS_COMMENT_ID="${STATUS_COMMENT_ID}" \
+            bash automation/scripts/opencode-ai-task/remediation-status.sh
+
+  notify:
+    outputs:
+      revision_head: ${{ steps.reconcile_publication.outputs.revision_head || steps.no_change_revision.outputs.revision_head }}
+    name: Report task failure or no-change diagnosis
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [authorise, implement, validate, publish]
+    if: always() && (failure() || needs.implement.outputs.diagnosis_only == 'true') && needs.authorise.outputs.proceed == 'true'
+    permissions:
+      issues: write
+      pull-requests: write
+      contents: read
+      actions: write
+      checks: read
+    env:
+      EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+      TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
+      ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
+      STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
+      BRANCH: ${{ needs.authorise.outputs.branch }}
+      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
+      PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
+      COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
+      DEPENDABOT_REVISION_ENABLED: ${{ inputs.dependabot_revision_enabled }}
+      REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
+      ATTEMPT: ${{ needs.authorise.outputs.attempt }}
+      EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
+      FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
+      CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+      REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
+      REMEDIATION_EVENT: ${{ inputs.remediation_event }}
+      DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+    steps:
+      - name: Check out trusted central automation
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify trusted automation revision
+        env:
+          AUTOMATION_REPO: ${{ github.workspace }}/automation
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Reconcile a published revision or remediation without rerunning the agent
+        id: reconcile_publication
+        if: needs.publish.outputs.published_head != '' && needs.publish.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PUBLISHED_HEAD: ${{ needs.publish.outputs.published_head }}
+          PUBLICATION_VERIFIED: ${{ needs.publish.outputs.publication_verified }}
+          IMPLEMENT_RESULT: ${{ needs.implement.result }}
+          DIAGNOSTIC_INCOMPLETE: ${{ needs.implement.outputs.diagnostic_incomplete }}
+        run: |
+          set -euo pipefail
+          . automation/scripts/opencode-ai-task/lib.sh
+          [[ "$PUBLISHED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$PUBLICATION_VERIFIED" = true ] && verify_published_head "$PUBLISHED_HEAD" "$BASE_SHA"; then
+            if [ "$TASK_MODE" = revision ]; then
+              status=checkpoint-pending-ci
+              if [ "$IMPLEMENT_RESULT" = success ]; then status=completed; fi
+              STATUS="$status" COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
+              if [ "$status" = completed ] || [ "$DIAGNOSTIC_INCOMPLETE" = true ]; then
+                echo "revision_head=$PUBLISHED_HEAD" >> "$GITHUB_OUTPUT"
+              fi
+            elif [ "$TASK_MODE" = remediation ]; then
+              if [ "$IMPLEMENT_RESULT" = success ]; then
+                STATUS=completed HEAD_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/remediation-status.sh
+              else
+                echo "::notice::Remediation checkpoint published; await CI on the new head."
+              fi
+            fi
+            echo "::notice::Recovered publication reporting; no new agent or push."
+          else
+            echo "::warning::A trusted push occurred but final verification did not complete; do not replay automatically."
+            if [ "$TASK_MODE" = revision ]; then
+              STATUS=published-pending-reconciliation COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
+            elif [ "$TASK_MODE" = remediation ]; then
+              STATUS=escalated HEAD_SHA="$PUBLISHED_HEAD" REASON="A trusted push succeeded but final verification is unresolved. Inspect the current head and CI rather than rerunning the agent." bash automation/scripts/opencode-ai-task/remediation-status.sh
+            fi
+            exit 1
+          fi
+      - name: Download no-change remediation diagnosis
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/remediation-diagnosis
+
+      - name: Escalate no-change remediation with agent diagnosis
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md"
+          # A successful no-change completion review is not a failed CI repair.
+          # Re-read live head/checks using the same authorised episode before
+          # recording readiness. Any uncertainty remains an escalation.
+          if [ "${{ needs.implement.result }}" = success ] && [ "${REMEDIATION_EVENT}" = checks-passed ] &&
+             grep -Fxq 'Completion review: complete' "${SUMMARY_FILE}"; then
+            GATE_OUT="$(REMEDIATION_EVENT=checks-passed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" \
+              CURRENT_RUN_ID="${RUN_ID}" REPOSITORY="${REPOSITORY}" PR_NUMBER="${PR_NUMBER}" \
+              REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
+              APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
+              bash automation/scripts/opencode-ai-task/remediation-gate.sh)"
+            if grep -Eq '^proceed=true.*action=(remediate|close-episode)$' <<<"${GATE_OUT}" &&
+               grep -Fxq "base_sha=${BASE_SHA}" <<<"${GATE_OUT}"; then
+              STATUS=ready-for-review HEAD_SHA="${BASE_SHA}" SUMMARY_FILE="${SUMMARY_FILE}" \
+                bash automation/scripts/opencode-ai-task/remediation-status.sh
+              exit 0
+            fi
+          fi
+          if [ "${REMEDIATION_EVENT}" = checks-failed ] &&
+             SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
+            exit 0
+          fi
+          STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+            REASON="No safe patch was produced; no eligible first-attempt CI retry remains. Human review required." \
+            SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
+            bash automation/scripts/opencode-ai-task/remediation-status.sh
+          echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
+
+      - name: Record failed remediation and dispatch a bounded retry
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "${ATTEMPT}" -ge "${REMEDIATION_MAX_ATTEMPTS}" ] 2>/dev/null && [ -n "${REMEDIATION_MAX_ATTEMPTS}" ]; then
+            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+              bash automation/scripts/opencode-ai-task/remediation-status.sh
+            echo "::notice::Remediation limit reached for PR #${PR_NUMBER}; escalated to a human."
+            exit 0
+          fi
+          STATUS=failed MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+            bash automation/scripts/opencode-ai-task/remediation-status.sh
+          if [ -z "${CALLER_WORKFLOW}" ]; then
+            echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
+            exit 0
+          fi
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" --arg head "${EXPECTED_CONFLICT_HEAD}" --arg base "${EXPECTED_CONFLICT_BASE}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,conflict_head:$head,conflict_base:$base,dry_run:"false"}}' |
+            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
+          echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
+      - name: Download no-change revision report
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.outputs.diagnosis_only == 'true' && needs.implement.result == 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-remediation-diagnosis${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
+          path: ${{ runner.temp }}/remediation-diagnosis
+      - name: Record validated no-change revision
+        id: no_change_revision
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.outputs.diagnosis_only == 'true' && needs.implement.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq 'select(.state == "open") | .head.sha')"
+          if [ "$current" = "$BASE_SHA" ] && grep -Fxq "Revision review: complete" "${RUNNER_TEMP}/remediation-diagnosis/summary.md"; then
+            STATUS=completed NO_CHANGES=1 COMMIT_SHA="$BASE_SHA" SUMMARY_FILE="${RUNNER_TEMP}/remediation-diagnosis/summary.md" \
+              bash automation/scripts/opencode-ai-task/revision-status.sh
+            echo "revision_head=${BASE_SHA}" >>"${GITHUB_OUTPUT}"
+          else
+            STATUS=failed bash automation/scripts/opencode-ai-task/revision-status.sh
+            exit 1
+          fi
+      - name: Record failed revision on the pull request
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          STATUS: failed
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash automation/scripts/opencode-ai-task/revision-status.sh
+      - name: Dispatch bounded conflict recovery after a revision
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && needs.publish.outputs.published_head == '' && inputs.caller_workflow != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The remediation gate independently verifies a dirty, authorised
+          # PR and enforces the existing per-episode attempt limit.
+          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
+            gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
+      - name: Comment on the source issue
+        if: needs.authorise.outputs.task_mode == 'implementation'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          IMPLEMENT_RESULT: ${{ needs.implement.result }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash automation/scripts/opencode-ai-task/notify-failure.sh
+ "${RUNNER_TEMP}/central-graphify-query-count" || true)"
+          fi
+          printf '\nGraphify queries attempted (advisory agent telemetry): %s\n' "$count" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Capture successful coding-agent changes
         id: capture
