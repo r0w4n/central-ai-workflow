@@ -148,10 +148,20 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
+      - name: Mint scoped issue closure App token
+        id: closure-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
       - name: Resume opted-in native merge after handover
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
           MERGE_RECOVERY: 'true'
           AUTO_MERGE_ENABLED: 'true'
           PR_NUMBER: ${{ matrix.pr }}
@@ -209,17 +219,19 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - uses: actions/create-github-app-token@v3
+      - name: Mint scoped issue closure App token
         id: closure-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
-          permission-pull-requests: write
+          permission-issues: write
       - name: Recover verified issue closures
         env:
           GH_TOKEN: ${{ github.token }}
-          MERGE_TOKEN: ${{ steps.closure-token.outputs.token }}
+          ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           CENTRAL_SHA: ${{ job.workflow_sha }}

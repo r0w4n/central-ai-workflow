@@ -61,6 +61,28 @@ def app_api(endpoint, *args):
     return json.loads(raw)
 
 
+ISSUE_PERMISSION_HELP = (
+    "Check that the publication GitHub App has Repository permissions > Issues: Read and write, "
+    "the installation includes this repository, and the installation owner has approved the new permission. "
+    "Use issue-closure recovery after fixing access; do not rerun the implementation or remerge the PR."
+)
+
+
+def patch_issue_closed(endpoint):
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN", "")
+    require(bool(token), "Issue closure App token unavailable. " + ISSUE_PERMISSION_HELP)
+    result = subprocess.run(
+        ["gh", "api", endpoint, "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"],
+        env={**os.environ, "GH_TOKEN": token}, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        if re.search(r"\bHTTP (401|403|404)\b", result.stderr):
+            raise policy.ReviewPolicyError("GitHub refused issue closure. " + ISSUE_PERMISSION_HELP)
+        raise policy.ReviewPolicyError(
+            "GitHub issue closure request failed; inspect the verified issue before retrying recovery.")
+    return json.loads(result.stdout)
+
+
 def native_pr():
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/", 1)
     result = app_api("graphql", "-f", "query=" + """
@@ -225,7 +247,7 @@ def complete_issue(p, number, commit, body_digest):
     require(not any(e.get("event") == "reopened"
                     and (e.get("created_at") or "") >= current["merged_at"] for e in events),
             "Issue was deliberately reopened after merge")
-    updated = app_api(endpoint, "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=completed")
+    updated = patch_issue_closed(endpoint)
     require(updated.get("state") == "closed" and updated.get("state_reason") == "completed",
             "GitHub did not confirm issue closure")
     require(policy.api(endpoint).get("state") == "closed", "Issue closure could not be verified")
