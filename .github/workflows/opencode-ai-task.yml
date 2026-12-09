@@ -966,10 +966,11 @@ jobs:
 
       - name: Summarize Graphify usage
         if: always() && inputs.graphify && steps.agent.outcome != 'skipped'
+        continue-on-error: true
         run: |
           count=0
           if [ -f "${RUNNER_TEMP}/central-graphify-query-count" ] && [ ! -L "${RUNNER_TEMP}/central-graphify-query-count" ]; then
-            count="$(grep -cE '^[0-9]+$' "${RUNNER_TEMP}/central-graphify-query-count" || true)"
+            count="$(head -c 65536 "${RUNNER_TEMP}/central-graphify-query-count" | grep -cE '^[0-9]+$' || true)"
           fi
           printf '\nGraphify queries attempted (advisory agent telemetry): %s\n' "$count" >>"$GITHUB_STEP_SUMMARY"
 
