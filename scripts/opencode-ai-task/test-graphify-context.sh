@@ -4,7 +4,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/graphify-context.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d /var/tmp/central-graphify-test.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 export GITHUB_WORKSPACE="$tmp/target" RUNNER_TEMP="$tmp/runner" TRUSTED_SCRIPTS="$here"
 export CENTRAL_GRAPHIFY_ENABLED=true
