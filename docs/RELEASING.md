@@ -1,35 +1,29 @@
 # Releasing and updating consumers
 
-1. Develop central changes on a branch and open a pull request. Never place
-   unreviewed automation directly on `main`.
-2. Run shell syntax checks, actionlint, and the complete regression suite.
-3. Review trust-boundary, permission, model-policy, and artifact-format changes
-   explicitly. Merge only after the required central checks pass.
-4. Record the reviewed commit SHA from `main`. A release tag may aid discovery,
-   but consumers must pin the full SHA rather than the mutable tag.
-5. Update each caller's `uses:` value to that SHA in its own reviewed PR. Do
-   not change only a duplicated script ref: the workflow itself derives the
-   trusted script checkout from its defining SHA.
-6. When migrating from a removed or changed interface, merge central first,
-   record its reviewed `main` SHA, update the consumer PR from its provisional
-   pin to that exact SHA, and document any required consumer-owned local action.
-7. Run caller dry-run, then a controlled live end-to-end test. Confirm the PR
-   records the expected central SHA, complexity, and model. Add an authorised
-   `/ai revise` comment and confirm a new commit lands on the same PR, normal
-   checks rerun, and any configured preview updates.
-8. For a coordinated Central/consumer revision release, open the Central PR
-   first. Pin the consumer PR provisionally to the reviewed Central PR head so
-   hosted caller validation can run. Merge Central, replace the consumer pin
-   with Central's reviewed `main` merge commit, rerun validation, then merge
-   the consumer. Never merge a consumer with only an unmerged provisional pin
-   or mutable tag/branch reference.
-9. When adopting checkpoint recovery, review a controlled failure run as well
-   as a successful run: confirm that a changed tree becomes a restricted
-   artifact, passes fresh-runner validation, and opens only a draft recovery
-   PR. Confirm a protected-path checkpoint is rejected and no incomplete work
-   reaches the default branch. Consumers need no new workflow input, but should
-   update their agent guidance for focused checks and fresh browser builds.
+1. Develop central changes on a branch, open a PR, run shell syntax checks,
+   actionlint and the regression suite, and review trust boundaries and
+   permissions. Merge only after the required central checks pass.
+2. Keep central `main` protected. Consumers that follow `@main` receive only
+   reviewed central changes. GitHub resolves each reusable workflow run to an
+   immutable `job.workflow_sha`; central verifies that checkout before using
+   its scripts.
+3. For a changed central interface, merge central first, then update the thin
+   consumer caller in its own reviewed PR. Update the AI task, review,
+   reconciliation and branch-sync callers together. The consumer retains its
+   own setup, CI, caches and preview workflows.
+4. Run a controlled live end-to-end trial. Confirm the resolved central SHA,
+   exact PR head and base, required consumer checks, passing independent
+   review claim, branch ancestry, and native merge outcome. A green Actions
+   run alone does not establish that delivery completed.
+5. For an immutable release, record the reviewed 40-character `main` commit
+   SHA and change all related consumer `uses:` references to that SHA in one
+   reviewed consumer PR. Never pin to an unmerged central branch or mutable
+   tag. To migrate back, change all related callers to protected `@main`
+   together and repeat the live trial.
+6. When adopting checkpoint recovery, test a controlled failure and confirm
+   restricted-artifact validation opens a draft recovery PR only. A separate
+   exact-head CI and independent review must pass before an opted-in merge.
 
-Before merging a consumer migration that references an unmerged central branch,
-replace the provisional SHA with the final reviewed release commit and repeat
-dry-run validation.
+An auto-merge opt-in belongs in the consumer's bounded-review caller. Central
+does not replace consumer CI or bypass native branch protection. A human veto,
+stale review, moving base or unresolved conflict keeps the PR unmerged.

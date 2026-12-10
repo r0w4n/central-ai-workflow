@@ -132,6 +132,24 @@ class EventRecovery(unittest.TestCase):
             dates.now.side_effect = lambda _: hub.now
             reconcile.watch()
 
+    def test_behind_branch_does_not_reserve_review_until_synchronized(self):
+        hub = GitHub()
+        api = hub.api
+        status = "diverged"
+        def compare(endpoint):
+            if "/git/ref/heads/" in endpoint:
+                return {"object": {"sha": hub.p["base"]["sha"]}}
+            if "/compare/" in endpoint:
+                return {"status": status}
+            return api(endpoint)
+        hub.api = compare
+        with patch.dict(os.environ, {"SYNC_BEFORE_REVIEW": "true"}):
+            self.run_controller(hub)
+            self.assertEqual(hub.dispatches, [])
+            status = "ahead"
+            self.run_controller(hub)
+            self.assertEqual(len(hub.dispatches), 1)
+
     def test_ci_wakes_missing_registration_then_duplicate_is_noop(self):
         hub = GitHub()
         self.run_controller(hub)
@@ -140,11 +158,14 @@ class EventRecovery(unittest.TestCase):
         self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
         self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
 
-    def test_lost_dispatch_and_worker_failure_are_bounded_without_cron(self):
+    def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):
             with self.subTest(mode=mode):
                 hub = GitHub(mode)
-                self.run_controller(hub)
+                for _ in range(12):
+                    self.run_controller(hub)
+                    if any("recovery-escalated head=" in c["body"] for c in hub.comments):
+                        break
                 self.assertEqual(len(hub.dispatches), 3)
                 self.assertEqual(sum("recovery-escalated head=" in c["body"] for c in hub.comments), 1)
                 self.run_controller(hub)
@@ -158,7 +179,10 @@ class EventRecovery(unittest.TestCase):
     def test_restart_honors_persisted_reservation_grace(self):
         hub = GitHub()
         hub.comment(f"<!-- central-ai-chain-recovery run=9 attempt=1 head={HEAD} base={BASE} -->")
-        self.run_controller(hub)
+        for _ in range(4):
+            self.run_controller(hub)
+            if hub.dispatches:
+                break
         self.assertEqual(len(hub.dispatches), 1)
         self.assertGreaterEqual(hub.sleeps, 30)
         self.assertTrue(any("attempt=2 head=" in c["body"] for c in hub.comments))
@@ -173,16 +197,26 @@ class EventRecovery(unittest.TestCase):
                 self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
 
     def test_red_ci_and_ineligible_prs_do_not_spend_attempts(self):
-        for change in ("red", "draft", "fork", "author", "provenance"):
+        for change in ("red", "checkpoint", "fork", "author", "provenance"):
             with self.subTest(change=change):
                 hub = GitHub()
                 if change == "red": hub.green = False
-                if change == "draft": hub.p["draft"] = True
+                if change == "checkpoint":
+                    hub.p["draft"] = True
+                    hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
                 if change == "fork": hub.p["head"]["repo"]["full_name"] = "other/fork"
                 if change == "author": hub.p["user"]["login"] = "other"
                 if change == "provenance": hub.p["body"] = ""
                 self.run_controller(hub)
                 self.assertEqual(hub.dispatches, [])
+
+    def test_recovered_checkpoint_enters_review_discovery(self):
+        hub = GitHub()
+        hub.p["draft"] = True
+        hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
+        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=10 head={HEAD} -->")
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
 
     def test_check_api_eventual_visibility_needs_no_second_event(self):
         hub = GitHub()

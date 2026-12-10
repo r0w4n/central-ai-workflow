@@ -65,9 +65,13 @@ the four-stage patch-artifact architecture.
   timed-out agent so the existing restricted exporter can preserve it. The
   checkpoint is still untrusted until fresh-runner validation succeeds.
 - `publish-pr.sh` uses the same validated artifact path for all modes. Initial
-  mode creates one PR; revision and remediation modes append to the existing
-  branch only when the remote still equals the pinned base and never open
-  another PR.
+  mode creates one draft PR; revision and remediation modes append to the
+  existing branch only when the remote still equals the pinned base and never
+  open another PR. A resolved target conflict is published as a normal merge
+  commit whose first parent is the existing PR head.
+- `return-to-draft.sh` rechecks a pinned, authorised AI PR before an accepted
+  revision or remediation returns it to draft. The bounded review final stage
+  performs the sole ready-for-review handover.
 
 Scripts that run after the model are either snapshotted before model execution
 or freshly checked out from the central commit identified by

@@ -7,14 +7,13 @@ import time
 from datetime import datetime, timezone
 
 import review
-from recovery_policy import eligible, decide
+from recovery_policy import eligible, checkpoint_recovered, decide
 
-# One finite controller observes its dispatches through to a durable outcome.
-# No cron tick, workflow_run recursion, or human comment is needed to advance
-# an ambiguous dispatch or a failed pre-handoff worker. All state remains in
-# GitHub comments/runs, so interruption does not reset the attempt budget.
+# A short observation window absorbs CI visibility delays. Completion events
+# and the consumer's scheduled fallback resume durable reservations after it.
+# No run needs to occupy the workflow queue for hours while a reviewer works.
 POLL_SECONDS = 30
-WATCH_SECONDS = 5 * 60 * 60 + 50 * 60
+WATCH_SECONDS = 5 * 60 + 50
 CHECK_SETTLE_SECONDS = 5 * 60
 
 
@@ -58,7 +57,13 @@ def scan(wait_for_checks=False):
                 print(f"PR #{n}: skipped: {review.diagnostic(exc)}")
                 continue
             sha, base_sha = p["head"]["sha"], p["base"]["sha"]
+            if os.environ.get("SYNC_BEFORE_REVIEW") == "true" and (base_sha != review.base_tip() or not review.base_fresh(sha, base_sha)):
+                print(f"PR #{n}: waiting for branch synchronization")
+                continue
             comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+            if not checkpoint_recovered(p, comments):
+                print(f"PR #{n}: recovery checkpoint still pending")
+                continue
             action, attempt = decide(p, comments, runs, datetime.now(timezone.utc))
             print(f"PR #{n}: {action}")
             if action in ("active", "grace"):
@@ -122,7 +127,8 @@ def watch():
         if not pending:
             return
         if time.monotonic() >= deadline:
-            raise SystemExit("Review observation deadline reached; durable state retained")
+            print("Review observation window ended; durable state awaits the next event or scheduled scan")
+            return
         time.sleep(POLL_SECONDS)
 
 if __name__ == "__main__":

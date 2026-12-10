@@ -42,6 +42,13 @@ STATE_MARKER="<!-- central-ai-remediation pr=${PR_NUMBER} "
 PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" ||
   fail "could not read pull request #${PR_NUMBER}"
 HEAD_SHA="$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
+if [ -n "${EXPECTED_CONFLICT_HEAD:-}${EXPECTED_CONFLICT_BASE:-}" ]; then
+  [[ "${EXPECTED_CONFLICT_HEAD:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_CONFLICT_BASE:-}" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "invalid exact conflict snapshot"
+  [ "${HEAD_SHA}" = "${EXPECTED_CONFLICT_HEAD}" ] &&
+    [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA}")" = "${EXPECTED_CONFLICT_BASE}" ] ||
+    fail "confirmed conflict snapshot changed before remediation"
+fi
 BRANCH="$(jq -r '.head.ref // ""' <<<"${PR_DATA}")"
 if [[ "${BRANCH}" =~ ^ai/issue-([0-9]+)$ ]]; then
   ISSUE_NUMBER="${BASH_REMATCH[1]}"
@@ -77,11 +84,18 @@ STATE_MAX=""
 STATE_RUN_ID=""
 STATE_UPDATED_AT=0
 STATE_COMMENT_ID=""
-COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0])] | @tsv')" || {
+COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0]), .user.login] | @tsv')" || {
   echo "::error::Could not list PR #${PR_NUMBER} comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
   exit 1
 }
-while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY; do
+SYNC_CONFLICT_CONFIRMED=false
+SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=$(jq -r '.base.sha // ""' <<<"${PR_DATA}") -->"
+while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR; do
+  if [ "${COMMENT_AUTHOR}" = "${EXPECTED_PR_AUTHOR}" ] &&
+     [ "${COMMENT_BODY}" = "${SYNC_CONFLICT_MARKER}" ]; then
+    SYNC_CONFLICT_CONFIRMED=true
+  fi
+  [ "${COMMENT_AUTHOR:-github-actions[bot]}" = 'github-actions[bot]' ] || continue
   case "${COMMENT_BODY}" in
     "<!-- central-ai-remediation pr=${PR_NUMBER} "*) ;;
     "<!-- central-ai-revision "*)
@@ -144,10 +158,17 @@ HEAD_SHA_NOW="$(jq -r '.head.sha // ""' <<<"${PR_DATA_NOW}")"
 if [ "${HEAD_SHA_NOW}" != "${HEAD_SHA}" ]; then
   fail "pull request #${PR_NUMBER} head changed while check runs were being evaluated (${HEAD_SHA:0:12} -> ${HEAD_SHA_NOW:0:12}); the evaluation is stale and must be retried"
 fi
+if [ -n "${EXPECTED_CONFLICT_BASE:-}" ] &&
+   [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA_NOW}")" != "${EXPECTED_CONFLICT_BASE}" ]; then
+  fail "confirmed conflict base changed during remediation gate"
+fi
 # mergeable is null while GitHub is still computing; treat that as pending
 # verification, never as a green result.
 MERGEABLE="$(jq -r 'if .mergeable == null then "" else (.mergeable | tostring) end' <<<"${PR_DATA_NOW}")"
 MERGEABLE_STATE="$(jq -r '.mergeable_state // ""' <<<"${PR_DATA_NOW}")"
+if [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA_NOW}")" != "$(jq -r '.base.sha // ""' <<<"${PR_DATA}")" ]; then
+  SYNC_CONFLICT_CONFIRMED=false
+fi
 
 # --- Relation of the current head to the episode's last known head ------------
 # Old failure comments may have an empty head= field. Use the recorded
@@ -209,6 +230,7 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_PENDING_CHECKS="${PENDING_TOTAL}" \
   GATE_PR_MERGEABLE="${MERGEABLE}" \
   GATE_PR_MERGEABLE_STATE="${MERGEABLE_STATE}" \
+  GATE_SYNC_CONFLICT_CONFIRMED="${SYNC_CONFLICT_CONFIRMED}" \
   GATE_REVISION_STATUS="${REVISION_STATUS}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \

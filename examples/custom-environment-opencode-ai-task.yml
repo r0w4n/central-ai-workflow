@@ -38,6 +38,14 @@ on:
         required: false
         default: '3'
         type: string
+      conflict_head:
+        description: Exact PR head for a confirmed sync conflict
+        required: false
+        type: string
+      conflict_base:
+        description: Exact target head for a confirmed sync conflict
+        required: false
+        type: string
       dry_run:
         description: Run authorisation checks only
         required: false
@@ -68,7 +76,7 @@ jobs:
        github.event.changes.status.from.category == 'backlog' &&
        github.event.status.category == 'planned') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request)
-    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@<CENTRAL_RELEASE_SHA>
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
     with:
       task_mode: ${{ github.event_name == 'issue_comment' && 'revision' || inputs.task_mode || 'implementation' }}
       issue_number: ${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}
@@ -76,6 +84,8 @@ jobs:
       comment_id: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}
       remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
+      conflict_head: ${{ inputs.conflict_head || '' }}
+      conflict_base: ${{ inputs.conflict_base || '' }}
       # Used to dispatch bounded automatic retries after a failed attempt.
       caller_workflow: opencode-ai-task.yml
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

@@ -48,13 +48,46 @@ pipeline accepts it with the full feedback preserved, and that multiline
 unknown commands keep the key=value deny protocol single-line.
 `test-revision-publish.sh` proves two consecutive comments add commits to one
 existing PR branch, no second PR is created, and a concurrent head update is
-refused without overwriting it. Static checks cover event routing, per-PR
-concurrency, App publication, protected paths, failure status, the absence of
+refused without overwriting it. It also verifies that a resolved conflict is
+published as a two-parent merge retaining the original PR head and target.
+`test_branch_lifecycle.py` checks draft transition after a pinned request,
+exact-snapshot handover and owner discussion freshness,
+draft and ready PR discovery, native update preconditions and confirmed-conflict
+handoff, and verifies that trusted draft transitions use the scoped App token
+after reading the PR with the Actions token. Static checks cover event routing,
+per-PR concurrency, App publication, protected paths, failure status, the absence of
 consumer build logic, and that the revision task spec receives the complete
 unmodified comment. `test-consumer-setup-actions.sh` exercises a revision head
 that predates its local setup action, nested local action resolution, exact
 restoration of an older head's action files, and failure when the caller has no
 setup action.
+
+For a hosted branch-sync trial, capture the authoritative target ref before
+and after the run. For every eligible open PR, verify that the target commit is
+an ancestor of the resulting head. Check the per-PR outcome in the job log:
+`updated` must name a two-parent merge commit, `current` must name the live
+target, and `deferred` or `conflicted` must be followed by the relevant
+completion event or bounded remediation. Rerun the controller on the same
+target and confirm it makes no new branch commits. A green workflow alone is
+not evidence that its PR branches became current.
+
+Before release, exercise the new lifecycle in an isolated consumer repository:
+create a draft AI PR, pass CI and bounded review, observe App-authored ready
+handover, simulate cancellation after a passing claim and a failed ready
+operation and verify reconciliation retries without another AI review,
+including an opted-in native merge, complete a checkpoint remediation and
+verify review discovery after branch synchronization, advance the base for
+both a clean merge and a text conflict on draft and ready PRs, and
+verify exact-head CI/review, branch protection and any required human approval
+on the resulting merge commits. Opted-in native auto-merge must still reject
+stale review, moving-base and human-veto cases.
+Generate several overlapping CI completions while a review is active and
+confirm the reconciliation queue coalesces wake-ups, then verify a later
+completion resumes the exact-head merge after ready-for-review checks finish.
+Inspect the PR state, branch ancestry, latest required checks, review claim,
+and merge commit rather than relying on a green workflow conclusion alone.
+Local tests simulate the GitHub API and Git history; they do not prove hosted
+event delivery or branch-protection behavior.
 
 The status-driven implementation trigger has dedicated coverage.
 `test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo
@@ -141,3 +174,5 @@ a different failed workflow. Actual retry candidates come from paginated live
 exact-head runs; foreign repositories/branches/PRs, stale heads, successful or
 pending runs, and prior reruns are rejected. The sticky retry reservation remains
 single-use and records the actual failed run, not the source event's diagnostic ID.
+
+`test-graphify-context.sh` uses a fixture CLI with the real extraction sandbox to check default-off behavior, clean checkout provenance, read-only extraction, model-secret exclusion, bounded query arguments, dirty-tree and changed-commit refusal, checkpoint regeneration and failure invalidation. It does not prove the pinned upstream package runs successfully; exercise an opt-in hosted consumer run and check the Graphify build duration, query count, existing diagnostics and normal QA before release. Compare matched enabled/disabled tasks using provider-reported token usage when available and end-to-end duration; do not treat a graph build alone as proof of agent benefit.

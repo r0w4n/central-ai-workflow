@@ -1,5 +1,6 @@
 # Install alongside bounded-review.yml (named adversarial-review.yml in the
-# consumer). Pin BOTH callers to the same reviewed full central release SHA.
+# consumer). Follow protected central main in both callers, or pin both to the
+# same reviewed full central release SHA and update them together.
 name: Reconcile missing AI reviews
 on:
   workflow_run:
@@ -28,3 +29,7 @@ jobs:
       approved_base: ${{ github.event.repository.default_branch }}
       required_checks: '["CI"]'
       review_router: adversarial-review.yml
+      handover_recovery: true
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
