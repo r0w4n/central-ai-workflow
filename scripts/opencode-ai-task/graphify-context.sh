@@ -111,6 +111,7 @@ PY
     scratch="$(mktemp -d /tmp/central-graphify-query.XXXXXX)"
     trap 'rm -rf "$scratch"' EXIT
     rc=0
+    printf 'started\n' >>"$RUNNER_TEMP/central-graphify-query-count"
     (cd "$GITHUB_WORKSPACE" && env -i PATH=/usr/bin:/bin HOME="$scratch" \
       GRAPHIFY_OUT="$out" GRAPHIFY_BACKEND=none GRAPHIFY_NO_AUTO_REFRESH=1 \
       GRAPHIFY_QUERY_LOG_DISABLE=1 PYTHONDONTWRITEBYTECODE=1 \
