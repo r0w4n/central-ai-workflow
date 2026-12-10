@@ -20,3 +20,31 @@ Only the latest successful bounded review can supply a candidate. The separate g
 Before opting in, configure native branch protection/rulesets to require all of the caller's mandatory checks with **Require branches to be up to date before merging** enabled. The publication App must not have a protection bypass. The gate independently checks native strict protection and the App's GitHub-reported ability to bypass rules. It requires the reviewed base to be an ancestor of the reviewed head and still be the current branch tip. Native GitHub squash merge uses the exact reviewed head SHA and still enforces repository rules. No direct push to the protected branch, no fake approving reviews, no admin merge, no retry on refusal. Using the scoped App token rather than the default Actions token permits ordinary push-triggered deployment workflows.
 
 GitHub's native merge API atomically guards the head, not the base or discussion. The gate re-reads these, human vetoes, and native protection immediately before merging, serialises automation merges per target branch with GitHub's bounded pending queue, and requires strict native checks to protect against a concurrent base update. It cannot atomically guard human comment/label changes in that final API interval. A newer base requires fresh CI and independent review on an updated branch; this version does not automatically rebase, bypass or silently adopt it. GitHub's queue allows up to 100 pending merges; a larger burst can cancel additional jobs and requires manual recovery. API permission/protection failures stop and report for manual review. Verify actual repository protection and App compatibility before enabling; no settings are modified by this workflow.
+
+## Issue closure and rollout
+
+The direct merge, merge recovery, and issue-closure recovery paths use a
+separate App installation token scoped to the consumer repository with
+**Issues: Read and write**. The token used for native merge keeps its existing
+permissions; consumer workflow tokens do not need Issues write. Failure to
+mint or use the closure token cannot prevent an otherwise eligible native
+merge, but verified closure failures are reported separately.
+
+1. In the publication App's settings on GitHub, open **Permissions &
+   events → Repository permissions → Issues**, select **Read and write**,
+   and save. The installation owner must approve the permission update
+   through GitHub's approval prompt or email. Verify the installation
+   includes the consumer repository. See [GitHub's App update guide](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration).
+2. After normal review and merge, consumers following protected central main
+   pick up the change on new runs. Consumers using immutable refs should
+   update the bounded-review and reconciliation callers to the reviewed
+   full central SHA. Do not grant Issues write to the consumer workflow token.
+3. To verify on a live consumer, observe the next authorized auto-merge:
+   confirm the PR landed on the default branch and its linked issue was
+   closed as completed. For a prior eligible merge, use the existing
+   scheduled reconciliation or have the repository owner run the consumer's
+   reconciliation workflow manually with handover recovery enabled. Verify
+   that the recovery job closed the issue against the existing merge commit,
+   without a new native merge or implementation run. A changed issue body,
+   deliberate reopening, or missing trusted merge evidence still blocks
+   closure.

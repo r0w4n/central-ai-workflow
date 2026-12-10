@@ -514,6 +514,11 @@ implementation checkpoints become reviewable after a trusted
 ready-for-review remediation status; later branch updates require fresh CI
 and review but do not reinstate the historical checkpoint block.
 
+Automatic issue closure after a verified merge additionally requires **Issues:
+Read and write** on the publication GitHub App installation, not on the
+consumer workflow token. See [issue closure and rollout](docs/bounded-review.md#issue-closure-and-rollout)
+for permission approval and recovery of eligible previously merged issues.
+
 To synchronize AI branches, install
 [the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
 review callers, all using the protected central `main` branch or the same

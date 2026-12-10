@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import re
+import subprocess
 import sys
 import unittest
 from contextlib import ExitStack
@@ -192,14 +194,18 @@ class MergeGateTests(unittest.TestCase):
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT, "merged_at": "2026-12-06T19:24:07Z"}
         repo = {"default_branch": "main"}
         closed = {**issue, "state": "closed", "state_reason": "completed"}
-        with patch.object(review, "api", side_effect=[merged, repo, issue, closed]), \
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, closed]), \
              patch.object(review, "pages", return_value=[[]]), \
-             patch.object(merge, "app_api", return_value=closed) as api:
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")) as api:
             self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
-            api.assert_called_once_with("repos/r0w4n/example/issues/3", "-X", "PATCH",
-                                        "-f", "state=closed", "-f", "state_reason=completed")
+            args, kwargs = api.call_args
+            self.assertEqual(args[0], ["gh", "api", "repos/r0w4n/example/issues/3", "-X", "PATCH",
+                                       "-f", "state=closed", "-f", "state_reason=completed"])
+            self.assertEqual(kwargs["env"]["GH_TOKEN"], "closure-only")
         with patch.object(review, "api", side_effect=[merged, repo, closed]), \
-             patch.object(merge, "app_api") as api:
+             patch.object(merge, "patch_issue_closed") as api:
             self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "already closed")
             api.assert_not_called()
         for candidate, repository, linked in (
@@ -209,13 +215,13 @@ class MergeGateTests(unittest.TestCase):
             (merged, repo, {**issue, "body": "changed"}),
         ):
             with patch.object(review, "api", side_effect=[candidate, repository, linked]), \
-                 patch.object(merge, "app_api") as api:
+                 patch.object(merge, "patch_issue_closed") as api:
                 with self.assertRaises(ValueError):
                     merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
                 api.assert_not_called()
         with patch.object(review, "api", side_effect=[merged, repo, issue]), \
              patch.object(review, "pages", return_value=[[{"event": "reopened", "created_at": merged["merged_at"]}]]), \
-             patch.object(merge, "app_api") as api:
+             patch.object(merge, "patch_issue_closed") as api:
             with self.assertRaisesRegex(ValueError, "reopened"):
                 merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             api.assert_not_called()
@@ -243,6 +249,59 @@ class MergeGateTests(unittest.TestCase):
                     close.assert_called_once_with(merged, 3, COMMIT, merge.issue_body_digest("spec"))
                 else:
                     close.assert_not_called()
+
+    def test_merge_reports_closure_failure_then_recovery_closes_without_remerge(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        digest = merge.issue_body_digest(issue["body"])
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_by": PR["user"], "merged_at": "2026-12-06T19:24:07Z"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        repo = {"default_branch": "main"}
+        marker = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                  "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->\n"
+                          "Trusted merge gate reserved one native merge attempt.\n"
+                          f"<!-- central-ai-issue-close issue=3 body={digest} -->"}
+        results = [subprocess.CompletedProcess([], 1, "", "gh: Resource not accessible (HTTP 403)"),
+                   subprocess.CompletedProcess([], 0, json.dumps(closed), "")]
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(merge, "merge_candidate", return_value=(COMMIT, HEAD, BASE, PR, 3, digest)) as native, \
+             patch.object(merge, "report") as report, \
+             patch.object(review, "api", side_effect=[merged, repo, issue, repo, merged, merged, repo, issue, closed]), \
+             patch.object(review, "pages", side_effect=[[[]], [[issue]], [[PR]], [[marker]], [[]], [[]]]), \
+             patch.object(subprocess, "run", side_effect=results) as api:
+            self.assertEqual(merge.main(), 1)
+            self.assertIn("succeeded; issue closure was not verified", report.call_args.args[0])
+            self.assertIn("Issues: Read and write", report.call_args.args[0])
+            self.assertEqual(merge.recover_issue_closures(), 0)
+            native.assert_called_once()
+            self.assertEqual(api.call_count, 2)
+
+    def test_missing_issue_token_does_not_fall_back_to_merge_token(self):
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": ""}), patch.object(subprocess, "run") as api:
+            with self.assertRaisesRegex(ValueError, "installation owner has approved"):
+                merge.patch_issue_closed("repos/r0w4n/example/issues/3")
+            api.assert_not_called()
+
+    def test_workflow_closure_token_is_scoped_in_all_three_paths(self):
+        for name, job in (("bounded-review", "merge"),
+                          ("reconcile-review", "recover_merge"),
+                          ("reconcile-review", "recover_issue_closures")):
+            with self.subTest(name=name, job=job):
+                workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+                block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  \w+:|\Z)", workflow).group(1)
+                step = re.search(r"(?ms)^        id: closure-token\n(.*?)(?=^      - |\Z)", block).group(1)
+                self.assertIn("uses: actions/create-github-app-token@", step)
+                self.assertIn("continue-on-error: true", step)
+                self.assertIn("repositories: ${{ github.event.repository.name }}", step)
+                self.assertEqual(re.findall(r"(?m)^          (permission-[\w-]+: .*?)$", step),
+                                 ["permission-issues: write"])
+                self.assertIn("ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}", block)
+                self.assertNotIn("          issues: write", block)
+                if job != "recover_issue_closures":
+                    self.assertIn("MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}", block)
+                else:
+                    self.assertNotIn("MERGE_TOKEN:", block)
 
     def test_native_merge_called_once_only_after_checks(self):
         with patch.object(review, "pr", return_value=PR), \
