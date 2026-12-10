@@ -963,7 +963,7 @@ jobs:
             if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
               prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
             fi
-            bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+            run_observed_agent 1 bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
             guard_rc=0
             finish_diagnostic_attempt "$rc" || guard_rc=$?
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
