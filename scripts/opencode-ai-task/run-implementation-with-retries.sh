@@ -4,6 +4,7 @@
 set -euo pipefail
 : "${TRUSTED_SCRIPTS:?}" "${BRANCH:?}" "${BASE_SHA:?}" "${SPEC_FILE:?}" "${INSTRUCTIONS_FILE:?}" "${PR_SUMMARY_FILE:?}" "${MODEL:?}" "${MODEL_VARIANT:?}"
 source "$(dirname "$0")/diagnostic-session.sh"
+previous_diagnostic=""
 for attempt in 1 2 3; do
   # A continuation starts from a new trusted checkpoint. Never reuse its
   # predecessor's graph; rebuild outside the checkout before the agent runs.
@@ -17,7 +18,7 @@ for attempt in 1 2 3; do
   fi
   if [ "$attempt" -gt 1 ]; then
     prompt+=$'\n\n'
-    prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent was interrupted or left unresolved validation. Inspect the diagnostic evidence and run the relevant focused checks on the final source; do not repeat unchanged failing diagnostics."
+    prompt+="Continuation attempt $attempt of 3. The trusted workflow has preserved the previous file changes at a local checkpoint on ${BRANCH}. Git metadata remains read-only. Do not recreate or reset the branch, stage or commit. Inspect the existing changes against the pinned base ${BASE_SHA}; retain useful work and complete only the outstanding requirements and focused validation. The preceding agent was interrupted or left unresolved validation. Inspect the diagnostic evidence and rerun the exact unresolved diagnostic command on the final source (not a reworded command or a different check); do not repeat unchanged failing diagnostics."
   fi
   echo "::notice::Initial implementation attempt $attempt of 3."
   rc=0
@@ -36,6 +37,16 @@ for attempt in 1 2 3; do
     recoverable=true
   elif [ "$rc" -eq 42 ] && [ -n "${AI_GUARD_STATE:-}" ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
     recoverable=true
+  fi
+  if [ "$rc" -eq 42 ]; then
+    signature="$(diagnostic_retry_signature || true)"
+    if [ -n "$signature" ] && [ "$signature" = "$previous_diagnostic" ]; then
+      echo '::warning::Retry stopped: unchanged source and unresolved diagnostic fingerprints after continuation. Preserve checkpoint and escalate.'
+      exit "$rc"
+    fi
+    previous_diagnostic="$signature"
+  else
+    previous_diagnostic=""
   fi
   if [ "$recoverable" != true ] || [ "$attempt" -eq 3 ]; then
     exit "$rc"
