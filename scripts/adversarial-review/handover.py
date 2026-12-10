@@ -62,6 +62,9 @@ def handover():
                    and re.fullmatch(r"[1-9][0-9]*", claim_id)
                    and auto_merge in ("0", "1"), "Invalid handover evidence")
     review.require(review.same_snapshot(p, sha, base), "PR changed after final review")
+    if review.manual_acceptance_criteria(issue):
+        review.require(auto_merge == "0", "Manual acceptance cannot authorize auto-merge")
+        review.require(p.get("mergeable") is True, "Manual handover requires a mergeable PR")
     rows = comments_for(p)
     review.require(pending_handover(p, rows) == {"head": sha, "base": base, "request": request_id,
                    "claim": claim_id, "round": round_number, "digest": digest, "merge": auto_merge},
