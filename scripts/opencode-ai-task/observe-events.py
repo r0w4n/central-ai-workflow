@@ -5,6 +5,7 @@ import collections
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -24,9 +25,11 @@ def safe_log(value):
 
 
 class Observer:
-    def __init__(self, mode, attempt):
+    def __init__(self, mode, attempt, model=None):
         self.mode = mode
         self.attempt = attempt
+        self.model = model if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9_.#/-]{1,128}', model) else None
+        self.shell = collections.Counter()
         self.started = 0
         self.finished = 0
         self.final_stop = False
@@ -98,6 +101,24 @@ class Observer:
             self.tools[name] += 1
             if state["status"] == "error":
                 self.tool_errors[name] += 1
+            if name == "bash":
+                inputs = state.get("input")
+                command = inputs.get("command") if isinstance(inputs, dict) else None
+                if isinstance(command, str):
+                    # Heuristics count shell invocations, not files or subprocesses.
+                    self.shell["command_present"] += 1
+                    if re.search(r"(?:^|[\s;&|])(?:cat|sed|head|tail|nl|less)(?:\s|$)", command):
+                        self.shell["read_like"] += 1
+                    if re.search(r"(?:^|[\s;&|])(?:rg|grep|find|git\s+grep)(?:\s|$)", command):
+                        self.shell["search_like"] += 1
+                metadata = state.get("metadata")
+                if isinstance(metadata, dict):
+                    exit_code = next((metadata[k] for k in ("exit", "exitCode", "exit_code")
+                                      if type(metadata.get(k)) is int), None)
+                    if exit_code is not None:
+                        self.shell["exit_reported"] += 1
+                        if exit_code != 0:
+                            self.shell["nonzero"] += 1
             if render:
                 safe_log("tool " + name + " (" + state["status"] + ")")
                 if name == "bash":
@@ -112,11 +133,11 @@ class Observer:
         stream_complete = (self.finished > 0 and self.started == self.finished
                            and self.final_stop and not self.invalid and not self.error_events)
         return {
-            "schema": 1, "mode": self.mode, "attempt": self.attempt,
+            "schema": 1, "mode": self.mode, "attempt": self.attempt, "model": self.model,
             "step_starts": self.started, "step_finishes": self.finished,
             "stream_complete": stream_complete, "invalid_events": self.invalid,
             "error_events": self.error_events, "tool_calls": dict(self.tools),
-            "tool_errors": dict(self.tool_errors),
+            "tool_errors": dict(self.tool_errors), "shell_heuristics": dict(self.shell),
             "observed_tokens": {k: self.totals[k] if self.samples[k] else None for k in BUCKETS},
             "token_steps": {k: self.samples[k] for k in BUCKETS},
             "reported_cost_usd": round(self.totals["cost"], 9) if self.samples["cost"] else None,
@@ -128,10 +149,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("implementation", "revision", "remediation", "review"), required=True)
     parser.add_argument("--attempt", type=int, required=True)
+    parser.add_argument("--model")
     parser.add_argument("--file")
     parser.add_argument("--render", action="store_true")
     args = parser.parse_args()
-    observer = Observer(args.mode, args.attempt)
+    observer = Observer(args.mode, args.attempt, args.model)
     start = time.monotonic()
     try:
         if args.file:
