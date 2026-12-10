@@ -172,6 +172,68 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/merge.py
+  discover_status:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: discover
+        name: Find stale worker statuses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+        run: python3 automation/scripts/adversarial-review/reconcile.py discover-status
+  reconcile_status:
+    needs: discover_status
+    if: needs.discover_status.outputs.prs != '' && needs.discover_status.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.discover_status.outputs.prs) }}
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Close completed worker status under the PR writer queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          PR_NUMBER: ${{ matrix.pr }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/reconcile.py reconcile-status
   reconcile:
     if: >-
       github.event_name == 'schedule' ||

@@ -44,6 +44,10 @@ def checkpoint_recovered(p, comments):
     body = p.get("body") or ""
     if "<!-- central-ai-checkpoint-pending -->" not in body and "**Incomplete recovery checkpoint.**" not in body:
         return True
+    # A later exact-snapshot passing claim supersedes the historical draft
+    # notice even when an older remediation status was left in_progress.
+    if pending_handover(p, comments) is not None:
+        return True
     # The original checkpoint marker is historical. A trusted completed
     # remediation clears the initial incomplete state for this PR.
     statuses = [(c["id"], m) for c in comments
@@ -170,7 +174,16 @@ def active_for(runs, p):
     return False
 
 
-def decide(p, comments, runs, now):
+def handoff_run_ids(comments, p):
+    """Run IDs of trusted revision handoffs without a terminal chain record."""
+    rows = [c for c in comments if trusted(c, p)]
+    finished = {m[1] for c in rows if (m := re.fullmatch(
+        r"<!-- central-ai-chain-status run=([1-9][0-9]*) -->", first(c)))}
+    return {re.search(r"run=([0-9]+)", first(c))[1] for c in rows
+            if HANDOFF.fullmatch(first(c))} - finished
+
+
+def decide(p, comments, runs, now, handoff_runs=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -181,10 +194,25 @@ def decide(p, comments, runs, now):
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":
-            handoff_runs = {re.search(r"run=([0-9]+)", first(c))[1] for c in rows if HANDOFF.fullmatch(first(c))}
-            finished = {m[1] for c in rows if (m := re.fullmatch(r"<!-- central-ai-chain-status run=([1-9][0-9]*) -->", first(c)))}
-            if not handoff_runs <= finished:
-                return "unsafe-handoff", 0
+            pending = handoff_run_ids(rows, p)
+            if pending:
+                # An absent/failed API read is ambiguous. A still-running
+                # chain must never be declared abandoned.
+                if handoff_runs is None or any(r not in handoff_runs for r in pending):
+                    return "grace", 0
+                if any(handoff_runs[r].get("status") != "completed" for r in pending):
+                    return "active", 0
+                handoffs = [c for c in rows if HANDOFF.fullmatch(first(c)) and
+                            re.search(r"run=([0-9]+)", first(c))[1] in pending]
+                latest = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c in handoffs)
+                if (now - latest).total_seconds() < GRACE_SECONDS:
+                    return "grace", 0
+                # A completed/interrupted chain may have pushed. A changed
+                # head can receive fresh exact-head review; replaying the old
+                # coding handoff would be unsafe.
+                if all(not first(c).endswith(f"head={head} base={base} -->") for c in handoffs):
+                    return "dispatch", 1
+                return "abandoned-handoff", 0
         return terminal, 0
     attempts = [(int(m[2]), c) for c in rows
                 if (m := RESERVATION.fullmatch(first(c))) and m[3] == head and m[4] == base]

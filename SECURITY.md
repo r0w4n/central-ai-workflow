@@ -144,6 +144,13 @@ body digest is pinned at authorisation and rechecked before execution and push.
 Review freshness includes owner requirements and amendments, not changing bot
 status messages or third-party discussion. A completed historical review handoff
 does not suppress an independent review of a newer head or base.
+Acceptance history is an immutable trusted PR comment, bound to the reviewed
+snapshot, authorised requirements digest and central workflow SHA. The
+credential-free reviewer reads prior assessments as untrusted context; only
+the fresh trusted publisher can accept a changed assessment after an explicit
+reason or reuse a passing assessment when the complete Git tree and PR diff
+file blobs are identical. A new exact-head CI pass is still mandatory. A
+malformed or edited history record cannot authorise a review skip.
 
 Draft state marks agent ownership; the bounded review final job marks a
 verified PR ready using a scoped App token. A passing review claim records

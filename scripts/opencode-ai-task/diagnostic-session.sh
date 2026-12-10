@@ -16,12 +16,20 @@ prepare_diagnostic_guard() {
 start_diagnostic_attempt() {
   [ -n "${AI_GUARD_STATE:-}" ] || return 0
   rm -f "$AI_GUARD_STATE/loaded"
+  rm -f "$AI_GUARD_STATE/validation-seconds"
   export AI_GUARD_ATTEMPT_START="$(date +%s)"
 }
 finish_diagnostic_attempt() {
   local rc="$1"
   [ -n "${AI_GUARD_STATE:-}" ] || return "$rc"
   local pending=0 file recorded reason key
+  local elapsed validation_seconds=0
+  elapsed=$(( $(date +%s) - ${AI_GUARD_ATTEMPT_START:-0} ))
+  if [ -f "$AI_GUARD_STATE/validation-seconds" ]; then
+    validation_seconds="$(awk '{if ($1 ~ /^[0-9]+$/) total += $1} END {print total+0}' "$AI_GUARD_STATE/validation-seconds")"
+  fi
+  printf 'CENTRAL_VALIDATION_BUDGET {"schema":1,"mode":"%s","reserve_seconds":600,"focused_command_seconds":%s,"attempt_elapsed_seconds":%s}\n' \
+    "${TASK_MODE:-implementation}" "$validation_seconds" "$elapsed"
   for file in "$AI_GUARD_STATE"/*.pending; do
     [ -f "$file" ] || continue
     pending=$((pending + 1))

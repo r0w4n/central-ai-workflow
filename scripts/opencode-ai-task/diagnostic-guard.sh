@@ -8,6 +8,7 @@ state="$AI_GUARD_STATE"
 mkdir -p "$state"
 budget=60
 project_check=0
+validation_check=0
 identity="$command"
 # A longer project check needs an explicit reason. Do not count a changed
 # reason as new evidence for an otherwise identical command.
@@ -15,6 +16,10 @@ if [[ "$command" == '# ai-project-check: '?*$'\n'* ]]; then
   budget=300
   project_check=1
   identity="${command#*$'\n'}"
+  validation_check=1
+elif [[ "$command" == '# ai-validation: '?*$'\n'* ]]; then
+  identity="${command#*$'\n'}"
+  validation_check=1
 fi
 key="$(printf '%s\0%s' "$PWD" "$identity" | sha256sum | cut -d' ' -f1)"
 # Use current changed source rather than HEAD, including untracked source.
@@ -34,6 +39,10 @@ if ! flock -n 9; then
 fi
 elapsed=$(( $(date +%s) - AI_GUARD_ATTEMPT_START ))
 remaining=$(( 1800 - elapsed ))
+if (( elapsed >= 1200 && remaining > 0 && validation_check == 0 )); then
+  echo 'Validation reserve is active: run the focused checks already identified, or finalize and report unfinished work.' >&2
+  exit 75
+fi
 if (( remaining <= 0 )); then
   # Finalization only: allow simple Git commands, not chained diagnostics.
   if [[ "$command" =~ ^git[[:space:]]+(status|diff|add|commit|log|show|rev-parse)([[:space:]]|$) ]] &&
@@ -66,8 +75,13 @@ if (( count >= 2 )); then
   exit 75
 fi
 rc=0
+command_started="$(date +%s)"
 # GNU timeout creates a process group; do not use --foreground.
 timeout --kill-after=2s "$((budget - 2))s" "$shell" -c "$command" 9>&- || rc=$?
+if (( validation_check == 1 )); then
+  duration=$(( $(date +%s) - command_started ))
+  printf '%s\n' "$duration" >>"$state/validation-seconds"
+fi
 if (( rc == 0 )); then
   final_evidence="$(python3 "$(dirname "$0")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
   # Only the same successful command on stable source clears its own blocker.

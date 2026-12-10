@@ -104,6 +104,12 @@ MOCK
 chmod +x "$tmp/mock-bin/timeout"
 [ "$(PATH="$tmp/mock-bin:$PATH" guard 'echo ordinary')" = 58s ]
 [ "$(PATH="$tmp/mock-bin:$PATH" guard $'# ai-project-check: full focused build\necho project-check' 305000)" = 298s ]
+# Reserve the middle ten minutes for the focused commands identified before coding.
+export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 1201 ))"
+expect 75 guard 'echo further exploration'
+expect 0 guard $'# ai-validation: focused regression\ntrue'
+expect 0 guard $'# ai-project-check: focused integration\ntrue'
+echo 'PASS: validation reserve blocks exploration and admits focused checks'
 # Last five minutes: only short finalization commands.
 export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 1801 ))"
 expect 75 guard 'echo more diagnostics'

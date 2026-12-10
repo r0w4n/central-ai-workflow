@@ -528,7 +528,13 @@ After two unsuccessful runs of an identical command in the same directory
 with the same tracked patch, the guard refuses further runs. A specific
 tracked change permits a focused retry; merely committing the same patch or
 continuing after a timeout does not reset the count. The guard preserves
-command output and exit codes. After 30 minutes of each 35-minute attempt,
+command output and exit codes. Each attempt allocates 20 minutes to focused
+investigation and implementation, 10 minutes to focused validation, and five
+minutes to summary and checkpoint finalisation. In the validation window,
+shell checks use `# ai-validation: <specific check>` or the existing longer
+`# ai-project-check:` marker; further exploratory shell commands are refused.
+The trusted log records the 600-second reserve and time spent in marked
+focused commands. After 30 minutes of each 35-minute attempt,
 only short, simple Git finalization commands are allowed through the shell;
 write the summary using file editing tools. A timeout, repeated failure or
 failed explicitly declared project check remains unverified until a
@@ -576,6 +582,36 @@ unavailable, not treated as failed CI; owner-authored PR feedback can clarify
 the original acceptance criteria without replacing them.
 
 Automatic pre-handoff recovery retries incomplete workers within its budget.
+Each completed review also writes an immutable, bot-authored acceptance record
+on the PR. Stable `AC-` identifiers derive from each criterion's attributed
+source and exact text. The record holds the status, evidence, correction,
+source-file fingerprints, reviewed head/base, authorised requirements digest
+and central policy SHA. Later reviewers receive it as context and may correct
+an earlier verdict with an explicit evidence-based reason. The trusted
+publisher rejects silent omission while requirements and policy are unchanged;
+an issue or policy change invalidates the previous assessments. Actionable
+`unverified` engineering gaps with concrete corrections enter the same bounded
+revision chain as unmet criteria. Explicit owner-declared manual acceptance
+does not trigger a coding revision.
+
+After branch synchronization, a full source tree and PR diff identical to the
+prior passing review, with unchanged requirements and policy, can receive a
+trusted incremental revalidation claim without another model call. Required
+CI must pass on the new exact head. Any source-tree or diff uncertainty falls
+back to the independent reviewer; unchanged file names alone never authorise
+reuse. The existing merge gate still requires current-base ancestry, exact-head
+CI, protection and human veto checks. Reconciliation checks active worker run
+IDs before declaring a handoff abandoned and closes stale status comments only
+after a completed run and observation window.
+
+For before/after measurement, run `python3 scripts/compare-ai-delivery.py`
+with matched issue/run/PR pairs (see `--help`). It combines existing Actions
+agent telemetry with assessment records, review modes, stage durations,
+revision/remediation attempts, validation reserve use and merge deferrals.
+Unavailable values remain `null`; provider-reported model costs are not
+treated as actual billing. Branch-sync and prevented-recovery counts remain
+unavailable where no trustworthy event record exists.
+
 An owner can still submit a fresh `/ai review` after an exceptional escalation.
 The tokenless reviewer never changes code or merges PRs. A separate trusted
 gate may auto-merge an opted-in PR after exact-head CI, a passing independent
