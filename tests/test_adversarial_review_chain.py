@@ -70,6 +70,31 @@ class ChainTests(unittest.TestCase):
                        {"requirements": [{**CRITERION, "status": "unverified"}]}):
             self.assertEqual(review.chain_decision({**RESULT, **change}, ["a.py"], 1), ("escalate", {}))
 
+    def test_explicit_manual_acceptance_is_not_missing_engineering_evidence(self):
+        text = "Listen to the preview and approve the tom sound."
+        issue = {"body": "- [ ] [manual] " + text + "\n- [ ] Engineering checks pass"}
+        manual = review.manual_acceptance_criteria(issue)
+        self.assertEqual(manual, {text})
+        criterion = {**CRITERION, "requirement": text, "status": "manual_required",
+                     "evidence": "CI verifies delivery; owner must audition."}
+        obj = {**RESULT, "requirements": [CRITERION, criterion]}
+        accepted = review.result(json.dumps(obj), ["a.py"], manual)
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 1), ("ready", {}))
+        with self.assertRaises(ValueError):
+            review.result(json.dumps(obj), ["a.py"], set())
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**obj, "requirements": [CRITERION,
+                {**criterion, "requirement": "another criterion"}]}), ["a.py"], manual)
+        for change in ({"requirements": [CRITERION]},
+                       {"requirements": [CRITERION, {**criterion, "status": "met"}]},
+                       {"coverage": []}, {"limitations": ["essential engineering gap"]},
+                       {"requirements": [criterion, {**CRITERION, "status": "unverified"}]}):
+            result = review.result(json.dumps({**obj, **change}), ["a.py"], manual)
+            self.assertEqual(review.chain_decision(result, ["a.py"], 1), ("escalate", {}))
+        blocked = review.result(json.dumps({**obj, "findings": [FINDING]}), ["a.py"], manual)
+        self.assertEqual(review.chain_decision(blocked, ["a.py"], 1)[0], "revise")
+        self.assertEqual(review.manual_acceptance_criteria({"body": "- [ ] ordinary requirement"}), set())
+
     def test_required_ci_fails_closed(self):
         good = {"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "r0w4n/example"}):
