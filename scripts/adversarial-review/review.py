@@ -778,6 +778,7 @@ def publish():
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
     manual = bool(manual_acceptance_criteria(issue))
+    manual_record = "\n<!-- central-ai-human-acceptance-required -->" if manual and decision == "ready" else ""
     ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
                     f"digest={os.environ['REVIEW_CONTEXT_DIGEST']} "
                     f"merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
@@ -786,7 +787,7 @@ def publish():
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
            + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
               if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step.")
-           + ready_record)
+           + manual_record + ready_record)
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
