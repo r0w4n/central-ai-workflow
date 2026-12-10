@@ -18,7 +18,8 @@ graphify_mount=()
 if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ] && [ -d "$RUNNER_TEMP/central-graphify" ] && [ ! -L "$RUNNER_TEMP/central-graphify" ]; then
   graphify_mount=(--ro-bind "$RUNNER_TEMP/central-graphify" "$RUNNER_TEMP/central-graphify")
 fi
-exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
+set +e
+bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind / / --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp \
   --bind "$HOME" "$HOME" \
   --bind "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" \
@@ -34,4 +35,10 @@ exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --setenv AI_TASK_MODE "${TASK_MODE:-implementation}" \
   --setenv GIT_OPTIONAL_LOCKS 0 \
   --chdir "$GITHUB_WORKSPACE" \
-  "$(command -v opencode)" "$@"
+  "$(command -v opencode)" "$@" --format json |\
+  python3 "$TRUSTED_SCRIPTS/observe-events.py" --mode "${TASK_MODE:-implementation}" --attempt "${CENTRAL_AGENT_ATTEMPT:-1}" --render
+statuses=("${PIPESTATUS[@]}")
+if [ "${statuses[1]}" -ne 0 ]; then
+  echo "::warning::Agent telemetry observer failed; metrics unavailable." >&2
+fi
+exit "${statuses[0]}"
