@@ -145,6 +145,12 @@ def terminal_evidence(comments, p):
         # An incomplete worker result is not a code verdict. A fresh read-only
         # worker may safely retry it within the existing reservation budget.
         if re.search(r"^### Independent AI review: (?:pass|changes_required)$", body, re.M) and "\n```text\nCoverage:" in body:
+            lines = body.splitlines()
+            ready = REVIEW_READY.fullmatch(lines[-1]) if lines else None
+            if (ready and ready[1] == head and ready[2] == base and ready[5] == "0"
+                    and len(lines) >= 2 and lines[-2] == "<!-- central-ai-human-acceptance-required -->"
+                    and body.startswith(first(c) + "\n### Independent AI review: pass\n")):
+                return "awaiting-human-acceptance"
             return "verdict"
     return ""
 

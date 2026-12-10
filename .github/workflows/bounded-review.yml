@@ -18,6 +18,9 @@ on:
       setup:
         type: boolean
         default: false
+      sync_before_review:
+        type: boolean
+        default: false
       auto_merge:
         description: Explicit consumer opt-in to trusted native squash merge
         type: boolean
@@ -67,6 +70,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           AUTO_ROUND: '1'
+          SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.event.inputs.expected_head }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
@@ -92,9 +96,18 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
+      - name: Mint scoped draft-transition token
+        id: draft-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
       - name: Verify and return ready PR to draft
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_TOKEN: ${{ steps.draft-token.outputs.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
@@ -123,7 +136,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise1:
-    name: Round 1 - revise P0-P3 findings
+    name: Round 1 - revise blocking P0/P1 findings
     needs: review1
     if: needs.review1.result == 'success' && needs.review1.outputs.decision == 'revise' && needs.review1.outputs.handoff_id != ''
     permissions:
@@ -194,7 +207,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   revise2:
-    name: Round 2 - revise P0-P3 findings
+    name: Round 2 - revise blocking P0/P1 findings
     needs: review2
     if: always() && !cancelled() && needs.review2.result == 'success' && needs.review2.outputs.decision == 'revise' && needs.review2.outputs.handoff_id != ''
     permissions:
@@ -331,7 +344,7 @@ jobs:
           EXPECTED_CLAIM_ID: ${{ steps.final.outputs.claim_id }}
           EXPECTED_CONTEXT_DIGEST: ${{ steps.final.outputs.context_digest }}
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
-          EXPECTED_AUTO_MERGE: ${{ inputs.auto_merge && '1' || '0' }}
+          EXPECTED_AUTO_MERGE: ${{ steps.final.outputs.auto_merge }}
         run: python3 automation/scripts/adversarial-review/handover.py
 
   merge:
@@ -343,6 +356,7 @@ jobs:
     concurrency:
       group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: write
@@ -368,10 +382,20 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
+      - name: Mint scoped issue closure App token
+        id: closure-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
       - name: Recheck review, CI, protection and exact head before native merge
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}

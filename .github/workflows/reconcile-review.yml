@@ -14,6 +14,10 @@ on:
       review_router:
         type: string
         default: adversarial-review.yml
+      sync_before_review:
+        description: Defer automated review until the branch contains the current base
+        type: boolean
+        default: false
       handover_recovery:
         description: Retry trusted pending handovers after transient publication failure
         type: boolean
@@ -32,7 +36,8 @@ permissions:
 concurrency:
   group: review-reconcile-${{ github.repository }}
   cancel-in-progress: false
-  queue: max
+  # Every run rescans live PR state; older pending wake-ups add no information.
+  queue: single
 jobs:
   discover_handover:
     if: >-
@@ -143,10 +148,20 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
+      - name: Mint scoped issue closure App token
+        id: closure-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
       - name: Resume opted-in native merge after handover
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
           MERGE_RECOVERY: 'true'
           AUTO_MERGE_ENABLED: 'true'
           PR_NUMBER: ${{ matrix.pr }}
@@ -164,7 +179,7 @@ jobs:
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v7
         with:
@@ -179,8 +194,47 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           REVIEW_ROUTER: ${{ inputs.review_router }}
+          SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           PYTHONUNBUFFERED: '1'
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/reconcile.py
+  recover_issue_closures:
+    if: inputs.handover_recovery && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: central-ai-merge-${{ github.repository }}-${{ inputs.approved_base }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Mint scoped issue closure App token
+        id: closure-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+      - name: Recover verified issue closures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/merge.py recover-issues

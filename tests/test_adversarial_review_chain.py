@@ -25,9 +25,8 @@ RESULT = {"verdict": "pass", "coverage": ["a.py"], "requirements": [CRITERION],
           "findings": [], "limitations": []}
 
 class ChainTests(unittest.TestCase):
-    def test_all_priorities_require_revision_with_bounded_budget(self):
-        for severity, priority in (("critical", "P0"), ("high", "P1"),
-                                   ("medium", "P2"), ("low", "P3")):
+    def test_blocking_priorities_require_revision_with_bounded_budget(self):
+        for severity, priority in (("critical", "P0"), ("high", "P1")):
             obj = {**RESULT, "findings": [{**FINDING, "severity": severity}]}
             accepted = review.result(json.dumps(obj), ["a.py"])
             self.assertEqual(accepted["verdict"], "changes_required")
@@ -40,8 +39,26 @@ class ChainTests(unittest.TestCase):
                 ("low", "high", "medium", "critical")]}
         decision, work = review.chain_decision(review.result(json.dumps(mixed), ["a.py"]), ["a.py"], 1)
         self.assertEqual(decision, "revise")
-        self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1", "P2", "P3"])
+        self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1"])
         self.assertEqual(review.chain_decision(RESULT, ["a.py"], 1), ("ready", {}))
+
+    def test_advisory_findings_and_diagnostic_gaps_do_not_trigger_revision(self):
+        for severity in ("medium", "low"):
+            obj = {**RESULT, "findings": [{**FINDING, "severity": severity}],
+                   "requirements": [CRITERION, {**CRITERION, "requirement": "publish extra diagnostic logs",
+                                                "status": "advisory", "evidence": "functional CI passed; logs unavailable"}]}
+            accepted = review.result(json.dumps(obj), ["a.py"])
+            self.assertEqual(accepted, obj)
+            for round_number in (1, 2, 3):
+                self.assertEqual(review.chain_decision(accepted, ["a.py"], round_number), ("ready", {}))
+            for change in ({"coverage": []}, {"limitations": ["essential evidence unavailable"]},
+                           {"requirements": [{**CRITERION, "status": "unverified"}]}):
+                rejected = review.result(json.dumps({**obj, **change}), ["a.py"])
+                self.assertEqual(review.chain_decision(rejected, ["a.py"], 1), ("escalate", {}))
+            unmet = {**CRITERION, "status": "unmet", "correction": "implement functional behavior"}
+            blocked = review.result(json.dumps({**obj, "requirements": [unmet]}), ["a.py"])
+            self.assertEqual(review.chain_decision(blocked, ["a.py"], 1),
+                             ("revise", {"findings": [], "requirements": [{**unmet, "priority": "P1"}]}))
 
     def test_unmet_criteria_and_incomplete_evidence(self):
         obj = {**RESULT, "verdict": "changes_required",
@@ -52,6 +69,31 @@ class ChainTests(unittest.TestCase):
         for change in ({"verdict": "incomplete"}, {"coverage": []}, {"limitations": ["unknown"]},
                        {"requirements": [{**CRITERION, "status": "unverified"}]}):
             self.assertEqual(review.chain_decision({**RESULT, **change}, ["a.py"], 1), ("escalate", {}))
+
+    def test_explicit_manual_acceptance_is_not_missing_engineering_evidence(self):
+        text = "Listen to the preview and approve the tom sound."
+        issue = {"body": "- [ ] [manual] " + text + "\n- [ ] Engineering checks pass"}
+        manual = review.manual_acceptance_criteria(issue)
+        self.assertEqual(manual, {text})
+        criterion = {**CRITERION, "requirement": text, "status": "manual_required",
+                     "evidence": "CI verifies delivery; owner must audition."}
+        obj = {**RESULT, "requirements": [CRITERION, criterion]}
+        accepted = review.result(json.dumps(obj), ["a.py"], manual)
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 1), ("ready", {}))
+        with self.assertRaises(ValueError):
+            review.result(json.dumps(obj), ["a.py"], set())
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**obj, "requirements": [CRITERION,
+                {**criterion, "requirement": "another criterion"}]}), ["a.py"], manual)
+        for change in ({"requirements": [CRITERION]},
+                       {"requirements": [CRITERION, {**criterion, "status": "met"}]},
+                       {"coverage": []}, {"limitations": ["essential engineering gap"]},
+                       {"requirements": [criterion, {**CRITERION, "status": "unverified"}]}):
+            result = review.result(json.dumps({**obj, **change}), ["a.py"], manual)
+            self.assertEqual(review.chain_decision(result, ["a.py"], 1), ("escalate", {}))
+        blocked = review.result(json.dumps({**obj, "findings": [FINDING]}), ["a.py"], manual)
+        self.assertEqual(review.chain_decision(blocked, ["a.py"], 1)[0], "revise")
+        self.assertEqual(review.manual_acceptance_criteria({"body": "- [ ] ordinary requirement"}), set())
 
     def test_required_ci_fails_closed(self):
         good = {"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}

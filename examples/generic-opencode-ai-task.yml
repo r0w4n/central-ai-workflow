@@ -77,7 +77,7 @@ jobs:
        github.event.changes.status.from.category == 'backlog' &&
        github.event.status.category == 'planned') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request)
-    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@<CENTRAL_RELEASE_SHA>
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
     with:
       task_mode: ${{ github.event_name == 'issue_comment' && 'revision' || inputs.task_mode || 'implementation' }}
       issue_number: ${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}
@@ -95,6 +95,8 @@ jobs:
       # If this repository needs project-specific preparation, add a local
       # .github/actions/setup-ai-task/action.yml and opt in here.
       # setup: true
+      # Optional fresh code graph for coding agents (default false).
+      # graphify: true
       # Initial PRs always start in draft. The bounded review chain marks
       # successful work ready after required checks and review pass.
     secrets:

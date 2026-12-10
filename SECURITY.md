@@ -12,14 +12,18 @@ write token must never be available to the model process.
 ## Controls
 
 - Central scripts are checked out separately from the caller repository using
-  `job.workflow_repository` and `job.workflow_sha`. The verifier requires the
-  reusable workflow ref to be a full immutable SHA and checks the checkout's
-  actual `HEAD`. Implement snapshots these scripts before the agent runs.
+  `job.workflow_repository` and `job.workflow_sha`. Consumers may follow
+  protected central `main` or use a reviewed full SHA; GitHub resolves either
+  reference to an immutable workflow SHA for the run. The verifier checks the
+  checkout's actual `HEAD`. Implement snapshots these scripts before the agent runs.
+- Only trusted jobs receive the publication App token for draft transitions.
+  They verify the exact PR snapshot with the Actions token before using the
+  App token for the state change. The agent runner never receives that token.
 - Authorisation completes before any model or model secret is used. The
   `r0w4n` author/trigger policy is centrally owned. Implementations start only
-  on an explicit Backlog -> Todo move of an authorised issue (or an explicit
-  manual dispatch); labels, assignments and every automatic GitHub status
-  transition are refused, with assignment-driven transitions correlated
+  on an explicit Backlog -> Todo move, an authorised `ai-task` label event, or
+  an explicit manual dispatch. Assignments and automatic GitHub status
+  transitions are refused, with assignment-driven transitions correlated
   through the issue-event timeline and refused fail-closed.
 - Revision authorisation is repeated from GitHub API state inside the trusted
   workflow. It binds an immutable comment ID to an authorised human, open
@@ -102,7 +106,8 @@ write token must never be available to the model process.
   artifact path. It has no publication credential. A checkpoint is never
   trusted because it was committed; fresh-runner validation applies every
   protected-path, mode, integrity, and pinned-base check before publication.
-  A recovered initial task opens a draft PR only, and no recovery path merges.
+  A recovered initial task opens a draft PR only. A later independent-review
+  handover may use the separate trusted merge gate after caller opt-in.
 - Validation uses a fresh pinned target checkout and trusted central script.
   It disables hooks and credential helpers before applying patches, performs
   text and resulting-tree checks, and regenerates the validated artifact.
@@ -155,7 +160,7 @@ GitHub's native update-branch operation with the expected head. Only a
 confirmed dirty mergeability state dispatches conflict remediation; API
 uncertainty leaves the branch unchanged. The App-authored update wakes the
 consumer's CI and review obligations, while branch protection and human
-approval remain authoritative.
+protection and exact-head consumer checks remain authoritative.
 Only a recorded caller opt-in permits recovered automatic merge. It uses the
 same fresh-runner native merge gate, protection checks and separate merge
 queue. A trusted pre-merge attempt marker prevents replay after an ambiguous
@@ -189,7 +194,12 @@ workflows, including their optional environment setup, dependency caches, and
 build commands. They do not control protected-path validation, authorisation,
 credential isolation, model allowlisting, artifact validation, publication, or
 central version verification. Changes to those boundaries require review in
-this repository and a new immutable caller pin.
+this repository and a reviewed central-main release or immutable caller pin.
 
 Report suspected vulnerabilities privately to the repository owner. Do not
 exercise a live exploit against production repositories or credentials.
+
+
+### Optional Graphify agent context
+
+Graphify is disabled unless a consumer explicitly opts in. The pinned CLI is installed before the model-secret step. Extraction runs with a cleared environment, isolated process/network namespaces and a read-only checkout; generated data and the CLI remain in runner scratch space, read-only to the coding agent. No Graphify hook or plugin is installed; no graph is published with implementation artifacts. Queries use bounded output and a cleared environment, and graph data is advisory and untrusted. A failed build or changed checkout cannot silently reuse the previous graph. Query-count telemetry is advisory and does not authorise any operation. Existing validation, publication and independent review controls are unchanged.

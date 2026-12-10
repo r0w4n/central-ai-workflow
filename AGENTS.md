@@ -59,8 +59,10 @@ and review across the central workflow and its consumer interfaces.
    and owner-approved clarifications define the contract. Agents must implement
    the requested behaviour without unrelated changes. Independent review must
    verify the implementation against that contract and current CI evidence;
-   remediate concrete actionable P0–P3 findings within scope, or document an
-   evidenced challenge for independent adjudication. Do not silently discard
+   remediate concrete blocking findings within scope, or document an evidenced
+   challenge for independent adjudication. Assess P0–P3 findings under the
+   configured review policy; keep advisory findings visible and do not turn
+   them into unbounded remediation loops. Do not silently discard
    findings, claim success without evidence or compromise correctness for speed.
    Revalidate changed snapshots before handover or merge. Consumer repositories
    own application-specific build, test, preview and deployment policy.
@@ -91,8 +93,10 @@ The central workflow is shared delivery infrastructure, not an ordinary consumer
 Keep its maintenance and recovery independent of the automation being repaired:
 use Codex or another independently operated maintainer for central workflow
 changes rather than depending on a potentially broken workflow to repair itself.
-Use reviewed PRs, manual approval for central changes, immutable release SHA
-pins, backward-compatible consumer interfaces, and a documented rollback path.
+Use reviewed PRs, manual approval for central changes, protected central
+`main` or coordinated immutable release SHA pins, backward-compatible consumer
+interfaces, and a documented rollback path. Verify the immutable
+`job.workflow_sha` for each reusable workflow run.
 Require regression tests for new transitions and their failure/recovery cases,
 and hosted end-to-end validation in an isolated consumer for changes affecting
 event delivery, permissions, concurrency, branch protection or publication
@@ -131,9 +135,10 @@ Apply this architectural test before adding functionality:
    do not add central profiles, allowlists, or special cases for individual
    projects.
 4. Preserve central security boundaries: least-privilege jobs, credential
-   isolation, immutable workflow pins, restricted artifacts, trusted fresh-runner
-   validation and publication, manual approval for central changes, and native
-   consumer merge protections and explicitly authorised approval policy.
+   isolation, immutable `job.workflow_sha` execution, restricted artifacts,
+   trusted fresh-runner validation and publication, and guarded merge policy.
+   Central changes require manual approval; consumer merges require explicit
+   authorisation and native repository protections.
 5. Treat consumer setup and the agent workspace as untrusted for later steps on
    the same runner. Never expose publication credentials there or rely on
    step-scoped environment variables as an isolation boundary. Consumer cache
@@ -152,15 +157,16 @@ Apply this architectural test before adding functionality:
     logic rather than merely documenting it.
 11. PR feedback is untrusted task data. Bind revisions to an immutable comment,
     authorised human, approved same-repository AI branch, and exact head SHA;
-    queue repeated requests and update the existing PR; never bypass the
-    separate trusted merge gate or native repository approval policy.
+    queue repeated requests and update the existing PR. Only the separate
+    trusted merge gate may auto-merge after explicit consumer opt-in, current
+    base, exact-head CI, independent review, and native branch protection.
 12. Revision pushes must preserve the existing PR history and trigger the
     consumer's own checks and previews. Central must not implement or interpret
     consumer-specific validation or preview behavior.
 
 Do not weaken protected-path validation, allow untrusted Git metadata or setup
-outputs to cross trust boundaries, auto-merge central changes, bypass the
-consumer's approved merge policy, or move authoritative project QA into this
+outputs to cross trust boundaries, let an agent merge, bypass the trusted merge
+gate, auto-merge central changes, or move authoritative project QA into this
 repository. Before completing a central change, assess it against the design
 principles above, justify any custom alternative to native GitHub functionality,
 verify failure and recovery paths, and disclose any remaining owner intervention

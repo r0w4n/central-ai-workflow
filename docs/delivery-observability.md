@@ -1,0 +1,38 @@
+# Paired delivery observability
+
+The primary outcome of a Graphify trial is **delivery of a review-ready change**, not the duration of the first implementation. A quick failed run does not beat a slower successful run. Compare matched tasks and preserve both arms, including failures.
+
+## What is recorded
+
+Each coding-agent attempt and each independent-review invocation records a numeric JSON object in its job log and step summary:
+
+- `CENTRAL_AGENT_METRICS`: mode, attempt, model, observed input/output/reasoning/cache-read/cache-write/total tokens, per-field coverage, reported cost, tool calls and tool errors, and approximate shell discovery/exit counts.
+- `CENTRAL_GRAPHIFY_PROMPT`: whether a fresh graph was actually offered to the coding agent.
+- `CENTRAL_GRAPHIFY_METRICS`: effective enablement, query starts/completions, successful/failed/interrupted calls and invalid/unavailable queries. A completed CLI call is not proof its answer was relevant or used.
+
+Token fields retain OpenCode's native definitions; do not add them together (reasoning, cache and total may overlap). Missing fields are null, not zero. A truncated stream or missing final step is partial even if some usage is observable. Reported cost is the CLI estimate, not actual provider billing or subscription spend. Read/search tool counts count invocations, not files or unique source lines. Shell classification is explicitly heuristic. The metrics are advisory and are never used to approve or block a PR. Numeric records do not contain prompts, graph questions, file contents or credentials. Existing ordinary coding-agent text and shell diagnostics remain visible.
+
+## Compare two arms
+
+From a Central checkout, with GitHub CLI authenticated for read access to the consumer's Actions logs, issues, PRs and checks:
+
+```bash
+python3 scripts/compare-ai-delivery.py \
+  --repo OWNER/REPO \
+  --a-issue 101 --a-run 123456789 \
+  --b-issue 102 --b-run 123456790 > comparison.json
+```
+
+The numbers are examples. Supply the actual initial workflow run ID for each issue. The script discovers a single PR for its issue branch; use `--a-pr` or `--b-pr` to resolve ambiguity. Add `--a-extra-run ID` / `--b-extra-run ID` (repeatable) for retries that are not linked in central bot comments. It performs only GET requests. Logs must still be retained; old runs without these markers have unknown usage, not zero. Incomplete linkage, log expiry and cancelled steps can undercount observed activity. The report includes:
+
+- Initial caller SHA, workflow conclusion and elapsed time; issue text match.
+- Every observed agent attempt and job, including review/revision/remediation, effective graph setting and setup timing.
+- Observed total active agent step time and token/cost/tool subtotals by mode. Active time sums steps and is not wall clock.
+- PR creation outcome, first/latest readiness transition, time to readiness, time to merge, and observation window if never ready.
+- Independent review history, latest verdict on the exact PR head, P0–P3 findings and acceptance-criteria counts, plus exact-head CI check status. Readiness alone does not prove that all branch protections are met.
+
+## Interpret results
+
+Start both arms from the same base with identical issue text, model/variant, CI, workflow revision and review policy. Apply `no-graphify` only to the control and hold automatic merges on both, so human merge timing does not determine the result. Compare actual effective enablement and prompt availability, not just labels. The bounded-review revision caller currently does not opt in to Graphify; this change measures that existing policy rather than changing it. Verify each recorded attempt.
+
+Score delivery first: exact-head acceptance/review/CI outcomes and whether each arm becomes ready. Compare time to readiness only for successful arms and report failures separately. Include the entire linked lifecycle's active time, retries, review findings and remediation, and token usage where complete. Repeated matched trials are required before drawing a causal conclusion. An enabled graph that the agent never queries is a test of availability, not demonstrated use; even a successful query is not proof it improved the change.

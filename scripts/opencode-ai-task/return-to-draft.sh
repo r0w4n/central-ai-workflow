@@ -13,6 +13,6 @@ jq -e --arg head "$EXPECTED_HEAD" --arg base "${EXPECTED_BASE:?}" \
   echo '::error::PR changed before draft transition' >&2; exit 1;
 }
 if [ "$(jq -r '.draft' <<<"$pr")" = false ]; then
-  gh pr ready "$PR_NUMBER" --undo --repo "$GITHUB_REPOSITORY"
+  GH_TOKEN="${DRAFT_TOKEN:?}" gh pr ready "$PR_NUMBER" --undo --repo "$GITHUB_REPOSITORY"
   echo "::notice::PR #${PR_NUMBER} returned to draft for authorised revision."
 fi

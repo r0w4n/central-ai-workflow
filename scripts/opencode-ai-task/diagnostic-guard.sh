@@ -17,13 +17,16 @@ if [[ "$command" == '# ai-project-check: '?*$'\n'* ]]; then
   identity="${command#*$'\n'}"
 fi
 key="$(printf '%s\0%s' "$PWD" "$identity" | sha256sum | cut -d' ' -f1)"
-# Use the patch rather than HEAD so checkpoint commits alone do not reset the
-# allowance. Always inspect the target repo even for commands in scratch dirs.
-evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)"
+# Use current changed source rather than HEAD, including untracked source.
+# A checkpoint commit of identical files must not reset the allowance.
+evidence="$(python3 "$(dirname "$0")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
 attempt_file="$state/$key.$evidence.count"
 pending="$state/$key.pending"
 # Record the source evidence associated with each unresolved command.
-record_pending() { printf '%s\n%s\n' "$evidence" "$1" >"$pending"; }
+record_pending() {
+  printf '%s\n%s\n' "$evidence" "$1" >"$pending"
+  printf 'Diagnostic pending: fingerprint=%s evidence=%s reason=%s\n' "$key" "$evidence" "$1" >&2
+}
 exec 9>"$state/$key.lock"
 if ! flock -n 9; then
   echo 'Diagnostic already running; wait for its result instead of starting a duplicate.' >&2
@@ -66,15 +69,14 @@ rc=0
 # GNU timeout creates a process group; do not use --foreground.
 timeout --kill-after=2s "$((budget - 2))s" "$shell" -c "$command" 9>&- || rc=$?
 if (( rc == 0 )); then
-  rm -f "$pending" "$attempt_file"
-  # A successful explicitly identified project check can supersede older
-  # source evidence, not a failure on the same source. Do not credit checks
-  # that themselves changed the tracked patch.
-  if (( project_check == 1 )); then
-    final_evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)"
-    if [ "$final_evidence" = "$evidence" ]; then
-      touch "$state/$evidence.project-pass"
+  final_evidence="$(python3 "$(dirname "$0")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
+  # Only the same successful command on stable source clears its own blocker.
+  # A different project check, however broad, cannot erase this evidence.
+  if [ "$final_evidence" = "$evidence" ]; then
+    if [ -f "$pending" ]; then
+      printf 'Diagnostic resolved: fingerprint=%s evidence=%s exit=0\n' "$key" "$evidence" >&2
     fi
+    rm -f "$pending" "$attempt_file"
   fi
 else
   count=$((count + 1))

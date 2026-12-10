@@ -55,15 +55,36 @@ expect 75 guard "$cmd"
 printf 'corrected\n' >source.txt
 expect 0 guard "$cmd"
 echo 'PASS: fixed command can succeed without suppressing other failures'
-# Historical diagnostics are not silently discarded: without a successful
-# focused project check on the final patch they still block completion.
-rm -f "$AI_GUARD_STATE"/*.pending "$AI_GUARD_STATE"/*.project-pass
-expect 1 guard $'# ai-project-check: old build\nfalse'
-printf 'new final source\n' >source.txt
-expect 42 finish_diagnostic_attempt 0
-expect 0 guard $'# ai-project-check: fresh build\ntrue'
+# New files are source evidence even before staging. Changes to the new
+# test must grant a fresh attempt, while checkpointing the same contents does not.
+rm -f "$AI_GUARD_STATE"/*.pending
+printf 'bad\n' >new-test.txt
+cmd='grep -qx good new-test.txt'
+expect 1 guard "$cmd"
+expect 1 guard "$cmd"
+expect 75 guard "$cmd"
+fingerprint_before="$(python3 "$here/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
+printf 'good\n' >new-test.txt
+fingerprint_after="$(python3 "$here/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
+[ "$fingerprint_before" != "$fingerprint_after" ]
+expect 0 guard "$cmd"
 expect 0 finish_diagnostic_attempt 0
-[ "$(find "$AI_GUARD_STATE" -name '*.pending' | wc -l)" -eq 1 ]
+git add new-test.txt
+git commit -qm 'checkpoint new test'
+[ "$fingerprint_after" = "$(python3 "$here/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")" ]
+echo 'PASS: untracked changes count as evidence, checkpoint identity is stable'
+# An unrelated pass cannot clear an older blocker, even on changed source.
+cmd=$'# ai-project-check: original verification\ngrep -qx fixed source.txt'
+expect 1 guard "$cmd"
+signature="$(diagnostic_retry_signature)"
+[ "$signature" = "$(diagnostic_retry_signature)" ]
+printf 'fixed\n' >source.txt
+[ "$signature" != "$(diagnostic_retry_signature)" ]
+expect 42 finish_diagnostic_attempt 0
+expect 0 guard $'# ai-project-check: unrelated build\ntrue'
+expect 42 finish_diagnostic_attempt 0
+expect 0 guard "$cmd"
+expect 0 finish_diagnostic_attempt 0
 expect 1 guard $'# ai-project-check: current failure\nfalse # current'
 expect 42 finish_diagnostic_attempt 0
 # A successful retry of the very same check clears its own record.
@@ -73,7 +94,7 @@ touch "$RUNNER_TEMP/verified"
 expect 0 guard "$cmd"
 # Unrelated current failures still block.
 expect 42 finish_diagnostic_attempt 0
-echo 'PASS: historical failures are auditable; current failures remain blocking'
+echo 'PASS: unrelated success cannot clear a blocker; exact relevant rerun resolves it'
 # Inspect production caps without waiting five minutes.
 mkdir -p "$tmp/mock-bin"
 cat >"$tmp/mock-bin/timeout" <<'MOCK'

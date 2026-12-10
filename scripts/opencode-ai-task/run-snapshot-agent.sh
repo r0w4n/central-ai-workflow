@@ -14,6 +14,10 @@ git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$patch_base" HEAD
 # Permit toolchain caches and scratch output; protect the target Git directory,
 # trusted scripts and input specification even within the writable mounts.
 # No repository token is supplied. Network egress is not filtered here.
+graphify_mount=()
+if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ] && [ -d "$RUNNER_TEMP/central-graphify" ] && [ ! -L "$RUNNER_TEMP/central-graphify" ]; then
+  graphify_mount=(--ro-bind "$RUNNER_TEMP/central-graphify" "$RUNNER_TEMP/central-graphify")
+fi
 exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind / / --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp \
   --bind "$HOME" "$HOME" \
@@ -23,6 +27,7 @@ exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind "$TRUSTED_SCRIPTS" "$TRUSTED_SCRIPTS" \
   --ro-bind "$SPEC_FILE" "$SPEC_FILE" \
   --ro-bind "$INSTRUCTIONS_FILE" "$INSTRUCTIONS_FILE" \
+  "${graphify_mount[@]}" \
   --unsetenv GH_TOKEN --unsetenv GITHUB_TOKEN \
   --unsetenv GITHUB_ENV --unsetenv GITHUB_OUTPUT --unsetenv GITHUB_PATH \
   --setenv CENTRAL_AI_WORKFLOW true \

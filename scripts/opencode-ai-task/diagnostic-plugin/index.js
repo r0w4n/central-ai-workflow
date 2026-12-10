@@ -23,6 +23,10 @@ export default {
       for (const name of ["AI_GUARD_STATE", "AI_GUARD_ATTEMPT_START", "BASE_SHA", "GITHUB_WORKSPACE"]) {
         event.env[name] = process.env[name];
       }
+      // Optional graph queries need the run-local paths and opt-in flag.
+      for (const name of ["CENTRAL_GRAPHIFY_ENABLED", "RUNNER_TEMP", "TRUSTED_SCRIPTS"]) {
+        if (process.env[name] !== undefined) event.env[name] = process.env[name];
+      }
     });
     writeFileSync(join(state, "loaded"), "shell hook registered\n");
   },

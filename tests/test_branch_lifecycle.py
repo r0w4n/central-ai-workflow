@@ -28,6 +28,16 @@ ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
 
 
 class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        self.real_busy = sync.busy
+        self.real_base_tip = sync.base_tip
+        tip = patch.object(sync, "base_tip", return_value=BASE)
+        self.tip = tip.start()
+        self.addCleanup(tip.stop)
+        worker = patch.object(sync, "busy", return_value=False)
+        self.busy = worker.start()
+        self.addCleanup(worker.stop)
+
     def test_branch_writers_and_handover_share_queue(self):
         task = (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
         sync_workflow = (ROOT / ".github/workflows/sync-ready-prs.yml").read_text()
@@ -37,6 +47,9 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("group: central-ai-branch-${{ github.repository }}-", task)
         self.assertIn("PR_DRAFT: 'true'", task)
         self.assertIn("Return ready PR to draft before agent work", task)
+        self.assertIn("DRAFT_TOKEN: ${{ steps.draft-token.outputs.token }}", task)
+        self.assertIn("Mint scoped draft-transition token", review_workflow)
+        self.assertIn("DRAFT_TOKEN: ${{ steps.draft-token.outputs.token }}", review_workflow)
         self.assertIn("Dispatch bounded AI conflict remediation", sync_workflow)
         self.assertLess(review_workflow.index("  prepare1:"), review_workflow.index("  draft1:"))
         self.assertIn("needs.prepare1.outputs.comment_id != ''", review_workflow)
@@ -50,20 +63,28 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("conflict_head:$head,conflict_base:$base", task)
         self.assertIn("CONFLICT_TARGET_SHA: ${{ inputs.conflict_base }}", task)
 
+    def test_example_uses_completion_wakeups_with_scheduled_fallback(self):
+        caller = (ROOT / "examples/sync-ready-prs.yml").read_text()
+        self.assertIn("workflows: [OpenCode AI task, Adversarial AI review routing]", caller)
+        self.assertIn("types: [completed]", caller)
+        self.assertIn("cron: '17 * * * *'", caller)
+        self.assertIn("if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", caller)
+
     def test_revision_draft_transition_rechecks_head_before_mutating(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "gh"
             calls = Path(tmp) / "calls"
-            stub.write_text('#!/bin/sh\nif [ "$1" = api ]; then cat "$PR_FIXTURE"; else echo "$*" >> "$CALLS"; fi\n')
+            stub.write_text('#!/bin/sh\nif [ "$1" = api ]; then cat "$PR_FIXTURE"; else echo "$GH_TOKEN $*" >> "$CALLS"; fi\n')
             stub.chmod(0o755)
             fixture = Path(tmp) / "pr.json"
             env = {**os.environ, **ENV, "EXPECTED_PR_AUTHOR": ENV["AUTOMATION_PR_AUTHOR"],
                    "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": "main", "PR_FIXTURE": str(fixture),
-                   "CALLS": str(calls), "PATH": tmp + os.pathsep + os.environ["PATH"]}
+                   "CALLS": str(calls), "DRAFT_TOKEN": "app-token",
+                   "PATH": tmp + os.pathsep + os.environ["PATH"]}
             script = ROOT / "scripts/opencode-ai-task/return-to-draft.sh"
             fixture.write_text(json.dumps(PR))
             subprocess.run(["bash", str(script)], env=env, check=True)
-            self.assertIn("--undo", calls.read_text())
+            self.assertIn("app-token pr ready 42 --undo", calls.read_text())
             calls.write_text("")
             changed = copy.deepcopy(PR)
             changed["head"]["sha"] = NEW
@@ -94,6 +115,120 @@ class Lifecycle(unittest.TestCase):
                 sync.discover()
             self.assertIn("prs=[]", output.read_text())
 
+            output.write_text("")
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
+                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "42"}), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42]", output.read_text())
+
+    def test_active_draft_is_deferred_without_mutation(self):
+        draft = {**PR, "draft": True}
+        self.busy.return_value = True
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", return_value=draft), \
+                patch.object(sync.review, "api", side_effect=[draft, {"status": "diverged"}]), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+            gh.assert_not_called()
+
+    def test_idle_draft_can_merge_without_promotion(self):
+        draft = {**PR, "draft": True, "mergeable": True}
+        updated = copy.deepcopy(draft)
+        updated["head"]["sha"] = NEW
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[draft, draft, updated]), \
+                patch.object(sync.review, "api", side_effect=[draft, {"status": "diverged"},
+                                                               {"parents": [{"sha": HEAD}, {"sha": BASE}]}]), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+            self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+            self.assertTrue(updated["draft"])
+
+    def test_stale_pr_base_never_claims_current(self):
+        # The PR API may still describe an earlier base after main advances.
+        stale = {**PR, "mergeable": True}
+        merged = copy.deepcopy(stale)
+        merged["head"]["sha"] = "d" * 40
+        self.tip.return_value = NEW
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[stale, stale, merged]), \
+                patch.object(sync.review, "api", side_effect=[stale, {"status": "diverged"},
+                                                               {"parents": [{"sha": HEAD}, {"sha": NEW}]}]) as api, \
+                patch.object(sync.time, "sleep"), patch.object(sync.review, "gh") as gh:
+            sync.run()
+            self.assertIn(f"/compare/{NEW}...{HEAD}", api.call_args_list[1].args[0])
+            self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_two_rapid_base_advances_converge_without_rewriting_history(self):
+        first = {**PR, "mergeable": True}
+        middle = copy.deepcopy(first)
+        middle["head"]["sha"] = "d" * 40
+        final = copy.deepcopy(middle)
+        final["head"]["sha"] = "e" * 40
+        base = [BASE]
+        self.tip.side_effect = lambda: base[0]
+
+        def update(*args):
+            if base[0] == BASE:
+                base[0] = NEW
+            return b""
+
+        with patch.dict(os.environ, ENV), \
+                patch.object(sync, "current", side_effect=[first, first, middle,
+                                                            middle, middle, final]), \
+                patch.object(sync.review, "api", side_effect=[
+                    first, {"status": "diverged"},
+                    {"parents": [{"sha": HEAD}, {"sha": BASE}]},
+                    {"status": "diverged"},
+                    {"parents": [{"sha": middle["head"]["sha"]}, {"sha": NEW}]}
+                ]) as api, patch.object(sync.review, "gh", side_effect=update) as gh:
+            sync.run()
+        self.assertEqual(gh.call_count, 2)
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args_list[0].args)
+        self.assertIn("expected_head_sha=" + middle["head"]["sha"], gh.call_args_list[1].args)
+        self.assertIn(f"/compare/{NEW}...{middle['head']['sha']}", api.call_args_list[3].args[0])
+
+    def test_authoritative_base_ref(self):
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "api", return_value={"object": {"sha": NEW}}) as api:
+            self.assertEqual(self.real_base_tip(), NEW)
+            api.assert_called_once_with(f"repos/{REPO}/git/ref/heads/main")
+
+    def test_task_run_matching(self):
+        for title in ("AI task issue #3", "AI task PR #42", "legacy run"):
+            self.assertTrue(sync.active_task_for([{"display_title": title}], PR))
+        self.assertFalse(sync.active_task_for([{"display_title": "AI task issue #42"},
+                                              {"display_title": "AI task PR #3"}], PR))
+
+    def test_busy_reads_actions_using_caller_token(self):
+        env = {**ENV, "CALLER_WORKFLOW": "opencode-ai-task.yml",
+               "GH_TOKEN": "app-token", "ACTIONS_READ_TOKEN": "actions-token"}
+        def pages(endpoint):
+            self.assertEqual(os.environ["GH_TOKEN"], "actions-token")
+            self.assertIn("/actions/workflows/", endpoint)
+            return [{"workflow_runs": [{"display_title": "AI task issue #3"}]}]
+        with patch.dict(os.environ, env), patch.object(sync.review, "pages", side_effect=pages):
+            self.assertTrue(self.real_busy(PR))
+            self.assertEqual(os.environ["GH_TOKEN"], "app-token")
+
+    def test_completion_event_revisits_existing_prs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_EVENT_NAME": "workflow_run", "EVENT_ACTION": "completed", "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(sync.review, "pages", return_value=[[PR]]):
+                sync.discover()
+            self.assertIn("prs=[42]", output.read_text())
+
+    def test_recent_conflict_reservation_and_escalation_suppress_dispatch(self):
+        from datetime import datetime, timezone
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        c = {"id": 1, "issue_url": url, "created_at": datetime.now(timezone.utc).isoformat(),
+             "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+             "body": f"<!-- central-ai-sync-dispatch pr=42 head={HEAD} base={BASE} attempt=1 -->\nReserved bounded conflict remediation dispatch."}
+        terminal = {"id": 2, "issue_url": url, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} -->\nRemediation paused."}
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "gh") as gh:
+            self.assertFalse(sync.reserve_conflict(PR, [c]))
+            self.assertFalse(sync.reserve_conflict(PR, [terminal]))
+            gh.assert_not_called()
+
     def test_clean_merge_uses_exact_head_and_verifies_parents(self):
         clean = {**PR, "mergeable": True, "mergeable_state": "clean"}
         updated = copy.deepcopy(clean)
@@ -106,8 +241,8 @@ class Lifecycle(unittest.TestCase):
             sync.run()
             self.assertIn("expected_head_sha=" + HEAD, update.call_args.args)
 
-    def test_confirmed_conflict_never_updates_branch(self):
-        dirty = {**PR, "mergeable": False, "mergeable_state": "dirty"}
+    def test_confirmed_draft_conflict_dispatches_without_updating_branch(self):
+        dirty = {**PR, "draft": True, "mergeable": False, "mergeable_state": "dirty"}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(Path(tmp) / "out")}), \
                     patch.object(sync, "current", side_effect=[dirty, dirty]), \
@@ -210,6 +345,7 @@ class Lifecycle(unittest.TestCase):
                    "user": {"login": "github-actions[bot]", "type": "Bot"},
                    "issue_url": f"https://api.github.com/repos/{REPO}/issues/42"}
         env = {**ENV, "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "11",
+               "DRAFT_TOKEN": "app-token", "GH_TOKEN": "read-token",
                "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE, "REVIEW_REQUEST_ID": "7"}
         with patch.dict(os.environ, env), \
                 patch.object(sync.review, "pr", side_effect=[PR, reviewed]), \
@@ -220,6 +356,7 @@ class Lifecycle(unittest.TestCase):
                 patch.object(sync.review.subprocess, "check_call") as draft:
             sync.review.draft_for_review()
             draft.assert_called_once()
+            self.assertEqual(draft.call_args.kwargs["env"]["GH_TOKEN"], "app-token")
         with patch.dict(os.environ, env), \
                 patch.object(sync.review, "pr", return_value=PR), \
                 patch.object(sync.review, "check_pr"), \
