@@ -446,7 +446,8 @@ def changed_base_files(previous, base):
         paths = [f["filename"] for f in files]
         if not all(isinstance(path, str) for path in paths):
             return None
-        return sorted(set(paths))
+        result_paths = sorted(set(paths))
+        return result_paths if len(json.dumps(result_paths).encode()) <= 8_000 else None
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         return None
 
@@ -854,7 +855,7 @@ def publish():
         requested = {r["criterion_id"] for r in work["requirements"]}
         work["prior_attempts"] = [{"assessment_record_id": previous["id"], "head": previous["head"],
                                    "criteria": [{"criterion_id": r["id"], "status": r["status"],
-                                                 "correction": r["correction"]}
+                                                 "correction": r["correction"][:500]}
                                                 for r in previous["criteria"] if r["id"] in requested][:10]}]
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
