@@ -61,11 +61,13 @@ bash "$script" build
 bash "$script" prompt | grep -q 'For simple changes'
 [ "$(bash "$script" query 'where is f')" = 'fixture answer' ]
 bash "$script" query unknown | grep -q 'no usable answer'
-[ "$(cat "$RUNNER_TEMP/central-graphify-query-count")" = $'0\n4' ]
+[ "$(cat "$RUNNER_TEMP/central-graphify-query-count")" = $'started\n0\nstarted\n4' ]
 # A dirty tree must never be queried, even though HEAD has not changed.
 printf 'def f():\n    return 2\n' > app.py
 [ -z "$(bash "$script" prompt)" ]
 bash "$script" query 'where is f' | grep -q 'source has changed'
+bash "$script" query | grep -q 'Supply one focused'
+[ "$(cat "$RUNNER_TEMP/central-graphify-query-count")" = $'started\n0\nstarted\n4\nunavailable\ninvalid' ]
 git add app.py
 git commit -qm checkpoint
 [ -z "$(bash "$script" prompt)" ]

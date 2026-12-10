@@ -21,7 +21,7 @@ for attempt in 1 2 3; do
   fi
   echo "::notice::Initial implementation attempt $attempt of 3."
   rc=0
-  timeout --kill-after=10s 35m bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+  run_observed_agent "$attempt" timeout --kill-after=10s 35m bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
   finish_diagnostic_attempt "$rc" || rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0

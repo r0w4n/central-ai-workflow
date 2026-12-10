@@ -59,3 +59,17 @@ finish_diagnostic_attempt() {
   fi
   return "$rc"
 }
+
+# Observer runs OUTSIDE the agent timeout/process group, so interrupted
+# attempts can still report partial usage. Never use telemetry as a QA gate.
+run_observed_agent() {
+  local attempt="$1"; shift
+  local -a statuses=(0 0)
+  "$@" | python3 "$TRUSTED_SCRIPTS/observe-events.py" \
+    --mode "${TASK_MODE:-implementation}" --attempt "$attempt" \
+    --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" --render || statuses=("${PIPESTATUS[@]}")
+  if [ "${statuses[1]}" -ne 0 ]; then
+    echo "::warning::Agent event telemetry unavailable." >&2
+  fi
+  return "${statuses[0]}"
+}

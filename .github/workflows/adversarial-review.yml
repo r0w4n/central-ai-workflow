@@ -97,7 +97,9 @@ jobs:
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
-        run: cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy}.py "$RUNNER_TEMP/review-input/"
+        run: |
+          cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy}.py "$RUNNER_TEMP/review-input/"
+          cp automation/scripts/opencode-ai-task/observe-events.py "$RUNNER_TEMP/review-input/"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
@@ -291,6 +293,7 @@ jobs:
             wait "$review_pid"
             status=$?
             set -e
+            python3 "$REVIEW_WORKSPACE/../review-input/observe-events.py" --mode review --attempt "$attempt" --model "$model" --file "$RUNNER_TEMP/review-events.jsonl" || echo "::warning::Review telemetry unavailable."
             if [ "$status" -ne 0 ]; then
               echo "exit_code=$status" >> "$GITHUB_OUTPUT"
               echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
