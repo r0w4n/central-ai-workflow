@@ -293,7 +293,7 @@ jobs:
             wait "$review_pid"
             status=$?
             set -e
-            python3 "$REVIEW_WORKSPACE/../review-input/observe-events.py" --mode review --attempt "$attempt" --file "$RUNNER_TEMP/review-events.jsonl" || echo "::warning::Review telemetry unavailable."
+            python3 "$REVIEW_WORKSPACE/../review-input/observe-events.py" --mode review --attempt "$attempt" --model "$model" --file "$RUNNER_TEMP/review-events.jsonl" || echo "::warning::Review telemetry unavailable."
             if [ "$status" -ne 0 ]; then
               echo "exit_code=$status" >> "$GITHUB_OUTPUT"
               echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
