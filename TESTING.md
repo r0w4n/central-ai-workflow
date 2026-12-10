@@ -174,3 +174,5 @@ a different failed workflow. Actual retry candidates come from paginated live
 exact-head runs; foreign repositories/branches/PRs, stale heads, successful or
 pending runs, and prior reruns are rejected. The sticky retry reservation remains
 single-use and records the actual failed run, not the source event's diagnostic ID.
+
+`test-graphify-context.sh` uses a fixture CLI with the real extraction sandbox to check default-off behavior, clean checkout provenance, read-only extraction, model-secret exclusion, bounded query arguments, dirty-tree and changed-commit refusal, checkpoint regeneration and failure invalidation. It does not prove the pinned upstream package runs successfully; exercise an opt-in hosted consumer run and check the Graphify build duration, query count, existing diagnostics and normal QA before release. Compare matched enabled/disabled tasks using provider-reported token usage when available and end-to-end duration; do not treat a graph build alone as proof of agent benefit.

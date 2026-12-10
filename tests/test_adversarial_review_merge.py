@@ -111,7 +111,7 @@ class MergeGateTests(unittest.TestCase):
             merge.native_strict_checks({**NATIVE, "baseRef": {"branchProtectionRule": legacy}}, ["CI"])
 
     def test_live_candidate(self):
-        with patch.object(review, "check_pr", return_value={}), patch.object(review, "assert_chain_origin"), \
+        with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             merge.assert_live_candidate(PR, HEAD, BASE)
             for change in ({"draft": True}, {"mergeable": None}, {"mergeable_state": "behind"},
@@ -119,10 +119,26 @@ class MergeGateTests(unittest.TestCase):
                            {"user": {"type": "User"}}, {"head": {**PR["head"], "sha": COMMIT}}):
                 with self.assertRaises(ValueError):
                     merge.assert_live_candidate({**PR, **change}, HEAD, BASE)
-        with patch.object(review, "check_pr", return_value={}), patch.object(review, "assert_chain_origin"), \
+        with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
              patch.object(review, "api", return_value={"object": {"sha": COMMIT}}):
             with self.assertRaises(ValueError):
                 merge.assert_live_candidate(PR, HEAD, BASE)
+
+    def test_linked_issue_merge_hold_and_missing_labels(self):
+        with patch.object(review, "check_pr") as check, \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
+            for labels in ([], [{"name": "ai-task"}]):
+                check.return_value = {"labels": labels}
+                merge.assert_live_candidate(PR, HEAD, BASE)
+            for labels in ([{"name": "ai-no-merge"}], [{"name": "AI-NO-MERGE"}]):
+                check.return_value = {"labels": labels}
+                with self.assertRaisesRegex(ValueError, "hold on linked issue"):
+                    merge.assert_live_candidate(PR, HEAD, BASE)
+            for invalid in ({}, {"labels": None}, {"labels": [{}]}):
+                check.return_value = invalid
+                with self.assertRaisesRegex(ValueError, "linked issue labels unavailable"):
+                    merge.assert_live_candidate(PR, HEAD, BASE)
 
     def test_human_veto(self):
         human = {"type": "User", "login": "owner"}
