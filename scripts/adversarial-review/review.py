@@ -505,7 +505,8 @@ def draft_for_review():
 
 def final_chain():
     p = pr()
-    check_pr(p)
+    issue = check_pr(p)
+    manual = manual_acceptance_criteria(issue)
     assert_chain_origin(p)
     sha, base = os.environ.get("FINAL_HEAD", ""), os.environ.get("FINAL_BASE", "")
     request_id = os.environ.get("FINAL_REQUEST_ID", "")
@@ -521,15 +522,17 @@ def final_chain():
              same_snapshot(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # Only the separate trusted merge job receives a merge credential.
-    candidate = bool(ready and os.environ.get("AUTO_MERGE_ENABLED") == "true")
-    status = "passed; handover pending" if ready else "escalated to human"
+    candidate = bool(ready and not manual and os.environ.get("AUTO_MERGE_ENABLED") == "true")
+    status = ("passed; awaiting human acceptance" if manual else "passed; handover pending") if ready else "escalated to human"
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
                f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n" if ready else "")
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n"
             + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
                "No blocking P0/P1 findings remain; advisory findings and diagnostic gaps may remain. The handover step will recheck and mark the PR ready. "
-               + ("The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
+               + ("Manual acceptance remains outstanding; automatic merge is disabled. See the independent review for the exact criteria. "
+                  "Any original incomplete checkpoint notice is historical." if manual else
+                  "The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
                if ready else
                "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
                "Inspect the review and revision comments and the Actions run before restarting. No automatic merge was performed."))
@@ -537,7 +540,7 @@ def final_chain():
     if ready:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"handover=true\nhead={sha}\nbase={base}\nrequest_id={request_id}\n"
-                         f"claim_id={claim_id}\ncontext_digest={digest}\nround={round_number}\n")
+                         f"claim_id={claim_id}\ncontext_digest={digest}\nround={round_number}\nauto_merge={int(candidate)}\n")
             if candidate:
                 output.write("merge_candidate=true\n")
 
@@ -580,7 +583,17 @@ def authorise():
         raise
 
 
-def result(text, expected_paths):
+def manual_acceptance_criteria(issue):
+    """Only owner-authored, explicit checklist declarations authorize manual acceptance.
+
+    check_pr authenticates the linked issue before publication. Match exact
+    criterion text, never a reviewer-created paraphrase or PR description.
+    """
+    return {m.group(1).strip() for line in (issue.get("body") or "").splitlines()
+            if (m := re.fullmatch(r"\s*- \[ \] \[manual\] (\S.*)", line))}
+
+
+def result(text, expected_paths, manual_criteria=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     obj = json.loads(text)
     require(isinstance(obj, dict) and set(obj) == {"verdict", "coverage", "requirements", "findings", "limitations"}, "Invalid review schema")
@@ -603,15 +616,15 @@ def result(text, expected_paths):
         # An absent correction is equivalent to the already permitted empty
         # string only when no actionable correction is required. Apply the
         # same normalization in local validation and trusted publication.
-        if criterion.get("status") in ("met", "unverified", "advisory"):
+        if criterion.get("status") in ("met", "unverified", "advisory", "manual_required"):
             criterion.setdefault("correction", "")
         keys = {"requirement", "source", "status", "evidence", "correction"}
         missing = sorted(keys - set(criterion))
         # Only trusted schema keys and counts may enter the logs or retry prompt.
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
         require(set(criterion) == keys, f"{prefix}: unexpected fields (use only schema keys)")
-        require(criterion["status"] in ("met", "unmet", "unverified", "advisory"),
-                f"{prefix}.status: expected met, unmet, unverified or advisory")
+        require(criterion["status"] in ("met", "unmet", "unverified", "advisory", "manual_required"),
+                f"{prefix}.status: expected met, unmet, unverified, advisory or manual_required")
         for key in ("requirement", "source", "evidence"):
             require(isinstance(criterion[key], str) and 0 < len(criterion[key]) <= 2000,
                     f"{prefix}.{key}: expected nonempty string of at most 2000 characters")
@@ -619,6 +632,17 @@ def result(text, expected_paths):
                 f"{prefix}.correction: expected string of at most 2000 characters (empty string allowed)")
         require(criterion["status"] != "unmet" or bool(criterion["correction"].strip()),
                 f"{prefix}.correction: unmet requirement needs actionable correction")
+    # Local schema validation cannot authorize a manual criterion. On trusted
+    # publication, require exact coverage of all owner declarations and reject
+    # model attempts to reclassify ordinary engineering checks as manual.
+    manual_rows = [c["requirement"] for c in obj["requirements"]
+                   if c["status"] == "manual_required"]
+    if manual_criteria is not None:
+        require(len(manual_rows) == len(set(manual_rows)) and set(manual_rows) <= manual_criteria,
+                "Manual acceptance criterion not explicitly authorised by linked issue")
+        # A missing or misclassified manual gate is incomplete, never a pass.
+        if set(manual_rows) != manual_criteria:
+            obj["verdict"] = "incomplete"
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
@@ -654,7 +678,7 @@ def validate_repair(previous, repaired, paths):
                 # Preserve existing well-formed content. Only missing or malformed
                 # fields may be repaired; valid negative findings cannot disappear.
                 if field == "status":
-                    valid = value in ("met", "unmet", "unverified", "advisory")
+                    valid = value in ("met", "unmet", "unverified", "advisory", "manual_required")
                 elif field == "severity":
                     valid = value in ("critical", "high", "medium", "low")
                 elif field == "line":
@@ -668,8 +692,8 @@ def validate_repair(previous, repaired, paths):
                     valid = isinstance(value, str) and 0 < len(value) <= 2000
                 require(not valid or after[field] == value,
                         f"Repair changed existing {key}[{i}].{field}")
-            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified", "advisory"):
-                require(after["status"] not in ("met", "advisory"), f"Repair cannot resolve unknown requirements[{i}].status as met or advisory")
+            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified", "advisory", "manual_required"):
+                require(after["status"] not in ("met", "advisory", "manual_required"), f"Repair cannot resolve unknown requirements[{i}].status as met or advisory")
     for key in ("coverage", "limitations"):
         require(isinstance(old.get(key), list) and old[key] == obj[key],
                 f"Repair must preserve prior {key}")
@@ -726,7 +750,7 @@ def publish():
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
         stage = "review result schema"
-        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected)
+        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected, manual_acceptance_criteria(issue))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
@@ -753,9 +777,10 @@ def publish():
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
+    manual = bool(manual_acceptance_criteria(issue))
     ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
                     f"digest={os.environ['REVIEW_CONTEXT_DIGEST']} "
-                    f"merge={int(os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
+                    f"merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
                     if decision == "ready" else "")
     finish(cid, claim_id, f"### Independent AI review: {obj['verdict']}\n{heading}\n\n"
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
@@ -786,7 +811,7 @@ def chain_decision(obj, expected_paths, round_number):
             return "revise", {"findings": findings, "requirements": unmet}
         return "escalate", {}
     if (obj["verdict"] == "pass" and set(obj["coverage"]) == set(expected_paths)
-            and all(c["status"] in ("met", "advisory") for c in obj["requirements"]) and not obj["limitations"]):
+            and all(c["status"] in ("met", "advisory", "manual_required") for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}
 
