@@ -1,0 +1,126 @@
+import importlib.util
+import json
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+observe = load("observe_events", "scripts/opencode-ai-task/observe-events.py")
+compare = load("compare_delivery", "scripts/compare-ai-delivery.py")
+
+
+def event(kind, part):
+    return json.dumps({"type": kind, "sessionID": "session", "part": part})
+
+
+class ObserverTests(unittest.TestCase):
+    def test_complete_events_deduplicate_and_keep_buckets_separate(self):
+        o = observe.Observer("implementation", 1, "openai/example#high")
+        o.accept(event("step_start", {"id": "s"}))
+        t = event("tool_use", {"id": "t", "tool": "bash", "state": {
+            "status": "completed", "input": {"command": "rg secret-query file"},
+            "output": "private-output", "metadata": {"exit": 2}}})
+        o.accept(t)
+        o.accept(t)
+        finish = event("step_finish", {"id": "f", "reason": "stop", "cost": 0.01,
+            "tokens": {"input": 100, "output": 20, "reasoning": 5,
+                       "cache": {"read": 80, "write": 0}, "total": 120}})
+        o.accept(finish)
+        o.accept(finish)
+        r = o.result()
+        self.assertTrue(r["stream_complete"])
+        self.assertEqual(r["observed_tokens"]["input"], 100)
+        self.assertEqual(r["observed_tokens"]["cache_read"], 80)
+        self.assertEqual(r["observed_tokens"]["total"], 120)
+        self.assertEqual(r["reported_cost_usd"], 0.01)
+        self.assertEqual(r["tool_calls"], {"bash": 1})
+        self.assertEqual(r["shell_heuristics"]["search_like"], 1)
+        self.assertEqual(r["shell_heuristics"]["nonzero"], 1)
+        self.assertNotIn("secret-query", json.dumps(r))
+        self.assertNotIn("private-output", json.dumps(r))
+
+    def test_missing_is_not_zero_and_partial_stays_partial(self):
+        o = observe.Observer("review", 2)
+        o.accept(event("step_start", {"id": "s1"}))
+        o.accept(event("step_finish", {"id": "f1", "reason": "tool-calls",
+            "tokens": {"input": 0, "output": 4, "cache": {"read": -1}}}))
+        o.accept(event("step_start", {"id": "s2"}))
+        o.accept("partial invalid")
+        r = o.result()
+        self.assertFalse(r["stream_complete"])
+        self.assertEqual(r["invalid_events"], 1)
+        self.assertEqual(r["observed_tokens"]["input"], 0)
+        self.assertIsNone(r["observed_tokens"]["cache_read"])
+        self.assertIsNone(r["reported_cost_usd"])
+        summary = compare.aggregate([r], [])
+        self.assertFalse(summary["all"]["observed_tokens"]["input"]["complete"])
+        self.assertEqual(summary["all"]["observed_tokens"]["input"]["observed_sum"], 0)
+        self.assertIsNone(summary["all"]["observed_tokens"]["cache_read"]["observed_sum"])
+
+    def test_wrong_types_unknown_events_and_untrusted_tool_names(self):
+        o = observe.Observer("revision", 1, "not a model")
+        o.accept(event("tool_use", {"id": "a", "tool": "unknown secret",
+            "state": {"status": "error"}}))
+        o.accept(event("step_finish", {"id": "b", "reason": "stop",
+            "cost": True, "tokens": {"input": True, "output": 1.5}}))
+        r = o.result()
+        self.assertEqual(r["tool_errors"], {"other": 1})
+        self.assertIsNone(r["model"])
+        self.assertIsNone(r["observed_tokens"]["input"])
+        self.assertIsNone(r["reported_cost_usd"])
+
+
+class ReportTests(unittest.TestCase):
+    def test_parse_only_exact_numeric_markers(self):
+        log = "\n".join([
+            '2026-01-01T00:00:00Z CENTRAL_AGENT_METRICS {"schema":1,"mode":"review"}',
+            'agent: CENTRAL_AGENT_METRICS {"schema":1,"mode":"fake"}',
+            'CENTRAL_AGENT_METRICS malformed',
+            'CENTRAL_GRAPHIFY_METRICS {"schema":1,"enabled":true,"started":2}',
+            'CENTRAL_GRAPHIFY_PROMPT available=false',
+        ])
+        a, g, p = compare.parse_metrics(log)
+        self.assertEqual(len(a), 1)
+        self.assertEqual(g[0]["started"], 2)
+        self.assertEqual(p, [False])
+
+    def test_review_verdict_belongs_to_exact_head(self):
+        head = "a" * 40
+        bot = {"login": "github-actions[bot]", "type": "Bot"}
+        comments = [
+            {"user": bot, "created_at": "2026-01-01T00:00:00Z",
+             "body": "<!-- central-ai-review run=123 -->\n### Independent AI review: passed\n"
+                     "Reviewed commit: " + head + "\nP2 example\nMET: requirement"},
+            {"user": bot, "created_at": "2026-01-02T00:00:00Z",
+             "body": "<!-- central-ai-review run=124 -->\n### Independent AI review: incomplete\n"
+                     "Reviewed commit: " + "b" * 40},
+            {"user": {"login": "human", "type": "User"},
+             "body": "<!-- central-ai-review run=999 -->\n### Independent AI review: passed"},
+        ]
+        r = compare.review_history(comments, head)
+        self.assertEqual(r["latest_exact_head"]["verdict"], "passed")
+        self.assertEqual(r["latest_exact_head"]["findings"]["P2"], 1)
+        self.assertEqual(compare.linked_runs("example/repo", comments), {123, 124})
+        self.assertEqual(len(r["reviews"]), 2)
+
+    def test_missing_jobs_prevent_claiming_complete_totals(self):
+        o = observe.Observer("implementation", 1)
+        o.accept(event("step_start", {"id": "a"}))
+        o.accept(event("step_finish", {"id": "b", "reason": "stop", "cost": 0,
+            "tokens": {"input": 5}}))
+        r = compare.aggregate([o.result()], [{"job": 2}])["all"]
+        self.assertEqual(r["observed_tokens"]["input"]["observed_sum"], 5)
+        self.assertFalse(r["observed_tokens"]["input"]["complete"])
+        self.assertFalse(r["reported_cost_complete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
