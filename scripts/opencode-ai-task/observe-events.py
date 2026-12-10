@@ -13,7 +13,7 @@ BUCKETS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
 
 
 def number(v):
-    return type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 10**15
+    return type(v) in (int, float) and 0 <= v <= 10**15 and math.isfinite(v)
 
 
 def safe_log(value):
@@ -45,8 +45,6 @@ class Observer:
             e = json.loads(line)
         except (ValueError, TypeError):
             self.invalid += 1
-            if render:
-                safe_log(line)
             return
         if not isinstance(e, dict):
             self.invalid += 1
@@ -102,7 +100,9 @@ class Observer:
                 self.tool_errors[name] += 1
             if render:
                 safe_log("tool " + name + " (" + state["status"] + ")")
-                safe_log(state.get("output") if state["status"] == "completed" else state.get("error"))
+                if name == "bash":
+                    # Preserve ordinary shell diagnostics, not read/search payloads.
+                    safe_log(state.get("output") if state["status"] == "completed" else state.get("error"))
         elif kind == "text" and render:
             safe_log(p.get("text"))
 
