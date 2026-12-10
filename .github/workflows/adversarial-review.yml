@@ -171,6 +171,7 @@ jobs:
           cp "$REVIEW_INPUT/context.txt" "$REVIEW_WORKSPACE/repo/.central-review/context.txt"
           cp "$REVIEW_INPUT/ci-evidence.json" "$REVIEW_WORKSPACE/repo/.central-review/ci-evidence.json"
           cp "$REVIEW_INPUT/previous-assessments.json" "$REVIEW_WORKSPACE/repo/.central-review/previous-assessments.json"
+          cp "$REVIEW_INPUT/review-impact.json" "$REVIEW_WORKSPACE/repo/.central-review/review-impact.json"
           cp "$REVIEW_WORKSPACE/manifest.json" "$REVIEW_WORKSPACE/repo/.central-review/manifest.json"
           cp "$REVIEW_WORKSPACE/changes.diff" "$REVIEW_WORKSPACE/repo/.central-review/changes.diff"
           chmod -R a-w "$REVIEW_WORKSPACE/repo"
@@ -218,6 +219,12 @@ jobs:
           is resolved or was erroneous, include "Finding resolved: F-..." with
           its exact ID and concrete explanation in a criterion's evidence or a
           limitation. Do not silently omit it, even when source changed.
+          Read .central-review/review-impact.json for changed PR and base paths
+          and criterion IDs that need reassessment. Start with affected code
+          and criteria, then check prior retained candidates for indirect
+          dependencies. If impact is uncertain, perform a full independent
+          review. This inventory is advisory, not an instruction to accept a
+          prior verdict or skip a changed file.
           context.json contains the same canonical source snapshot if needed
           for cross-checking. Enumerate every original acceptance criterion
           explicitly and report any unverified criterion rather than skipping it.

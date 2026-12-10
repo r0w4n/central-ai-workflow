@@ -104,6 +104,14 @@ class Assessments(unittest.TestCase):
                          {FILE: "1" * 40}))
         self.assertEqual(assessments.impact(old, CTX, POLICY, FINGERPRINTS, "9" * 40), "incremental")
         self.assertEqual(assessments.impact(old, CTX, POLICY, {FILE: "1" * 40}, "9" * 40), "full")
+        unchanged = assessments.impact_report(old, CTX, POLICY, "9" * 40, "8" * 40,
+                                              TREE, FINGERPRINTS, ["docs/unrelated.md"])
+        self.assertEqual(unchanged["mode"], "incremental")
+        self.assertEqual(unchanged["retained_candidates"], [assessments.criterion_id(criterion("Advance"))])
+        changed = assessments.impact_report(old, CTX, POLICY, "9" * 40, "8" * 40,
+                                            "0" * 40, FINGERPRINTS, None)
+        self.assertEqual(changed["mode"], "full")
+        self.assertEqual(changed["reason"], "uncertain_dependency_impact")
 
     def test_malformed_or_untrusted_history_is_ignored(self):
         old, comment = prior(criterion("Advance"))

@@ -433,6 +433,24 @@ def commit_tree(sha):
     return value
 
 
+def changed_base_files(previous, base):
+    if previous is None:
+        return None
+    if previous["base"] == base:
+        return []
+    try:
+        comparison = api(f"{repo()}/compare/{previous['base']}...{base}")
+        files = comparison.get("files")
+        if not isinstance(files, list) or len(files) >= 300:
+            return None
+        paths = [f["filename"] for f in files]
+        if not all(isinstance(path, str) for path in paths):
+            return None
+        return sorted(set(paths))
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
 def prepare_round():
     p = pr()
     check_pr(p)
@@ -579,6 +597,8 @@ def authorise():
         previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
         files = reviewed_file_fingerprints(p)
         tree = commit_tree(sha)
+        impact = assessments.impact_report(previous, context_digest(context), os.environ["CENTRAL_SHA"],
+                                           sha, base, tree, files, changed_base_files(previous, base))
         reuse = assessments.exact_tree_revalidation(previous, context_digest(context),
             os.environ["CENTRAL_SHA"], tree, files) and previous["head"] != sha
         if reuse:
@@ -599,6 +619,7 @@ def authorise():
         (out / "context.txt").write_text(readable_context(context), encoding="utf-8")
         (out / "ci-evidence.json").write_text(json.dumps(ci, indent=2), encoding="utf-8")
         (out / "previous-assessments.json").write_text(json.dumps(previous, indent=2), encoding="utf-8")
+        (out / "review-impact.json").write_text(json.dumps(impact, indent=2), encoding="utf-8")
         (out / "issue.json").write_text(json.dumps(issue))
         (out / "issue.md").write_text(issue["body"])
         selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
@@ -667,6 +688,8 @@ def result(text, expected_paths, manual_criteria=None):
                 f"{prefix}.correction: expected string of at most 2000 characters (empty string allowed)")
         require(criterion["status"] != "unmet" or bool(criterion["correction"].strip()),
                 f"{prefix}.correction: unmet requirement needs actionable correction")
+    require(len({assessments.criterion_id(c) for c in obj["requirements"]}) == len(obj["requirements"]),
+            "Duplicate acceptance criterion ID")
     # Local schema validation cannot authorize a manual criterion. On trusted
     # publication, require exact coverage of all owner declarations and reject
     # model attempts to reclassify ordinary engineering checks as manual.
@@ -836,9 +859,13 @@ def publish():
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
     require(same_snapshot(pr(), sha, base), "Review changed before acceptance publication")
+    tree = commit_tree(sha)
     history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
-                                 os.environ["CENTRAL_SHA"], commit_tree(sha), fingerprints,
-                                 counts=counts, chain_ready=decision == "ready")
+                                 os.environ["CENTRAL_SHA"], tree, fingerprints,
+                                 counts=counts, chain_ready=decision == "ready",
+                                 impact=assessments.impact_report(previous, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
+                                     changed_base_files(previous, base)))
     require(len(history.encode()) <= 60_000, "Acceptance history too large")
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
@@ -903,7 +930,9 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     record = assessments.record(obj, claim_id, sha, base, digest, os.environ["CENTRAL_SHA"],
                                 tree, fingerprints, mode="incremental",
                                 counts={"retained": len(obj["requirements"]), "reassessed": 0, "invalidated": 0},
-                                chain_ready=True)
+                                chain_ready=True, impact=assessments.impact_report(previous, digest,
+                                    os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
+                                    changed_base_files(previous, base)))
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + record))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Revalidation record publication uncertain")
     ready = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "

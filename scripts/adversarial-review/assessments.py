@@ -18,7 +18,7 @@ def finding_id(row):
 
 
 def record(obj, claim, head, base, context, policy, tree, fingerprints,
-           mode="full", counts=None, chain_ready=False):
+           mode="full", counts=None, chain_ready=False, impact=None):
     rows = []
     for row in obj["requirements"]:
         # Only files whose blobs were read by the trusted API may be used as
@@ -42,7 +42,7 @@ def record(obj, claim, head, base, context, policy, tree, fingerprints,
         "verdict": obj["verdict"], "coverage": obj["coverage"], "findings": obj["findings"],
         "limitations": obj["limitations"], "changed_files": fingerprints,
         "finding_ids": [finding_id(f) for f in obj["findings"]],
-        "chain_ready": chain_ready, "telemetry": telemetry},
+        "chain_ready": chain_ready, "impact": impact, "telemetry": telemetry},
         ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
 
 
@@ -59,7 +59,7 @@ def parse(comment, issue_url):
     try:
         obj = json.loads(payload)
         rows = obj["criteria"]
-        if set(obj) != {"criteria", "tree", "verdict", "coverage", "findings", "finding_ids", "limitations", "changed_files", "chain_ready", "telemetry"} or not isinstance(rows, list) or not rows or len(rows) > 60:
+        if set(obj) != {"criteria", "tree", "verdict", "coverage", "findings", "finding_ids", "limitations", "changed_files", "chain_ready", "impact", "telemetry"} or not isinstance(rows, list) or not rows or len(rows) > 60:
             return None
         if (not re.fullmatch(r"[0-9a-f]{40}", obj["tree"]) or
                 obj["verdict"] not in ("pass", "changes_required", "incomplete") or
@@ -68,6 +68,7 @@ def parse(comment, issue_url):
                 not isinstance(obj["findings"], list) or
                 obj["finding_ids"] != [finding_id(f) for f in obj["findings"]] or
                 type(obj["chain_ready"]) is not bool or
+                (obj["impact"] is not None and not isinstance(obj["impact"], dict)) or
                 not isinstance(obj["telemetry"], dict) or
                 obj["telemetry"].get("review_mode") not in ("full", "incremental") or
                 not all(isinstance(k, str) and re.fullmatch(r"[0-9a-f]{40}", v)
@@ -165,3 +166,38 @@ def no_actionable_progress(previous, current, context, policy, head, fingerprint
     new = {criterion_id(r): r for r in current["requirements"]}
     return bool(old) and all(k in new and new[k]["status"] == row["status"] and
                              new[k]["correction"] == row["correction"] for k, row in old.items())
+
+
+def impact_report(previous, context, policy, head, base, tree, files, base_files=None):
+    """Bounded, advisory change inventory; never substitutes for review policy."""
+    if previous is None:
+        return {"mode": "full", "reason": "no_previous_assessment", "head": head,
+                "base": base, "previous_head": None, "previous_base": None,
+                "pr_changed": sorted(files),
+                "base_changed": base_files, "reassess": [], "retained_candidates": []}
+    prior_files = previous["changed_files"]
+    pr_changed = sorted(path for path in prior_files.keys() | files.keys()
+                        if prior_files.get(path) != files.get(path))
+    changed = set(pr_changed) | set(base_files or [])
+    context_changed = previous["context"] != context
+    policy_changed = previous["policy"] != policy
+    same_tree = previous["tree"] == tree
+    same_diff = not pr_changed
+    reassess, candidates = [], []
+    for row in previous["criteria"]:
+        affected = (context_changed or policy_changed or
+                    (row["head_bound"] and previous["head"] != head) or
+                    bool(set(row["files"]) & changed) or
+                    any(files.get(path) != digest for path, digest in row["files"].items()))
+        (reassess if affected else candidates).append(row["id"])
+    safe_reuse = exact_tree_revalidation(previous, context, policy, tree, files)
+    return {"mode": "incremental" if safe_reuse else "full",
+            "head": head, "base": base, "previous_head": previous["head"],
+            "previous_base": previous["base"],
+            "reason": ("identical_source_tree_and_diff" if safe_reuse else
+                       "requirements_changed" if context_changed else
+                       "review_policy_changed" if policy_changed else
+                       "uncertain_dependency_impact" if not same_tree else
+                       "pr_diff_changed" if not same_diff else "prior_verdict_not_reusable"),
+            "pr_changed": pr_changed, "base_changed": base_files,
+            "reassess": reassess, "retained_candidates": candidates}

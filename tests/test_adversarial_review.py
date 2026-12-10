@@ -78,6 +78,8 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "changes_required")
         with self.assertRaises(ValueError):
             review.result(json.dumps({**payload, "requirements": [{**absent, "correction": ""}]}), ["a.py"])
+        with self.assertRaisesRegex(ValueError, "Duplicate acceptance criterion ID"):
+            review.result(json.dumps({**self.valid, "requirements": [self.criterion, self.criterion]}), ["a.py"])
         unknown = {**self.criterion, "status": "unverified"}
         payload = {**self.valid, "verdict": "incomplete", "requirements": [unknown]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "incomplete")
@@ -285,7 +287,7 @@ class ReviewTests(unittest.TestCase):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
-                             {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json", "model.txt"})
+                             {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json", "review-impact.json", "model.txt"})
             self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
             self.assertIn("original requirement", (input_dir / "context.txt").read_text())
             self.assertEqual(json.loads((input_dir / "ci-evidence.json").read_text())["head_sha"], self.sha)

@@ -599,7 +599,11 @@ prior passing review, with unchanged requirements and policy, can receive a
 trusted incremental revalidation claim without another model call. Required
 CI must pass on the new exact head. Any source-tree or diff uncertainty falls
 back to the independent reviewer; unchanged file names alone never authorise
-reuse. The existing merge gate still requires current-base ancestry, exact-head
+reuse. That reviewer receives a trusted change-impact inventory of PR diff
+blobs, base paths (when GitHub comparison is complete), and criteria whose
+cited evidence changed; it starts with affected areas and checks possible
+indirect dependencies before retaining any earlier assessment. The existing
+merge gate still requires current-base ancestry, exact-head
 CI, protection and human veto checks. Reconciliation checks active worker run
 IDs before declaring a handoff abandoned and closes stale status comments only
 after a completed run and observation window.
