@@ -48,6 +48,20 @@ class Recovery(unittest.TestCase):
         self.assertEqual(decide([handoff, comment("<!-- central-ai-chain-status run=11 -->")]), ("revision-handoff",0))
         spoof = {**reservation(3), "user": {"login":"untrusted","type":"User"}}
         self.assertEqual(decide([spoof]), ("dispatch",1))
+    def test_manual_acceptance_stops_reconciliation_on_same_snapshot(self):
+        claim = comment(f"<!-- central-ai-advisory-review comment=5 -->\n"
+                        f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                        f"```text\nCoverage: 1 file\nMANUAL_REQUIRED: audition\n```\n"
+                        f"<!-- central-ai-human-acceptance-required -->\n"
+                        f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=0 -->", id=8)
+        for _ in range(3):
+            self.assertEqual(decide([request(), claim]), ("awaiting-human-acceptance", 0))
+        self.assertEqual(policy.pending_handover(PR, [claim])["merge"], "0")
+        newer = copy.deepcopy(PR)
+        newer["head"]["sha"] = "c" * 40
+        self.assertEqual(policy.decide(newer, [request(), claim], [], NOW), ("dispatch", 1))
+        self.assertEqual(decide([request(), {**claim, "user": {"login": "other", "type": "User"}}]), ("dispatch", 1))
+
     def test_replayed_reservation(self):
         start = comment("<!-- central-ai-chain-recovery-start reservation=5 run=11 -->")
         self.assertTrue(policy.reservation_consumed([start], PR, "5"))

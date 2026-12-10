@@ -89,3 +89,18 @@ revision for older PR heads, then restores the target files before the agent.
 
 See the repository [README](../../README.md), [security design](../../SECURITY.md),
 and [testing guide](../../TESTING.md).
+
+
+### Diagnostic continuation evidence
+
+The diagnostic guard fingerprints changed tracked and non-ignored untracked
+source against the pinned base, including file content and executable or
+symlink state. Committing an equivalent checkpoint does not reset the
+fingerprint. A different source fingerprint permits a new focused attempt.
+Only the same successful diagnostic on stable source resolves its own
+pending record; unrelated project checks cannot clear it. Records and
+summaries expose fingerprints and guard-generated reason/exit status,
+not raw command text. After a continuation with unchanged source and
+unchanged unresolved diagnostic identity, stop further model retries,
+retain the checkpoint and let the existing trusted validation/CI flow
+or a human determine next steps. Mandatory PR CI remains authoritative.

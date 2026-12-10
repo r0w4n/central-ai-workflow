@@ -135,6 +135,7 @@ def check_native(native, sha, base):
 
 def assert_live_candidate(p, sha, base):
     issue = policy.check_pr(p)
+    require(not policy.manual_acceptance_criteria(issue), "Owner-declared manual acceptance prevents automatic merge")
     if os.environ.get("MERGE_RECOVERY") == "true":
         comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         record = pending_handover(p, comments)

@@ -21,28 +21,25 @@ start_diagnostic_attempt() {
 finish_diagnostic_attempt() {
   local rc="$1"
   [ -n "${AI_GUARD_STATE:-}" ] || return "$rc"
-  local pending=0 historical=0 evidence="" file recorded
-  # A stale blocker remains auditable. Only fresh successful project-check
-  # evidence can downgrade it, and current-source/legacy blockers fail closed.
-  if [ -n "${BASE_SHA:-}" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    evidence="$(git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --binary "$BASE_SHA" -- | sha256sum | cut -d' ' -f1)" || evidence=""
-  fi
+  local pending=0 file recorded reason key
   for file in "$AI_GUARD_STATE"/*.pending; do
     [ -f "$file" ] || continue
+    pending=$((pending + 1))
+    key="$(basename "$file" .pending)"
     recorded="$(head -n 1 "$file")"
-    if [[ "$recorded" =~ ^[0-9a-f]{64}$ ]] && [ -n "$evidence" ] &&
-       [ "$recorded" != "$evidence" ] && [ -f "$AI_GUARD_STATE/$evidence.project-pass" ]; then
-      historical=$((historical + 1))
+    reason="$(sed -n '2p' "$file")"
+    # Logs expose only generated fingerprints and enumerated guard reasons,
+    # never raw command strings or paths that may contain credentials.
+    if [[ "$key" =~ ^[0-9a-f]{64}$ && "$recorded" =~ ^[0-9a-f]{64}$ &&
+          "$reason" =~ ^(finalization\ window\ reached|insufficient\ diagnostic\ time\ remaining|repeated\ unsuccessful\ diagnostic|diagnostic\ failed\ \(exit\ [0-9]+\;\ attempt\ [0-9]+\))$ ]]; then
+      printf 'Unresolved diagnostic: fingerprint=%s evidence=%s reason=%s\n' "$key" "$recorded" "$reason"
+      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        printf 'Unresolved diagnostic: fingerprint=%s evidence=%s reason=%s\n' "$key" "$recorded" "$reason" >>"$GITHUB_STEP_SUMMARY"
+      fi
     else
-      pending=$((pending + 1))
+      echo 'Unresolved diagnostic: malformed or legacy record (details withheld).'
     fi
   done
-  if [ "$historical" -gt 0 ]; then
-    echo "::notice::$historical historical diagnostic blocker(s) predate a successful project check on the final source; PR CI remains authoritative."
-    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      printf 'Historical diagnostic blockers: %s (subsequent project check on final source passed).\n' "$historical" >>"$GITHUB_STEP_SUMMARY"
-    fi
-  fi
   if [ ! -s "$AI_GUARD_STATE/loaded" ]; then
     echo '::error::Central diagnostic shell hook did not register; validation is unverified.'
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -58,6 +55,22 @@ finish_diagnostic_attempt() {
     [ "$rc" -ne 0 ] || rc=42
   fi
   return "$rc"
+}
+
+# Return a stable signature only for a real unresolved guard episode. Ignore
+# counters and reason wording: changing those alone cannot justify another
+# model run. A changed source fingerprint or blocker set permits progress.
+diagnostic_retry_signature() {
+  [ -n "${AI_GUARD_STATE:-}" ] && [ -n "${GITHUB_WORKSPACE:-}" ] || return 1
+  local file evidence
+  local -a records=()
+  for file in "$AI_GUARD_STATE"/*.pending; do
+    [ -f "$file" ] || continue
+    records+=("$(basename "$file"):$(head -n 1 "$file")")
+  done
+  [ "${#records[@]}" -gt 0 ] || return 1
+  evidence="$(python3 "$(dirname "${BASH_SOURCE[0]}")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")" || return 1
+  printf '%s\n' "$evidence" "${records[@]}" | sha256sum | cut -d' ' -f1
 }
 
 # Observer runs OUTSIDE the agent timeout/process group, so interrupted

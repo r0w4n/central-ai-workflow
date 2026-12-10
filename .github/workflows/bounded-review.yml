@@ -344,7 +344,7 @@ jobs:
           EXPECTED_CLAIM_ID: ${{ steps.final.outputs.claim_id }}
           EXPECTED_CONTEXT_DIGEST: ${{ steps.final.outputs.context_digest }}
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
-          EXPECTED_AUTO_MERGE: ${{ inputs.auto_merge && '1' || '0' }}
+          EXPECTED_AUTO_MERGE: ${{ steps.final.outputs.auto_merge }}
         run: python3 automation/scripts/adversarial-review/handover.py
 
   merge:

@@ -206,3 +206,27 @@ Native `workflow_run` reads its caller from the default branch. Therefore the
 production event-delivery acceptance steps require deployment of the consumer
    caller; a feature-branch manual dispatch cannot substitute for them. Keep the
 incident open until those live gates are complete.
+
+
+## Explicit human acceptance
+
+Use an owner-authored unchecked checklist item in the linked issue, e.g.
+`- [ ] [manual] Audition the published preview and approve the sound.`
+Use separate ordinary criteria for required engineering checks, objective
+measurements, security and functional validation. The independent reviewer
+must use the exact criterion text (without the marker) and the
+`manual_required` status. The trusted publication job validates it against
+the live authorised issue. The status does not establish that the human
+approved anything.
+
+A complete engineering pass with only explicit manual acceptance
+outstanding can hand over the exact reviewed snapshot after mandatory CI,
+mergeability and provenance checks. The trusted claim records
+`central-ai-human-acceptance-required` and merge=0, reconciliation returns
+`awaiting-human-acceptance` instead of reserving further AI runs, and the
+native merge gate independently prohibits auto-merge while a declared
+manual criterion remains. Leave ai-no-merge in place for tasks that require
+manual merge regardless of checklist status. An authorised explicit review
+or revision can restart work; a changed head/base requires fresh evidence.
+Unmarked or unverified engineering criteria remain blocking, not manual.
+Old incomplete reviews are not retroactively promoted to passes.
