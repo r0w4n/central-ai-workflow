@@ -190,7 +190,7 @@ jobs:
           case "$model" in
             openai/gpt-5.3-codex#high)
               test -n "$OPENAI_API_KEY"; unset OPENCODE_API_KEY ;;
-            opencode-go/glm-5.3-flash#high|opencode-go/glm-5.3#high|opencode/deepseek-v4.1-flash-free#high)
+            opencode-go/subq-savant-1.4-free#high|opencode-go/glm-5.3-flash#high|opencode-go/glm-5.3#high|opencode/deepseek-v4.1-flash-free#high)
               test -n "$OPENCODE_API_KEY"; unset OPENAI_API_KEY ;;
             *) exit 1 ;;
           esac
