@@ -686,6 +686,15 @@ Current App merges still need the verified closure fallback; the hosted evidence
 and native review/delivery status rollout are documented in
 [bounded review](docs/bounded-review.md#native-review-and-delivery-statuses).
 
+Expected policy states are not workflow failures. An owner `ai-no-merge` hold,
+a draft or owner draft hold, outstanding manual acceptance, a human change
+request or a stale review produces one structured decline comment, no merge and
+a successful run; the next meaningful state change re-evaluates eligibility.
+A missing issue-closure App permission is recorded once as an actionable
+capability notice rather than a repeated red reconciliation. Grant the
+permission (or delete the notice to retry immediately); the next bounded probe
+resumes closure against the existing merge commit without replaying the merge.
+
 To synchronize AI branches, install
 [the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
 review callers, all using the protected central `main` branch or the same

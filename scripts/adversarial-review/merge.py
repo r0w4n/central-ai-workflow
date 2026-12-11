@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import review as policy
@@ -25,12 +26,32 @@ class MergeDeferred(ValueError):
         self.reason = reason
 
 
+class MergeDeclined(ValueError):
+    """An expected owner or policy state: report once, do not fail the run."""
+
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+
+
+class MergeNoop(ValueError):
+    """The PR already reached the intended state; nothing remains to do."""
+
+
+class ClosureCapabilityUnavailable(MergeDeclined):
+    """The App installation lacks issue permission; never expose a credential."""
+
+    def __init__(self, detail):
+        super().__init__("closure-capability", detail)
+
+
 def selected_review():
     if os.environ.get("MERGE_RECOVERY") == "true":
         p = policy.pr()
         comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         record = pending_handover(p, comments)
-        require(record is not None and record["merge"] == "1", "No trusted automatic merge opt-in")
+        if record is None or record["merge"] != "1":
+            raise MergeDeclined("stale", "No trusted automatic merge opt-in")
         return int(record["round"]), record["head"], record["base"], record["digest"], record["claim"], record["request"]
     # A failed or missing later round must never inherit an earlier pass.
     for number in (3, 2, 1):
@@ -40,8 +61,8 @@ def selected_review():
         if row["result"] == "skipped":
             continue
         outputs = row.get("outputs") or {}
-        require(row["result"] == "success" and outputs.get("decision") == "ready",
-                "Latest independent review did not pass")
+        if row["result"] != "success" or outputs.get("decision") != "ready":
+            raise MergeDeclined("stale", "Latest independent review did not pass")
         sha, base = outputs.get("reviewed_head", ""), outputs.get("reviewed_base", "")
         digest = outputs.get("reviewed_context_digest", "")
         claim = outputs.get("review_claim_id", "")
@@ -53,7 +74,7 @@ def selected_review():
         require(sha == os.environ["FINAL_HEAD"] and base == os.environ["FINAL_BASE"],
                 "Final candidate differs from latest review")
         return number, sha, base, digest, claim, request
-    raise ValueError("No independent review completed")
+    raise MergeDeclined("stale", "No independent review completed")
 
 
 def app_api(endpoint, *args):
@@ -72,15 +93,16 @@ ISSUE_PERMISSION_HELP = (
 
 
 def patch_issue_closed(endpoint):
-    token = os.environ.get("ISSUE_CLOSURE_TOKEN", "")
-    require(bool(token), "Issue closure App token unavailable. " + ISSUE_PERMISSION_HELP)
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN") or ""
+    if not token:
+        raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
     result = subprocess.run(
         ["gh", "api", endpoint, "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"],
         env={**os.environ, "GH_TOKEN": token}, capture_output=True, text=True, timeout=60,
     )
     if result.returncode:
         if re.search(r"\bHTTP (401|403|404)\b", result.stderr):
-            raise policy.ReviewPolicyError("GitHub refused issue closure. " + ISSUE_PERMISSION_HELP)
+            raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
         raise policy.ReviewPolicyError(
             "GitHub issue closure request failed; inspect the verified issue before retrying recovery.")
     return json.loads(result.stdout)
@@ -125,21 +147,26 @@ def native_strict_checks(native, required):
 
 
 def check_native(native, sha, base):
+    if native.get("merged") is True:
+        raise MergeNoop("PR is already merged")
     require(native.get("headRefOid") == sha and native.get("baseRefOid") == base,
             "Native PR snapshot changed")
-    require(native.get("isDraft") is False and native.get("merged") is False,
-            "Draft or merged PR")
+    require(isinstance(native.get("isDraft"), bool), "Native draft state unavailable")
+    if native["isDraft"]:
+        raise MergeDeclined("draft", "Draft PR")
     if native.get("mergeStateStatus") != "CLEAN":
         raise MergeDeferred("mergeability", "GitHub merge state is not clean")
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
-    require(native.get("reviewDecision") != "CHANGES_REQUESTED", "Human review requests changes")
+    if native.get("reviewDecision") == "CHANGES_REQUESTED":
+        raise MergeDeclined("human-veto", "Human review requests changes")
 
 
 def assert_delivery_policy(p, sha, base):
     """Check current AI authorisation without interpreting GitHub mergeability."""
     issue = policy.check_pr(p)
-    require(not policy.manual_acceptance_criteria(issue), "Owner-declared manual acceptance prevents automatic merge")
+    if policy.manual_acceptance_criteria(issue):
+        raise MergeDeclined("manual-acceptance", "Owner-declared manual acceptance prevents automatic merge")
     if os.environ.get("MERGE_RECOVERY") == "true":
         comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         record = pending_handover(p, comments)
@@ -148,20 +175,22 @@ def assert_delivery_policy(p, sha, base):
                 "Trusted merge recovery record changed")
     else:
         policy.assert_chain_origin(p)
-    require(p.get("draft") is False and p.get("user", {}).get("type") == "Bot",
-            "Only non-draft, approved AI App PRs may auto-merge")
+    if p.get("draft") is not False:
+        raise MergeDeclined("draft", "The PR is still a draft")
+    require(p.get("user", {}).get("type") == "Bot", "Only approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
     if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
         raise MergeDeferred("base", "Approved base moved since review")
-    require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
+    if not policy.same_snapshot(p, sha, base):
+        raise MergeDeclined("stale", "Reviewed PR snapshot changed")
     for source, candidate in (("PR", p), ("linked issue", issue)):
         labels = candidate.get("labels")
         require(isinstance(labels, list)
                 and all(isinstance(label, dict) and isinstance(label.get("name"), str)
                         for label in labels), f"{source} labels unavailable")
-        require(all(label["name"].lower() != "ai-no-merge" for label in labels),
-                f"Owner placed an auto-merge hold on {source}")
+        if any(label["name"].lower() == "ai-no-merge" for label in labels):
+            raise MergeDeclined("owner-hold", f"Owner placed an auto-merge hold on {source}")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
     if live["object"]["sha"] != base:
@@ -196,8 +225,8 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
         require(ready and ready.groups() == (sha, base, str(number), digest,
                     "1" if os.environ.get("REQUIRE_AUTO_MERGE", "true") == "true" else "0"),
                 "Passing claim lacks the expected handover authorisation")
-    require(policy.context_digest(policy.review_context(p, issue, request)) == digest,
-            "Requirements or PR discussion changed since review")
+    if policy.context_digest(policy.review_context(p, issue, request)) != digest:
+        raise MergeDeclined("stale", "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
     # A later command or published claim supersedes this verdict even when it
     # leaves the issue text and PR head unchanged.
@@ -214,11 +243,13 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
         newer_claim = (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
                        and (comment.get("body") or "").startswith(
                            "<!-- central-ai-advisory-review comment="))
-        require(not owner_command and not newer_claim, "A newer independent review superseded this verdict")
+        if owner_command or newer_claim:
+            raise MergeDeclined("stale", "A newer independent review superseded this verdict")
 
 
 def human_veto(p):
-    require(not policy.owner_draft_hold(p), "Owner draft hold remains in place")
+    if policy.owner_draft_hold(p):
+        raise MergeDeclined("draft", "Owner draft hold remains in place")
     rows = [r for page in policy.pages(f"{policy.repo()}/pulls/{p['number']}/reviews?per_page=100")
             for r in page]
     latest = {}
@@ -226,7 +257,8 @@ def human_veto(p):
         user = row.get("user") or {}
         if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             latest[user["login"]] = row["state"]
-    require("CHANGES_REQUESTED" not in latest.values(), "Outstanding human change request")
+    if "CHANGES_REQUESTED" in latest.values():
+        raise MergeDeclined("human-veto", "Outstanding human change request")
 
 
 
@@ -292,8 +324,13 @@ def complete_issue(p, number, commit, body_digest):
 
 
 def merge_candidate():
-    require(os.environ.get("AUTO_MERGE_ENABLED") == "true", "Auto-merge is not enabled")
-    require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "A rerun cannot auto-merge")
+    if os.environ.get("AUTO_MERGE_ENABLED") != "true":
+        raise MergeDeclined("auto-merge-disabled", "Auto-merge is not enabled")
+    if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+        raise MergeDeclined("rerun", "A rerun cannot auto-merge")
+    p = policy.pr()
+    if p.get("merged") is True or p.get("state") != "open":
+        raise MergeNoop("PR is already merged or closed")
     number, sha, base, digest, claim, request = selected_review()
     p = policy.pr()
     issue = assert_live_candidate(p, sha, base)
@@ -302,9 +339,9 @@ def merge_candidate():
     if not policy.required_checks_green(sha, required):
         raise MergeDeferred("checks", "Mandatory CI is not green on the reviewed head")
     comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
-    require(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
-            and comparison.get("merge_base_commit", {}).get("sha") == base,
-            "Reviewed head does not contain the reviewed base")
+    if not (comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
+            and comparison.get("merge_base_commit", {}).get("sha") == base):
+        raise MergeDeferred("base", "Reviewed head does not contain the reviewed base")
     human_veto(p)
     native = native_pr()
     check_native(native, sha, base)
@@ -318,20 +355,22 @@ def merge_candidate():
         raise MergeDeferred("checks", "Mandatory CI changed before merge")
     human_veto(p)
     comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
-    require(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
-            and comparison.get("merge_base_commit", {}).get("sha") == base,
-            "Reviewed head no longer contains the approved base")
+    if not (comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
+            and comparison.get("merge_base_commit", {}).get("sha") == base):
+        raise MergeDeferred("base", "Reviewed head no longer contains the approved base")
     native = native_pr()
     native_strict_checks(native, required)
     check_native(native, sha, base)
     linked = linked_issue_number(p, issue)
     default_branch = policy.api(policy.repo())["default_branch"]
-    require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
+    if p["base"]["ref"] != default_branch:
+        raise MergeDeclined("base-not-default", "Issue-closing merge must target the default branch")
     digest_body = issue_body_digest(issue.get("body"))
     attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    require(not any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == attempt
-                    for c in comments if c.get("body")), "Automatic merge already attempted for this review")
+    if any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == attempt
+           for c in comments if c.get("body")):
+        raise MergeDeclined("merge-attempted", "A native merge was already attempted for this review")
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
               "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.\n"
               + f"<!-- central-ai-issue-close issue={linked} body={digest_body} -->")
@@ -364,8 +403,84 @@ def report_deferred(reason, detail):
               "body=" + marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step)
 
 
+DECLINE_NEXT = {
+    "owner-hold": "Remove the `ai-no-merge` hold when automatic delivery is intended, or merge manually.",
+    "manual-acceptance": "Complete the owner-declared manual acceptance, or merge manually.",
+    "draft": "Mark the PR ready when it should be delivered.",
+    "human-veto": "Resolve the human change request, or dismiss a stale review.",
+    "stale": "A fresh independent review is required for the current snapshot.",
+    "auto-merge-disabled": "Enable the consumer's explicit auto-merge input if unattended delivery is intended.",
+    "rerun": "Start a new workflow run rather than rerunning this one.",
+    "merge-attempted": "Inspect the PR state; a reserved merge is never replayed.",
+    "base-not-default": "Target the default branch for issue-closing delivery.",
+    "closure-capability": ISSUE_PERMISSION_HELP,
+}
+
+
+def report_declined(reason, detail):
+    """One structured policy decline per state; never a false red run."""
+    p = policy.pr()
+    marker = (f"<!-- central-ai-merge-declined head={p['head']['sha']} "
+              f"base={p['base']['sha']} reason={reason} -->")
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page]
+    if any(trusted(c, p) and first_line(c) == marker for c in comments):
+        return
+    policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+              "body=" + marker + "\n### Automatic merge declined\n\n" + detail + ". "
+              + DECLINE_NEXT.get(reason, "Owner attention is required before retrying."))
+
+
+CLOSURE_BACKOFF_HOURS = 6
+
+
+def capability_marker(p):
+    return f"<!-- central-ai-closure-capability pr={p['number']} -->"
+
+
+def closure_backoff_active(comments, p, now=None):
+    """A persistent App-permission error is re-probed on a bounded interval."""
+    now = now or datetime.now(timezone.utc)
+    for c in comments:
+        if not trusted(c, p) or first_line(c) != capability_marker(p) or not c.get("created_at"):
+            continue
+        stamp = datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))
+        if (now - stamp).total_seconds() < CLOSURE_BACKOFF_HOURS * 3600:
+            return True
+    return False
+
+
+def report_capability(p, detail):
+    """Record one actionable capability escalation; no credential is exposed."""
+    marker = capability_marker(p)
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page]
+    if any(trusted(c, p) and first_line(c) == marker for c in comments):
+        return
+    policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+              "body=" + marker + "\n### Issue closure capability unavailable\n\n" + detail + "\n\n"
+              "The merge result is preserved and is not replayed. Grant the App the required permission, "
+              f"then the next probe (at most {CLOSURE_BACKOFF_HOURS} hours) resumes closure; delete this comment to retry now.")
+
+
+def closure_gate():
+    """Skip repeated App-token minting while a capability error is backed off."""
+    p = policy.pr()
+    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page]
+    mint = not closure_backoff_active(comments, p)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("mint=" + ("true" if mint else "false") + "\n")
+
+
 def main():
     try:
+        if (os.environ.get("CLOSURE_TOKEN_MINT") == "failure"
+                and not os.environ.get("ISSUE_CLOSURE_TOKEN")):
+            try:
+                report_capability(policy.pr(), ISSUE_PERMISSION_HELP)
+            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                print("Closure capability status unavailable:", policy.diagnostic(exc), file=sys.stderr)
         if os.environ.get("MERGE_RECOVERY") == "true":
             p = policy.pr()
             if p.get("state") != "open" or p.get("merged"):
@@ -385,6 +500,13 @@ def main():
                 print("Native merge already attempted; manual inspection retains control")
                 return 0
         commit, sha, base, p, linked, body_digest = merge_candidate()
+    except MergeNoop as exc:
+        print("No merge action:", exc)
+        return 0
+    except MergeDeclined as exc:
+        print("Automatic merge declined:", exc)
+        report_declined(exc.reason, str(exc))
+        return 0
     except MergeDeferred as exc:
         reason = str(exc)
         print("Automatic merge deferred:", reason)
@@ -401,6 +523,10 @@ def main():
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")
     try:
         status = complete_issue(p, linked, commit, body_digest)
+    except ClosureCapabilityUnavailable as exc:
+        print("Post-merge issue closure capability unavailable:", exc, file=sys.stderr)
+        report_capability(p, str(exc))
+        return 0
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         reason = policy.diagnostic(exc)
         print("Post-merge issue closure failed:", reason, file=sys.stderr)
@@ -412,13 +538,12 @@ def main():
 
 
 
-def recover_issue_closures():
-    """Scheduled recovery of interrupted post-merge closure, using trusted reservations."""
-    endpoint = policy.repo()
+def closure_candidates(endpoint, now=None):
+    """Verified merges awaiting issue closure, respecting capability backoff."""
+    now = now or datetime.now(timezone.utc)
     repository = policy.api(endpoint)
     if repository["default_branch"] != os.environ["APPROVED_BASE"]:
-        return 0
-    failed = False
+        return
     issues = [i for page in policy.pages(endpoint + "/issues?state=open&labels=ai-task&per_page=100") for i in page]
     for issue in issues:
         if issue.get("pull_request") or issue.get("user", {}).get("login", "").lower() != policy.OWNER:
@@ -438,6 +563,13 @@ def recover_issue_closures():
                     and p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]):
                 continue
             comments = [c for page in policy.pages(endpoint + f"/issues/{p['number']}/comments?per_page=100") for c in page]
+            try:
+                expected = delivery_body_digest(p, issue)
+            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                print(f"PR #{p['number']}: closure contract unavailable: {policy.diagnostic(exc)}",
+                      file=sys.stderr)
+                continue
+            digest = None
             for comment in comments:
                 if not trusted(comment, p):
                     continue
@@ -446,19 +578,48 @@ def recover_issue_closures():
                         rf"<!-- central-ai-merge-attempt head={p['head']['sha']} base=[0-9a-f]{{40}} claim=[1-9][0-9]* -->", lines[0]):
                     continue
                 marker = re.fullmatch(rf"<!-- central-ai-issue-close issue={number} body=([0-9a-f]{{64}}) -->", lines[2])
-                if not marker or marker[1] != delivery_body_digest(p, issue):
-                    continue
-                # Never override a deliberate reopening, even on a later scan.
-                events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
-                if any(e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"] for e in events):
-                    continue
-                try:
-                    status = complete_issue(p, number, p["merge_commit_sha"], marker[1])
-                    print(f"Issue #{number}: {status} after PR #{p['number']}")
-                except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
-                    print(f"Issue #{number} closure recovery failed: {policy.diagnostic(exc)}", file=sys.stderr)
-                    failed = True
-                break
+                if marker and marker[1] == expected:
+                    digest = marker[1]
+                    break
+            if digest is None:
+                continue
+            # Never override a deliberate reopening, even on a later scan.
+            events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
+            if any(e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"] for e in events):
+                continue
+            if closure_backoff_active(comments, p, now):
+                print(f"PR #{p['number']}: issue closure capability backoff active")
+                continue
+            yield issue, p, digest
+
+
+def discover_issues():
+    """Cheap read-only preflight so a missing App permission is not re-minted."""
+    rows = list(closure_candidates(policy.repo()))
+    prs = sorted({p["number"] for _, p, _ in rows})
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("prs=" + json.dumps(prs, separators=(",", ":")) + "\n")
+        output.write("needs_token=" + ("true" if prs else "false") + "\n")
+
+
+def recover_issue_closures():
+    """Scheduled recovery of interrupted post-merge closure, using trusted reservations."""
+    wanted = set(json.loads(os.environ.get("RECOVERY_PRS", "[]")))
+    failed = False
+    for issue, p, digest in closure_candidates(policy.repo()):
+        if wanted and p["number"] not in wanted:
+            continue
+        try:
+            status = complete_issue(p, issue["number"], p["merge_commit_sha"], digest)
+            print(f"Issue #{issue['number']}: {status} after PR #{p['number']}")
+        except ClosureCapabilityUnavailable as exc:
+            report_capability(p, str(exc))
+            print(f"Issue #{issue['number']} closure capability unavailable; escalation recorded once",
+                  file=sys.stderr)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"Issue #{issue['number']} closure recovery failed: {policy.diagnostic(exc)}",
+                  file=sys.stderr)
+            failed = True
     return int(failed)
 
 
@@ -467,4 +628,7 @@ def first_line(comment):
 
 
 if __name__ == "__main__":
-    sys.exit(recover_issue_closures() if sys.argv[1:] == ["recover-issues"] else main())
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    entry = {"recover-issues": recover_issue_closures, "discover-issues": discover_issues,
+             "closure-gate": closure_gate}.get(command, main)
+    sys.exit(entry())

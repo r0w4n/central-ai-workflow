@@ -201,7 +201,10 @@ class ChainTests(unittest.TestCase):
         self.assertNotIn("merge_pull_request", workflow)
         self.assertIn("auto_merge:", workflow)
         self.assertIn("needs.final.outputs.merge_candidate", workflow)
-        self.assertEqual(workflow.count("scripts/adversarial-review/merge.py"), 1)
+        self.assertEqual(workflow.count("scripts/adversarial-review/merge.py"), 2)
+        self.assertIn("merge.py closure-gate", workflow)
+        self.assertIn("if: steps.closure-gate.outputs.mint == 'true'", workflow)
+        self.assertIn("CLOSURE_TOKEN_MINT: ${{ steps.closure-token.outcome }}", workflow)
         self.assertIn("needs.revise2.outputs.revision_head", workflow)
         self.assertIn("needs.review3.outputs.decision", workflow)
 
