@@ -78,7 +78,8 @@ def parse(comment, issue_url):
             if set(row) != {"id", "requirement", "source", "status", "evidence", "correction", "files", "head_bound"}:
                 return None
             if (row["id"] != criterion_id(row) or row["status"] not in
-                    ("met", "unmet", "unverified", "advisory", "manual_required") or
+                    ("met", "unmet", "unverified", "advisory", "manual_required",
+                     "owner_clarification_required") or
                     not isinstance(row["files"], dict) or type(row["head_bound"]) is not bool or
                     not all(isinstance(k, str) and re.fullmatch(r"[0-9a-f]{40}", v)
                             for k, v in row["files"].items())):

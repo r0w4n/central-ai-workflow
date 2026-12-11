@@ -22,6 +22,9 @@ CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA}) -->")
 HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
+CLARIFICATION = re.compile(rf"<!-- central-ai-owner-clarification head=({SHA}) base=({SHA}) -->")
+CLAIM_HEAD = re.compile(rf"^Reviewed commit: `({SHA})`", re.M)
+COMPLETED_REVIEW = re.compile(r"^### Independent AI review: (?:pass|changes_required)$", re.M)
 TITLE = re.compile(r"^AI review PR #([1-9][0-9]*)(?: |$)")
 
 
@@ -191,11 +194,36 @@ def reservation_consumed(comments, p, reservation_id):
         for c in comments)
 
 
+def clarification_terminal(rows, head):
+    """An unresolved owner question is terminal for this source.
+
+    A later completed review of the same head supersedes it; an older
+    clarification for another head is irrelevant. Incomplete retries without a
+    question do not silently clear a still-unanswered clarification.
+    """
+    claims = [c for c in rows
+              if re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
+    for c in sorted(claims, key=lambda row: row["id"], reverse=True):
+        body = c.get("body") or ""
+        reviewed = CLAIM_HEAD.search(body)
+        if not reviewed or reviewed[1] != head:
+            continue
+        if CLARIFICATION.search(body):
+            return True
+        if COMPLETED_REVIEW.search(body) and "\n```text\nCoverage:" in body:
+            return False
+    return False
+
+
 def terminal_evidence(comments, p):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed)."""
     rows = [c for c in comments if trusted(c, p)]
     head, base = p["head"]["sha"], p["base"]["sha"]
+    # A clarification question is terminal for this source, not for a moving
+    # base: republishing the same question after a base advance is noise.
+    if clarification_terminal(rows, head):
+        return "owner-clarification"
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
     # snapshot; they cannot suppress review after subsequent commits.

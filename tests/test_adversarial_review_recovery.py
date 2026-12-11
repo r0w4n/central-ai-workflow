@@ -231,6 +231,34 @@ class Recovery(unittest.TestCase):
         self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
 
+    def test_owner_clarification_is_terminal_for_the_source(self):
+        row = claim("### Independent AI review: incomplete\n"
+                    f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                    "```text\nCoverage: 1 changed file(s) reviewed.\n```\n\n"
+                    "Owner clarification is required for the criteria above; no automatic revision or merge will run.\n"
+                    f"<!-- central-ai-owner-clarification head={HEAD} base={BASE} -->", id=70)
+        self.assertEqual(policy.decide(PR, [row], [], NOW), ("owner-clarification", 0))
+        moved = copy.deepcopy(PR)
+        moved["base"]["sha"] = "f" * 40
+        self.assertEqual(policy.decide(moved, [row], [], NOW), ("owner-clarification", 0))
+        newer = copy.deepcopy(PR)
+        newer["head"]["sha"] = "1" * 40
+        self.assertEqual(policy.decide(newer, [row], [], NOW), ("dispatch", 1))
+        spoof = {**row, "user": {"login": "other", "type": "User"}}
+        self.assertEqual(policy.decide(PR, [spoof], [], NOW), ("dispatch", 1))
+        # A later completed review of the same head supersedes the question.
+        request = comment(f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->", id=60)
+        clarify = {**row, "body": row["body"].replace("comment=6", "comment=60")}
+        passed = claim(f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                       "```text\nCoverage: 1 changed file(s) reviewed.\n```", id=71)
+        passed["body"] = passed["body"].replace("comment=6", "comment=60")
+        self.assertEqual(policy.decide(PR, [request, clarify, passed], [], NOW), ("verdict", 0))
+
+    def test_isolated_runtime_has_policy_module(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
+        self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
+
     def test_eligibility_and_dispatch_origin(self):
         env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE":"main", "AUTOMATION_PR_AUTHOR":PR["user"]["login"],
                "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_REF":"refs/heads/main","GITHUB_RUN_ATTEMPT":"1"}

@@ -599,7 +599,15 @@ publisher rejects silent omission while requirements and policy are unchanged;
 an issue or policy change invalidates the previous assessments. Actionable
 `unverified` engineering gaps with concrete corrections enter the same bounded
 revision chain as unmet criteria. Explicit owner-declared manual acceptance
-does not trigger a coding revision.
+does not trigger a coding revision. A genuinely subjective or ambiguous
+criterion that no source or CI evidence can settle returns
+`owner_clarification_required` with one concrete question instead of failing
+schema validation or guessing hidden marker syntax. That is a terminal,
+non-passing outcome: the bounded chain stops, the final status quotes the exact
+criterion and question, no revision or automatic merge runs, and recovery does
+not repeat the review for the same source. The owner clarifies the contract
+through the authorised post-claim path (a new issue when the frozen contract
+must change) and may post `/ai review` to re-run the review explicitly.
 
 After branch synchronization, a full source tree and PR diff identical to the
 prior passing review, with unchanged requirements and policy, can receive a

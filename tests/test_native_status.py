@@ -72,6 +72,17 @@ class NativeStatusTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "acceptance record"):
                 status.engineering(PR, [])
 
+    def test_owner_clarification_blocks_engineering(self):
+        ambiguous = {**ASSESSMENT, "verdict": "incomplete",
+                     "criteria": [{"status": "owner_clarification_required"}]}
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=None), \
+             patch.object(status.assessments, "latest", return_value=ambiguous):
+            state, description, _ = status.engineering(PR, [])
+        self.assertEqual(state, "failure")
+        self.assertIn("clarification", description)
+
     def test_delivery_checks_ai_policy_without_github_merge_readiness(self):
         with patch.object(status.review, "pr", return_value=PR), \
              patch.object(status.merge, "assert_delivery_policy", return_value={"number": 3}) as policy, \

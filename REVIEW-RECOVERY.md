@@ -244,3 +244,27 @@ manual merge regardless of checklist status. An authorised explicit review
 or revision can restart work; a changed head/base requires fresh evidence.
 Unmarked or unverified engineering criteria remain blocking, not manual.
 Old incomplete reviews are not retroactively promoted to passes.
+
+## Owner clarification for ambiguous criteria
+
+A criterion can be genuinely subjective or ambiguous, for example "the tom
+sounds plausible", without an owner `[manual]` declaration. The reviewer must
+not invent authorization, relabel the criterion advisory, or fail the whole
+review schema. It returns `owner_clarification_required` with:
+
+- `evidence` explaining why source, CI and the issue contract cannot settle it;
+- `correction` containing one concrete plain-language question.
+
+The trusted publisher accepts at most five such criteria, requires the
+question, forces a non-passing verdict, and records
+`central-ai-owner-clarification`. The bounded chain stops without a revision or
+a ready marker; the final status quotes the exact criterion and question. No
+merge is possible. Automatic recovery treats the question as terminal for that
+head, including after a base advance, so the same review is not repeated.
+
+The owner should answer the question in the authorised post-claim contract path
+(a PR clarification within the original scope, or a new issue when the frozen
+contract must change), then post `/ai review` if an explicit re-run is wanted.
+An explicit `[manual]` checklist item still uses `manual_required`; clarification
+never substitutes for it. Objective unmet or unverified engineering criteria
+with a correction remain blocking and enter the bounded revision chain first.
