@@ -41,6 +41,7 @@ jobs:
       required_checks: '["CI"]'
       review_router: adversarial-review.yml
       handover_recovery: true
+      # Publish only for approved AI PRs; do not make this globally required.
       publish_native_statuses: true
     secrets:
       APP_ID: ${{ secrets.APP_ID }}

@@ -1,6 +1,7 @@
-"""Native status publication uses current trusted review and merge policy."""
+"""Native statuses report trusted AI policy without aggregate GitHub readiness."""
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -46,7 +47,7 @@ class NativeStatusTests(unittest.TestCase):
              patch.object(status, "pending_handover", return_value=RECORD), \
              patch.object(status.merge, "verify_context"), \
              patch.object(status.assessments, "latest", return_value=ASSESSMENT), \
-             patch.object(status.review, "required_checks_green", return_value=True), \
+             patch.object(status.review, "required_checks_green") as ci, \
              patch.object(status.review, "api", return_value={"object": {"sha": BASE}}), \
              patch.object(status.review, "same_snapshot", return_value=True), \
              patch.object(status.review, "pr", return_value=PR), \
@@ -55,6 +56,7 @@ class NativeStatusTests(unittest.TestCase):
             state, description, _ = status.engineering(PR, [])
             self.assertEqual(state, "success")
             self.assertIn("manual acceptance", description)
+            ci.assert_not_called()
 
     def test_failed_review_and_stale_evidence_never_pass(self):
         with patch.object(status.review, "check_pr", return_value={"number": 3}), \
@@ -70,14 +72,25 @@ class NativeStatusTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "acceptance record"):
                 status.engineering(PR, [])
 
-    def test_delivery_reuses_merge_gate_and_retains_manual_hold(self):
-        with patch.object(status.merge, "merge_candidate", return_value=(HEAD, BASE, PR, 3)) as gate:
+    def test_delivery_checks_ai_policy_without_github_merge_readiness(self):
+        with patch.object(status.review, "pr", return_value=PR), \
+             patch.object(status.merge, "assert_delivery_policy", return_value={"number": 3}) as policy, \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status.merge, "verify_context"), \
+             patch.object(status.merge, "human_veto"), \
+             patch.object(status.merge, "native_pr") as native, \
+             patch.object(status.merge, "merge_candidate") as gate:
             self.assertEqual(status.delivery(PR, "success", RECORD)[0], "success")
-            gate.assert_called_once_with(dry_run=True)
+            policy.assert_called_once_with(PR, HEAD, BASE)
+            native.assert_not_called()
+            gate.assert_not_called()
         self.assertEqual(status.delivery(PR, "success", {**RECORD, "merge": "0"})[0], "failure")
-        with patch.object(status.merge, "merge_candidate", side_effect=status.merge.MergeDeferred("base", "Base moved")):
+        with patch.object(status.review, "pr", return_value=PR), \
+             patch.object(status.merge, "assert_delivery_policy",
+                          side_effect=status.merge.MergeDeferred("base", "Base moved")):
             self.assertEqual(status.delivery(PR, "success", RECORD), ("pending", "Base moved"))
-        with patch.object(status.merge, "merge_candidate", side_effect=ValueError("ai-no-merge")):
+        with patch.object(status.review, "pr", return_value=PR), \
+             patch.object(status.merge, "assert_delivery_policy", side_effect=ValueError("ai-no-merge")):
             self.assertEqual(status.delivery(PR, "success", RECORD)[0], "failure")
 
     def test_existing_trusted_status_is_not_republished(self):
@@ -117,6 +130,16 @@ class NativeStatusTests(unittest.TestCase):
             self.assertEqual(published.call_args_list[0].args[2], "error")
             self.assertEqual(published.call_args_list[1].args[2], "error")
 
+    def test_ordinary_and_ambiguous_prs_are_not_marked_ai_eligible(self):
+        for candidate in ({**PR, "user": {"login": "developer"}},
+                          {**PR, "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]},
+                           "head": {**PR["head"], "ref": "feature/ordinary"}},
+                          {**PR, "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]},
+                           "head": {**PR["head"], "repo": {"full_name": "other/repo"}}}):
+            with self.subTest(candidate=candidate), patch.object(status, "publish") as published:
+                status.one(candidate)
+                published.assert_not_called()
+
     def test_status_publication_is_opt_in_for_existing_consumers(self):
         root = Path(__file__).resolve().parents[1]
         for name in ("bounded-review.yml", "reconcile-review.yml"):
@@ -125,6 +148,15 @@ class NativeStatusTests(unittest.TestCase):
             self.assertIn("default: false", text)
         for name in ("bounded-review.yml", "reconcile-review.yml"):
             self.assertIn("publish_native_statuses: true", (root / "examples" / name).read_text())
+        for name, job in (("bounded-review.yml", "publish_status"),
+                          ("reconcile-review.yml", "publish_status_checks")):
+            workflow = (root / ".github/workflows" / name).read_text()
+            block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [a-zA-Z_][\w-]*:|\Z)",
+                              workflow).group(1)
+            self.assertIn("statuses: write", block)
+            self.assertNotIn("MERGE_TOKEN:", block)
+            self.assertNotIn("Mint merge-policy App identity", block)
+            self.assertNotIn("checks: read", block)
 
 
 if __name__ == "__main__":

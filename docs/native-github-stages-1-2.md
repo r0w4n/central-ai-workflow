@@ -1,17 +1,18 @@
 # Native GitHub lifecycle: stages 1 and 2
 
-This inventory was taken from current central `main` after PRs #79, #83, #87
-and #88, and Rudiment `main` after PR #290, on 11 December 2026. It describes
-the proposed feature PRs; it is not a claim that the changes are released.
+This historical inventory was taken from central `main` after PRs #79, #83,
+#87 and #88, and Rudiment `main` after PR #290, on 11 December 2026. Stage
+1–2 later shipped in central PR #89 and Rudiment PR #292. For the current
+status architecture, see [the Stage 3 assessment](native-auto-merge-assessment.md).
 
 ## Baseline and resulting architecture
 
-| Concern | Before | Proposed result |
+| Concern | Before | Stage 1–2 result |
 | --- | --- | --- |
 | Issue closure | PR publisher already wrote `Closes #N`; merge API also used `Closes #N`. A scoped Issues App token closed the verified issue after merge, with scheduled recovery. | Trusted publication neutralizes other closing references and enforces one canonical footer. The merge gate verifies it and gives native closure a six-second window. The verified fallback and recovery remain because a hosted App merge did not close its linked issue. |
 | Merged head branches | Both repositories already set `delete_branch_on_merge=true`; there is no central deletion job. | GitHub continues to delete merged heads. Abandoned branch cleanup is unchanged. |
 | Engineering review | Bounded reviewer and immutable acceptance records appeared in PR comments; Actions job checks were attached to workflow runs rather than explicitly to the reviewed PR head. | An opt-in `central-ai/engineering-review` commit status reports current independent review and mandatory acceptance. |
-| Unattended merge eligibility | Trusted merge gate rechecked live policy and performed a protected squash merge. | An opt-in `central-ai/merge-eligibility` commit status calls the same gate in read-only mode. The gate still rechecks live state and performs the merge. |
+| Unattended merge eligibility | Trusted merge gate rechecked live policy and performed a protected squash merge. | An opt-in `central-ai/merge-eligibility` commit status initially called the same gate in read-only mode. The later Stage 3 assessment separates its AI-policy decision from GitHub mergeability. |
 
 The central bounded workflow has 11 jobs before and 12 after. Reconciliation
 has 7 before and 9 after. The three new jobs are disabled unless both consumer
@@ -104,14 +105,15 @@ An issue edit then invalidated the same-head engineering status to `error` in
 the ensuing reconciliation run. This proves event delivery and invalidation,
 but also demonstrates a real gap between a metadata edit and its status update.
 
-The follow-up fix allows the **read-only status calculation** to accept
-`UNSTABLE` only when GitHub independently reports a conflict-free merge and
-all configured required checks, review evidence, holds, exact head/base and
-strict protection pass. The actual merge path still requires `CLEAN` at both
-live rechecks and calls GitHub's protected, head-conditional merge API. A held
-issue therefore reports delivery failure after this fix; the advisory status
-cannot grant a merge. The consumer's five existing checks remain required,
-while the two AI statuses remain advisory. GitHub auto-merge remains disabled.
+PR #90 allowed the **read-only status calculation** to accept `UNSTABLE` when
+GitHub independently reported a conflict-free merge. A later architectural
+review removed aggregate GitHub mergeability from status calculation entirely:
+the two advisory statuses now report AI review and delivery authorisation only.
+The actual merge path still requires `CLEAN` at both live rechecks and calls
+GitHub's protected, head-conditional merge API. A held issue reports delivery
+failure; the advisory status cannot grant a merge. The consumer's five existing
+checks remain required, while the two AI statuses remain advisory. GitHub
+auto-merge remains disabled.
 
 Do not add the two AI statuses to Rudiment's global `main` ruleset: the
 publisher intentionally covers only approved AI PRs, so other PRs would lack

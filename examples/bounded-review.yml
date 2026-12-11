@@ -40,6 +40,7 @@ jobs:
       setup: false
       # Opt in only after live review/revision validation and native strict protection.
       auto_merge: false
+      # Advisory AI policy only; the consumer's CI remains separately required.
       publish_native_statuses: true
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}

@@ -99,8 +99,10 @@ findings, manual acceptance, a PR/issue `ai-no-merge` label, a human veto,
 changed issue text, changed PR head/base, and a cancelled review. Confirm the
 reconciliation caller updates same-head statuses without another model run.
 Verify the status source and ensure a status publication never triggers the
-review router. The separate merge gate must still reject stale evidence even
-if an earlier status remains green before an event is delivered. On a hosted
+review router or queries GitHub's aggregate merge readiness. Required consumer
+CI must still be enforced by protection and the separate merge gate, even when
+AI policy statuses pass. The gate must still reject stale evidence when an
+earlier status remains green before an event is delivered. On a hosted
 App squash merge, check the issue's actual closed event and the merged head
 branch state; a closing keyword or mocked API response alone is insufficient.
 
