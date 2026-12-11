@@ -94,6 +94,49 @@ class ReviewTests(unittest.TestCase):
             review.result(json.dumps({**self.valid, "requirements": [extra]}), ["a.py"])
         self.assertNotIn("PRIVATE", str(caught.exception))
 
+    def test_top_level_schema_diagnostic_is_safe_and_repair_preserves_evidence(self):
+        malformed = {k: v for k, v in self.valid.items() if k != "limitations"}
+        malformed["PRIVATE_UNTRUSTED_KEY"] = "PRIVATE_VALUE"
+        with self.assertRaisesRegex(
+                ValueError,
+                "Invalid review schema: missing limitations; unexpected key count 1") as caught:
+            review.result(json.dumps(malformed), ["a.py"])
+        self.assertNotIn("PRIVATE", review.diagnostic(caught.exception))
+        prior = {**self.valid, "PRIVATE_UNTRUSTED_KEY": "PRIVATE_VALUE"}
+        # The repair still has to preserve the original assessments and coverage.
+        self.assertEqual(review.validate_repair(
+            json.dumps(prior), json.dumps(self.valid), ["a.py"])["verdict"], "pass")
+        # A missing limitations field cannot be filled with an invented empty
+        # list and promoted to pass merely to satisfy the schema.
+        with self.assertRaises(ValueError):
+            review.validate_repair(json.dumps(malformed), json.dumps(self.valid), ["a.py"])
+
+    def test_missing_verdict_is_derived_from_validated_evidence(self):
+        without = {k: v for k, v in self.valid.items() if k != "verdict"}
+        self.assertEqual(review.result(json.dumps(without), ["a.py"])["verdict"], "pass")
+        blocked = {**without, "requirements": [{**self.criterion, "status": "unverified"}]}
+        self.assertEqual(review.result(json.dumps(blocked), ["a.py"])["verdict"], "incomplete")
+        finding = {**without, "findings": [{"severity": "high", "path": "a.py", "line": 1,
+                    "evidence": "bad", "impact": "failure", "correction": "fix"}]}
+        self.assertEqual(review.result(json.dumps(finding), ["a.py"])["verdict"], "changes_required")
+        # An explicitly supplied non-pass verdict is never promoted.
+        self.assertEqual(review.result(json.dumps({**self.valid, "verdict": "incomplete"}),
+                                       ["a.py"])["verdict"], "incomplete")
+
+
+        for status, expected in (("met", "pass"), ("unverified", "incomplete"), ("advisory", "pass")):
+            with self.subTest(status=status):
+                criterion = {**self.criterion, "status": status}
+                del criterion["correction"]
+                payload = {**self.valid, "requirements": [criterion]}
+                actual = review.result(json.dumps(payload), ["a.py"])
+                self.assertEqual(actual, {**payload, "verdict": expected,
+                                          "requirements": [{**criterion, "correction": ""}]})
+                self.assertEqual(review.chain_decision(actual, ["a.py"], 1)[0],
+                                 "ready" if status in ("met", "advisory") else "escalate")
+                # Trusted publication parses the same raw result again.
+                self.assertEqual(review.result(json.dumps(actual), ["a.py"]), actual)
+
     def test_missing_optional_correction_is_normalized_without_changing_evidence(self):
         for status, expected in (("met", "pass"), ("unverified", "incomplete"), ("advisory", "pass")):
             with self.subTest(status=status):
@@ -353,6 +396,9 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('remaining=$((deadline - SECONDS))', workflow)
         self.assertIn('timeout "$remaining" env -i', workflow)
         self.assertIn('for attempt in 1 2; do', workflow)
+        self.assertIn('CENTRAL_REVIEW_ATTEMPT schema=1 attempt=$1 model=$2 repair=$3 outcome=$4', workflow)
+        # Repair keeps the selected model; no automatic paid fallback.
+        self.assertNotIn("model='opencode-go/glm-5.3#high'", workflow)
         self.assertIn('validation_error="$(python3', workflow)
         self.assertIn('Trusted validation failed: %s', workflow)
         self.assertIn('validation_args=("$REVIEW_WORKSPACE/manifest.json" "$REVIEW_OUT/result.json")', workflow)

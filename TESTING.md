@@ -200,6 +200,23 @@ execution. [REVIEW-RECOVERY.md](REVIEW-RECOVERY.md) records the root cause and t
 required live unattended acceptance gates; YAML validation, a dispatch response,
 or manual `/ai review` alone cannot close that incident.
 
+The held Rudiment [issue #298](https://github.com/r0w4n/Rudiment/issues/298) and
+[PR #299](https://github.com/r0w4n/Rudiment/pull/299) verified the claim-time
+issue snapshot on 11 December 2026: a post-claim edit did not enter the task
+context, the PR changed documentation only, and exact-head consumer CI passed.
+Three bounded independent-review runs then returned malformed responses; the PR
+stayed draft and unmerged. The reviewer now reports missing fixed top-level
+schema keys and the count of unexpected keys without logging model fields or
+values. A missing top-level verdict is derived from validated evidence and can
+never default to approval; other fixed keys remain required. The single repair
+pass keeps the same selected model (currently SubQ Savant 1.4 Free): there is no
+automatic paid fallback without explicit owner authorisation. Each attempt emits
+`CENTRAL_REVIEW_ATTEMPT`, which `compare-ai-delivery.py` aggregates per model.
+Fixture-based tests prove the contract, not a hosted improvement; record actual
+hosted sample sizes and incomplete rates before claiming one. Re-run the held
+consumer review after this central change is merged, and verify a valid verdict,
+draft hold and exact `job.workflow_sha`.
+
 `test-ci-retry.sh` also covers a successful source event waking remediation for
 a different failed workflow. Actual retry candidates come from paginated live
 exact-head runs; foreign repositories/branches/PRs, stale heads, successful or

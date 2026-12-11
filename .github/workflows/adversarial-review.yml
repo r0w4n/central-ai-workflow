@@ -325,7 +325,14 @@ jobs:
           # Repair a schema failure once using the rejected candidate and exact
           # diagnostic, with the same read-only policy and total time budget.
           deadline=$((SECONDS + 1800))
+          # Bounded, trusted outcome record for per-model validity measurement.
+          # It carries no model output; compare-ai-delivery.py aggregates it.
+          attempt_record() {
+            echo "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=$1 model=$2 repair=$3 outcome=$4"
+          }
           for attempt in 1 2; do
+            repair=false
+            [ "$attempt" -eq 2 ] && repair=true
             remaining=$((deadline - SECONDS))
             if [ "$remaining" -le 0 ]; then
               echo "exit_code=124" >> "$GITHUB_OUTPUT"
@@ -349,6 +356,7 @@ jobs:
             set -e
             python3 "$REVIEW_WORKSPACE/../review-input/observe-events.py" --mode review --attempt "$attempt" --model "$model" --file "$RUNNER_TEMP/review-events.jsonl" --duration-seconds "$elapsed" || echo "::warning::Review telemetry unavailable."
             if [ "$status" -ne 0 ]; then
+              attempt_record "$attempt" "$model" "$repair" invalid
               echo "exit_code=$status" >> "$GITHUB_OUTPUT"
               echo "::error::Independent AI review process failed (exit code $status); no verdict was produced."
               exit "$status"
@@ -360,6 +368,7 @@ jobs:
               validation_args+=("$REVIEW_WORKSPACE/repo/.central-review/previous-result.json")
             fi
             if validation_error="$(python3 "$REVIEW_WORKSPACE/../review-input/review.py" validate-local "${validation_args[@]}" 2>&1)"; then
+              attempt_record "$attempt" "$model" "$repair" valid
               echo "exit_code=0" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -372,6 +381,7 @@ jobs:
             esac
             printf '%s\n' "$validation_error"
             if [ "$attempt" -eq 2 ] || [ "$((deadline - SECONDS))" -lt 60 ]; then
+              attempt_record "$attempt" "$model" "$repair" invalid
               echo "exit_code=1" >> "$GITHUB_OUTPUT"
               exit 1
             fi

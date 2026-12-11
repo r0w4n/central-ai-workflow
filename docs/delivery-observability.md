@@ -9,6 +9,7 @@ Each coding-agent attempt and each independent-review invocation records a numer
 - `CENTRAL_AGENT_METRICS`: mode, attempt, model, observed input/output/reasoning/cache-read/cache-write/total tokens, per-field coverage, reported cost, tool calls and tool errors, and approximate shell discovery/exit counts.
 - `CENTRAL_GRAPHIFY_PROMPT`: whether a fresh graph was actually offered to the coding agent.
 - `CENTRAL_GRAPHIFY_METRICS`: effective enablement, query starts/completions, successful/failed/interrupted calls and invalid/unavailable queries. A completed CLI call is not proof its answer was relevant or used.
+- `CENTRAL_REVIEW_ATTEMPT`: trusted per-attempt review record with the attempt number, selected model, whether it was the single repair pass, and whether the result was a valid review or an invalid outcome. It contains no model output. The compare report summarises these per model as attempts, valid rate, repair success, observed review seconds and calls per valid result. Small samples (including test fixtures) are not evidence of a hosted improvement.
 
 Token fields retain OpenCode's native definitions; do not add them together (reasoning, cache and total may overlap). Missing fields are null, not zero. A truncated stream or missing final step is partial even if some usage is observable. Reported cost is the CLI estimate, not actual provider billing or subscription spend. Read/search tool counts count invocations, not files or unique source lines. Shell classification is explicitly heuristic. The metrics are advisory and are never used to approve or block a PR. Numeric records do not contain prompts, graph questions, file contents or credentials. Existing ordinary coding-agent text and shell diagnostics remain visible.
 
@@ -30,6 +31,7 @@ The numbers are examples. Supply the actual initial workflow run ID for each iss
 - Observed total active agent step time and token/cost/tool subtotals by mode. Active time sums steps and is not wall clock.
 - PR creation outcome, first/latest readiness transition, time to readiness, time to merge, and observation window if never ready.
 - Independent review history, latest verdict on the exact PR head, P0–P3 findings and acceptance-criteria counts, plus exact-head CI check status. Readiness alone does not prove that all branch protections are met.
+- Per-model review validity: attempts, valid verdicts, repair attempts and successes, observed review seconds and calls per valid result. The sample size is whatever retained logs provide; a missing outcome is unknown, not invalid.
 
 ## Interpret results
 
