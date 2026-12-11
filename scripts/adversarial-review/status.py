@@ -73,7 +73,7 @@ def delivery(p, engineering_state, record):
         return "pending", str(exc)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return "failure", "Current merge policy blocks unattended delivery"
-    return "success", "Current policy permits trusted unattended merge"
+    return "success", "AI policy passes; trusted merge gate rechecks GitHub before merge"
 
 
 def publish(sha, context, state, description):

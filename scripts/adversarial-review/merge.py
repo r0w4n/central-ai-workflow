@@ -91,7 +91,7 @@ def native_pr():
       query($owner:String!, $name:String!, $number:Int!) {
         repository(owner:$owner, name:$name) {
           pullRequest(number:$number) {
-            headRefOid baseRefOid isDraft merged mergeStateStatus reviewDecision
+            headRefOid baseRefOid isDraft merged mergeable mergeStateStatus reviewDecision
             viewerCanMergeAsAdmin
             baseRef { branchProtectionRule {
               requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts
@@ -123,19 +123,25 @@ def native_strict_checks(native, required):
             "Native strict up-to-date protection does not cover all configured checks")
 
 
-def check_native(native, sha, base):
+def check_native(native, sha, base, status_only=False):
     require(native.get("headRefOid") == sha and native.get("baseRefOid") == base,
             "Native PR snapshot changed")
     require(native.get("isDraft") is False and native.get("merged") is False,
             "Draft or merged PR")
-    if native.get("mergeStateStatus") != "CLEAN":
+    if status_only and native.get("mergeable") != "MERGEABLE":
+        raise MergeDeferred("mergeability", "GitHub has not verified a conflict-free merge")
+    # A non-passing advisory status makes GitHub report UNSTABLE, including
+    # while this very status is being computed. Only publication may ignore
+    # that feedback; the actual merge gate still requires CLEAN.
+    state = native.get("mergeStateStatus")
+    if state != "CLEAN" and not (status_only and state == "UNSTABLE"):
         raise MergeDeferred("mergeability", "GitHub merge state is not clean")
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
     require(native.get("reviewDecision") != "CHANGES_REQUESTED", "Human review requests changes")
 
 
-def assert_live_candidate(p, sha, base):
+def assert_live_candidate(p, sha, base, status_only=False):
     issue = policy.check_pr(p)
     require(not policy.manual_acceptance_criteria(issue), "Owner-declared manual acceptance prevents automatic merge")
     if os.environ.get("MERGE_RECOVERY") == "true":
@@ -153,7 +159,8 @@ def assert_live_candidate(p, sha, base):
     if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
         raise MergeDeferred("base", "Approved base moved since review")
     require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
-    if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
+    states = ("clean", "unstable") if status_only else ("clean",)
+    if p.get("mergeable") is not True or p.get("mergeable_state") not in states:
         raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
     for source, candidate in (("PR", p), ("linked issue", issue)):
         labels = candidate.get("labels")
@@ -278,7 +285,7 @@ def merge_candidate(dry_run=False):
     require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "A rerun cannot auto-merge")
     number, sha, base, digest, claim, request = selected_review()
     p = policy.pr()
-    issue = assert_live_candidate(p, sha, base)
+    issue = assert_live_candidate(p, sha, base, status_only=dry_run)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     if not policy.required_checks_green(sha, required):
@@ -289,12 +296,12 @@ def merge_candidate(dry_run=False):
             "Reviewed head does not contain the reviewed base")
     human_veto(p)
     native = native_pr()
-    check_native(native, sha, base)
+    check_native(native, sha, base, status_only=dry_run)
     native_strict_checks(native, required)
     # Re-read mutable evidence immediately before the native head-conditional
     # squash merge. GitHub also enforces its own strict up-to-date checks.
     p = policy.pr()
-    issue = assert_live_candidate(p, sha, base)
+    issue = assert_live_candidate(p, sha, base, status_only=dry_run)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     if not policy.required_checks_green(sha, required):
         raise MergeDeferred("checks", "Mandatory CI changed before merge")
@@ -305,7 +312,7 @@ def merge_candidate(dry_run=False):
             "Reviewed head no longer contains the approved base")
     native = native_pr()
     native_strict_checks(native, required)
-    check_native(native, sha, base)
+    check_native(native, sha, base, status_only=dry_run)
     linked = linked_issue_number(p, issue)
     default_branch = policy.api(policy.repo())["default_branch"]
     require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")

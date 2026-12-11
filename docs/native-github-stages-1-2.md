@@ -92,3 +92,29 @@ must stay authoritative until that migration is proven. A native status can
 briefly show its previous value between a mutable GitHub event and the
 reconciliation run; the gate's live recheck prevents it from authorizing a
 merge on that stale value.
+
+## Hosted status trial and feedback recovery
+
+After the Rudiment caller opt-in was merged in PR #292, held issue #293 created
+draft PR #294. Its exact-head CI and independent review passed. The engineering
+status became `success`, but the delivery status remained `pending` with
+"GitHub mergeability is not clean": GitHub reported `mergeable=MERGEABLE` and
+`mergeStateStatus=UNSTABLE` because the delivery status itself was non-passing.
+An issue edit then invalidated the same-head engineering status to `error` in
+the ensuing reconciliation run. This proves event delivery and invalidation,
+but also demonstrates a real gap between a metadata edit and its status update.
+
+The follow-up fix allows the **read-only status calculation** to accept
+`UNSTABLE` only when GitHub independently reports a conflict-free merge and
+all configured required checks, review evidence, holds, exact head/base and
+strict protection pass. The actual merge path still requires `CLEAN` at both
+live rechecks and calls GitHub's protected, head-conditional merge API. A held
+issue therefore reports delivery failure after this fix; the advisory status
+cannot grant a merge. The consumer's five existing checks remain required,
+while the two AI statuses remain advisory. GitHub auto-merge remains disabled.
+
+Do not add the two AI statuses to Rudiment's global `main` ruleset: the
+publisher intentionally covers only approved AI PRs, so other PRs would lack
+those statuses. Native auto-merge also cannot atomically recheck issue edits,
+labels and review evidence after it is armed. These are Stage 3 design blockers,
+not settings to apply during this status rollout.
