@@ -197,6 +197,8 @@ jobs:
       acknowledge: ${{ steps.decision.outputs.acknowledge }}
       task_mode: ${{ steps.decision.outputs.task_mode }}
       issue_number: ${{ steps.decision.outputs.issue_number }}
+      issue_claim_id: ${{ steps.decision.outputs.issue_claim_id }}
+      issue_claim_sha256: ${{ steps.decision.outputs.issue_claim_sha256 }}
       pr_number: ${{ steps.decision.outputs.pr_number }}
       comment_id: ${{ steps.decision.outputs.comment_id }}
       status_comment_id: ${{ steps.decision.outputs.status_comment_id }}
@@ -301,6 +303,10 @@ jobs:
             # never re-triggers implementation: the policy only accepts an
             # explicit Backlog -> planned move by the authorised human.
             if [ "${PROCEED}" = true ] && [ "${DRY_RUN}" != true ]; then
+              CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" "${GATE_TRIGGER}")"
+              CLAIM_ID="$(sed -n 's/^claim_id=//p' <<<"${CLAIM_OUT}")"
+              CLAIM_SHA="$(sed -n 's/^claim_sha256=//p' <<<"${CLAIM_OUT}")"
+              [[ "${CLAIM_ID}" =~ ^[1-9][0-9]*$ && "${CLAIM_SHA}" =~ ^[0-9a-f]{64}$ ]] || exit 1
               REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
                 STATUS="In progress" GH_TOKEN="${GH_TOKEN}" \
                 bash automation/scripts/opencode-ai-task/set-issue-status.sh || true
@@ -310,6 +316,8 @@ jobs:
               echo "reason=${REASON}"
               echo "task_mode=implementation"
               echo "issue_number=${ISSUE_NUMBER}"
+              echo "issue_claim_id=${CLAIM_ID:-}"
+              echo "issue_claim_sha256=${CLAIM_SHA:-}"
               echo "pr_number=0"
               echo "comment_id=0"
               echo "status_comment_id="
@@ -533,6 +541,8 @@ jobs:
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
+      ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
       PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
@@ -581,6 +591,7 @@ jobs:
           rm -rf "${TRUSTED_SCRIPTS}"
           cp -R automation/scripts/opencode-ai-task "${TRUSTED_SCRIPTS}"
           cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
+          cp automation/scripts/adversarial-review/issue_contract.py "${TRUSTED_SCRIPTS}/"
           mkdir -p "${RUNNER_TEMP}/trusted-config"
           cp automation/config/models.conf "${RUNNER_TEMP}/trusted-config/models.conf"
           chmod -R u+w automation
@@ -605,12 +616,6 @@ jobs:
       - name: Re-check authorisation and pinned PR head
         env:
           GH_TOKEN: ${{ github.token }}
-          GATE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
-          GATE_EVENT_LABEL: ${{ github.event.label.name }}
-          GATE_EVENT_STATUS: ${{ toJSON(github.event.status) }}
-          GATE_EVENT_STATUS_FROM: ${{ toJSON(github.event.changes.status.from) }}
-          GATE_EVENT_ISSUE_UPDATED_AT: ${{ github.event.issue.updated_at }}
-          GATE_SENDER: ${{ github.event.sender.login }}
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
@@ -645,19 +650,12 @@ jobs:
             }
             exit 0
           fi
-          # Implementation mode revalidates the trigger against the LIVE issue
-          # (status must still be Todo) with the same policy as the authorise
-          # job; the decision was made against possibly stale event payloads.
-          GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
-            TRIGGER="${GATE_TRIGGER}" \
-            EVENT_LABEL="${GATE_EVENT_LABEL}" \
-            EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
-            EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
-            EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
-            AUTHORISED_USER="${AUTHORISED_USER}" GATE_SENDER="${GATE_SENDER}" \
-            bash "${TRUSTED_SCRIPTS}/implementation-gate.sh")"
-          echo "${GATE_OUT}"
-          grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Authorisation no longer holds."; exit 1; }
+          # Authorization was completed at claim time. Later edits do not
+          # change the claimed requirements, but closing the issue aborts work.
+          python3 "${TRUSTED_SCRIPTS}/issue_contract.py" read "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" \
+            "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256}" >/dev/null
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}" \
+            --jq '.state == "open" and (.pull_request == null)' | grep -qx true || exit 1
 
       - name: Fetch trusted task context and select model
         id: task_context
@@ -697,9 +695,32 @@ jobs:
               fi
             } >"${SPEC_FILE}"
           else
-            gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}" >"${ISSUE_DATA_FILE}"
+            if [ "${TASK_MODE}" = implementation ]; then
+              python3 "${TRUSTED_SCRIPTS}/issue_contract.py" read "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" \
+                "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256}" >"${ISSUE_DATA_FILE}"
+            else
+              CLAIM_RC=0
+              python3 "${TRUSTED_SCRIPTS}/issue_contract.py" read-pr "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" \
+                "${PR_NUMBER}" >"${ISSUE_DATA_FILE}" || CLAIM_RC=$?
+              if [ "${CLAIM_RC}" -eq 3 ]; then
+                gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}" >"${ISSUE_DATA_FILE}"
+              elif [ "${CLAIM_RC}" -ne 0 ]; then
+                exit "${CLAIM_RC}"
+              fi
+            fi
             jq -r '.title' "${ISSUE_DATA_FILE}" >"${ISSUE_TITLE_FILE}"
             jq -r '"# " + .title + "\n\n" + (.body // "")' "${ISSUE_DATA_FILE}" >"${ISSUE_SPEC_FILE}"
+            ISSUE_CONTEXT_FILE="${RUNNER_TEMP}/issue-context.md"
+            cp "${ISSUE_SPEC_FILE}" "${ISSUE_CONTEXT_FILE}"
+            # Owner comments made before the claim are part of the frozen
+            # contract. Keep them out of model-selection metadata parsing.
+            if jq -e '(.comments // [] | length) > 0' "${ISSUE_DATA_FILE}" >/dev/null; then
+              {
+                echo
+                echo "# Owner clarifications included at claim"
+                jq -r '.comments[] | "## Comment " + (.id | tostring) + "\n\n" + .body + "\n"' "${ISSUE_DATA_FILE}"
+              } >>"${ISSUE_CONTEXT_FILE}"
+            fi
           fi
           if [ "${PR_KIND}" = dependabot ]; then
             : # Context already prepared.
@@ -712,7 +733,7 @@ jobs:
             [ "$(jq -r .head.sha "${PR_DATA_FILE}")" = "${BASE_SHA}" ] || exit 1
             {
               echo "# Original issue"
-              cat "${ISSUE_SPEC_FILE}"
+              cat "${ISSUE_CONTEXT_FILE}"
               echo
               echo "# Existing pull request"
               jq -r '"## " + .title + "\n\n" + (.body // "")' "${PR_DATA_FILE}"
@@ -737,7 +758,7 @@ jobs:
             fi
             {
               echo "# Original issue"
-              cat "${ISSUE_SPEC_FILE}"
+              cat "${ISSUE_CONTEXT_FILE}"
               echo
               echo "# Existing pull request"
               jq -r '"## " + .title + "\n\n" + (.body // "")' "${PR_DATA_FILE}"
@@ -750,7 +771,7 @@ jobs:
               fi
             } >"${SPEC_FILE}"
           else
-            cp "${ISSUE_SPEC_FILE}" "${SPEC_FILE}"
+            cp "${ISSUE_CONTEXT_FILE}" "${SPEC_FILE}"
           fi
           # Resolve once from original issue metadata, not PR comments or agent output.
           GRAPHIFY_POLICY="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" resolve "${{ inputs.graphify }}" "${ISSUE_DATA_FILE}")"
@@ -1129,6 +1150,8 @@ jobs:
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
+      ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
       PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
@@ -1198,6 +1221,8 @@ jobs:
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+      ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
+      ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
       PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
@@ -1268,6 +1293,7 @@ jobs:
         id: publish_result
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          CLAIM_READ_TOKEN: ${{ github.token }}
           USING_APP_TOKEN: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
           REPOSITORY: ${{ github.repository }}
           PUBLISH_WORK: ${{ env.PUBLISH_WORK }}

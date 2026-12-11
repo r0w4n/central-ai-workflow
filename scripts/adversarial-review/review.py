@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import verify_origin, terminal_evidence, reservation_consumed, checkpoint_recovered
 import assessments
+import issue_contract
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -95,9 +96,29 @@ def check_pr(p):
             "Missing Central provenance")
     issue = api(f"{repo()}/issues/{match[1]}")
     require(issue["state"] == "open" and issue["user"]["login"].lower() == OWNER
-            and not issue.get("pull_request") and bool((issue.get("body") or "").strip()),
+            and not issue.get("pull_request"),
             "Linked issue is not active and authorised")
+    claim = issue_contract.marker_from_pr(p.get("body"))
+    if claim:
+        frozen, _ = issue_contract.load(os.environ["GITHUB_REPOSITORY"], int(match[1]), *claim)
+        require(frozen["author"].lower() == OWNER, "Claimed issue author is not authorised")
+        issue = {**issue, "title": frozen["title"], "body": frozen["body"],
+                 "_claim_comments": frozen["comments"], "_claim_id": claim[0]}
+    else:
+        require(bool((issue.get("body") or "").strip()), "Linked issue requirements are empty")
     return issue
+
+
+def owner_draft_hold(p):
+    """An owner's draft conversion persists until that owner marks PR ready."""
+    events = [e for page in pages(f"{repo()}/issues/{p['number']}/timeline?per_page=100")
+              for e in page if e.get("event") in ("convert_to_draft", "ready_for_review")
+              and (e.get("actor") or {}).get("login", "").lower() == OWNER
+              and (e.get("actor") or {}).get("type") == "User"]
+    if not events:
+        return False
+    latest = max(events, key=lambda e: (e.get("created_at") or "", e.get("id") or 0))
+    return latest["event"] == "convert_to_draft"
 
 def auto_round():
     value = os.environ.get("AUTO_ROUND", "0")
@@ -257,7 +278,8 @@ def review_context(p, issue, cid):
         "issue": issue["body"],
         "issue_number": issue_number,
         "issue_url": issue.get("html_url"),
-        "issue_comments": discussion(f"{repo()}/issues/{issue_number}/comments"),
+        "issue_comments": (issue["_claim_comments"] if "_claim_comments" in issue
+                           else discussion(f"{repo()}/issues/{issue_number}/comments")),
         "pr_description": p.get("body"),
         "pr_comments": discussion(f"{repo()}/issues/{n}/comments", cid),
         "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews"),

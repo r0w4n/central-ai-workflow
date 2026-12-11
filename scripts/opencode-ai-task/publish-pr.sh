@@ -123,8 +123,18 @@ fi
 
 # --- Build the pull request body for a new implementation ---------------------
 if [ "${TASK_MODE}" = implementation ]; then
+  if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
+    GH_TOKEN="${CLAIM_READ_TOKEN:-${GH_TOKEN}}" python3 "$(dirname "$0")/../adversarial-review/issue_contract.py" \
+      read "${REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256:-}" >/dev/null ||
+      fail "claimed issue contract could not be verified before publication"
+  fi
   {
   echo "<!-- central-ai-generated-pr -->"
+  if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
+    [[ "${ISSUE_CLAIM_ID}" =~ ^[1-9][0-9]*$ && "${ISSUE_CLAIM_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] ||
+      fail "invalid issue claim provenance"
+    echo "<!-- central-ai-issue-claim id=${ISSUE_CLAIM_ID} sha256=${ISSUE_CLAIM_SHA256} -->"
+  fi
   if [ "${PR_CHECKPOINT:-false}" = true ]; then echo "<!-- central-ai-checkpoint-pending -->"; fi
   echo "## Summary"
   echo

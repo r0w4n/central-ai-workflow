@@ -63,6 +63,15 @@ if [ "${ISSUE_NUMBER}" != 0 ]; then
 fi
 
 PR_BODY="$(jq -r '.body // ""' <<<"${PR_DATA}")"
+if grep -Fq 'central-ai-issue-claim' <<<"${PR_BODY}"; then
+  CONTRACT_SCRIPT="$(dirname "$0")/issue_contract.py"
+  [ -f "${CONTRACT_SCRIPT}" ] || CONTRACT_SCRIPT="$(dirname "$0")/../adversarial-review/issue_contract.py"
+  python3 "${CONTRACT_SCRIPT}" read-pr "${REPOSITORY}" "${ISSUE_NUMBER}" "${PR_NUMBER}" >/dev/null ||
+    fail "linked issue claim is missing or invalid"
+  CLAIMED_BODY_NONEMPTY=true
+else
+  CLAIMED_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")"
+fi
 PR_MARKER=false
 RECOVERY_CHECKPOINT=false
 # Only an approved bot-authored, still-draft PR with the trusted checkpoint
@@ -216,7 +225,7 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_ISSUE_STATE="$(jq -r '.state // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_AUTHOR="$(jq -r '.user.login // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_STATUS_CATEGORY="$(jq -r '.status.category // ""' <<<"${ISSUE_DATA}")" \
-  GATE_ISSUE_BODY_NONEMPTY="$(jq -r 'if ((.body // "") | length) > 0 then "true" else "false" end' <<<"${ISSUE_DATA}")" \
+  GATE_ISSUE_BODY_NONEMPTY="${CLAIMED_BODY_NONEMPTY}" \
   GATE_EPISODE_STATUS="${STATE_STATUS}" \
   GATE_EPISODE_SHA="${STATE_EPISODE_SHA}" \
   GATE_EPISODE_LAST_HEAD="${STATE_LAST_HEAD}" \

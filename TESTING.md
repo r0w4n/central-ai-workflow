@@ -96,8 +96,12 @@ event delivery or branch-protection behavior.
 For native statuses, inspect both contexts on the exact PR head after a
 passing review and after an unmet criterion. Repeat with advisory-only
 findings, manual acceptance, a PR/issue `ai-no-merge` label, a human veto,
-changed issue text, changed PR head/base, and a cancelled review. Confirm the
+changed issue text, changed PR head/base, and a cancelled review. For a new
+claimed PR, a later issue edit must leave the reviewed contract unchanged;
+for a legacy PR it must invalidate the review. Confirm the
 reconciliation caller updates same-head statuses without another model run.
+Convert a ready PR back to draft as the owner; handover recovery must leave
+it draft and the merge gate must reject it until the owner marks it ready.
 Verify the status source and ensure a status publication never triggers the
 review router or queries GitHub's aggregate merge readiness. Required consumer
 CI must still be enforced by protection and the separate merge gate, even when

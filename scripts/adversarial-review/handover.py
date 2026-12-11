@@ -104,6 +104,9 @@ def handover():
     if not p.get("draft"):
         print("PR is already ready for human review")
         return
+    if review.owner_draft_hold(p):
+        print("Owner draft hold remains in place")
+        return
     subprocess.check_call(["gh", "pr", "ready", os.environ["PR_NUMBER"],
                            "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
                           env={**os.environ, "GH_TOKEN": os.environ["HANDOVER_TOKEN"]})
