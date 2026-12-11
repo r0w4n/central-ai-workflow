@@ -739,7 +739,17 @@ def manual_acceptance_criteria(issue):
 def result(text, expected_paths, manual_criteria=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     obj = json.loads(text)
-    require(isinstance(obj, dict) and set(obj) == {"verdict", "coverage", "requirements", "findings", "limitations"}, "Invalid review schema")
+    require(isinstance(obj, dict), "Invalid review schema: expected one JSON object")
+    # The summary verdict is mechanical: it is re-derived from validated
+    # evidence below. Never default a missing verdict to approval.
+    verdict_supplied = "verdict" in obj
+    obj.setdefault("verdict", "incomplete")
+    keys = {"verdict", "coverage", "requirements", "findings", "limitations"}
+    missing = sorted(keys - set(obj))
+    unexpected = len(set(obj) - keys)
+    require(not missing and not unexpected,
+            "Invalid review schema: missing " + (", ".join(missing) or "none") +
+            f"; unexpected key count {unexpected}")
     require(obj["verdict"] in ("pass", "changes_required", "incomplete"), "Invalid review verdict")
     require(isinstance(obj["coverage"], list) and all(isinstance(p, str) for p in obj["coverage"]) and
             len(set(obj["coverage"])) == len(obj["coverage"]) and set(obj["coverage"]) <= set(expected_paths), "Invalid coverage")
@@ -808,7 +818,7 @@ def result(text, expected_paths, manual_criteria=None):
     if blocking or unmet:
         obj["verdict"] = "changes_required"
     elif (unverified or clarification or obj["limitations"] or set(obj["coverage"]) != set(expected_paths)
-          or obj["verdict"] != "pass"):
+          or (verdict_supplied and obj["verdict"] != "pass")):
         obj["verdict"] = "incomplete"
     else:
         obj["verdict"] = "pass"

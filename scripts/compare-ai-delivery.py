@@ -13,6 +13,8 @@ STAMP = r"(?:\d{4}-\d{2}-\d{2}T\S+\s+)?"
 METRIC = re.compile(r"^" + STAMP + r"(CENTRAL_AGENT_METRICS|CENTRAL_GRAPHIFY_METRICS) (\{.*\})$")
 PROMPT = re.compile(r"^" + STAMP + r"CENTRAL_GRAPHIFY_PROMPT available=(true|false)$")
 BUDGET = re.compile(r"^" + STAMP + r"CENTRAL_VALIDATION_BUDGET (\{.*\})$")
+REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=([12]) "
+                           r"model=([A-Za-z0-9_.#/-]{1,128}) repair=(true|false) outcome=(valid|invalid)$")
 AGENT_STEPS = {"Implement the task", "Independent on-demand code review (read-only, no GitHub token)"}
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
 
@@ -81,6 +83,48 @@ def parse_budgets(log):
         except (ValueError, TypeError, AttributeError):
             pass
     return records
+
+
+def parse_review_attempts(log):
+    """Trusted per-attempt review outcomes; malformed or model text is dropped."""
+    rows, seen = [], set()
+    for line in log.splitlines():
+        match = REVIEW_ATTEMPT.fullmatch(line.strip())
+        if not match:
+            continue
+        row = (int(match[1]), match[2], match[3] == "true", match[4])
+        if row not in seen:
+            seen.add(row)
+            rows.append({"attempt": row[0], "model": row[1], "repair": row[2], "outcome": row[3]})
+    return rows
+
+
+def review_validity(attempts, records):
+    """Per-model valid-verdict rate, repair success, duration and calls per valid result."""
+    durations = collections.defaultdict(float)
+    for record in records:
+        seconds = record.get("stream_seconds")
+        if (record.get("mode") == "review" and isinstance(record.get("model"), str)
+                and type(seconds) in (int, float) and seconds >= 0):
+            durations[(record.get("attempt"), record["model"])] += seconds
+    groups = collections.defaultdict(lambda: {
+        "attempts": 0, "valid": 0, "repair_attempts": 0, "repair_valid": 0, "observed_seconds": None})
+    for row in attempts:
+        group = groups[row["model"]]
+        group["attempts"] += 1
+        group["valid"] += row["outcome"] == "valid"
+        group["repair_attempts"] += row["repair"]
+        group["repair_valid"] += row["repair"] and row["outcome"] == "valid"
+        seconds = durations.get((row["attempt"], row["model"]))
+        if seconds is not None:
+            group["observed_seconds"] = round((group["observed_seconds"] or 0) + seconds, 3)
+    for group in groups.values():
+        group["valid_rate"] = round(group["valid"] / group["attempts"], 3) if group["attempts"] else None
+        group["calls_per_valid_result"] = (round(group["attempts"] / group["valid"], 3)
+                                           if group["valid"] else None)
+        group["repair_success_rate"] = (round(group["repair_valid"] / group["repair_attempts"], 3)
+                                        if group["repair_attempts"] else None)
+    return dict(groups)
 
 
 def delivery_events(comments):
@@ -207,7 +251,7 @@ def arm(repo, issue, initial_run, pr_number, extras):
     comments = pages(f"{prefix}/issues/{pr_number}/comments") if pr else []
     runs = {initial_run, *extras} | linked_runs(repo, comments)
     start = initial.get("created_at") or initial.get("run_started_at")
-    records, graph_records, jobs, missing_jobs, budgets = [], [], [], [], []
+    records, graph_records, jobs, missing_jobs, budgets, review_attempts = [], [], [], [], [], []
     for run_id in sorted(runs):
         try:
             rows = pages(f"{prefix}/actions/runs/{run_id}/jobs?filter=all", "jobs")
@@ -233,6 +277,7 @@ def arm(repo, issue, initial_run, pr_number, extras):
                 log = gh(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True)
                 a, g, p = parse_metrics(log)
                 budgets.extend(parse_budgets(log))
+                review_attempts.extend(parse_review_attempts(log))
             except (subprocess.SubprocessError, OSError, ValueError):
                 a, g, p = [], [], []
             if not a:
@@ -291,6 +336,7 @@ def arm(repo, issue, initial_run, pr_number, extras):
         "deduplicated_recovery_attempts": None,
         "lifecycle_events": delivery_events(comments),
         "graph_records": graph_records, "usage": aggregate(records, missing_jobs),
+        "review_validity": review_validity(review_attempts, records),
         "review": review_history(comments, head), "exact_head_checks": checks,
         "jobs": jobs, "missing_agent_telemetry_jobs": missing_jobs,
         "warnings": warnings, "correlated_runs": sorted(runs),

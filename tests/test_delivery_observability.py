@@ -125,6 +125,30 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(compare.linked_runs("example/repo", comments), {123, 124})
         self.assertEqual(len(r["reviews"]), 2)
 
+    def test_review_attempt_validity_by_model(self):
+        log = "\n".join([
+            "2026-01-01T00:00:00Z CENTRAL_REVIEW_ATTEMPT schema=1 attempt=1 "
+            "model=opencode-go/subq-savant-1.4-free repair=false outcome=invalid",
+            "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=2 "
+            "model=opencode-go/subq-savant-1.4-free repair=true outcome=valid",
+            "agent: CENTRAL_REVIEW_ATTEMPT schema=1 attempt=1 model=bad model repair=false outcome=valid",
+            "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=3 model=x repair=false outcome=valid",
+        ])
+        rows = compare.parse_review_attempts(log)
+        self.assertEqual(len(rows), 2)
+        summary = compare.review_validity(rows, [
+            {"mode": "review", "attempt": 1, "model": "opencode-go/subq-savant-1.4-free",
+             "stream_seconds": 10.0},
+            {"mode": "review", "attempt": 2, "model": "opencode-go/subq-savant-1.4-free",
+             "stream_seconds": 20.0},
+            {"mode": "implementation", "attempt": 1, "model": "opencode-go/subq-savant-1.4-free",
+             "stream_seconds": 99.0}])
+        row = summary["opencode-go/subq-savant-1.4-free"]
+        self.assertEqual((row["attempts"], row["valid"], row["repair_attempts"], row["repair_valid"]),
+                         (2, 1, 1, 1))
+        self.assertEqual(row["calls_per_valid_result"], 2.0)
+        self.assertEqual(row["observed_seconds"], 30.0)
+
     def test_missing_jobs_prevent_claiming_complete_totals(self):
         o = observe.Observer("implementation", 1)
         o.accept(event("step_start", {"id": "a"}))
