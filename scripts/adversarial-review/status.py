@@ -38,6 +38,9 @@ def engineering(p, comments):
     if record is None:
         latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
         if latest and latest["head"] == p["head"]["sha"] and latest["base"] == p["base"]["sha"]:
+            if any(row.get("status") == review.CLARIFICATION_STATUS
+                   for row in latest.get("criteria", [])):
+                return "failure", "Owner clarification required for acceptance criteria", None
             return "failure", "Independent review found blockers or incomplete acceptance", None
         return "pending", "Awaiting an independent review of the current snapshot", None
     os.environ["MERGE_RECOVERY"] = "true"

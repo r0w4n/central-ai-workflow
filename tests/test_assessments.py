@@ -158,6 +158,38 @@ class Assessments(unittest.TestCase):
         self.assertEqual(assessments.latest([comment, claim], ISSUE_URL)["id"], old["id"])
         self.assertIsNone(assessments.latest([comment], ISSUE_URL))
 
+    def test_owner_clarification_is_terminal_and_specific(self):
+        row = criterion("Tom 2 sounds like a plausible middle rack tom",
+                        "owner_clarification_required",
+                        "Should Tom 2 be higher or lower in pitch, or is its timbre acceptable?",
+                        "The criterion is subjective; no automated audio comparison exists.")
+        obj = {**result(row), "verdict": "incomplete"}
+        body = assessments.record(obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        claim = {"id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n"
+                                 "### Independent AI review: incomplete",
+                 "user": {"login": "github-actions[bot]", "type": "Bot"}, "issue_url": ISSUE_URL}
+        record = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": ISSUE_URL, "html_url": "https://github.com/example/project/pull/42#issuecomment-8",
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}
+        old = assessments.parse(record, ISSUE_URL)
+        self.assertIsNotNone(old)
+        self.assertFalse(assessments.exact_tree_revalidation(old, CTX, POLICY, TREE, FINGERPRINTS))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}):
+            text = review.final_outcome_reason([claim, record], {"number": 42}, "1", "7")
+        self.assertIn("Owner clarification required", text)
+        self.assertIn("Tom 2 sounds like a plausible middle rack tom", text)
+        self.assertIn("Should Tom 2 be higher or lower", text)
+        self.assertIn("Smallest next step: answer each question", text)
+
+    def test_malformed_or_untrusted_history_is_ignored(self):
+        old, comment = prior(criterion("Advance"))
+        self.assertIsNone(assessments.parse({**comment, "updated_at": "edited"}, ISSUE_URL))
+        self.assertIsNone(assessments.parse({**comment, "user": {"login": "attacker", "type": "User"}}, ISSUE_URL))
+        self.assertIsNone(assessments.parse({**comment, "body": comment["body"][:-1]}, ISSUE_URL))
+        claim = {**comment, "id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n### Independent AI review: pass"}
+        self.assertEqual(assessments.latest([comment, claim], ISSUE_URL)["id"], old["id"])
+        self.assertIsNone(assessments.latest([comment], ISSUE_URL))
+
     def test_incremental_claim_requires_mandatory_current_head_ci(self):
         old, _ = prior(criterion("Advance"))
         next_head = "9" * 40

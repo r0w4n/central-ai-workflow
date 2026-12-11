@@ -96,6 +96,36 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(review.chain_decision(blocked, ["a.py"], 1)[0], "revise")
         self.assertEqual(review.manual_acceptance_criteria({"body": "- [ ] ordinary requirement"}), set())
 
+    def test_ambiguous_criterion_has_a_valid_terminal_outcome(self):
+        text = "Tom 2 sounds like a plausible middle rack tom"
+        question = "Should Tom 2 be higher or lower in pitch, or is its current timbre acceptable?"
+        criterion = {**CRITERION, "requirement": text,
+                     "status": review.CLARIFICATION_STATUS,
+                     "evidence": "The requirement is subjective; no automated audio comparison exists.",
+                     "correction": question}
+        obj = {**RESULT, "verdict": "pass", "requirements": [CRITERION, criterion]}
+        accepted = review.result(json.dumps(obj), ["a.py"], set())
+        self.assertEqual(accepted["verdict"], "incomplete")
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 1), ("escalate", {}))
+        for bad in ({**criterion, "correction": "please clarify"},
+                    {**criterion, "correction": ""},
+                    {**criterion, "requirement": CRITERION["requirement"]}):
+            with self.assertRaises(ValueError):
+                review.result(json.dumps({**obj, "requirements": [CRITERION, bad]}), ["a.py"], set())
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**obj, "requirements": [criterion, criterion]}), ["a.py"], set())
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**obj, "requirements": [CRITERION] + [
+                {**criterion, "requirement": f"{text} {i}"} for i in range(6)]}), ["a.py"], set())
+        # An explicitly owner-declared manual criterion must stay manual.
+        manual_text = "Listen and approve the tom sound"
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**obj, "requirements": [CRITERION,
+                {**criterion, "requirement": manual_text}]}), ["a.py"], {manual_text})
+        # Untrusted PR text cannot manufacture owner authorisation.
+        self.assertEqual(review.manual_acceptance_criteria(
+            {"body": "- [ ] [manual] " + manual_text}), {manual_text})
+
     def test_required_ci_fails_closed(self):
         good = {"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "r0w4n/example"}):

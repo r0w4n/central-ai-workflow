@@ -16,6 +16,10 @@ import issue_contract
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
+# A subjective or ambiguous criterion has a valid structured outcome that is
+# neither a pass nor a coding instruction: one exact owner question.
+CLARIFICATION_STATUS = "owner_clarification_required"
+STATUSES = ("met", "unmet", "unverified", "advisory", "manual_required", CLARIFICATION_STATUS)
 # Context is a bounded advisory input; source code is read from the local checkout.
 MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
@@ -500,7 +504,7 @@ def prepare_round():
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
         if terminal_evidence(comments, p):
-            print("Automatic review suppressed: existing verdict or revision handoff; owner can explicitly restart")
+            print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             reservation_id = event["inputs"]["reservation_id"]
@@ -565,6 +569,11 @@ def draft_for_review():
             "Draft transition result is uncertain")
 
 
+def plain(text, limit=2000):
+    """One line of quoted requirement text; never Markdown or mention active."""
+    return " ".join(str(text).split()).replace("\x60", "'").replace("@", "[at]")[:limit]
+
+
 def final_outcome_reason(comments, p, round_number, claim_id):
     """Specific, bounded terminal explanation from trusted publication state."""
     latest = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
@@ -580,14 +589,22 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     unmet = [r for r in latest["criteria"]
              if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())]
     manual = [r for r in latest["criteria"] if r["status"] == "manual_required"]
+    clarify = [r for r in latest["criteria"] if r["status"] == CLARIFICATION_STATUS]
     parts = [f"Final round {round_number} assessment: {len(blocking)} blocking finding(s), "
-             f"{len(unmet)} unmet or actionable unverified criterion(s)."]
+             f"{len(unmet)} unmet or actionable unverified criterion(s), "
+             f"{len(clarify)} owner clarification(s)."]
     if blocking:
         parts.append("Blocking: " + ", ".join(sorted(
             {f"{f['severity'].upper()} {f['path']}:{int(f['line'])}" for f in blocking})[:5]) + ".")
     if unmet:
         parts.append("Criteria: " + ", ".join(sorted(
             {assessments.criterion_id(r) for r in unmet})[:5]) + ".")
+    if clarify:
+        questions = "; ".join(f"\"{plain(r['requirement'])}\" - {plain(r['correction'])}"
+                             for r in clarify[:3])
+        if len(clarify) > 3:
+            questions += f"; and {len(clarify) - 3} more"
+        parts.append("Owner clarification required: " + questions + ".")
     if manual:
         parts.append(f"{len(manual)} manual acceptance criterion(s) remain owner-verifiable.")
     if no_progress:
@@ -598,6 +615,9 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     if blocking or unmet:
         parts.append("Smallest next step: address the latest blocking findings and criteria, "
                      "or amend the issue contract, then post /ai review.")
+    elif clarify:
+        parts.append("Smallest next step: answer each question in the issue contract "
+                     "(open a new issue if the frozen contract must change), then post /ai review.")
     elif manual:
         parts.append("Smallest next step: complete the manual acceptance, or amend the issue contract.")
     else:
@@ -746,8 +766,8 @@ def result(text, expected_paths, manual_criteria=None):
         # Only trusted schema keys and counts may enter the logs or retry prompt.
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
         require(set(criterion) == keys, f"{prefix}: unexpected fields (use only schema keys)")
-        require(criterion["status"] in ("met", "unmet", "unverified", "advisory", "manual_required"),
-                f"{prefix}.status: expected met, unmet, unverified, advisory or manual_required")
+        require(criterion["status"] in STATUSES,
+                f"{prefix}.status: expected met, unmet, unverified, advisory, manual_required or owner_clarification_required")
         for key in ("requirement", "source", "evidence"):
             require(isinstance(criterion[key], str) and 0 < len(criterion[key]) <= 2000,
                     f"{prefix}.{key}: expected nonempty string of at most 2000 characters")
@@ -768,15 +788,26 @@ def result(text, expected_paths, manual_criteria=None):
         # A missing or misclassified manual gate is incomplete, never a pass.
         if set(manual_rows) != manual_criteria:
             obj["verdict"] = "incomplete"
+    clarification_rows = [c for c in obj["requirements"]
+                          if c["status"] == CLARIFICATION_STATUS]
+    # Ambiguity is a bounded owner question, not an unbounded second opinion or
+    # a route around explicit acceptance. Never infer hidden marker syntax.
+    require(len(clarification_rows) <= 5, "Too many owner clarification criteria")
+    require(all("?" in c["correction"] for c in clarification_rows),
+            "Owner clarification requires one concrete question in correction")
+    if manual_criteria is not None:
+        require(not ({c["requirement"] for c in clarification_rows} & manual_criteria),
+                "Explicit manual criterion must use manual_required")
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
+    clarification = bool(clarification_rows)
     blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
     # Derive the actionable verdict from validated evidence. Never promote
     # explicit model uncertainty or an unsupported defect claim to a pass.
     # Malformed evidence still fails validation above.
     if blocking or unmet:
         obj["verdict"] = "changes_required"
-    elif (unverified or obj["limitations"] or set(obj["coverage"]) != set(expected_paths)
+    elif (unverified or clarification or obj["limitations"] or set(obj["coverage"]) != set(expected_paths)
           or obj["verdict"] != "pass"):
         obj["verdict"] = "incomplete"
     else:
@@ -803,7 +834,7 @@ def validate_repair(previous, repaired, paths):
                 # Preserve existing well-formed content. Only missing or malformed
                 # fields may be repaired; valid negative findings cannot disappear.
                 if field == "status":
-                    valid = value in ("met", "unmet", "unverified", "advisory", "manual_required")
+                    valid = value in STATUSES
                 elif field == "severity":
                     valid = value in ("critical", "high", "medium", "low")
                 elif field == "line":
@@ -817,8 +848,9 @@ def validate_repair(previous, repaired, paths):
                     valid = isinstance(value, str) and 0 < len(value) <= 2000
                 require(not valid or after[field] == value,
                         f"Repair changed existing {key}[{i}].{field}")
-            if key == "requirements" and before.get("status") not in ("met", "unmet", "unverified", "advisory", "manual_required"):
-                require(after["status"] not in ("met", "advisory", "manual_required"), f"Repair cannot resolve unknown requirements[{i}].status as met or advisory")
+            if key == "requirements" and before.get("status") not in STATUSES:
+                require(after["status"] not in ("met", "advisory", "manual_required", CLARIFICATION_STATUS),
+                        f"Repair cannot resolve unknown requirements[{i}].status as met, advisory or clarification")
     for key in ("coverage", "limitations"):
         require(isinstance(old.get(key), list) and old[key] == obj[key],
                 f"Repair must preserve prior {key}")
@@ -938,7 +970,10 @@ def publish():
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
     print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
+    clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
     manual_record = "\n<!-- central-ai-human-acceptance-required -->" if manual and decision == "ready" else ""
+    clarification_record = (f"\n<!-- central-ai-owner-clarification head={sha} base={base} -->"
+                            if clarification else "")
     ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
                     f"digest={os.environ['REVIEW_CONTEXT_DIGEST']} "
                     f"merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
@@ -947,7 +982,10 @@ def publish():
            + "\x60\x60\x60text\n" + rendered + "\n\x60\x60\x60\n\n"
            + ("No code or merge status was changed. Trusted bounded orchestration evaluates this result."
               if auto_round() else "Advisory only. No code or merge status was changed. A human decides the next step.")
-           + manual_record + ready_record)
+           + (" Owner clarification is required for the criteria above; no automatic merge will run."
+              + (" The bounded revision addresses objective blockers first." if decision == "revise" else "")
+              if clarification else "")
+           + manual_record + clarification_record + ready_record)
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
