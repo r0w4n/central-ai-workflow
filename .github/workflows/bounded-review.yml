@@ -25,6 +25,10 @@ on:
         description: Explicit consumer opt-in to trusted native squash merge
         type: boolean
         default: false
+      publish_native_statuses:
+        description: Publish exact-head review and delivery commit statuses
+        type: boolean
+        default: false
     secrets:
       OPENCODE_GO_API_KEY:
         required: true
@@ -349,7 +353,7 @@ jobs:
 
   merge:
     name: Trusted automatic squash merge
-    needs: [final, prepare1, review1, prepare2, review2, prepare3, review3]
+    needs: [final, publish_status, prepare1, review1, prepare2, review2, prepare3, review3]
     if: always() && !cancelled() && github.run_attempt == 1 && inputs.auto_merge && needs.final.result == 'success' && needs.final.outputs.merge_candidate == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -401,6 +405,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          NATIVE_CLOSURE_GRACE: 'true'
           FINAL_HEAD: ${{ needs.final.outputs.head }}
           FINAL_BASE: ${{ needs.final.outputs.base }}
           REVIEW1: ${{ toJSON(needs.review1) }}
@@ -410,3 +415,49 @@ jobs:
           REQUEST2: ${{ needs.prepare2.outputs.comment_id }}
           REQUEST3: ${{ needs.prepare3.outputs.comment_id }}
         run: python3 automation/scripts/adversarial-review/merge.py
+  publish_status:
+    name: Publish native review and delivery statuses
+    needs: final
+    if: always() && github.run_attempt == 1 && inputs.publish_native_statuses
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Mint merge-policy App identity
+        id: merge-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Publish exact-head native statuses from trusted policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/status.py

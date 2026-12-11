@@ -35,6 +35,7 @@ NATIVE = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False, "merged": Fa
           "mergeStateStatus": "CLEAN", "viewerCanMergeAsAdmin": False, "reviewDecision": None}
 PR = {"number": 42, "state": "open", "merged": False, "draft": False,
       "mergeable": True, "mergeable_state": "clean", "labels": [],
+      "body": "<!-- central-ai-generated-pr -->\n\nCloses #3\n",
       "user": {"type": "Bot", "login": ENV["AUTOMATION_PR_AUTHOR"]},
       "head": {"sha": HEAD, "ref": "ai/issue-3", "repo": {"full_name": ENV["GITHUB_REPOSITORY"]}},
       "base": {"sha": BASE, "ref": "main", "repo": {"full_name": ENV["GITHUB_REPOSITORY"]}}}
@@ -140,6 +141,17 @@ class MergeGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "linked issue labels unavailable"):
                     merge.assert_live_candidate(PR, HEAD, BASE)
 
+    def test_only_trusted_canonical_issue_reference_can_close(self):
+        issue = {"number": 3}
+        self.assertEqual(merge.linked_issue_number(PR, issue), 3)
+        for body in ("Summary only", "Closes #4", "Closes #3\nFixes #4",
+                     "Closes #3\nResolves other/repo#4", "Closes: #3",
+                     "Closes #3\nCloses #3", "Closes #3\nMore prose"):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "issue-closing"):
+                merge.linked_issue_number({**PR, "body": body}, issue)
+        with self.assertRaisesRegex(ValueError, "does not match AI branch"):
+            merge.linked_issue_number(PR, {"number": 4})
+
     def test_human_veto(self):
         human = {"type": "User", "login": "owner"}
         change = {"id": 1, "user": human, "state": "CHANGES_REQUESTED"}
@@ -169,7 +181,7 @@ class MergeGateTests(unittest.TestCase):
                           f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={DIGEST} merge=1 -->"}
         with patch.dict(os.environ, {"MERGE_RECOVERY": "true"}):
             verify(request, recovery_claim, DIGEST)
-            with self.assertRaisesRegex(ValueError, "merge authorisation"):
+            with self.assertRaisesRegex(ValueError, "handover authorisation"):
                 verify(request, {**recovery_claim, "body": recovery_claim["body"].replace("merge=1", "merge=0")}, DIGEST)
         for req, verdict, digest in (({**request, "body": "forged"}, claim, DIGEST),
                     (request, {**claim, "body": claim["body"].replace("pass", "incomplete")}, DIGEST),
@@ -207,6 +219,13 @@ class MergeGateTests(unittest.TestCase):
         with patch.object(review, "api", side_effect=[merged, repo, closed]), \
              patch.object(merge, "patch_issue_closed") as api:
             self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "already closed")
+            api.assert_not_called()
+        with patch.dict(os.environ, {"NATIVE_CLOSURE_GRACE": "true"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, closed]), \
+             patch.object(merge.time, "sleep") as wait, \
+             patch.object(merge, "patch_issue_closed") as api:
+            self.assertEqual(merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec")), "already closed")
+            wait.assert_called_once_with(2)
             api.assert_not_called()
         for candidate, repository, linked in (
             ({**merged, "merged": False}, repo, issue),

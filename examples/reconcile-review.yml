@@ -11,6 +11,16 @@ on:
     types: [completed]
   push:
     branches: [main]
+  issues:
+    types: [edited, labeled, unlabeled, reopened, closed]
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_target:
+    types: [edited, synchronize, labeled, unlabeled, ready_for_review, converted_to_draft, reopened]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
   schedule:
     - cron: '2-59/5 * * * *'
   workflow_dispatch:
@@ -23,6 +33,7 @@ jobs:
       issues: read
       actions: write
       checks: read
+      statuses: write
     uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main
     with:
       automation_pr_author: central-ai-publisher[bot]
@@ -30,6 +41,7 @@ jobs:
       required_checks: '["CI"]'
       review_router: adversarial-review.yml
       handover_recovery: true
+      publish_native_statuses: true
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
