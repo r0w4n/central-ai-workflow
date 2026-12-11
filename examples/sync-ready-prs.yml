@@ -4,14 +4,14 @@ name: Synchronize AI PRs
 on:
   push:
     branches: [main]
-  pull_request_target:
-    types: [ready_for_review]
   workflow_run:
     # Wake a deferred branch after its writer or reviewer finishes.
     workflows: [OpenCode AI task, Adversarial AI review routing]
     types: [completed]
   schedule:
     # Recovery fallback if an event is missed; normal delivery is event driven.
+    # A ready/draft transition converges here because pull_request_target is
+    # not usable on public repositories.
     - cron: '17 * * * *'
   workflow_dispatch:
 permissions: {}
