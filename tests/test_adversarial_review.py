@@ -94,6 +94,23 @@ class ReviewTests(unittest.TestCase):
             review.result(json.dumps({**self.valid, "requirements": [extra]}), ["a.py"])
         self.assertNotIn("PRIVATE", str(caught.exception))
 
+    def test_top_level_schema_diagnostic_is_safe_and_repair_preserves_evidence(self):
+        malformed = {k: v for k, v in self.valid.items() if k != "limitations"}
+        malformed["PRIVATE_UNTRUSTED_KEY"] = "PRIVATE_VALUE"
+        with self.assertRaisesRegex(ValueError,
+                                    "Invalid review schema: missing limitations; unexpected key count 1") as caught:
+            review.result(json.dumps(malformed), ["a.py"])
+        self.assertNotIn("PRIVATE", review.diagnostic(caught.exception))
+        prior = {**self.valid, "PRIVATE_UNTRUSTED_KEY": "PRIVATE_VALUE"}
+        repaired = self.valid
+        # The repair still has to preserve the original assessments and coverage.
+        self.assertEqual(review.validate_repair(json.dumps(prior), json.dumps(repaired),
+                                                ["a.py"])["verdict"], "pass")
+        # A missing limitations field cannot be filled with an invented empty
+        # list and promoted to pass merely to satisfy the schema.
+        with self.assertRaises(ValueError):
+            review.validate_repair(json.dumps(malformed), json.dumps(self.valid), ["a.py"])
+
     def test_missing_optional_correction_is_normalized_without_changing_evidence(self):
         for status, expected in (("met", "pass"), ("unverified", "incomplete"), ("advisory", "pass")):
             with self.subTest(status=status):
@@ -353,6 +370,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('remaining=$((deadline - SECONDS))', workflow)
         self.assertIn('timeout "$remaining" env -i', workflow)
         self.assertIn('for attempt in 1 2; do', workflow)
+        self.assertIn('if [ "$attempt" -eq 2 ] && [ "$model" = \'opencode-go/glm-5.3-flash#high\' ]; then', workflow)
+        self.assertIn("model='opencode-go/glm-5.3#high'", workflow)
         self.assertIn('validation_error="$(python3', workflow)
         self.assertIn('Trusted validation failed: %s', workflow)
         self.assertIn('validation_args=("$REVIEW_WORKSPACE/manifest.json" "$REVIEW_OUT/result.json")', workflow)

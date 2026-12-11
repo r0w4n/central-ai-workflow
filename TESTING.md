@@ -200,6 +200,22 @@ execution. [REVIEW-RECOVERY.md](REVIEW-RECOVERY.md) records the root cause and t
 required live unattended acceptance gates; YAML validation, a dispatch response,
 or manual `/ai review` alone cannot close that incident.
 
+The held Rudiment [issue #298](https://github.com/r0w4n/Rudiment/issues/298)
+and [PR #299](https://github.com/r0w4n/Rudiment/pull/299) verified the
+claim-time issue snapshot under central SHA
+`52f73a3e90eeb6ad0741fbe91150dfcdc36c9c56` on 11 December 2026: a
+post-claim edit did not enter the task context, the PR changed documentation
+only, and exact-head consumer CI passed. Three bounded independent-review runs
+then failed on malformed responses from the Flash model; the PR stayed draft
+and unmerged. The reviewer now reports missing fixed schema keys and the count
+of unexpected keys without logging model content. A schema-only repair of a
+Flash response uses the already approved full GLM model within the original
+time budget and still requires the same strict validation. Re-run the held
+consumer review after this central change is manually merged, and verify a
+valid verdict, status publication, draft hold and exact `job.workflow_sha`
+before advancing native auto-merge. Local tests cannot establish that the
+fallback model will produce a valid hosted review.
+
 `test-ci-retry.sh` also covers a successful source event waking remediation for
 a different failed workflow. Actual retry candidates come from paginated live
 exact-head runs; foreign repositories/branches/PRs, stale heads, successful or

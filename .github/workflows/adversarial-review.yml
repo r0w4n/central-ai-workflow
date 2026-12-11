@@ -311,6 +311,12 @@ jobs:
           # diagnostic, with the same read-only policy and total time budget.
           deadline=$((SECONDS + 1800))
           for attempt in 1 2; do
+            # The approved full GLM model is a bounded fallback only when the
+            # Flash reviewer produced a malformed schema. Keep the first
+            # review and all other model choices unchanged.
+            if [ "$attempt" -eq 2 ] && [ "$model" = 'opencode-go/glm-5.3-flash#high' ]; then
+              model='opencode-go/glm-5.3#high'
+            fi
             remaining=$((deadline - SECONDS))
             if [ "$remaining" -le 0 ]; then
               echo "exit_code=124" >> "$GITHUB_OUTPUT"
