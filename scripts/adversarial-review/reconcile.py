@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Recover missing and failed pre-handoff review runs from the trusted default branch."""
+import hashlib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import time
 from datetime import datetime, timezone
 
 import review
+import recovery_policy as policy
 from recovery_policy import eligible, checkpoint_recovered, decide, handoff_run_ids, trusted, first, REMEDIATION
 from recovery_policy import GRACE_SECONDS
 
@@ -111,7 +113,49 @@ def reconcile_status_one():
     reconcile_terminal_statuses(p, comments, observed, datetime.now(timezone.utc))
 
 
-def scan(wait_for_checks=False):
+def requirements_digest(issue, comments, endpoint, p, cache):
+    """Owner-controlled requirement fingerprint; base and bot traffic excluded."""
+    number = int(re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
+    if "_claim_comments" in issue:
+        issue_comments = issue["_claim_comments"]
+    else:
+        key = ("issue-comments", number)
+        if key not in cache:
+            cache[key] = [c for page in review.pages(
+                f"{endpoint}/issues/{number}/comments?per_page=100") for c in page]
+        issue_comments = cache[key]
+
+    def owner(rows):
+        return [c.get("body") for c in rows
+                if (c.get("user") or {}).get("login") == review.OWNER
+                and (c.get("user") or {}).get("type") == "User"
+                and not (c.get("body") or "").strip().startswith("/ai review")]
+
+    payload = {"title": issue.get("title"), "issue": issue.get("body"),
+               "issue_comments": owner(issue_comments), "pr_comments": owner(comments)}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def work_identity(issue, comments, endpoint, p, sha, cache):
+    """Durable work state, or None when trusted reads are unavailable."""
+    try:
+        key = ("files", sha)
+        if key not in cache:
+            files = review.reviewed_file_fingerprints(p)
+            # The PR's own file blobs, not the moving base tree: a base merge
+            # must not look like new work.
+            cache[key] = hashlib.sha256(
+                json.dumps(sorted(files.items())).encode()).hexdigest()
+        return policy.work_identity(cache[key],
+                                    requirements_digest(issue, comments, endpoint, p, cache),
+                                    os.environ["CENTRAL_SHA"])
+    except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
+        print(f"PR #{p['number']}: recovery identity unavailable: {review.diagnostic(exc)}")
+        return None
+
+
+def scan(wait_for_checks=False, cache=None):
+    cache = {} if cache is None else cache
     repository = os.environ["GITHUB_REPOSITORY"]
     base = os.environ["APPROVED_BASE"]
     author = os.environ["AUTOMATION_PR_AUTHOR"]
@@ -144,7 +188,7 @@ def scan(wait_for_checks=False):
             if not eligible(p, repository, base, author):
                 continue
             try:
-                review.check_pr(p)
+                issue = review.check_pr(p)
             except review.ReviewPolicyError as exc:
                 # One stale PR with a closed/unauthorised source issue must
                 # not stop observation of unrelated valid obligations.
@@ -187,18 +231,19 @@ def scan(wait_for_checks=False):
             if not checkpoint_recovered(p, comments):
                 print(f"PR #{n}: recovery checkpoint still pending")
                 continue
+            work = work_identity(issue, comments, endpoint, p, sha, cache)
             action, attempt = ("active", 0) if active_workers else decide(
-                p, comments, runs, datetime.now(timezone.utc), observed)
+                p, comments, runs, datetime.now(timezone.utc), observed, work)
             print(f"PR #{n}: {action}")
             if action in ("active", "grace"):
                 pending = True
                 continue
             if action in ("abandoned-handoff", "exhausted"):
-                marker = f"<!-- central-ai-chain-recovery-escalated head={sha} base={base_sha} -->"
-                body = marker + "\n### AI review recovery: owner attention required\n\n" + (
-                    "The revision workflow completed without a final outcome on this head. Inspect its run, checkpoint, and exact-head CI; replaying the coding handoff is unsafe."
-                    if action == "abandoned-handoff" else
-                    "Three recovery attempts were reserved without a completed review. Inspect Actions and issue a new /ai review when safe.")
+                state = policy.budget(comments, p, work)
+                reason = ("handoff" if action == "abandoned-handoff"
+                          else policy.exhaustion_reason(state))
+                body = policy.escalation(sha, base_sha, work, state, reason,
+                                         abandoned=action == "abandoned-handoff")
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
                 continue
@@ -216,9 +261,10 @@ def scan(wait_for_checks=False):
             pending = True
             # Durable reservation before dispatch; no blind retry of ambiguous POST.
             # A lost response consumes an attempt and the grace period.
-            marker = f"<!-- central-ai-chain-recovery run={os.environ['GITHUB_RUN_ID']} attempt={attempt} head={sha} base={base_sha} -->"
+            identity = (f" signature={work['signature']} scope={work['scope']}" if work else "")
+            marker = f"<!-- central-ai-chain-recovery run={os.environ['GITHUB_RUN_ID']} attempt={attempt} head={sha} base={base_sha}{identity} -->"
             row = json.loads(review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f",
-                "body=" + marker + f"\nAI review recovery attempt {attempt}/3 reserved."))
+                "body=" + marker + f"\nAI review recovery attempt {attempt} reserved."))
             cid = row.get("id")
             if type(cid) is not int or cid <= 0:
                 raise ValueError("Missing recovery reservation ID")
@@ -237,9 +283,11 @@ def watch():
     started = time.monotonic()
     deadline = started + WATCH_SECONDS
     failed_scans = 0
+    cache = {}
     while True:
         try:
-            pending, failures = scan(wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS)
+            pending, failures = scan(wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS,
+                                     cache=cache)
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             print(f"Reconciliation read failed: {review.diagnostic(exc)}")
             pending, failures = True, 1

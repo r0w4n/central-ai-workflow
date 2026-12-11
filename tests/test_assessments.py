@@ -92,9 +92,11 @@ class Assessments(unittest.TestCase):
     def test_no_progress_and_relevant_source_change(self):
         gap = criterion("Early MIDI coverage", "unverified", "Add early MIDI case")
         old, _ = prior(gap)
-        self.assertTrue(assessments.no_actionable_progress(old, result(gap), CTX, POLICY, HEAD, FINGERPRINTS))
-        self.assertFalse(assessments.no_actionable_progress(old, result(gap), CTX, POLICY,
-                    "9" * 40, {FILE: "1" * 40}))
+        # A source change alone is not progress when the same actionable
+        # criterion and correction persist.
+        self.assertTrue(assessments.no_actionable_progress(old, result(gap), CTX, POLICY))
+        fixed = criterion("Early MIDI coverage", "met", "", "added early MIDI case")
+        self.assertFalse(assessments.no_actionable_progress(old, result(fixed), CTX, POLICY))
 
     def test_exact_tree_revalidation_and_uncertain_impact(self):
         old, _ = prior(criterion("Advance"))
@@ -113,7 +115,41 @@ class Assessments(unittest.TestCase):
         self.assertEqual(changed["mode"], "full")
         self.assertEqual(changed["reason"], "uncertain_dependency_impact")
 
-    def test_malformed_or_untrusted_history_is_ignored(self):
+    def test_repeated_blocking_findings_are_no_progress(self):
+        finding = {"severity": "high", "path": FILE, "line": 12, "evidence": "same evidence",
+                   "impact": "same impact", "correction": "fix it"}
+        obj = {**result(criterion("Advance")), "findings": [finding], "verdict": "changes_required"}
+        body = assessments.record(obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        comment = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": ISSUE_URL, "created_at": "2026-01-01T00:00:00Z",
+                   "updated_at": "2026-01-01T00:00:00Z"}
+        old = assessments.parse(comment, ISSUE_URL)
+        # A changed source tree alone does not make the same blocking finding new.
+        self.assertTrue(assessments.no_actionable_progress(old, obj, CTX, POLICY))
+        self.assertFalse(assessments.no_actionable_progress(old, {**obj, "findings": []}, CTX, POLICY))
+        self.assertFalse(assessments.no_actionable_progress(old, {**obj, "findings": [
+            {**finding, "impact": "a different impact"}]}, CTX, POLICY))
+
+    def test_final_escalation_reason_is_specific(self):
+        finding = {"severity": "high", "path": FILE, "line": 12, "evidence": "same evidence",
+                   "impact": "same impact", "correction": "fix it"}
+        obj = {**result(criterion("Advance")), "findings": [finding], "verdict": "changes_required"}
+        body = assessments.record(obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        claim = {"id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n"
+                                 "### Independent AI review: changes_required",
+                 "user": {"login": "github-actions[bot]", "type": "Bot"}, "issue_url": ISSUE_URL}
+        record = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": ISSUE_URL, "html_url": "https://github.com/example/project/pull/42#issuecomment-8",
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}):
+            text = review.final_outcome_reason([claim, record], {"number": 42}, "3", "7")
+        self.assertIn("1 blocking finding", text)
+        self.assertIn("HIGH " + FILE + ":12", text)
+        self.assertIn("Evidence: https://github.com/example/project/pull/42#issuecomment-8", text)
+        self.assertIn("Smallest next step", text)
+        self.assertNotIn("unresolved blockers, incomplete/stale evidence", text)
+
+
         old, comment = prior(criterion("Advance"))
         self.assertIsNone(assessments.parse({**comment, "updated_at": "edited"}, ISSUE_URL))
         self.assertIsNone(assessments.parse({**comment, "user": {"login": "attacker", "type": "User"}}, ISSUE_URL))
