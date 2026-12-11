@@ -386,7 +386,18 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
+      - name: Check issue closure capability backoff
+        id: closure-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/adversarial-review/merge.py closure-gate
       - name: Mint scoped issue closure App token
+        if: steps.closure-gate.outputs.mint == 'true'
         id: closure-token
         continue-on-error: true
         uses: actions/create-github-app-token@v3
@@ -400,6 +411,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
           ISSUE_CLOSURE_TOKEN: ${{ steps.closure-token.outputs.token }}
+          CLOSURE_TOKEN_MINT: ${{ steps.closure-token.outcome }}
           PR_NUMBER: ${{ inputs.pr_number }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}

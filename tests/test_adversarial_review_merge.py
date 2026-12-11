@@ -5,8 +5,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -300,33 +302,123 @@ class MergeGateTests(unittest.TestCase):
         digest = merge.issue_body_digest(issue["body"])
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
                   "merged_by": PR["user"], "merged_at": "2026-12-06T19:24:07Z"}
-        closed = {**issue, "state": "closed", "state_reason": "completed"}
-        repo = {"default_branch": "main"}
-        marker = {"user": {"login": "github-actions[bot]", "type": "Bot"},
-                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
-                  "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->\n"
-                          "Trusted merge gate reserved one native merge attempt.\n"
-                          f"<!-- central-ai-issue-close issue=3 body={digest} -->"}
-        results = [subprocess.CompletedProcess([], 1, "", "gh: Resource not accessible (HTTP 403)"),
-                   subprocess.CompletedProcess([], 0, json.dumps(closed), "")]
-        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
-             patch.object(merge, "merge_candidate", return_value=(COMMIT, HEAD, BASE, PR, 3, digest)) as native, \
+        with patch.object(merge, "merge_candidate",
+                          return_value=(COMMIT, HEAD, BASE, PR, 3, digest)) as native, \
              patch.object(merge, "report") as report, \
-             patch.object(review, "api", side_effect=[merged, repo, issue, repo, merged, merged, repo, issue, closed]), \
-             patch.object(review, "pages", side_effect=[[[]], [[issue]], [[PR]], [[marker]], [[]], [[]]]), \
-             patch.object(subprocess, "run", side_effect=results) as api:
-            self.assertEqual(merge.main(), 1)
-            self.assertIn("succeeded; issue closure was not verified", report.call_args.args[0])
-            self.assertIn("Issues: Read and write", report.call_args.args[0])
-            self.assertEqual(merge.recover_issue_closures(), 0)
+             patch.object(merge, "report_capability") as capability, \
+             patch.object(merge, "complete_issue",
+                          side_effect=merge.ClosureCapabilityUnavailable("grant Issues: write")):
+            # Missing issue capability is a structured decline, not a red run.
+            self.assertEqual(merge.main(), 0)
             native.assert_called_once()
-            self.assertEqual(api.call_count, 2)
+            report.assert_called_once()
+            self.assertIn("Automatically squash-merged", report.call_args.args[0])
+            capability.assert_called_once()
+        with patch.object(merge, "closure_candidates",
+                          return_value=[(issue, merged, digest)]), \
+             patch.object(merge, "complete_issue", return_value="closed as completed") as close, \
+             patch.object(merge, "merge_candidate") as remerge:
+            self.assertEqual(merge.recover_issue_closures(), 0)
+            close.assert_called_once_with(merged, 3, COMMIT, digest)
+            remerge.assert_not_called()
 
     def test_missing_issue_token_does_not_fall_back_to_merge_token(self):
         with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": ""}), patch.object(subprocess, "run") as api:
             with self.assertRaisesRegex(ValueError, "installation owner has approved"):
                 merge.patch_issue_closed("repos/r0w4n/example/issues/3")
             api.assert_not_called()
+
+    def test_expected_policy_states_are_structured_declines(self):
+        with patch.object(review, "check_pr", return_value={"labels": []}), \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
+            for change, reason in (({"draft": True}, "draft"),
+                                   ({"labels": [{"name": "ai-no-merge"}]}, "owner-hold")):
+                with self.assertRaises(merge.MergeDeclined) as caught:
+                    merge.assert_delivery_policy({**PR, **change}, HEAD, BASE)
+                self.assertEqual(caught.exception.reason, reason)
+            with patch.object(review, "check_pr", return_value={
+                    "labels": [], "body": "- [ ] [manual] Listen and approve"}):
+                with self.assertRaises(merge.MergeDeclined) as caught:
+                    merge.assert_delivery_policy(PR, HEAD, BASE)
+                self.assertEqual(caught.exception.reason, "manual-acceptance")
+        with patch.object(review, "pages", return_value=[[{
+                "id": 1, "user": {"type": "User", "login": "owner"},
+                "state": "CHANGES_REQUESTED"}]]):
+            with self.assertRaises(merge.MergeDeclined) as caught:
+                merge.human_veto(PR)
+            self.assertEqual(caught.exception.reason, "human-veto")
+
+    def test_main_declines_and_noops_do_not_fail_the_run(self):
+        for outcome in (merge.MergeDeclined("owner-hold", "Owner hold"),
+                        merge.MergeNoop("PR is already merged")):
+            with patch.object(merge, "merge_candidate", side_effect=outcome), \
+                 patch.object(merge, "report_declined") as report:
+                self.assertEqual(merge.main(), 0)
+                self.assertEqual(report.call_count, 1 if isinstance(outcome, merge.MergeDeclined) else 0)
+
+    def test_decline_report_is_deduplicated(self):
+        posted, comments = [], []
+
+        def gh(endpoint, *args):
+            posted.append(next(a[5:] for a in args if a.startswith("body=")))
+            return b"{}"
+
+        with patch.object(review, "pr", return_value=PR), \
+             patch.object(review, "pages", side_effect=lambda _: [comments]), \
+             patch.object(review, "gh", side_effect=gh):
+            merge.report_declined("owner-hold", "Owner placed an auto-merge hold on PR")
+            self.assertEqual(len(posted), 1)
+            comments.append({"user": {"login": "github-actions[bot]", "type": "Bot"},
+                             "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                             "body": posted[0]})
+            merge.report_declined("owner-hold", "Owner placed an auto-merge hold on PR")
+            self.assertEqual(len(posted), 1)
+
+    def test_closure_capability_backoff_and_gate(self):
+        marker = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                  "created_at": "2026-12-06T10:00:00Z", "updated_at": "2026-12-06T10:00:00Z",
+                  "body": "<!-- central-ai-closure-capability pr=42 -->"}
+        now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        self.assertTrue(merge.closure_backoff_active([marker], PR, now))
+        self.assertFalse(merge.closure_backoff_active([marker], PR, now + timedelta(hours=7)))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            recent = {**marker, "created_at": datetime.now(timezone.utc).isoformat(),
+                      "updated_at": datetime.now(timezone.utc).isoformat()}
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), \
+                 patch.object(review, "pr", return_value=PR), \
+                 patch.object(review, "pages", return_value=[[recent]]):
+                merge.closure_gate()
+            self.assertIn("mint=false", output.read_text())
+
+    def test_recovery_distinguishes_capability_from_genuine_failure(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_by": PR["user"], "merged_at": "2026-12-06T19:24:07Z"}
+        digest = merge.issue_body_digest(issue["body"])
+        with patch.object(merge, "closure_candidates", return_value=[(issue, merged, digest)]), \
+             patch.object(merge, "complete_issue",
+                          side_effect=merge.ClosureCapabilityUnavailable("grant Issues: write")), \
+             patch.object(merge, "report_capability") as capability:
+            self.assertEqual(merge.recover_issue_closures(), 0)
+            capability.assert_called_once()
+        with patch.object(merge, "closure_candidates", return_value=[(issue, merged, digest)]), \
+             patch.object(merge, "complete_issue",
+                          side_effect=subprocess.TimeoutExpired("gh", 60)):
+            self.assertEqual(merge.recover_issue_closures(), 1)
+
+    def test_issue_closure_http_errors_are_classified(self):
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "t"}):
+            for stderr, capability in (("gh: HTTP 403", True), ("gh: HTTP 500", False)):
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 1, "", stderr)):
+                    with self.assertRaises(ValueError) as caught:
+                        merge.patch_issue_closed("repos/r0w4n/example/issues/3")
+                    self.assertEqual(isinstance(caught.exception,
+                                                 merge.ClosureCapabilityUnavailable), capability)
+
 
     def test_workflow_closure_token_is_scoped_in_all_three_paths(self):
         for name, job in (("bounded-review", "merge"),
@@ -376,8 +468,9 @@ class MergeGateTests(unittest.TestCase):
              patch.object(review, "pages", return_value=[[attempt]]), \
              patch.object(review, "required_checks_green", return_value=True), \
              patch.object(merge, "app_api") as api:
-            with self.assertRaisesRegex(ValueError, "already attempted"):
+            with self.assertRaises(merge.MergeDeclined) as caught:
                 merge.merge_candidate()
+            self.assertEqual(caught.exception.reason, "merge-attempted")
             api.assert_not_called()
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={}), \

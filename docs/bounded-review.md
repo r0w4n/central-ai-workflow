@@ -74,6 +74,14 @@ merge, but verified closure failures are reported separately.
    issue edits do not change the closing contract; legacy PRs still require
    an unchanged body. Deliberate reopening or missing trusted merge evidence
    blocks closure.
+4. If the App token cannot be minted (HTTP 422 or a refused issue update),
+   the gate records one `central-ai-closure-capability` notice on the PR and
+   exits successfully; the merge is preserved and never replayed. The notice
+   suppresses further token probes for six hours. Grant the permission, then
+   wait for the next probe or delete the notice to retry immediately. A
+   transient API error is not treated as a capability failure and remains
+   retryable. Held/draft/manual-acceptance/human-veto/stale merges likewise
+   publish one structured decline and succeed instead of failing repeatedly.
 
 ## Native review and delivery statuses
 
