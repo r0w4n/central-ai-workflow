@@ -1,4 +1,5 @@
 """Pure policy for trusted bounded-review recovery; no PR code is executed."""
+import hashlib
 import re
 from datetime import datetime, timezone
 
@@ -6,9 +7,15 @@ SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 NUM = r"[1-9][0-9]*"
 MAX_ATTEMPTS = 3
+# Deterministic contract/schema failures do not become transient by retrying
+# the same evidence. Transient execution failures keep the documented three.
+# A scope (requirements + policy) is capped across every source revision so that
+# cosmetic revisions cannot restart the budget indefinitely.
+ATTEMPT_LIMITS = {"deterministic": 2, "transient": 3, "stale": 3, "unknown": 2}
+MAX_SCOPE_ATTEMPTS = 6
 GRACE_SECONDS = 900
-RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=([1-3]) head=({SHA}) base=({SHA}) -->")
-ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA}) -->")
+RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
+ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -26,6 +33,66 @@ def trusted(c, p):
 
 def first(c):
     return (c.get("body") or "").split("\n", 1)[0]
+
+
+def clean(text):
+    """Keep only bounded static policy text; never model prose."""
+    return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
+
+
+def work_identity(tree, context, policy):
+    """Stable identity of the reviewed work, independent of the base commit.
+
+    The signature changes only when the reviewed source, the owner
+    requirements or the review policy changes. A base advance, an empty
+    revision or a duplicate event cannot reset the durable budget.
+    """
+    if not (re.fullmatch(rf"(?:{SHA}|{DIGEST})", tree or "") and re.fullmatch(DIGEST, context or "")
+            and re.fullmatch(SHA, policy or "")):
+        return None
+    signature = hashlib.sha256(("v1\0" + tree + "\0" + context + "\0" + policy).encode()).hexdigest()
+    scope = hashlib.sha256(("v1\0" + context + "\0" + policy).encode()).hexdigest()
+    return {"signature": signature, "scope": scope}
+
+
+FAILURE_LINE = re.compile(r"^Review validation failed at ([^.\n]{1,300})", re.M)
+
+
+def failure(comments, p):
+    """Classify the latest trusted review outcome from its immutable claim.
+
+    Only marker lines and static policy diagnostics are read; model prose is
+    never parsed or republished.
+    """
+    claims = [c for c in comments if trusted(c, p) and type(c.get("id")) is int
+              and re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
+    for c in sorted(claims, key=lambda row: row["id"], reverse=True):
+        body = c.get("body") or ""
+        evidence = c.get("html_url") if isinstance(c.get("html_url"), str) else ""
+        if "\n### Independent AI review: timed out" in body:
+            return {"class": "transient", "stage": "review execution",
+                    "detail": "timeout", "evidence": evidence}
+        match = FAILURE_LINE.search(body)
+        if match:
+            stage, _, detail = match.group(1).partition(": ")
+            raw = match.group(1)
+            transient = re.search(r"timed out|timeout|rate limit|429|50[0234]|connection|temporar",
+                                  raw, re.I)
+            return {"class": "transient" if transient else "deterministic",
+                    "stage": clean(stage) or "review validation",
+                    "detail": clean(detail) or "invalid review evidence",
+                    "evidence": evidence}
+        if "\n### Independent AI review: stale" in body:
+            return {"class": "stale", "stage": "snapshot",
+                    "detail": "PR changed during review", "evidence": evidence}
+        if "\n### Independent AI review: incomplete" in body:
+            return {"class": "unknown", "stage": "review execution",
+                    "detail": "workflow failed before a verdict", "evidence": evidence}
+    return None
+
+
+def attempt_limit(info):
+    return ATTEMPT_LIMITS.get((info or {}).get("class"), MAX_ATTEMPTS)
 
 
 def eligible(p, repo, base, author):
@@ -183,13 +250,116 @@ def handoff_run_ids(comments, p):
             if HANDOFF.fullmatch(first(c))} - finished
 
 
-def decide(p, comments, runs, now, handoff_runs=None):
+def budget(comments, p, work):
+    """Durable attempts for this work state and its requirements/policy scope."""
+    rows = [c for c in comments if trusted(c, p)]
+    signature = work.get("signature") if work else ""
+    scope = work.get("scope") if work else ""
+    head, base = p["head"]["sha"], p["base"]["sha"]
+    attempts = {}
+    for c in rows:
+        m = RESERVATION.fullmatch(first(c))
+        if not m:
+            continue
+        marker_signature, marker_scope = m[5], m[6]
+        if scope:
+            if marker_scope == scope:
+                key = marker_signature
+            elif not marker_scope and m[3] == head and m[4] == base:
+                # A pre-upgrade reservation for this exact snapshot belongs to
+                # the current work state; it cannot be attributed more widely.
+                key = signature
+            else:
+                continue
+        else:
+            if m[3] != head or m[4] != base:
+                continue
+            key = "snapshot"
+        attempts[key] = max(attempts.get(key, 0), int(m[2]))
+    info = failure(rows, p)
+    used = attempts.get(signature if scope else "snapshot", 0)
+    return {"used": used, "total": sum(attempts.values()),
+            "limit": attempt_limit(info), "failure": info}
+
+
+def exhaustion_reason(state):
+    """Why the durable budget stopped: one work state or the whole scope."""
+    if state["used"] >= state["limit"]:
+        return "signature"
+    if state["total"] >= MAX_SCOPE_ATTEMPTS:
+        return "scope"
+    return "signature"
+
+
+NEXT_STEP = {
+    "deterministic": "Inspect the linked review run; the reviewer rejected its own evidence. Correct the review input or workflow, then post /ai review.",
+    "transient": "Retry after the provider or API recovers; post /ai review to retry now.",
+    "stale": "The PR changed during review; push the next change or post /ai review.",
+    "unknown": "Inspect the linked run for the failure; post /ai review after correcting it.",
+}
+
+
+def escalation(head, base, work, state, reason, abandoned=False):
+    """One specific terminal record; later events cannot revive it silently."""
+    signature = work["signature"] if work else ""
+    scope = work["scope"] if work else ""
+    suffix = f" signature={signature} scope={scope} reason={reason}" if work else ""
+    marker = f"<!-- central-ai-chain-recovery-escalated head={head} base={base}{suffix} -->"
+    if abandoned:
+        detail = ("The revision workflow completed without a final outcome on this head. "
+                  "Replaying the coding handoff is unsafe.")
+        stage, kind, evidence = "revision handoff", "handoff", ""
+        next_step = ("Inspect the revision run and checkpoint. If its work is complete, push a "
+                     "new commit or post /ai review; otherwise resume the revision.")
+    else:
+        info = state["failure"] or {}
+        stage = info.get("stage") or "review recovery"
+        kind = info.get("class") or "unknown"
+        evidence = info.get("evidence") or ""
+        detail = info.get("detail") or "no completed review verdict"
+        next_step = NEXT_STEP.get(kind, NEXT_STEP["unknown"])
+    lines = [
+        marker,
+        "### AI review recovery: owner attention required",
+        "",
+        f"Automatic recovery stopped for {'this requirements and policy scope' if reason == 'scope' else 'this work state'} "
+        f"after {state['used']} of {state['limit']} attempt(s); "
+        f"{state['total']} automatic attempt(s) for this requirements and policy scope.",
+        f"- Stage: {stage}",
+        f"- Failure class: {kind}",
+        f"- Last evidence: {detail}",
+    ]
+    if evidence.startswith("https://github.com/"):
+        lines.append(f"- Evidence: {evidence}")
+    if work:
+        lines.append(f"- Work state: `{signature[:12]}` (PR source, requirements and policy)")
+    lines += [
+        f"- Smallest next step: {next_step}",
+        "",
+        f"The PR was not merged. No further automatic review starts for "
+        f"{'this requirements and policy scope' if reason == 'scope' else 'this work state'}. "
+        "Change the source or issue contract, or post `/ai review` to retry explicitly.",
+    ]
+    return "\n".join(lines)
+
+
+def decide(p, comments, runs, now, handoff_runs=None, work=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
+    signature = work.get("signature") if work else ""
+    scope = work.get("scope") if work else ""
     rows = [c for c in comments if trusted(c, p)]
-    if any((m := ESCALATION.fullmatch(first(c))) and m.groups() == (head, base) for c in rows):
-        return "escalated", 0
+    for c in rows:
+        m = ESCALATION.fullmatch(first(c))
+        if not m:
+            continue
+        if work and m[5] == "scope" and scope and m[4] == scope:
+            return "escalated", 0
+        if work and m[5] != "scope" and signature and m[3] == signature:
+            return "escalated", 0
+        if not m[3] and m.groups()[:2] == (head, base):
+            return "escalated", 0
     terminal = terminal_evidence(rows, p)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
@@ -210,17 +380,30 @@ def decide(p, comments, runs, now, handoff_runs=None):
                 # A completed/interrupted chain may have pushed. A changed
                 # head can receive fresh exact-head review; replaying the old
                 # coding handoff would be unsafe.
-                if all(not first(c).endswith(f"head={head} base={base} -->") for c in handoffs):
-                    return "dispatch", 1
-                return "abandoned-handoff", 0
-        return terminal, 0
-    attempts = [(int(m[2]), c) for c in rows
-                if (m := RESERVATION.fullmatch(first(c))) and m[3] == head and m[4] == base]
-    if attempts:
-        latest = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for _, c in attempts)
+                if any(first(c).endswith(f"head={head} base={base} -->") for c in handoffs):
+                    return "abandoned-handoff", 0
+            else:
+                return terminal, 0
+        else:
+            return terminal, 0
+    current = []
+    for c in rows:
+        m = RESERVATION.fullmatch(first(c))
+        if not m:
+            continue
+        if work:
+            if m[5] == signature or (not m[5] and m[3] == head and m[4] == base):
+                current.append(c)
+        elif m[3] == head and m[4] == base:
+            current.append(c)
+    if current:
+        latest = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c in current)
         if (now - latest).total_seconds() < GRACE_SECONDS:
             return "grace", 0
-    used = max((n for n, _ in attempts), default=0)
-    if used >= MAX_ATTEMPTS:
-        return "exhausted", used
-    return "dispatch", used + 1
+    state = budget(rows, p, work)
+    if work:
+        if state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS:
+            return "exhausted", state["used"]
+    elif state["used"] >= MAX_ATTEMPTS:
+        return "exhausted", state["used"]
+    return "dispatch", state["used"] + 1

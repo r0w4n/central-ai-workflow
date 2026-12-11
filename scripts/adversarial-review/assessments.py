@@ -156,16 +156,27 @@ def exact_tree_revalidation(previous, context, policy, tree, changed_files):
                     for r in previous["criteria"]))
 
 
-def no_actionable_progress(previous, current, context, policy, head, fingerprints):
-    if (previous is None or previous["context"] != context or previous["policy"] != policy
-            or previous["changed_files"] != fingerprints or
-            impact(previous, context, policy, fingerprints, head) != "incremental"):
+def no_actionable_progress(previous, current, context, policy):
+    """No new information since the prior assessment.
+
+    A source change alone is not progress: if the same blocking findings and
+    the same actionable criteria persist with unchanged evidence, another
+    paid revision would repeat the same work. Any resolved finding, changed
+    status or changed correction is progress and keeps the bounded loop.
+    """
+    if previous is None or previous["context"] != context or previous["policy"] != policy:
         return False
-    old = {r["id"]: r for r in previous["criteria"]
-           if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())}
-    new = {criterion_id(r): r for r in current["requirements"]}
-    return bool(old) and all(k in new and new[k]["status"] == row["status"] and
-                             new[k]["correction"] == row["correction"] for k, row in old.items())
+    old_criteria = {r["id"]: r for r in previous["criteria"]
+                    if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())}
+    new_criteria = {criterion_id(r): r for r in current["requirements"]}
+    criteria_stalled = bool(old_criteria) and all(
+        key in new_criteria and new_criteria[key]["status"] == row["status"]
+        and new_criteria[key]["correction"] == row["correction"]
+        for key, row in old_criteria.items())
+    old_findings = {finding_id(f) for f in previous["findings"] if f["severity"] in ("critical", "high")}
+    new_findings = {finding_id(f) for f in current["findings"] if f["severity"] in ("critical", "high")}
+    findings_stalled = bool(old_findings) and old_findings == new_findings
+    return criteria_stalled or findings_stalled
 
 
 def impact_report(previous, context, policy, head, base, tree, files, base_files=None):

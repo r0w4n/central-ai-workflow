@@ -565,6 +565,47 @@ def draft_for_review():
             "Draft transition result is uncertain")
 
 
+def final_outcome_reason(comments, p, round_number, claim_id):
+    """Specific, bounded terminal explanation from trusted publication state."""
+    latest = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+    if latest and str(latest["claim"]) != str(claim_id):
+        # An older round's assessment is not evidence about the final round.
+        latest = None
+    claim = next((c for c in comments if str(c.get("id")) == str(claim_id)), None)
+    no_progress = bool(claim and "No further automatic revision:" in (claim.get("body") or ""))
+    if latest is None:
+        return ("No accepted independent assessment was published for the final round. "
+                "Inspect the review run and post /ai review after correcting the failure.")
+    blocking = [f for f in latest["findings"] if f["severity"] in ("critical", "high")]
+    unmet = [r for r in latest["criteria"]
+             if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())]
+    manual = [r for r in latest["criteria"] if r["status"] == "manual_required"]
+    parts = [f"Final round {round_number} assessment: {len(blocking)} blocking finding(s), "
+             f"{len(unmet)} unmet or actionable unverified criterion(s)."]
+    if blocking:
+        parts.append("Blocking: " + ", ".join(sorted(
+            {f"{f['severity'].upper()} {f['path']}:{int(f['line'])}" for f in blocking})[:5]) + ".")
+    if unmet:
+        parts.append("Criteria: " + ", ".join(sorted(
+            {assessments.criterion_id(r) for r in unmet})[:5]) + ".")
+    if manual:
+        parts.append(f"{len(manual)} manual acceptance criterion(s) remain owner-verifiable.")
+    if no_progress:
+        parts.append("No meaningful progress was detected between rounds.")
+    comment = next((c for c in comments if c.get("id") == latest["id"]), None)
+    if comment and isinstance(comment.get("html_url"), str) and comment["html_url"].startswith("https://github.com/"):
+        parts.append("Evidence: " + comment["html_url"] + ".")
+    if blocking or unmet:
+        parts.append("Smallest next step: address the latest blocking findings and criteria, "
+                     "or amend the issue contract, then post /ai review.")
+    elif manual:
+        parts.append("Smallest next step: complete the manual acceptance, or amend the issue contract.")
+    else:
+        parts.append("Smallest next step: inspect the final review run and post /ai review "
+                     "after correcting the failure.")
+    return " ".join(parts)
+
+
 def final_chain():
     p = pr()
     issue = check_pr(p)
@@ -588,16 +629,19 @@ def final_chain():
     status = ("passed; awaiting human acceptance" if manual else "passed; handover pending") if ready else "escalated to human"
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
                f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n" if ready else "")
+    if ready:
+        summary = (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
+                   "No blocking P0/P1 findings remain; advisory findings and diagnostic gaps may remain. The handover step will recheck and mark the PR ready. "
+                   + ("Manual acceptance remains outstanding; automatic merge is disabled. See the independent review for the exact criteria. "
+                      "Any original incomplete checkpoint notice is historical." if manual else
+                      "The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed."))
+    else:
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        summary = ("The chain stopped without a passing verdict. "
+                   + final_outcome_reason(comments, p, round_number, claim_id)
+                   + " No automatic merge was performed.")
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
-            f"### Bounded AI review: {status}\n\n"
-            + (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
-               "No blocking P0/P1 findings remain; advisory findings and diagnostic gaps may remain. The handover step will recheck and mark the PR ready. "
-               + ("Manual acceptance remains outstanding; automatic merge is disabled. See the independent review for the exact criteria. "
-                  "Any original incomplete checkpoint notice is historical." if manual else
-                  "The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed.")
-               if ready else
-               "The chain stopped: unresolved blockers, incomplete/stale evidence, failed CI or a failed revision. "
-               "Inspect the review and revision comments and the Actions run before restarting. No automatic merge was performed."))
+            f"### Bounded AI review: {status}\n\n" + summary)
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
     if ready:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -869,10 +913,10 @@ def publish():
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
-    if auto_round() > 1 and decision == "revise" and not obj["findings"] and assessments.no_actionable_progress(
-            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], sha, fingerprints):
+    if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
+            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"]):
         decision, work = "escalate", {}
-        rendered += "\n\nNo further automatic revision: actionable criteria and their cited source fingerprints did not progress."
+        rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
     if decision == "revise" and previous:
         requested = {r["criterion_id"] for r in work["requirements"]}
         work["prior_attempts"] = [{"assessment_record_id": previous["id"], "head": previous["head"],

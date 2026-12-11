@@ -44,6 +44,8 @@ class GitHub:
             return copy.deepcopy(self.p)
         if endpoint.endswith("/issues/3"):
             return {"state": "open", "body": "Implement the requested change", "user": {"login": "r0w4n"}}
+        if "/git/commits/" in endpoint:
+            return {"tree": {"sha": "d" * 40}}
         if "/issues/comments/" in endpoint:
             return copy.deepcopy(next(c for c in self.comments if str(c["id"]) == endpoint.rsplit("/", 1)[1]))
         raise AssertionError(endpoint)
@@ -51,6 +53,10 @@ class GitHub:
     def pages(self, endpoint):
         if "/pulls?" in endpoint:
             return [[copy.deepcopy(self.p)]]
+        if "/files?" in endpoint:
+            return [[{"filename": "a.py", "sha": "a" * 40}]]
+        if "/issues/3/comments?" in endpoint:
+            return [[]]
         if "/comments?" in endpoint:
             return [copy.deepcopy(self.comments)]
         if "/runs?status=" in endpoint:
@@ -122,7 +128,8 @@ class EventRecovery(unittest.TestCase):
         env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
                "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "10",
                "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_run",
-               "REQUIRED_CHECKS": '["CI"]', "REVIEW_ROUTER": "adversarial-review.yml"}
+               "REQUIRED_CHECKS": '["CI"]', "REVIEW_ROUTER": "adversarial-review.yml",
+               "CENTRAL_SHA": "c" * 40}
         with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh), \
@@ -193,8 +200,26 @@ class EventRecovery(unittest.TestCase):
                 hub = GitHub()
                 self.run_controller(hub)
                 hub.p[part]["sha"] = "c" * 40
+                # A base advance or empty revision does not reset the durable
+                # budget, so the existing reservation grace still applies.
+                hub.now += timedelta(seconds=1000)
                 self.run_controller(hub)
                 self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
+
+    def test_exhausted_budget_survives_base_and_empty_revision(self):
+        hub = GitHub("worker-failed")
+        for _ in range(12):
+            self.run_controller(hub)
+            if any("recovery-escalated" in c["body"] for c in hub.comments):
+                break
+        self.assertEqual(len(hub.dispatches), 3)
+        self.assertEqual(sum("recovery-escalated" in c["body"] for c in hub.comments), 1)
+        for change in ("base", "head"):
+            hub.p[change]["sha"] = "f" * 40
+            for _ in range(3):
+                self.run_controller(hub)
+            self.assertEqual(len(hub.dispatches), 3)
+            self.assertEqual(sum("recovery-escalated" in c["body"] for c in hub.comments), 1)
 
     def test_red_ci_and_ineligible_prs_do_not_spend_attempts(self):
         for change in ("red", "checkpoint", "fork", "author", "provenance"):

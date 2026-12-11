@@ -68,11 +68,11 @@ stateDiagram-v2
     [*] --> Discover: CI completion / base push / sweep
     Discover --> WaitCI: eligible current PR
     WaitCI --> Reserve: exact-head mandatory checks green
-    Reserve --> Observe: durable head + base + attempt, then dispatch
+    Reserve --> Observe: durable work signature + attempt, then dispatch
     Observe --> Observe: active run / reservation visibility grace
-    Observe --> Reserve: absent or failed pre-handoff worker, attempt < 3
+    Observe --> Reserve: absent or failed pre-handoff worker, budget remains
     Observe --> Reviewed: exact snapshot code verdict
-    Observe --> Exception: 3 attempts exhausted / ambiguous revision handoff
+    Observe --> Exception: work-state or scope budget exhausted / ambiguous revision handoff
     Reviewed --> Discover: head or base changes
 ```
 
@@ -84,7 +84,7 @@ stateDiagram-v2
 | `adversarial-review.yml` consumer router | Retain automatic reservation-authorised dispatch and optional owner commands. Pin to the same immutable central release as the controller. |
 | `bounded-review.yml` | Retain per-PR serialisation, exact-SHA CI wait, independent review and bounded revision DAG. |
 | Central read-only reviewer and secure publisher | Retain credential isolation, artifact validation, fresh source/requirements verification and protected paths. OpenCode Go and provider selection are unchanged. |
-| Comment reservations and verdicts | Retain durable GitHub state keyed by head/base. A restart cannot reset attempts. Incomplete worker output permits bounded retry; it cannot approve code. |
+| Comment reservations and verdicts | Retain durable GitHub state keyed by a base-independent work signature. A restart, base advance or empty revision cannot reset attempts. Incomplete worker output permits bounded retry; it cannot approve code. |
 
 The controller treats `workflow_run` as a wake-up signal only. It scans live PRs
 and Checks API metadata; it never downloads upstream artifacts, restores their
@@ -103,8 +103,22 @@ obligation: losing a separate registration event cannot erase that work.
   without consuming a model attempt. Red/missing checks never authorise review.
 - Reserve before POST. Never blindly repeat a POST after an ambiguous response.
   Observe active runs and comments every 30 seconds. A missing run waits the
-  existing 15-minute grace, then uses a **new** reservation, at most three for
-  that head/base. A failed/incomplete read-only worker follows the same budget.
+  existing 15-minute grace, then uses a **new** reservation. A failed/incomplete
+  read-only worker follows the same budget.
+- The reservation records a base-independent work signature (PR source/diff +
+  owner requirements + review policy) and its scope (requirements + policy).
+  Budget is durable across automatically restarted chains: a base advance, an
+  empty/no-op revision or a duplicate event cannot reset it. Deterministic
+  schema/contract failures allow two attempts; transient execution failures
+  (timeout, rate limit, temporary API interruption) allow three; stale or
+  unclassified failures allow three or two respectively. One scope is capped
+  at six automatic attempts across all source revisions, so cosmetic revisions
+  cannot restart the loop indefinitely.
+- Exhaustion publishes one terminal escalation naming the stage, failure class,
+  attempts, evidence link and smallest next step. It is keyed by the work
+  signature (or scope, for the circuit breaker), so later automatic events are
+  no-ops until the source, requirements or policy actually change. An owner
+  `/ai review` remains an explicit, auditable retry path.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation

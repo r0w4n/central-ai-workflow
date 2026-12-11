@@ -12,6 +12,7 @@ REPO = "r0w4n/example"
 PR = {"number": 42, "state": "open", "draft": False, "merged": False,
       "user": {"login": "central-ai-publisher[bot]"},
       "body": "<!-- central-ai-generated-pr -->",
+      "changed_files": 1,
       "head": {"ref": "ai/issue-3", "sha": HEAD, "repo": {"full_name": REPO}},
       "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}}}
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -19,8 +20,23 @@ def comment(body, id=5, age=1000):
     stamp = (NOW - timedelta(seconds=age)).isoformat()
     return {"id": id, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
             "issue_url": f"https://api.github.com/repos/{REPO}/issues/42", "created_at": stamp, "updated_at": stamp}
-def reservation(n, age=1000):
-    return comment(f"<!-- central-ai-chain-recovery run=10 attempt={n} head={HEAD} base={BASE} -->", age=age)
+def reservation(n, age=1000, id=None):
+    row = comment(f"<!-- central-ai-chain-recovery run=10 attempt={n} head={HEAD} base={BASE} -->", age=age)
+    if id is not None:
+        row["id"] = id
+    return row
+def signed(n, work, age=1000, id=None):
+    row = comment(f"<!-- central-ai-chain-recovery run=10 attempt={n} head={HEAD} base={BASE} "
+                  f"signature={work['signature']} scope={work['scope']} -->", age=age)
+    if id is not None:
+        row["id"] = id
+    return row
+def escalated(work, reason, id=90, head=HEAD, base=BASE):
+    return comment(f"<!-- central-ai-chain-recovery-escalated head={head} base={base} "
+                   f"signature={work['signature']} scope={work['scope']} reason={reason} -->", id=id)
+def claim(body, id=70):
+    return {**comment(f"<!-- central-ai-advisory-review comment=6 -->\n{body}", id=id),
+            "html_url": "https://github.com/r0w4n/example/pull/42#issuecomment-70"}
 def request():
     return comment(f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->")
 def decide(comments=(), runs=()):
@@ -82,7 +98,135 @@ class Recovery(unittest.TestCase):
         newer["base"]["sha"] = "d" * 40
         self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
 
-    def test_isolated_runtime_has_policy_module(self):
+    def test_durable_budget_survives_base_and_empty_revision(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        self.assertIsNotNone(work)
+        failed = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
+                       "Review validation failed at review result schema: Invalid review schema. "
+                       "No code-quality verdict was accepted.")
+        self.assertEqual(policy.failure([failed], PR)["class"], "deterministic")
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), ("exhausted", 2))
+        moved_base = copy.deepcopy(PR)
+        moved_base["base"]["sha"] = "f" * 40
+        self.assertEqual(policy.decide(moved_base, rows, [], NOW, work=work), ("exhausted", 2))
+        empty_revision = copy.deepcopy(PR)
+        empty_revision["head"]["sha"] = "1" * 40
+        self.assertEqual(policy.decide(empty_revision, rows, [], NOW, work=work), ("exhausted", 2))
+        # A genuinely changed source tree is new work, bounded by the scope cap.
+        changed = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=changed), ("dispatch", 1))
+        # A changed requirement or policy is a new scope with a new budget.
+        new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=new_scope), ("dispatch", 1))
+
+    def test_replay_285_style_repeated_failures_is_terminal(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
+                       "Review validation failed at review result schema: Invalid review schema. "
+                       "No code-quality verdict was accepted.", id=70)
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
+        moved = copy.deepcopy(PR)
+        moved["base"]["sha"] = "f" * 40
+        empty = copy.deepcopy(PR)
+        empty["head"]["sha"] = "1" * 40
+        # The pre-upgrade budget was per head/base: each change allowed a new chain.
+        legacy = [reservation(1), reservation(2)]
+        self.assertEqual(policy.decide(moved, legacy, [], NOW), ("dispatch", 1))
+        # The durable work state stops after the deterministic limit.
+        self.assertEqual(policy.decide(moved, rows, [], NOW, work=work), ("exhausted", 2))
+        self.assertEqual(policy.decide(empty, rows, [], NOW, work=work), ("exhausted", 2))
+        state = policy.budget(rows, moved, work)
+        body = policy.escalation(moved["head"]["sha"], moved["base"]["sha"], work, state,
+                                 policy.exhaustion_reason(state))
+        terminal = comment(body.split("\n", 1)[0], id=99)
+        for p in (moved, empty):
+            self.assertEqual(policy.decide(p, rows + [terminal], [], NOW, work=work),
+                             ("escalated", 0))
+        self.assertEqual(sum("recovery-escalated" in c["body"] for c in [terminal]), 1)
+
+
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        terminal = escalated(work, "signature")
+        for p in (PR, {**PR, "base": {**PR["base"], "sha": "f" * 40}}):
+            self.assertEqual(policy.decide(p, [terminal], [], NOW, work=work), ("escalated", 0))
+        changed = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, [terminal], [], NOW, work=changed), ("dispatch", 1))
+        scope_terminal = escalated(work, "scope", id=91)
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed), ("escalated", 0))
+        new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=new_scope), ("dispatch", 1))
+
+    def test_signature_escalation_is_terminal_until_work_changes(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        terminal = escalated(work, "signature")
+        for p in (PR, {**PR, "base": {**PR["base"], "sha": "f" * 40}}):
+            self.assertEqual(policy.decide(p, [terminal], [], NOW, work=work), ("escalated", 0))
+        changed = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, [terminal], [], NOW, work=changed), ("dispatch", 1))
+        scope_terminal = escalated(work, "scope", id=91)
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed), ("escalated", 0))
+        new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=new_scope), ("dispatch", 1))
+
+    def test_failure_class_controls_the_bounded_limit(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        cases = (
+            ("### Independent AI review: timed out\nReviewed commit.", "transient", 2, ("dispatch", 3)),
+            ("### Independent AI review: incomplete\n\nReview validation failed at acceptance history: Invalid requirement assessment.",
+             "deterministic", 2, ("exhausted", 2)),
+            ("### Independent AI review: incomplete\n\nReview validation failed at review execution: HTTP 429 rate limit.",
+             "transient", 2, ("dispatch", 3)),
+            ("### Independent AI review: stale\nReviewed commit.", "stale", 3, ("exhausted", 3)),
+            ("### Independent AI review: incomplete\n\nThe review job failed before producing a verdict.",
+             "unknown", 2, ("exhausted", 2)),
+        )
+        for body, kind, attempts, expected in cases:
+            with self.subTest(kind=kind):
+                rows = [claim(body, id=70)] + [signed(n, work, id=10 + n) for n in range(1, attempts + 1)]
+                info = policy.failure(rows, PR)
+                self.assertEqual(info["class"], kind)
+                self.assertEqual(policy.attempt_limit(info), 3 if kind in ("transient", "stale") else 2)
+                self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), expected)
+        spoof = {**claim("### Independent AI review: timed out"), "user": {"login": "other", "type": "User"}}
+        self.assertIsNone(policy.failure([spoof], PR))
+
+    def test_scope_circuit_breaker_and_duplicate_reservations(self):
+        scope = policy.work_identity("d" * 40, "e" * 64, "c" * 40)["scope"]
+        rows = []
+        for index, tree in enumerate(("1", "2", "3")):
+            work = policy.work_identity(tree * 40, "e" * 64, "c" * 40)
+            self.assertEqual(work["scope"], scope)
+            rows += [signed(1, work, id=10 + index), signed(2, work, id=20 + index)]
+        current = policy.work_identity("4" * 40, "e" * 64, "c" * 40)
+        state = policy.budget(rows, PR, current)
+        self.assertEqual((state["used"], state["total"]), (0, 6))
+        self.assertEqual(policy.exhaustion_reason(state), "scope")
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=current), ("exhausted", 0))
+        duplicate = [signed(2, current, id=30), signed(2, current, id=31)]
+        self.assertEqual(policy.budget(duplicate, PR, current)["used"], 2)
+
+    def test_escalation_is_specific_and_bounded(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review result schema: Invalid review schema.", id=70)
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
+        state = policy.budget(rows, PR, work)
+        body = policy.escalation(HEAD, BASE, work, state, policy.exhaustion_reason(state))
+        self.assertIn("central-ai-chain-recovery-escalated head=" + HEAD, body)
+        self.assertIn("signature=" + work["signature"], body)
+        self.assertIn("2 of 2 attempt(s)", body)
+        self.assertIn("Stage: review result schema", body)
+        self.assertIn("Failure class: deterministic", body)
+        self.assertIn("Evidence: https://github.com/r0w4n/example/pull/42#issuecomment-70", body)
+        self.assertIn("Smallest next step: Inspect the linked review run", body)
+        self.assertIn("No further automatic review starts", body)
+        self.assertNotIn("Three recovery attempts", body)
+        # A later event for the same work state is a no-op after escalation.
+        terminal = comment(body.split("\n", 1)[0], id=99)
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work), ("escalated", 0))
+
+
         root = Path(__file__).resolve().parents[1]
         self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
