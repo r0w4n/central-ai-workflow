@@ -70,6 +70,17 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("cron: '17 * * * *'", caller)
         self.assertIn("if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", caller)
 
+    def test_examples_avoid_blocked_pr_target_and_frequent_sweeps(self):
+        for name in ("reconcile-review.yml", "sync-ready-prs.yml"):
+            caller = (ROOT / "examples" / name).read_text()
+            self.assertNotIn("pull_request_target:", caller)
+        reconcile = (ROOT / "examples/reconcile-review.yml").read_text()
+        self.assertIn("cron: '7 * * * *'", reconcile)
+        self.assertNotIn("2-59/5", reconcile)
+        self.assertIn("workflow_run:", reconcile)
+        self.assertIn("workflow_dispatch:", reconcile)
+        self.assertIn("push:", reconcile)
+
     def test_revision_draft_transition_rechecks_head_before_mutating(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "gh"

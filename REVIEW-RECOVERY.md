@@ -79,7 +79,7 @@ stateDiagram-v2
 | Component | Decision |
 | --- | --- |
 | Consumer `ai-review-start.yml` | Remove. No separate PR-open registrar or privileged PR event. |
-| Consumer `ai-review-reconciliation.yml` | Retain as the **single** review discovery caller. Add consumer CI workflow completions and default-branch pushes; retain cron and operator dispatch as supplementary wake-ups. Ensure existing CI also runs when a draft becomes ready. |
+| Consumer `ai-review-reconciliation.yml` | Retain as the **single** review discovery caller. Add consumer CI workflow completions and default-branch pushes; retain an hourly cron and operator dispatch as supplementary wake-ups. Ensure existing CI also runs when a draft becomes ready. |
 | Central `reconcile-review.yml` / `reconcile.py` | Retain one generic metadata controller. Observe accepted/ambiguous dispatches and worker outcomes in the same finite invocation. No new webhook service, database, custom queue, or self-dispatch chain. |
 | `adversarial-review.yml` consumer router | Retain automatic reservation-authorised dispatch and optional owner commands. Pin to the same immutable central release as the controller. |
 | `bounded-review.yml` | Retain per-PR serialisation, exact-SHA CI wait, independent review and bounded revision DAG. |
