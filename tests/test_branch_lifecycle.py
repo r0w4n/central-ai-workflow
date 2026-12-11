@@ -312,6 +312,17 @@ class Lifecycle(unittest.TestCase):
                 patch.object(handover.review, "pages", return_value=[rows]), \
                 patch.object(handover.review, "api", side_effect=api), \
                 patch.object(handover.review, "review_context", return_value={}), \
+                patch.object(handover.review, "context_digest", return_value="d" * 64), \
+                patch.object(handover.review, "required_checks_green", return_value=True), \
+                patch.object(handover.review, "owner_draft_hold", return_value=True), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            handover.handover()
+            ready.assert_not_called()
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.review, "review_context", return_value={}), \
                 patch.object(handover.review, "context_digest", return_value="e" * 64), \
                 patch.object(handover.subprocess, "check_call") as ready:
             with self.assertRaisesRegex(ValueError, "discussion changed"):

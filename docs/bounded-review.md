@@ -15,7 +15,7 @@ This feature deliberately does not claim that successful CI or an AI review prov
 
 ## Optional automatic squash merge
 
-Only the latest successful bounded review can supply a candidate. The separate gate validates the final bot-authored review request and published pass comment, unchanged issue and owner-authored requirement/feedback digest, authorised same-repository AI App provenance, exact head and base, and all configured required checks on that head. A later owner review command or independent review claim supersedes the candidate even if the head is unchanged. It rejects drafts, the `ai-no-merge` hold label on either the pull request or its authorised original issue (checked live at both merge validations), outstanding human change requests, non-clean/unknown merge state and reruns. No agent receives the merge credential.
+Only the latest successful bounded review can supply a candidate. The separate gate validates the final bot-authored review request and published pass comment, the claimed issue contract and current owner PR feedback digest, authorised same-repository AI App provenance, exact head and base, and all configured required checks on that head. Legacy PRs without a claim retain live issue invalidation. A later owner review command or independent review claim supersedes the candidate even if the head is unchanged. The current direct gate rejects drafts, the `ai-no-merge` hold label on either the pull request or its original issue (checked live at both merge validations), outstanding human change requests, non-clean/unknown merge state and reruns. No agent receives the merge credential.
 
 Before opting in, configure native branch protection/rulesets to require all of the caller's mandatory checks with **Require branches to be up to date before merging** enabled. The publication App must not have a protection bypass. The gate independently checks native strict protection and the App's GitHub-reported ability to bypass rules. It requires the reviewed base to be an ancestor of the reviewed head and still be the current branch tip. Native GitHub squash merge uses the exact reviewed head SHA and still enforces repository rules. No direct push to the protected branch, no fake approving reviews, no admin merge, no retry on refusal. Using the scoped App token rather than the default Actions token permits ordinary push-triggered deployment workflows.
 
@@ -70,16 +70,17 @@ merge, but verified closure failures are reported separately.
    scheduled reconciliation or have the repository owner run the consumer's
    reconciliation workflow manually with handover recovery enabled. Verify
    that the recovery job closed the issue against the existing merge commit,
-   without a new native merge or implementation run. A changed issue body,
-   deliberate reopening, or missing trusted merge evidence still blocks
-   closure.
+   without a new native merge or implementation run. For claimed PRs, later
+   issue edits do not change the closing contract; legacy PRs still require
+   an unchanged body. Deliberate reopening or missing trusted merge evidence
+   blocks closure.
 
 ## Native review and delivery statuses
 
 Trusted jobs publish `central-ai/engineering-review` and
 `central-ai/merge-eligibility` as commit statuses on the current PR head. The
 first requires a current passing bounded review, the immutable acceptance
-record, unchanged issue and review context, and the reviewed head and base.
+record, unchanged claimed issue and owner PR context, and the reviewed head and base.
 Advisory P2/P3 findings can pass; missing or stale evidence
 cannot. A manual acceptance criterion leaves engineering green with an
 explicit description while delivery is blocked. The second reuses the trusted

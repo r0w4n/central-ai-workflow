@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Optional, run-local code graph. Never restore a previous run's graph.
 set -euo pipefail
-# Resolve the run's policy from trusted caller configuration and live issue labels.
+# Resolve from trusted caller configuration and issue labels (claimed for new tasks).
 # Keep this decision outside the model and pin it for all local attempts.
 if [ "${1:-}" = resolve ]; then
   [ "$#" -eq 3 ] || { echo "Expected caller opt-in and issue JSON" >&2; exit 2; }

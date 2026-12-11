@@ -76,7 +76,9 @@ publish a trusted applicability result on **every** PR. It can pass ordinary
 PRs as not applicable, but must fail closed for ambiguous provenance (for
 example, an `ai/issue-*` branch or generated marker without a trusted AI App
 author). Classification must use GitHub actor and repository identity plus
-trusted workflow provenance, never PR text alone. Source restriction should
+trusted workflow provenance, never PR text alone. Every new AI PR must also
+carry a valid claim marker; the legacy live-issue path cannot satisfy a future
+native required policy check. Source restriction should
 bind the required context to the trusted publisher. This needs hosted checks
 for ordinary, AI and ambiguous PRs before any ruleset change.
 
@@ -91,23 +93,37 @@ PR coverage and trusted source isolation.
 The product owner chose to freeze the issue contract **when the agent claims
 the issue**, rather than at review approval. Later issue edits are follow-up
 work, not changes to the active PR's acceptance criteria; the owner files a
-new issue for those changes. This decision makes an immutable, trusted claim
-snapshot a prerequisite for native auto-merge.
-It is **not implemented by this status-only change**: the current implementation
-job rereads the live issue after authorisation, and review, merge and issue
-closure also use its current body. A separate change must capture the claimed
-title/body durably, bind implementation and all later policy decisions to it,
-handle duplicate/recovered claims, and make the claim visible before native
-closure of the original issue. Until then, the direct gate and live-issue
-invalidation remain in force. A best-effort status invalidation/cancellation
-scheme must not be silently substituted for the claim snapshot.
+new issue for those changes. This stacked change records the title, body,
+labels and preclaim owner comments in an unedited, digest-checked Actions bot
+issue comment before the agent runs. New PRs carry the claim ID and digest;
+implementation, review, status, direct merge and verified issue closure use
+that claim. Duplicate delivery or an uncertain comment POST reuses the one
+record. PRs already in flight without a claim retain live issue semantics.
+The claim boundary is the final matching issue read before the comment POST;
+GitHub has no conditional transaction covering issue edits and a new comment.
+An edit that lands after that read is follow-up work. This small residual race
+should be included in hosted validation and owner-facing guidance. Oversized
+contracts fail closed if their compressed payload cannot fit one issue
+comment; they need a smaller issue or a future chunked storage mechanism.
+Native auto-merge is still disabled and the direct gate remains authoritative.
+This prerequisite increases measured production YAML/script code from
+**10,568 to 10,846 lines (+278)** and **64 to 65 files**, with no workflow
+job or model call added. It reuses the authorizing job's Issues permission
+and stores one comment per claimed issue. Claim creation adds bounded issue
+and comment reads plus one comment POST; each later review reads the claim by
+ID. The target migration must retire the direct merge executor and duplicate
+policy checks to pay back this added complexity. If hosted validation cannot
+show that this snapshot safely enables native merge, do not enable auto-merge.
 
 The product owner also chose GitHub's **draft PR state** as the post-claim
-hold, replacing a later `ai-no-merge` label as the native merge control. A
-direct draft conversion is enforced by GitHub; reacting to a label with an
+hold, replacing a later `ai-no-merge` label as the native merge control. This
+stacked change makes handover and the direct merge gate respect an owner draft
+conversion recorded in GitHub's PR timeline until the owner marks it ready.
+A direct draft conversion is enforced by GitHub; reacting to a label with an
 event-driven draft conversion would reintroduce a delay. Existing labels
 remain live holds under the current direct gate until the native migration is
-implemented and validated.
+implemented and validated. A simultaneous owner conversion and bot handover
+remain separate API operations; the direct gate rechecks the hold before merge.
 
 If a future design is approved, use one universal source-restricted AI-policy
 check, native required CI and reviews, a head-bound squash auto-merge request,

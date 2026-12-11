@@ -182,6 +182,10 @@ class MergeGateTests(unittest.TestCase):
                 merge.human_veto(PR)
         with patch.object(review, "pages", return_value=[[change, {**change, "id": 2, "state": "APPROVED"}]]):
             merge.human_veto(PR)
+        with patch.object(review, "owner_draft_hold", return_value=True), patch.object(review, "pages") as pages:
+            with self.assertRaisesRegex(ValueError, "draft hold"):
+                merge.human_veto(PR)
+            pages.assert_not_called()
 
     def test_verdict_and_discussion_are_bound_to_run(self):
         bot = {"user": {"login": "github-actions[bot]", "type": "Bot"},

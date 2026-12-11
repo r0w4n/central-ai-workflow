@@ -78,15 +78,22 @@ assert_in "$workflow" "implementation starts on labeled events" \
   "github\\.event\\.action == 'labeled'"
 assert_in "$workflow" "implementation requires the ai-task label" \
   "github\\.event\\.label\\.name == 'ai-task'"
-# Regression: both the initial gate and the later live-state recheck must
-# receive the originating label; otherwise the first job exits with an unset
-# variable or the recheck quietly rejects a valid ai-task event.
-[ "$(grep -Fc 'GATE_EVENT_LABEL: ${{ github.event.label.name }}' "$workflow")" -eq 2 ] &&
-  ok "both implementation gates receive the event label in their environment" ||
-  ko "both implementation gates receive the event label in their environment"
-[ "$(grep -Fc 'EVENT_LABEL="${GATE_EVENT_LABEL}"' "$workflow")" -eq 2 ] &&
-  ok "both implementation gates forward the event label to the policy script" ||
-  ko "both implementation gates forward the event label to the policy script"
+# Trigger authorization happens once before the claim. The agent job checks
+# the immutable claim and live open state without reinterpreting issue edits.
+[ "$(grep -Fc 'GATE_EVENT_LABEL: ${{ github.event.label.name }}' "$workflow")" -eq 1 ] &&
+  ok "initial authorization receives the event label" ||
+  ko "initial authorization receives the event label"
+[ "$(grep -Fc 'EVENT_LABEL="${GATE_EVENT_LABEL}"' "$workflow")" -eq 1 ] &&
+  ok "initial authorization forwards the event label" ||
+  ko "initial authorization forwards the event label"
+assert_in "$workflow" "agent verifies the durable claim" \
+  'issue_contract.py" read "\$\{GITHUB_REPOSITORY\}" "\$\{ISSUE_NUMBER\}"'
+assert_in "$workflow" "authorization records the claim before the agent starts" \
+  'issue_contract.py claim "\$\{GITHUB_REPOSITORY\}" "\$\{ISSUE_NUMBER\}"'
+assert_in "$workflow" "publisher receives the claim digest" \
+  'ISSUE_CLAIM_SHA256: \$\{\{ needs.authorise.outputs.issue_claim_sha256 \}\}'
+assert_in "$here/publish-pr.sh" "new PR carries the claim ID and digest" \
+  'central-ai-issue-claim id=\$\{ISSUE_CLAIM_ID\} sha256=\$\{ISSUE_CLAIM_SHA256\}'
 assert_in "$here/authorise.sh" "label policy checks event label" \
   'GATE_EVENT_LABEL'
 assert_in "$here/authorise.sh" "label policy checks current label" \
@@ -465,7 +472,7 @@ assert_in "$workflow" "model selection runs from trusted scripts" \
   'TRUSTED_SCRIPTS\}/select-model.sh'
 assert_in "$workflow" "selected model is always run at high effort" \
   '--model "\$\{MODEL\}#\$\{MODEL_VARIANT\}"'
-assert_in "$workflow" "live issue labels are used for model selection" \
+assert_in "$workflow" "claimed issue labels are used for model selection" \
   'ISSUE_LABELS_FILE="\$\{ISSUE_DATA_FILE\}"'
 assert_in "$workflow" "Codex is explicitly provisioned as an optional secret" \
   'OPENAI_API_KEY:'

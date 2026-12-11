@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import review as policy
 import issue_reference
+import issue_contract
 from recovery_policy import pending_handover, trusted
 
 require = policy.require
@@ -217,6 +218,7 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
 
 
 def human_veto(p):
+    require(not policy.owner_draft_hold(p), "Owner draft hold remains in place")
     rows = [r for page in policy.pages(f"{policy.repo()}/pulls/{p['number']}/reviews?per_page=100")
             for r in page]
     latest = {}
@@ -240,6 +242,16 @@ def linked_issue_number(p, issue):
 
 def issue_body_digest(body):
     return hashlib.sha256((body or "").encode("utf-8")).hexdigest()
+
+
+def delivery_body_digest(p, live_issue):
+    """Use the claimed contract for new PRs; preserve legacy PR semantics."""
+    claim = issue_contract.marker_from_pr(p.get("body"))
+    if not claim:
+        return issue_body_digest(live_issue.get("body"))
+    frozen, _ = issue_contract.load(os.environ["GITHUB_REPOSITORY"], live_issue["number"], *claim)
+    require(frozen["author"].lower() == policy.OWNER, "Claimed issue author is not authorised")
+    return issue_body_digest(frozen["body"])
 
 
 def complete_issue(p, number, commit, body_digest):
@@ -266,8 +278,8 @@ def complete_issue(p, number, commit, body_digest):
             issue = policy.api(endpoint)
             if issue["state"] == "closed":
                 return "already closed"
-    require(issue["state"] == "open" and issue_body_digest(issue.get("body")) == body_digest,
-            "Issue requirements changed after review")
+    require(issue["state"] == "open" and delivery_body_digest(current, issue) == body_digest,
+            "Issue contract changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
     require(not any(e.get("event") == "reopened"
                     and (e.get("created_at") or "") >= current["merged_at"] for e in events),
@@ -434,7 +446,7 @@ def recover_issue_closures():
                         rf"<!-- central-ai-merge-attempt head={p['head']['sha']} base=[0-9a-f]{{40}} claim=[1-9][0-9]* -->", lines[0]):
                     continue
                 marker = re.fullmatch(rf"<!-- central-ai-issue-close issue={number} body=([0-9a-f]{{64}}) -->", lines[2])
-                if not marker or marker[1] != issue_body_digest(issue.get("body")):
+                if not marker or marker[1] != delivery_body_digest(p, issue):
                     continue
                 # Never override a deliberate reopening, even on a later scan.
                 events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]

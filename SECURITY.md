@@ -161,12 +161,17 @@ file blobs are identical. A new exact-head CI pass is still mandatory. A
 malformed or edited history record cannot authorise a review skip.
 
 Draft state marks agent ownership; the bounded review final job marks a
-verified PR ready using a scoped App token. A passing review claim records
-the exact snapshot, context digest, and caller merge opt-in atomically with
+verified PR ready using a scoped App token. An owner conversion back to draft
+is read from the PR timeline and blocks
+automatic handover and the current direct merge until the owner marks it
+ready again. The final timeline read and ready transition are separate API
+operations, so a simultaneous owner conversion still needs reconciliation.
+The passing review claim records the exact snapshot, context digest, and caller merge opt-in atomically with
 the verdict. The scheduled recovery job may retry handover from that claim
 or an immutable trusted pending record, after
-revalidating the exact head/base, passing review claim, owner discussion digest
-and required checks under the per-PR queue. Review preparation confirms work
+revalidating the exact head/base, passing review claim, claimed issue contract,
+owner PR discussion digest and required checks under the per-PR queue.
+Review preparation confirms work
 is needed before changing a ready PR to draft. Initial publication, automatic
 revision and conflict remediation cannot publish a ready PR. The task, handover
 and branch-sync jobs share a per-repository/per-PR queue. Branch synchronization

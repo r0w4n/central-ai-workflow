@@ -124,7 +124,7 @@ and recovery time, and use fewer resources for equivalent validated outcomes.
 Copy [`examples/generic-graphify.yml`](examples/generic-graphify.yml) into a consumer's `.github/workflows/graphify.yml`. The consumer owns event triggers, concurrency and any `.graphifyignore` configuration; Central owns the generic indexing implementation and pinned Graphify version. The reusable job checks out the caller, requires only `contents: read`, receives no model secrets, performs deterministic code-only indexing, and uploads `graphify-<checkout SHA>` to the caller's Actions run for 30 days. No generated files are committed. PR events index the checked-out merge commit, not the PR head; verify provenance before use. A reviewed full Central commit SHA may replace `@main` for coordinated releases. This is an optional standalone workflow, not a required QA gate. Its artifacts are for manual inspection and are not used as agent input. Validate a new consumer via its workflow run and inspect the graph, report and provenance artifact before enabling routine indexing. No token-saving claim is made without measurement.
 
 
-For agent integration, set `graphify: true` in the reusable `opencode-ai-task.yml` caller's `with:` block (default `false`). Central installs the same pinned Graphify package and generates a fresh code-only graph from the actual clean checkout immediately before the agent runs. To run a baseline A/B comparison, create and apply the exact `no-graphify` label to the original issue before triggering the task. Central resolves the label from live issue metadata once per agent job, overriding caller opt-in and skipping Graphify installation, extraction, prompt instructions, and local retry rebuilds. Revisions and remediation also consult the original issue; leave the label in place for the full baseline lifecycle. The job summary records the effective policy and reason. Dependabot work without an original issue retains the caller default. No artifact lookup or persistent cache is used. Continuation attempts rebuild after their trusted checkpoints only when enabled. The graph and CLI are kept outside the target checkout and mounted read-only during OpenCode execution. The agent uses bounded graph queries for unclear or cross-component work, not simple known-file edits. If the source changes, a query refuses the stale graph; the agent continues using source inspection. Installation/extraction errors and conflict workspaces produce an explicit fallback notice. Build duration and advisory query count appear in the job summary; compare end-to-end duration, model tokens (where reported by the provider), QA outcomes and remediation count against matched graph-disabled tasks. No savings are assumed. Independent reviewers are unchanged.
+For agent integration, set `graphify: true` in the reusable `opencode-ai-task.yml` caller's `with:` block (default `false`). Central installs the same pinned Graphify package and generates a fresh code-only graph from the actual clean checkout immediately before the agent runs. To run a baseline A/B comparison, create and apply the exact `no-graphify` label to the original issue before triggering the task. For newly claimed tasks, Central resolves the label from the claim snapshot once per agent job, overriding caller opt-in and skipping Graphify installation, extraction, prompt instructions, and local retry rebuilds. Revisions and remediation reuse the claim; legacy PRs still consult the live issue. The job summary records the effective policy and reason. Dependabot work without an original issue retains the caller default. No artifact lookup or persistent cache is used. Continuation attempts rebuild after their trusted checkpoints only when enabled. The graph and CLI are kept outside the target checkout and mounted read-only during OpenCode execution. The agent uses bounded graph queries for unclear or cross-component work, not simple known-file edits. If the source changes, a query refuses the stale graph; the agent continues using source inspection. Installation/extraction errors and conflict workspaces produce an explicit fallback notice. Build duration and advisory query count appear in the job summary; compare end-to-end duration, model tokens (where reported by the provider), QA outcomes and remediation count against matched graph-disabled tasks. No savings are assumed. Independent reviewers are unchanged.
 
 ## Architecture and trust boundaries
 
@@ -142,8 +142,12 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
    state, status, body, duplicate state), refuses GitHub's automatic
    transitions (creation, closing, reopening, linked pull requests and
    assignment-driven moves, correlated through the issue-event timeline), and
-   skips duplicates. Manual dispatch recovery evaluates the same fields
-   against the live issue. Revision mode re-reads the immutable feedback
+   skips duplicates. It then records a bot-authored claim of the issue title,
+   body, labels and owner comments before starting the agent. The agent and
+   later review use that claim. Owner changes after claim become a new issue;
+   converting the PR to draft holds delivery. Manual dispatch recovery
+   evaluates the same live trigger fields before reusing a claim. Revision
+   mode re-reads the immutable feedback
    comment and verifies the human author, open PR state, Central AI
    provenance, automation PR author, approved base, same-repository
    `ai/issue-<n>` head, linked active issue, and exact current head SHA. The
@@ -573,7 +577,8 @@ failed review job publishes **incomplete**; neither is a verdict on the code.
 A completed review is **stale** only if the PR revision or review inputs changed.
 Previous review-status comments written by the Actions bot are excluded from the
 discussion snapshot so unrelated review completions cannot invalidate an active
-review. Human discussion and issue requirement amendments remain included.
+review. Owner issue amendments made before claim and later PR clarifications
+remain included.
 The authorised job snapshots GitHub Actions runs, jobs and named step outcomes
 for the reviewed commit (consumer workflow requires `actions: read`), and gives
 this bounded metadata to the tokenless read-only reviewer. GitHub Actions step
@@ -626,8 +631,8 @@ review, current-base ancestry, human veto checks and native branch protection.
 Agent-created PRs remain draft through implementation, CI, independent review,
 and agent revisions. The bounded-review final stage initiates automatic
 handover: it rechecks the exact head, base, and required consumer CI,
-the immutable review request, the passing claim, and the current owner
-requirements/discussion digest, then uses the publication App to mark a
+the immutable review request, the passing claim, and the claimed issue plus
+current owner PR discussion digest, then uses the publication App to mark a
 successful PR ready. A redundant or stale review trigger leaves an already
 verified PR ready. A failed or exhausted chain leaves the PR draft with its
 status on the PR. Accepted manual
