@@ -82,15 +82,17 @@ case "${complexity}" in
   *) fail "unsupported complexity '${complexity}'" ;;
 esac
 
-# An unlabelled task always runs GLM-5.3 Flash on Go, regardless of complexity.
+# Unlabelled tasks use the same centrally configured default regardless of complexity.
 # Reject obsolete model metadata rather than silently overriding the label policy.
 [ -z "${explicit_model}" ] || fail "model: issue metadata is no longer supported; choose an ai-model: issue label"
 for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; do
-  [ "${configured_model}" = 'opencode-go/glm-5.3-flash' ] ||
-    fail "complexity mappings must default to GLM-5.3 Flash; use ai-model: labels for overrides"
+  [ "${configured_model}" = "${medium_model}" ] ||
+    fail "complexity mappings must default to the same model; use ai-model: labels for overrides"
+  grep -Fxq -- "${configured_model}" <<<"${allowed_models}" ||
+    fail "configured default model '${configured_model}' is not in the approved allowlist"
 done
 
-selected_model='opencode-go/glm-5.3-flash'
+selected_model="${medium_model}"
 label_count=0
 while IFS= read -r model_label; do
   [ -n "${model_label}" ] || continue

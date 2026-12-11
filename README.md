@@ -199,7 +199,7 @@ one model label **before** applying `ai-task` to the issue:
 
 | Optional issue label | OpenCode model | Reasoning |
 | --- | --- | --- |
-| *(none)* | `opencode-go/glm-5.3-flash` | `high` |
+| *(none)* | `opencode-go/subq-savant-1.4-free` | `high` |
 | `ai-model:free` | `opencode/deepseek-v4.1-flash-free` | `high` |
 | `ai-model:glm-5.3-flash` | `opencode-go/glm-5.3-flash` | `high` |
 | `ai-model:glm-5.3` | `opencode-go/glm-5.3` | `high` |
@@ -207,8 +207,8 @@ one model label **before** applying `ai-task` to the issue:
 
 Changing a model label alone never triggers implementation. Invalid or multiple
 `ai-model:` labels fail closed before any model call. All task complexities
-default to GLM-5.3 Flash on OpenCode Go; use `ai-model:free` to opt into
-DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
+default to SubQ Savant 1.4 Free on OpenCode Go; use `ai-model:glm-5.3-flash`
+to select the previous default or `ai-model:free` to select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
 or override a model. New agent runs read current issue labels, so changing
 the issue label before a subsequent revision/remediation changes its model.
@@ -223,7 +223,7 @@ Never put keys into issues, labels, comments or PR text.
 
 Provision the four `ai-model:` labels in each consumer repository using
 **Issues → Labels**. Then optionally choose one label before adding `ai-task`.
-No label is required to use the GLM-5.3 Flash default.
+No label is required to use the SubQ Savant 1.4 Free default.
 
 ## Onboard a repository
 
@@ -439,30 +439,32 @@ block anywhere in the issue body:
 ```markdown
 <!-- ai-task-config
 complexity: medium
-model: opencode-go/glm-5.3-flash
 -->
 ```
 
 `complexity` is `simple`, `medium`, or `complex`. If the block or field is
-absent, the documented default is `medium`. `model` is optional and must be an
-exact member of the central allowlist. Duplicate blocks, unknown fields,
-unsupported complexity values, malformed content, and unapproved models fail
-closed.
+absent, the documented default is `medium`. Model selection is controlled by
+approved issue labels only; legacy `model:` metadata is rejected. Duplicate
+blocks, unknown fields, unsupported complexity values and malformed content
+fail closed.
 
-Mappings live in [`config/models.conf`](config/models.conf). Simple and medium
-(default) tasks select `opencode/deepseek-v4.1-flash-free`; complex tasks
-select `opencode-go/glm-5.3-flash`. An explicit approved model override in the
-original issue can select either tier independently of complexity. Ordinary
-issues therefore require no additional metadata to use the free tier.
+Mappings live in [`config/models.conf`](config/models.conf). All task
+complexities use `opencode-go/subq-savant-1.4-free` unless an approved model label
+selects an alternative. The default must be identical across complexities and
+present in the approved allowlist. Ordinary issues require no additional metadata.
 
-DeepSeek's free model is a temporary offer documented in the
-[OpenCode model catalogue](https://opencode.ai/docs/console/models/).
+SubQ Savant 1.4 Free is a temporary offer documented in the
+[OpenCode Go catalogue](https://opencode.ai/docs/console/go/). The provider
+retains requests for abuse monitoring; they are not used for model training.
+Verify the offer and provider suitability before use.
 The existing API credential is retained; verify access from the pinned CLI
 and GitHub runner before rolling out to consumer repositories. If the free
 model is unavailable or rate limited, the task fails rather than automatically
 consuming paid allowance. There is no automatic model fallback.
-Maintainers may change a mapping centrally after validating a model and adding
-it to `allowed_model`. Runner sizing remains independent of model selection.
+Maintainers may roll back the default by setting all three complexity mappings
+back to `opencode-go/glm-5.3-flash` (already approved), or change them together
+after validating a model and adding it to `allowed_model`. The reviewer must
+also permit any newly approved model. Runner sizing remains independent of model selection.
 The draft PR records complexity, model, and central automation SHA.
 
 ## Issue lifecycle and manual testing
