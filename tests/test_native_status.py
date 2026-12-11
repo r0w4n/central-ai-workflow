@@ -1,0 +1,131 @@
+"""Native status publication uses current trusted review and merge policy."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import issue_reference
+import status
+
+HEAD, BASE, DIGEST, POLICY = "a" * 40, "b" * 40, "c" * 64, "d" * 40
+PR = {"number": 42, "state": "open", "merged": False,
+      "head": {"sha": HEAD, "ref": "ai/issue-3", "repo": {"full_name": "example/repo"}},
+      "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "example/repo"}}}
+RECORD = {"head": HEAD, "base": BASE, "round": "1", "digest": DIGEST,
+          "claim": "51", "request": "50", "merge": "1"}
+ASSESSMENT = {"claim": "51", "head": HEAD, "base": BASE, "context": DIGEST,
+              "policy": POLICY, "chain_ready": True, "verdict": "pass"}
+ENV = {"GITHUB_REPOSITORY": "example/repo", "APPROVED_BASE": "main",
+       "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "PR_NUMBER": "42",
+       "CENTRAL_SHA": POLICY, "REQUIRED_CHECKS": '["CI"]',
+       "AUTO_MERGE_ENABLED": "true", "GITHUB_RUN_ID": "123",
+       "GITHUB_SERVER_URL": "https://github.com"}
+
+
+class NativeStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, ENV)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_agent_issue_references_are_neutralized(self):
+        text = "Fixes #9 and CLOSES: other/repo#11; resolved #12."
+        safe = issue_reference.neutralize(text)
+        self.assertNotIn("Fixes #9", safe)
+        self.assertNotIn("CLOSES:", safe)
+        self.assertTrue(issue_reference.valid("Summary\n" + safe + "\n\nCloses #3\n", 3))
+        self.assertFalse(issue_reference.valid("Summary\n" + text + "\n\nCloses #3\n", 3))
+
+    def test_engineering_pass_and_manual_acceptance_are_distinct(self):
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=RECORD), \
+             patch.object(status.merge, "verify_context"), \
+             patch.object(status.assessments, "latest", return_value=ASSESSMENT), \
+             patch.object(status.review, "required_checks_green", return_value=True), \
+             patch.object(status.review, "api", return_value={"object": {"sha": BASE}}), \
+             patch.object(status.review, "same_snapshot", return_value=True), \
+             patch.object(status.review, "pr", return_value=PR), \
+             patch.object(status.review, "manual_acceptance_criteria", side_effect=[[], ["Listen and approve"]]):
+            self.assertEqual(status.engineering(PR, [])[0], "success")
+            state, description, _ = status.engineering(PR, [])
+            self.assertEqual(state, "success")
+            self.assertIn("manual acceptance", description)
+
+    def test_failed_review_and_stale_evidence_never_pass(self):
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=None), \
+             patch.object(status.assessments, "latest", return_value={**ASSESSMENT, "verdict": "incomplete"}):
+            self.assertEqual(status.engineering(PR, [])[0], "failure")
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=RECORD), \
+             patch.object(status.merge, "verify_context"), \
+             patch.object(status.assessments, "latest", return_value={**ASSESSMENT, "policy": "0" * 40}):
+            with self.assertRaisesRegex(ValueError, "acceptance record"):
+                status.engineering(PR, [])
+
+    def test_delivery_reuses_merge_gate_and_retains_manual_hold(self):
+        with patch.object(status.merge, "merge_candidate", return_value=(HEAD, BASE, PR, 3)) as gate:
+            self.assertEqual(status.delivery(PR, "success", RECORD)[0], "success")
+            gate.assert_called_once_with(dry_run=True)
+        self.assertEqual(status.delivery(PR, "success", {**RECORD, "merge": "0"})[0], "failure")
+        with patch.object(status.merge, "merge_candidate", side_effect=status.merge.MergeDeferred("base", "Base moved")):
+            self.assertEqual(status.delivery(PR, "success", RECORD), ("pending", "Base moved"))
+        with patch.object(status.merge, "merge_candidate", side_effect=ValueError("ai-no-merge")):
+            self.assertEqual(status.delivery(PR, "success", RECORD)[0], "failure")
+
+    def test_existing_trusted_status_is_not_republished(self):
+        existing = {"context": status.ENGINEERING, "state": "success", "description": "Passed",
+                    "creator": {"login": "github-actions[bot]"}}
+        with patch.object(status.review, "pages", return_value=[[existing]]), \
+             patch.object(status.review, "gh") as post:
+            status.publish(HEAD, status.ENGINEERING, "success", "Passed")
+            post.assert_not_called()
+            status.publish(HEAD, status.ENGINEERING, "failure", "Changed requirements")
+            self.assertIn("state=failure", post.call_args.args)
+
+    def test_issue_event_targets_only_linked_ai_pr(self):
+        rows = [{**PR, "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]},
+                 "body": "<!-- central-ai-generated-pr -->"},
+                {**PR, "number": 43, "head": {**PR["head"], "ref": "ai/issue-4"},
+                 "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]},
+                 "body": "<!-- central-ai-generated-pr -->"}]
+        with tempfile.TemporaryDirectory() as folder:
+            event = Path(folder) / "event.json"
+            event.write_text(json.dumps({"issue": {"number": 3}}))
+            output = Path(folder) / "output"
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "issues", "GITHUB_EVENT_PATH": str(event),
+                                      "GITHUB_OUTPUT": str(output)}), \
+                 patch.object(status.review, "pages", return_value=[rows]):
+                status.discover()
+            self.assertEqual(output.read_text(), "prs=[42]\n")
+
+    def test_changed_body_and_base_still_route_for_invalidation(self):
+        mutated = {**PR, "base": {**PR["base"], "ref": "other"},
+                   "body": "Closes #999", "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]}}
+        self.assertTrue(status.candidate(mutated))
+        with patch.object(status.review, "check_pr", side_effect=ValueError("Unapproved base")), \
+             patch.object(status.review, "pr", return_value=mutated), \
+             patch.object(status, "publish") as published:
+            status.one(mutated)
+            self.assertEqual(published.call_args_list[0].args[2], "error")
+            self.assertEqual(published.call_args_list[1].args[2], "error")
+
+    def test_status_publication_is_opt_in_for_existing_consumers(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("bounded-review.yml", "reconcile-review.yml"):
+            text = (root / ".github/workflows" / name).read_text()
+            self.assertIn("publish_native_statuses:", text)
+            self.assertIn("default: false", text)
+        for name in ("bounded-review.yml", "reconcile-review.yml"):
+            self.assertIn("publish_native_statuses: true", (root / "examples" / name).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

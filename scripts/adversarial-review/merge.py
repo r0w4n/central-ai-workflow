@@ -6,9 +6,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 import review as policy
+import issue_reference
 from recovery_policy import pending_handover, trusted
 
 require = policy.require
@@ -184,8 +186,9 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
     if os.environ.get("MERGE_RECOVERY") == "true":
         from recovery_policy import REVIEW_READY
         ready = REVIEW_READY.fullmatch((verdict.get("body") or "").splitlines()[-1])
-        require(ready and ready.groups() == (sha, base, str(number), digest, "1"),
-                "Passing claim lacks automatic merge authorisation")
+        require(ready and ready.groups() == (sha, base, str(number), digest,
+                    "1" if os.environ.get("REQUIRE_AUTO_MERGE", "true") == "true" else "0"),
+                "Passing claim lacks the expected handover authorisation")
     require(policy.context_digest(policy.review_context(p, issue, request)) == digest,
             "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
@@ -224,6 +227,8 @@ def linked_issue_number(p, issue):
     match = re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])
     require(match and issue.get("number") == int(match[1]) and not issue.get("pull_request"),
             "Reviewed issue does not match AI branch")
+    require(issue_reference.valid(p.get("body"), int(match[1])),
+            "PR description has missing or manipulated issue-closing references")
     return int(match[1])
 
 
@@ -247,6 +252,14 @@ def complete_issue(p, number, commit, body_digest):
             "Issue is not the authorised linked issue")
     if issue["state"] == "closed":
         return "already closed"
+    if os.environ.get("NATIVE_CLOSURE_GRACE") == "true":
+        # Give GitHub's linked-issue event time to close the issue before the
+        # verified fallback runs. Recovery scans do not wait.
+        for _ in range(3):
+            time.sleep(2)
+            issue = policy.api(endpoint)
+            if issue["state"] == "closed":
+                return "already closed"
     require(issue["state"] == "open" and issue_body_digest(issue.get("body")) == body_digest,
             "Issue requirements changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
@@ -260,7 +273,7 @@ def complete_issue(p, number, commit, body_digest):
     return "closed as completed"
 
 
-def merge_candidate():
+def merge_candidate(dry_run=False):
     require(os.environ.get("AUTO_MERGE_ENABLED") == "true", "Auto-merge is not enabled")
     require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "A rerun cannot auto-merge")
     number, sha, base, digest, claim, request = selected_review()
@@ -296,6 +309,8 @@ def merge_candidate():
     linked = linked_issue_number(p, issue)
     default_branch = policy.api(policy.repo())["default_branch"]
     require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
+    if dry_run:
+        return sha, base, p, linked
     digest_body = issue_body_digest(issue.get("body"))
     attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]

@@ -116,6 +116,10 @@ ISSUE_TITLE="$(head -n 1 "${TITLE_FILE}")"
 SUMMARY_FILE="${ARTIFACT_DIR}/pr-summary.md"
 [ -f "${SUMMARY_FILE}" ] || fail "pr-summary.md is missing from the validated artifact"
 SUMMARY="$(cat "${SUMMARY_FILE}")"
+if [ "${TASK_MODE}" = implementation ]; then
+  SUMMARY="$(python3 "$(dirname "$0")/../adversarial-review/issue_reference.py" "${SUMMARY_FILE}")" ||
+    fail "could not sanitize agent issue references"
+fi
 
 # --- Build the pull request body for a new implementation ---------------------
 if [ "${TASK_MODE}" = implementation ]; then

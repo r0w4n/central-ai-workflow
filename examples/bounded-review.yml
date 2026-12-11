@@ -30,6 +30,7 @@ jobs:
       pull-requests: write
       actions: write
       checks: read
+      statuses: write
     uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main
     with:
       pr_number: ${{ format('{0}', github.event.issue.number || github.event.inputs.pr_number) }}
@@ -39,6 +40,7 @@ jobs:
       setup: false
       # Opt in only after live review/revision validation and native strict protection.
       auto_merge: false
+      publish_native_statuses: true
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

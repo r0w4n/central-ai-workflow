@@ -194,7 +194,7 @@ PUBLISH_WORK="$(sed -n 's/^WORK=//p' "$tmp/e2e-apply.out")"
   git config user.email publish@example.com
   git config user.name publish
 )
-printf 'The feature works and is tested.\n' >"$tmp/e2e-validated/pr-summary.md"
+printf 'The feature works and is tested.\nFixes #9. CLOSES: other/repo#11.\n' >"$tmp/e2e-validated/pr-summary.md"
 printf 'Add the widget\n' >"$tmp/e2e-validated/issue-title.txt"
 (
   cd "$tmp/e2e-validated"
@@ -226,6 +226,8 @@ check "PR title uses the artifact issue title" \
   "grep -q -- '--title ai: issue #5: Add the widget' '$tmp/gh-calls.log'"
 check "PR body references the issue" \
   "grep -q 'Closes #5' '$tmp/e2e-pr-body.md'"
+check "agent summary cannot close unrelated issues" \
+  "grep -q 'References #9. References other/repo#11.' '$tmp/e2e-pr-body.md' && ! grep -Eiq 'fixes #9|closes: other/repo#11' '$tmp/e2e-pr-body.md'"
 check "no merge command was ever issued" \
   "! grep -q 'pr merge' '$tmp/gh-calls.log'"
 check "publication script removed the temporary remote" \

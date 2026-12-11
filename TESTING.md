@@ -12,13 +12,18 @@ Also run:
 
 ```sh
 bash -n scripts/opencode-ai-task/*.sh
-actionlint -ignore 'property "workflow_(repository|sha|ref)" is not defined'
+python3 scripts/check-workflow-queues.py .github/workflows/*.yml
+actionlint \
+  -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
+  -ignore 'invalid activity type "status_changed" for "issues" Webhook event' \
+  -ignore 'unexpected key "queue" for "concurrency" section'
 git diff --check
 ```
 
-The narrow actionlint exception exists because actionlint 1.7.12 does not yet
+These narrow actionlint exceptions exist because actionlint 1.7.12 does not yet
 model GitHub's documented `job.workflow_repository`, `job.workflow_sha`, and
-`job.workflow_ref` properties. No other lint diagnostic is ignored.
+`job.workflow_ref` properties, the issue status event, or queued concurrency.
+The queue validator checks the latter's enum and cancellation constraint.
 
 The regression suite covers authorisation, duplicate prevention, restricted
 artifact export, checksum and metadata integrity, protected paths, symlinks,
@@ -88,6 +93,16 @@ Inspect the PR state, branch ancestry, latest required checks, review claim,
 and merge commit rather than relying on a green workflow conclusion alone.
 Local tests simulate the GitHub API and Git history; they do not prove hosted
 event delivery or branch-protection behavior.
+For native statuses, inspect both contexts on the exact PR head after a
+passing review and after an unmet criterion. Repeat with advisory-only
+findings, manual acceptance, a PR/issue `ai-no-merge` label, a human veto,
+changed issue text, changed PR head/base, and a cancelled review. Confirm the
+reconciliation caller updates same-head statuses without another model run.
+Verify the status source and ensure a status publication never triggers the
+review router. The separate merge gate must still reject stale evidence even
+if an earlier status remains green before an event is delivered. On a hosted
+App squash merge, check the issue's actual closed event and the merged head
+branch state; a closing keyword or mocked API response alone is insufficient.
 
 The status-driven implementation trigger has dedicated coverage.
 `test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo

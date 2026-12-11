@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Publish native commit statuses from trusted, current review and merge policy."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+import assessments
+import merge
+import review
+from recovery_policy import pending_handover
+
+ENGINEERING = "central-ai/engineering-review"
+DELIVERY = "central-ai/merge-eligibility"
+
+
+def candidate(p):
+    """Route changed AI PRs even when mutable body or base has become invalid."""
+    head = p.get("head") or {}
+    ref = head.get("ref")
+    return (p.get("state") == "open" and not p.get("merged")
+            and (p.get("user") or {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"]
+            and (head.get("repo") or {}).get("full_name") == os.environ["GITHUB_REPOSITORY"]
+            and isinstance(ref, str) and re.fullmatch(r"ai/issue-[1-9][0-9]*", ref) is not None)
+
+
+def comments_for(p):
+    return [c for page in review.pages(f"{review.repo()}/issues/{p['number']}/comments?per_page=100")
+            for c in page]
+
+
+def engineering(p, comments):
+    """Revalidate an independent bounded review, including its assessment record."""
+    issue = review.check_pr(p)
+    merge.linked_issue_number(p, issue)
+    record = pending_handover(p, comments)
+    if record is None:
+        latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
+        if latest and latest["head"] == p["head"]["sha"] and latest["base"] == p["base"]["sha"]:
+            return "failure", "Independent review found blockers or incomplete acceptance", None
+        return "pending", "Awaiting an independent review of the current snapshot", None
+    os.environ["MERGE_RECOVERY"] = "true"
+    os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
+    merge.verify_context(p, issue, int(record["round"]), record["head"], record["base"],
+                         record["digest"], record["claim"], record["request"])
+    latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
+    review.require(latest and latest["claim"] == record["claim"]
+                   and latest["head"] == record["head"] and latest["base"] == record["base"]
+                   and latest["context"] == record["digest"]
+                   and latest["policy"] == os.environ["CENTRAL_SHA"]
+                   and latest["chain_ready"] and latest["verdict"] == "pass",
+                   "Trusted current acceptance record is missing")
+    review.require(review.required_checks_green(record["head"], json.loads(os.environ["REQUIRED_CHECKS"])),
+                   "Mandatory exact-head CI is not green")
+    live_base = review.api(f"{review.repo()}/git/ref/heads/{os.environ['APPROVED_BASE']}")
+    review.require(live_base["object"]["sha"] == record["base"]
+                   and review.same_snapshot(review.pr(), record["head"], record["base"]),
+                   "Reviewed head or base changed")
+    if review.manual_acceptance_criteria(issue):
+        return "success", "Engineering passed; manual acceptance remains required", record
+    return "success", "Independent review and mandatory acceptance passed", record
+
+
+def delivery(p, engineering_state, record):
+    if engineering_state != "success":
+        return engineering_state, "Engineering review or evidence is not current"
+    if record["merge"] != "1" or os.environ.get("AUTO_MERGE_ENABLED") != "true":
+        return "failure", "Human acceptance or explicit auto-merge opt-in required"
+    try:
+        merge.merge_candidate(dry_run=True)
+    except merge.MergeDeferred as exc:
+        return "pending", str(exc)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return "failure", "Current merge policy blocks unattended delivery"
+    return "success", "Current policy permits trusted unattended merge"
+
+
+def publish(sha, context, state, description):
+    endpoint = f"{review.repo()}/commits/{sha}/statuses?per_page=100"
+    rows = [r for page in review.pages(endpoint) for r in page]
+    latest = next((r for r in rows if r.get("context") == context), None)
+    if (latest and latest.get("state") == state and latest.get("description") == description
+            and (latest.get("creator") or {}).get("login") == "github-actions[bot]"):
+        return
+    review.gh(f"{review.repo()}/statuses/{sha}", "-X", "POST", "-f", "context=" + context,
+              "-f", "state=" + state, "-f", "description=" + description[:140],
+              "-f", "target_url=" + os.environ["GITHUB_SERVER_URL"] + "/"
+              + os.environ["GITHUB_REPOSITORY"] + "/actions/runs/" + os.environ["GITHUB_RUN_ID"])
+
+
+def one(p):
+    if not candidate(p):
+        return
+    sha = p["head"]["sha"]
+    try:
+        engineering_state, description, record = engineering(p, comments_for(p))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        engineering_state, description, record = "error", "Review provenance or current evidence could not be verified", None
+    delivery_state, delivery_description = delivery(p, engineering_state, record)
+    # Recheck the head before writing. A subsequent head needs its own statuses.
+    current = review.pr()
+    if (current["head"]["sha"] != sha or current["base"]["sha"] != p["base"]["sha"]
+            or current["base"]["ref"] != p["base"]["ref"]
+            or current["state"] != "open" or current.get("merged")):
+        return
+    publish(sha, ENGINEERING, engineering_state, description)
+    publish(sha, DELIVERY, delivery_state, delivery_description)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            out.write(f"### AI delivery status for PR #{p['number']}\n\n"
+                      f"Head: `{sha}`\n\n"
+                      f"- `{ENGINEERING}`: {engineering_state} — {description}\n"
+                      f"- `{DELIVERY}`: {delivery_state} — {delivery_description}\n")
+    print(f"PR #{p['number']}: engineering={engineering_state}, delivery={delivery_state}")
+
+
+def discover():
+    rows = [p for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
+            for p in page]
+    event_name = os.environ.get("GITHUB_EVENT_NAME")
+    event = {}
+    if event_name in ("issues", "issue_comment", "pull_request_target",
+                      "pull_request_review", "pull_request_review_comment"):
+        with open(os.environ["GITHUB_EVENT_PATH"]) as source:
+            event = json.load(source)
+    issue_number = event.get("issue", {}).get("number") if event_name in ("issues", "issue_comment") else None
+    pr_number = (event.get("pull_request") or {}).get("number") or (
+        issue_number if event_name == "issue_comment" and event.get("issue", {}).get("pull_request") else None)
+    if event_name in ("issues", "issue_comment") and not pr_number:
+        review.require(type(issue_number) is int and issue_number > 0, "Missing changed issue number")
+    numbers = [p["number"] for p in rows if candidate(p)
+                and (pr_number is None or p["number"] == pr_number)
+                and (event_name not in ("issues", "issue_comment") or pr_number is not None
+                     or p["head"]["ref"] == f"ai/issue-{issue_number}")]
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        out.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        discover() if sys.argv[1:] == ["discover"] else one(review.pr())
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        print("Status publication failed:", review.diagnostic(exc), file=sys.stderr)
+        sys.exit(1)

@@ -665,6 +665,11 @@ Automatic issue closure after a verified merge additionally requires **Issues:
 Read and write** on the publication GitHub App installation, not on the
 consumer workflow token. See [issue closure and rollout](docs/bounded-review.md#issue-closure-and-rollout)
 for permission approval and recovery of eligible previously merged issues.
+The trusted PR publisher provides a canonical native closing reference, and
+GitHub's automatic merged-branch deletion setting handles AI branch cleanup.
+Current App merges still need the verified closure fallback; the hosted evidence
+and native review/delivery status rollout are documented in
+[bounded review](docs/bounded-review.md#native-review-and-delivery-statuses).
 
 To synchronize AI branches, install
 [the thin consumer caller](examples/sync-ready-prs.yml) with the AI task and
