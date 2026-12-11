@@ -24,21 +24,21 @@ echo 'ordinary issue body' >"$tmp/default.md"
 make_labels "$tmp/empty.json" ai-task
 if run_selection "$tmp/default.md" "$tmp/empty.json" &&
    grep -qx 'complexity=medium' "$tmp/out" &&
-   grep -qx 'model=opencode-go/glm-5.3-flash' "$tmp/out" &&
+   grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out" &&
    grep -qx 'variant=high' "$tmp/out"; then
-  ok 'ai-task without model label selects GLM-5.3 Flash at high'
+  ok 'ai-task without model label selects SubQ Savant 1.4 Free at high'
 else
-  ko 'ai-task without model label selects GLM-5.3 Flash at high'
+  ko 'ai-task without model label selects SubQ Savant 1.4 Free at high'
 fi
 
 for complexity in simple medium complex; do
   printf '<!-- ai-task-config\ncomplexity: %s\n-->\n' "$complexity" >"$tmp/$complexity.md"
   if run_selection "$tmp/$complexity.md" "$tmp/empty.json" &&
      grep -qx "complexity=$complexity" "$tmp/out" &&
-     grep -qx 'model=opencode-go/glm-5.3-flash' "$tmp/out"; then
-    ok "unlabelled $complexity task uses GLM-5.3 Flash"
+     grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out"; then
+    ok "unlabelled $complexity task uses SubQ Savant 1.4 Free"
   else
-    ko "unlabelled $complexity task uses GLM-5.3 Flash"
+    ko "unlabelled $complexity task uses SubQ Savant 1.4 Free"
   fi
 done
 
@@ -102,11 +102,18 @@ else
   ko 'missing allowlist entry rejects paid label'
 fi
 
-sed 's|complex=opencode-go/glm-5.3-flash|complex=opencode/deepseek-v4.1-flash-free|' "$config" >"$tmp/free-default.conf"
+sed 's|complex=opencode-go/subq-savant-1.4-free|complex=opencode/deepseek-v4.1-flash-free|' "$config" >"$tmp/free-default.conf"
 if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/free-default.conf" && grep -q 'complexity mappings must default' "$tmp/err"; then
-  ok 'GLM default cannot silently switch to free for complex tasks'
+  ok 'default cannot silently change for complex tasks'
 else
-  ko 'GLM default cannot silently switch to free for complex tasks'
+  ko 'default cannot silently change for complex tasks'
+fi
+
+sed '/^allowed_model=opencode-go\/subq-savant-1\.4-free$/d' "$config" >"$tmp/missing-default.conf"
+if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/missing-default.conf" && grep -q 'not in the approved allowlist' "$tmp/err"; then
+  ok 'unapproved configured default fails closed'
+else
+  ko 'unapproved configured default fails closed'
 fi
 
 printf '[]\n' >"$tmp/bad-labels.json"
