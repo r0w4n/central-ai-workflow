@@ -29,6 +29,8 @@ DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
 IMPLEMENT_RESULT="${IMPLEMENT_RESULT:-success}"
 VALIDATE_RESULT="${VALIDATE_RESULT:-success}"
 PUBLISH_RESULT="${PUBLISH_RESULT:-success}"
+AGENT_EXIT_CODE="${AGENT_EXIT_CODE:-}"
+DIAGNOSTIC_INCOMPLETE="${DIAGNOSTIC_INCOMPLETE:-false}"
 RUN_URL="${RUN_URL:-}"
 COMMENT_FILE="${COMMENT_FILE:-${RUNNER_TEMP:-/tmp}/opencode-failure-comment.md}"
 NOTIFY_DRY_RUN="${NOTIFY_DRY_RUN:-0}"
@@ -43,7 +45,16 @@ NOTIFY_DRY_RUN="${NOTIFY_DRY_RUN:-0}"
   echo "Failed stages:"
   STAGES=0
   if [ "${IMPLEMENT_RESULT}" = "failure" ]; then
-    echo "- implementation (diagnostics artifact: opencode-task-issue-${ISSUE_NUMBER}-diagnostics)"
+    diagnostic="(diagnostics artifact: opencode-task-issue-${ISSUE_NUMBER}-diagnostics)"
+    case "$AGENT_EXIT_CODE" in
+      124|137) echo "- agent execution budget exhausted before completion; inspect the safe checkpoint and unfinished validation $diagnostic" ;;
+      42) echo "- focused validation unfinished or failed under the diagnostic guard $diagnostic" ;;
+      *) if [ "$DIAGNOSTIC_INCOMPLETE" = true ]; then
+           echo "- focused validation unfinished or failed under the diagnostic guard $diagnostic"
+         else
+           echo "- implementation unfinished or agent/infrastructure failure; see the run diagnostics $diagnostic"
+         fi ;;
+    esac
     STAGES=$((STAGES + 1))
   fi
   if [ "${VALIDATE_RESULT}" = "failure" ]; then

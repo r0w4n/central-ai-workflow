@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import verify_origin, terminal_evidence, reservation_consumed, checkpoint_recovered
+import assessments
 
 OWNER = "r0w4n"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -412,6 +413,45 @@ def required_checks_green(sha, required):
     return True
 
 
+def reviewed_file_fingerprints(p):
+    files = [f for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
+    require(len(files) == p["changed_files"], "Incomplete current file inventory")
+    fingerprints = {}
+    for item in files:
+        path, digest = item.get("filename"), item.get("sha")
+        require(isinstance(path, str) and isinstance(digest, str) and SHA.fullmatch(digest),
+                "Missing trusted file fingerprint")
+        fingerprints[path] = digest
+    require(len(fingerprints) == len(files), "Duplicate changed-file path")
+    return fingerprints
+
+
+def commit_tree(sha):
+    require(SHA.fullmatch(sha), "Invalid commit for source tree")
+    value = api(f"{repo()}/git/commits/{sha}")["tree"]["sha"]
+    require(SHA.fullmatch(value), "Invalid source tree fingerprint")
+    return value
+
+
+def changed_base_files(previous, base):
+    if previous is None:
+        return None
+    if previous["base"] == base:
+        return []
+    try:
+        comparison = api(f"{repo()}/compare/{previous['base']}...{base}")
+        files = comparison.get("files")
+        if not isinstance(files, list) or len(files) >= 300:
+            return None
+        paths = [f["filename"] for f in files]
+        if not all(isinstance(path, str) for path in paths):
+            return None
+        result_paths = sorted(set(paths))
+        return result_paths if len(json.dumps(result_paths).encode()) <= 8_000 else None
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
 def prepare_round():
     p = pr()
     check_pr(p)
@@ -554,6 +594,20 @@ def authorise():
     try:
         context = review_context(p, issue, cid)
         ci = collect_ci_evidence(sha)
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+        files = reviewed_file_fingerprints(p)
+        tree = commit_tree(sha)
+        impact = assessments.impact_report(previous, context_digest(context), os.environ["CENTRAL_SHA"],
+                                           sha, base, tree, files, changed_base_files(previous, base))
+        reuse = assessments.exact_tree_revalidation(previous, context_digest(context),
+            os.environ["CENTRAL_SHA"], tree, files) and previous["head"] != sha
+        if reuse:
+            old_claim = api(f"{repo()}/issues/comments/{previous['claim']}")
+            reuse = bool(bot_comment(old_claim) and re.search(
+                rf"<!-- central-ai-review-ready head={previous['head']} base={previous['base']} "
+                rf"round=[1-3] digest={previous['context']} merge=[01] -->$",
+                old_claim.get("body") or ""))
         # Only requirements and discussion cross the jobs boundary. The reviewer
         # fetches the exact commit and builds its own local diff on a tokenless
         # runner, instead of serialising old/new source files into JSON.
@@ -565,6 +619,8 @@ def authorise():
         (out / "context.json").write_text(json.dumps(context, ensure_ascii=False))
         (out / "context.txt").write_text(readable_context(context), encoding="utf-8")
         (out / "ci-evidence.json").write_text(json.dumps(ci, indent=2), encoding="utf-8")
+        (out / "previous-assessments.json").write_text(json.dumps(previous, indent=2), encoding="utf-8")
+        (out / "review-impact.json").write_text(json.dumps(impact, indent=2), encoding="utf-8")
         (out / "issue.json").write_text(json.dumps(issue))
         (out / "issue.md").write_text(issue["body"])
         selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
@@ -576,7 +632,8 @@ def authorise():
         (out / "issue.json").unlink()
         (out / "issue.md").unlink()
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-            f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\ncontext_digest={context_digest(context)}\n")
+            f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\ncontext_digest={context_digest(context)}\n"
+                    f"previous_id={previous['id'] if previous else 0}\nreuse={'true' if reuse else 'false'}\n")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
                "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
@@ -632,6 +689,8 @@ def result(text, expected_paths, manual_criteria=None):
                 f"{prefix}.correction: expected string of at most 2000 characters (empty string allowed)")
         require(criterion["status"] != "unmet" or bool(criterion["correction"].strip()),
                 f"{prefix}.correction: unmet requirement needs actionable correction")
+    require(len({assessments.criterion_id(c) for c in obj["requirements"]}) == len(obj["requirements"]),
+            "Duplicate acceptance criterion ID")
     # Local schema validation cannot authorize a manual criterion. On trusted
     # publication, require exact coverage of all owner declarations and reject
     # model attempts to reclassify ordinary engineering checks as manual.
@@ -718,6 +777,9 @@ def publish():
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
+    if os.environ.get("REUSE_ASSESSMENT") == "true":
+        publish_revalidated(p, cid, claim_id, sha, base)
+        return
     # Execution failures take precedence over staleness: no review verdict exists.
     # In particular a timeout must not be mislabeled because discussion moved.
     if os.environ["REVIEW_JOB_RESULT"] != "success":
@@ -751,6 +813,14 @@ def publish():
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
         stage = "review result schema"
         obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected, manual_acceptance_criteria(issue))
+        stage = "acceptance history"
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+        require(str(previous["id"] if previous else 0) == os.environ.get("PREVIOUS_ASSESSMENT_ID", "0"),
+                "Acceptance history changed during review")
+        fingerprints = reviewed_file_fingerprints(p)
+        counts = assessments.transition(previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                        os.environ["CENTRAL_SHA"], fingerprints, sha)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
@@ -777,6 +847,30 @@ def publish():
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
+    if auto_round() > 1 and decision == "revise" and not obj["findings"] and assessments.no_actionable_progress(
+            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], sha, fingerprints):
+        decision, work = "escalate", {}
+        rendered += "\n\nNo further automatic revision: actionable criteria and their cited source fingerprints did not progress."
+    if decision == "revise" and previous:
+        requested = {r["criterion_id"] for r in work["requirements"]}
+        work["prior_attempts"] = [{"assessment_record_id": previous["id"], "head": previous["head"],
+                                   "criteria": [{"criterion_id": r["id"], "status": r["status"],
+                                                 "correction": r["correction"][:500]}
+                                                for r in previous["criteria"] if r["id"] in requested][:10]}]
+    # This immutable, bot-authored record is the durable assessment source.
+    # A failed claim publication leaves it orphaned and ignored by latest().
+    require(same_snapshot(pr(), sha, base), "Review changed before acceptance publication")
+    tree = commit_tree(sha)
+    history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                 os.environ["CENTRAL_SHA"], tree, fingerprints,
+                                 counts=counts, chain_ready=decision == "ready",
+                                 impact=assessments.impact_report(previous, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
+                                     changed_base_files(previous, base)))
+    require(len(history.encode()) <= 60_000, "Acceptance history too large")
+    saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
+    require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
+    print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
     manual_record = "\n<!-- central-ai-human-acceptance-required -->" if manual and decision == "ready" else ""
     ready_record = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
@@ -800,21 +894,91 @@ def publish():
             output.write(f"decision={decision}\n")
 
 
+def publish_revalidated(p, cid, claim_id, sha, base):
+    """Issue a fresh exact-head claim only for an identical complete source tree."""
+    issue = check_pr(p)
+    assert_comment(p)
+    require(same_snapshot(p, sha, base), "Revalidation snapshot changed")
+    digest = context_digest(review_context(p, issue, cid))
+    require(digest == os.environ["REVIEW_CONTEXT_DIGEST"], "Requirements changed during revalidation")
+    comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+    require(previous and str(previous["id"]) == os.environ["PREVIOUS_ASSESSMENT_ID"],
+            "Prior assessment changed during revalidation")
+    old_claim = api(f"{repo()}/issues/comments/{previous['claim']}")
+    require(bot_comment(old_claim) and
+            re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", (old_claim.get("body") or "").split("\n", 1)[0]) and
+            "\n### Independent AI review: pass\n" +
+                f"Reviewed commit: `{previous['head']}` (base `{previous['base']}`)." in (old_claim.get("body") or ""),
+            "Prior passing review claim unavailable")
+    require(re.search(rf"<!-- central-ai-review-ready head={previous['head']} base={previous['base']} "
+                      rf"round=[1-3] digest={digest} merge=[01] -->$", (old_claim.get("body") or "")),
+            "Prior bounded review was not ready")
+    fingerprints = reviewed_file_fingerprints(p)
+    tree = commit_tree(sha)
+    require(assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
+                                               tree, fingerprints), "Full review required")
+    require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
+            "Mandatory exact-head CI did not pass")
+    require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
+    obj = {"verdict": previous["verdict"], "coverage": previous["coverage"],
+           "requirements": [{key: row[key] for key in ("requirement", "source", "status", "evidence", "correction")}
+                            for row in previous["criteria"]],
+           "findings": previous["findings"], "limitations": previous["limitations"]}
+    require(set(obj["coverage"]) == set(fingerprints), "Reviewed file inventory changed")
+    manual = bool(manual_acceptance_criteria(issue))
+    result(json.dumps(obj), list(fingerprints), manual_acceptance_criteria(issue))
+    record = assessments.record(obj, claim_id, sha, base, digest, os.environ["CENTRAL_SHA"],
+                                tree, fingerprints, mode="incremental",
+                                counts={"retained": len(obj["requirements"]), "reassessed": 0, "invalidated": 0},
+                                chain_ready=True, impact=assessments.impact_report(previous, digest,
+                                    os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
+                                    changed_base_files(previous, base)))
+    saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + record))
+    require(type(saved.get("id")) is int and saved["id"] > 0, "Revalidation record publication uncertain")
+    ready = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
+             f"digest={digest} merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
+             if auto_round() else "")
+    manual_record = "\n<!-- central-ai-human-acceptance-required -->" if manual and auto_round() else ""
+    finish(cid, claim_id, f"### Independent AI review: pass\nReviewed commit: `{sha}` (base `{base}`).\n\n"
+           f"```text\nCoverage: {len(fingerprints)} changed file(s) reviewed.\n```\n\n"
+           f"Trusted incremental revalidation: identical full source tree and PR diff file blobs to prior passing review claim {previous['claim']}; "
+           "requirements and review policy unchanged. Mandatory CI passed on this exact head."
+           + manual_record + ready)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("decision=ready\n")
+
+
 def chain_decision(obj, expected_paths, round_number):
     require(round_number in (1, 2, 3), "Invalid round")
     priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
     findings = [{**f, "priority": priority[f["severity"]]} for f in obj["findings"]
                 if f["severity"] in ("critical", "high")]
     findings.sort(key=lambda f: int(f["priority"][1]))
-    unmet = [{**c, "priority": "P1"} for c in obj["requirements"] if c["status"] == "unmet"]
+    unmet = [{**c, "criterion_id": criterion_id(c), "priority": "P1"}
+             for c in obj["requirements"] if c["status"] == "unmet"]
+    # An unverified engineering criterion with an implementable correction
+    # belongs in the existing bounded revision loop. Missing infrastructure
+    # evidence has no correction; explicit manual criteria use manual_required.
+    unmet += [{**c, "criterion_id": criterion_id(c), "priority": "P1", "evidence_gap": c["evidence"],
+               "proposed_correction": c["correction"]}
+              for c in obj["requirements"]
+              if c["status"] == "unverified" and c["correction"].strip()]
     if findings or unmet:
-        if round_number < 3 and obj["verdict"] == "changes_required":
+        if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):
             return "revise", {"findings": findings, "requirements": unmet}
         return "escalate", {}
     if (obj["verdict"] == "pass" and set(obj["coverage"]) == set(expected_paths)
             and all(c["status"] in ("met", "advisory", "manual_required") for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}
+
+
+def criterion_id(criterion):
+    """Stable identifier for an independently stated source criterion."""
+    source = criterion["source"].strip().casefold()
+    requirement = " ".join(criterion["requirement"].split()).casefold()
+    return "AC-" + hashlib.sha256((source + "\0" + requirement).encode()).hexdigest()[:12]
 
 
 if __name__ == "__main__":

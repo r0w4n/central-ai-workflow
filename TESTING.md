@@ -155,6 +155,16 @@ policy regressions. `scripts/check-workflow-queues.py` validates the documented
 `concurrency.queue` enum and its cancellation constraint, which actionlint
 1.7.12 does not support (upstream issue #657). The CI exception suppresses only
 that unknown-key diagnostic, after the dedicated validation has passed.
+`test_assessments.py` covers stable acceptance IDs, identical evidence,
+correction of an erroneous prior assessment, requirement and source
+invalidation, actionable unverified revision, manual acceptance, no-progress
+escalation and malformed history. `test_reconcile_status.py` covers active and
+completed worker observation, stale terminal status repair, and idempotence.
+The PR #281 scenario is represented by generic repeated-boundary and
+nonadjacent/early-event criteria; no consumer language, test command or file
+path is embedded in production policy. The exact-tree review skip is
+intentionally conservative: changed source trees receive a full review even
+when a filename-level comparison suggests the base update is unrelated.
 Recovery tests cover newer snapshots after historical completed handoffs;
 publication tests cover lost PR-create responses without branch deletion;
 revision tests reject edited comments and pin their body digest. Generic CI

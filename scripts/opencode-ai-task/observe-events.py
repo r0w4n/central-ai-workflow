@@ -135,6 +135,7 @@ class Observer:
         return {
             "schema": 1, "mode": self.mode, "attempt": self.attempt, "model": self.model,
             "step_starts": self.started, "step_finishes": self.finished,
+            "model_invocations": self.started if self.started else None,
             "stream_complete": stream_complete, "invalid_events": self.invalid,
             "error_events": self.error_events, "tool_calls": dict(self.tools),
             "tool_errors": dict(self.tool_errors), "shell_heuristics": dict(self.shell),
@@ -152,6 +153,7 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--file")
     parser.add_argument("--render", action="store_true")
+    parser.add_argument("--duration-seconds", type=float)
     args = parser.parse_args()
     observer = Observer(args.mode, args.attempt, args.model)
     start = time.monotonic()
@@ -168,7 +170,8 @@ def main():
     result = observer.result()
     # For stream mode this is the observed process-stream interval; file mode
     # parsing time is not execution duration.
-    result["stream_seconds"] = round(time.monotonic() - start, 3) if not args.file else None
+    duration = args.duration_seconds if args.file else time.monotonic() - start
+    result["stream_seconds"] = round(duration, 3) if number(duration) else None
     record = json.dumps(result, sort_keys=True, allow_nan=False)
     print("CENTRAL_AGENT_METRICS " + record, flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

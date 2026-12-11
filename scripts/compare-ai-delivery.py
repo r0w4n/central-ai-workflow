@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 STAMP = r"(?:\d{4}-\d{2}-\d{2}T\S+\s+)?"
 METRIC = re.compile(r"^" + STAMP + r"(CENTRAL_AGENT_METRICS|CENTRAL_GRAPHIFY_METRICS) (\{.*\})$")
 PROMPT = re.compile(r"^" + STAMP + r"CENTRAL_GRAPHIFY_PROMPT available=(true|false)$")
+BUDGET = re.compile(r"^" + STAMP + r"CENTRAL_VALIDATION_BUDGET (\{.*\})$")
 AGENT_STEPS = {"Implement the task", "Independent on-demand code review (read-only, no GitHub token)"}
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
 
@@ -62,6 +63,59 @@ def parse_metrics(log):
             if match:
                 prompts.append(match[1] == "true")
     return agents, graphs, prompts
+
+
+def parse_budgets(log):
+    records = []
+    for line in log.splitlines():
+        match = BUDGET.fullmatch(line.strip())
+        if not match:
+            continue
+        try:
+            obj = json.loads(match[1])
+            if (obj.get("schema") == 1 and obj.get("mode") in
+                    ("implementation", "revision", "remediation") and
+                    all(type(obj.get(k)) is int and obj[k] >= 0 for k in
+                        ("reserve_seconds", "focused_command_seconds", "attempt_elapsed_seconds"))):
+                records.append(obj)
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return records
+
+
+def delivery_events(comments):
+    """Count only trusted, explicit PR lifecycle records; unknown stays null."""
+    revisions, remediations, deferrals, checkpoints, assessments = [], [], [], [], []
+    for c in trusted_comments(comments):
+        body = c.get("body") or ""
+        line, _, rest = body.partition("\n")
+        match = re.fullmatch(r"<!-- central-ai-revision comment=(\d+) status=([a-z-]+) run=(\d+) -->", line)
+        if match:
+            revisions.append({"comment": int(match[1]), "status": match[2], "run": int(match[3])})
+        match = re.fullmatch(r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) max=(\d+) status=([a-z-]+) run=(\d+) head=([0-9a-f]{40}) -->", line)
+        if match:
+            remediations.append({"episode": match[2], "attempt": int(match[3]), "status": match[5]})
+        if line.startswith("<!-- central-ai-merge-deferred "):
+            reason = re.search(r"\breason=([a-z-]+)", line)
+            deferrals.append(reason[1] if reason else "unavailable")
+        if "checkpoint" in line or "checkpoint" in body[:160]:
+            checkpoints.append({"at": c.get("created_at"), "reason": "checkpoint"})
+        if line.startswith("<!-- central-ai-assessments v=1 ") and c.get("created_at") == c.get("updated_at"):
+            try:
+                record = json.loads(rest)
+                telemetry = record["telemetry"]
+                if telemetry["review_mode"] in ("full", "incremental"):
+                    assessments.append({"at": c.get("created_at"), "mode": telemetry["review_mode"],
+                                        "counts": telemetry.get("assessment_counts"),
+                                        "verdict_change_reasons": telemetry.get("verdict_change_reasons", [])})
+            except (ValueError, KeyError, TypeError):
+                pass
+    return {"revision_attempts": len({r["run"] for r in revisions if r["run"]}),
+            "remediation_attempts": len({(r["episode"], r["attempt"]) for r in remediations}),
+            "merge_deferral_reasons": deferrals, "checkpoints": checkpoints,
+            "assessment_history": assessments,
+            "full_reviews": sum(r["mode"] == "full" for r in assessments),
+            "incremental_reviews": sum(r["mode"] == "incremental" for r in assessments)}
 
 
 def trusted_comments(comments):
@@ -116,12 +170,18 @@ def aggregate(records, missing_jobs):
                              for r in selected)}
         costs = [r["reported_cost_usd"] for r in selected
                  if type(r.get("reported_cost_usd")) in (float, int)]
+        invocations = [r.get("model_invocations") for r in selected]
         tools = collections.Counter()
         shell = collections.Counter()
         for r in selected:
             tools.update(r.get("tool_calls", {}))
             shell.update(r.get("shell_heuristics", {}))
         result[mode] = {"observed_attempts": len(selected), "observed_tokens": fields,
+                        "model_invocations_observed": sum(v for v in invocations if type(v) is int)
+                            if any(type(v) is int for v in invocations) else None,
+                        "model_invocations_complete": bool(selected) and not missing_jobs and
+                            all(r.get("stream_complete") is True and
+                                type(r.get("model_invocations")) is int for r in selected),
                         "reported_cost_usd_not_billing": round(sum(costs), 9) if costs else None,
                         "reported_cost_complete": bool(selected) and not missing_jobs and all(
                             r.get("stream_complete") is True and r.get("reported_cost_usd") is not None
@@ -147,7 +207,7 @@ def arm(repo, issue, initial_run, pr_number, extras):
     comments = pages(f"{prefix}/issues/{pr_number}/comments") if pr else []
     runs = {initial_run, *extras} | linked_runs(repo, comments)
     start = initial.get("created_at") or initial.get("run_started_at")
-    records, graph_records, jobs, missing_jobs = [], [], [], []
+    records, graph_records, jobs, missing_jobs, budgets = [], [], [], [], []
     for run_id in sorted(runs):
         try:
             rows = pages(f"{prefix}/actions/runs/{run_id}/jobs?filter=all", "jobs")
@@ -170,7 +230,9 @@ def arm(repo, issue, initial_run, pr_number, extras):
                    "graph_setup_steps": [{"name": s["name"], "seconds": elapsed(
                        s.get("started_at"), s.get("completed_at"))} for s in setup]}
             try:
-                a, g, p = parse_metrics(gh(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True))
+                log = gh(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True)
+                a, g, p = parse_metrics(log)
+                budgets.extend(parse_budgets(log))
             except (subprocess.SubprocessError, OSError, ValueError):
                 a, g, p = [], [], []
             if not a:
@@ -198,6 +260,11 @@ def arm(repo, issue, initial_run, pr_number, extras):
     if pr and not ready and not pr.get("draft"):
         warnings.append("PR is not draft but no readiness transition was recorded; timing unknown.")
     agent_seconds = [s for j in jobs for s in j["agent_step_seconds"]]
+    stage_seconds = {}
+    for mode in ("implementation", "revision", "remediation", "review"):
+        values = [r.get("stream_seconds") for r in records if r.get("mode") == mode]
+        known = [v for v in values if type(v) in (int, float) and v >= 0]
+        stage_seconds[mode] = round(sum(known), 3) if known else None
     return {
         "issue": issue, "initial_run": initial_run, "initial_base_sha": initial.get("head_sha"),
         "initial_workflow": initial.get("path"), "initial_event": initial.get("event"),
@@ -213,8 +280,16 @@ def arm(repo, issue, initial_run, pr_number, extras):
         "seconds_to_merge": elapsed(start, pr.get("merged_at")) if pr else None,
         "observation_seconds": elapsed(start, (pr.get("closed_at") if pr else None)
                                        or datetime.now(timezone.utc).isoformat()),
+        "total_delivery_seconds": elapsed(start, (pr.get("merged_at") or pr.get("closed_at")) if pr else None),
+        "final_delivery_outcome": (("merged" if pr.get("merged_at") else
+                                    "closed_without_merge" if pr.get("state") == "closed" else None) if pr else None),
         "observed_agent_step_seconds": sum(s for s in agent_seconds if s is not None)
         if any(s is not None for s in agent_seconds) else None,
+        "agent_execution_seconds_by_stage": stage_seconds,
+        "validation_budget_records": budgets,
+        "branch_synchronization_count": None,
+        "deduplicated_recovery_attempts": None,
+        "lifecycle_events": delivery_events(comments),
         "graph_records": graph_records, "usage": aggregate(records, missing_jobs),
         "review": review_history(comments, head), "exact_head_checks": checks,
         "jobs": jobs, "missing_agent_telemetry_jobs": missing_jobs,

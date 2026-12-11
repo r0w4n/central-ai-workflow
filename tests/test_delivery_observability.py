@@ -41,6 +41,7 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(r["observed_tokens"]["cache_read"], 80)
         self.assertEqual(r["observed_tokens"]["total"], 120)
         self.assertEqual(r["reported_cost_usd"], 0.01)
+        self.assertEqual(r["model_invocations"], 1)
         self.assertEqual(r["tool_calls"], {"bash": 1})
         self.assertEqual(r["shell_heuristics"]["search_like"], 1)
         self.assertEqual(r["shell_heuristics"]["nonzero"], 1)
@@ -60,6 +61,7 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(r["observed_tokens"]["input"], 0)
         self.assertIsNone(r["observed_tokens"]["cache_read"])
         self.assertIsNone(r["reported_cost_usd"])
+        self.assertEqual(r["model_invocations"], 2)
         summary = compare.aggregate([r], [])
         self.assertFalse(summary["all"]["observed_tokens"]["input"]["complete"])
         self.assertEqual(summary["all"]["observed_tokens"]["input"]["observed_sum"], 0)
@@ -79,6 +81,18 @@ class ObserverTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_validation_budget_and_lifecycle_metrics(self):
+        budget = 'CENTRAL_VALIDATION_BUDGET {"schema":1,"mode":"revision","reserve_seconds":600,"focused_command_seconds":73,"attempt_elapsed_seconds":1450}'
+        self.assertEqual(compare.parse_budgets(budget)[0]["focused_command_seconds"], 73)
+        self.assertEqual(compare.parse_budgets('agent: ' + budget), [])
+        bot = {"login": "github-actions[bot]", "type": "Bot"}
+        comments = [{"user": bot, "body": "<!-- central-ai-merge-deferred head=" + "a" * 40 +
+                     " base=" + "b" * 40 + " reason=checks -->\nDeferred"},
+                    {"user": bot, "body": "<!-- central-ai-revision comment=8 status=completed run=12 -->"}]
+        events = compare.delivery_events(comments)
+        self.assertEqual(events["merge_deferral_reasons"], ["checks"])
+        self.assertEqual(events["revision_attempts"], 1)
+
     def test_parse_only_exact_numeric_markers(self):
         log = "\n".join([
             '2026-01-01T00:00:00Z CENTRAL_AGENT_METRICS {"schema":1,"mode":"review"}',

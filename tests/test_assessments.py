@@ -1,0 +1,153 @@
+"""Consumer-independent acceptance-history and safe revalidation regressions."""
+import sys
+import unittest
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import assessments
+import review
+
+HEAD, BASE, POLICY, TREE = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+CTX = "e" * 64
+FILE = "tests/e2e/flow.spec.ts"
+FINGERPRINTS = {FILE: "f" * 40}
+ISSUE_URL = "https://api.github.com/repos/example/project/issues/42"
+
+
+def criterion(name, status="met", correction="", evidence=None):
+    return {"requirement": name, "source": "issue #3", "status": status,
+            "evidence": evidence or f"{FILE}:12 exercises {name}", "correction": correction}
+
+
+def result(*rows):
+    return {"verdict": "pass", "coverage": [FILE], "requirements": list(rows),
+            "findings": [], "limitations": []}
+
+
+def prior(*rows, ctx=CTX, policy=POLICY, tree=TREE, head=HEAD):
+    body = assessments.record(result(*rows), "7", head, BASE, ctx, policy, tree, FINGERPRINTS,
+                              chain_ready=True)
+    comment = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": ISSUE_URL, "created_at": "2026-01-01T00:00:00Z",
+               "updated_at": "2026-01-01T00:00:00Z"}
+    parsed = assessments.parse(comment, ISSUE_URL)
+    assert parsed
+    return parsed, comment
+
+
+class Assessments(unittest.TestCase):
+    def test_identical_evidence_retains_ids_and_verdict(self):
+        a = criterion("Each repeated attempt scores every note")
+        old, _ = prior(a)
+        self.assertEqual(old["criteria"][0]["id"], assessments.criterion_id(a))
+        self.assertEqual(assessments.transition(old, result(a), CTX, POLICY),
+                         {"retained": 1, "reassessed": 0, "invalidated": 0})
+
+    def test_erroneous_prior_can_be_corrected_without_source_change(self):
+        old, _ = prior(criterion("Coverage for skipped bars", "advisory"))
+        corrected = criterion("Coverage for skipped bars", "unverified", "Add a focused browser case",
+                              "Assessment changed: the issue explicitly requires skipped-bar coverage; the prior advisory classification was wrong.")
+        self.assertEqual(assessments.transition(old, result(corrected), CTX, POLICY)["reassessed"], 1)
+        with self.assertRaisesRegex(ValueError, "explicit evidence-based reason"):
+            assessments.transition(old, result({**corrected, "evidence": "No coverage"}), CTX, POLICY)
+
+    def test_omission_and_changed_requirements_fail_closed(self):
+        a, b = criterion("Repeat"), criterion("Advance")
+        old, _ = prior(a, b)
+        with self.assertRaisesRegex(ValueError, "omitted"):
+            assessments.transition(old, result(a), CTX, POLICY)
+        self.assertEqual(assessments.transition(old, result(a), "0" * 64, POLICY)["invalidated"], 2)
+        self.assertEqual(assessments.transition(old, result(a), CTX, "0" * 40)["invalidated"], 2)
+
+    def test_prior_finding_needs_explicit_resolution(self):
+        finding = {"severity": "medium", "path": FILE, "line": 12,
+                   "evidence": "missing case", "impact": "A boundary case can regress",
+                   "correction": "Add the case"}
+        prior_obj = {**result(criterion("Advance")), "findings": [finding]}
+        body = assessments.record(prior_obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        comment = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}
+        old = assessments.parse(comment, ISSUE_URL)
+        with self.assertRaisesRegex(ValueError, "Prior finding omitted"):
+            assessments.transition(old, result(criterion("Advance")), CTX, POLICY)
+        explained = criterion("Advance", evidence=f"Finding resolved: {assessments.finding_id(finding)}. The new case exercises the boundary.")
+        self.assertEqual(assessments.transition(old, result(explained), CTX, POLICY)["retained"], 1)
+
+    def test_actionable_unverified_routes_to_existing_revision(self):
+        gap = criterion("Nonadjacent bar advancement", "unverified", "Add a browser case with nonadjacent bars")
+        obj = review.result(__import__("json").dumps(result(gap)), [FILE])
+        self.assertEqual(obj["verdict"], "incomplete")
+        decision, handoff = review.chain_decision(obj, [FILE], 1)
+        self.assertEqual(decision, "revise")
+        self.assertEqual(handoff["requirements"][0]["criterion_id"], assessments.criterion_id(gap))
+        self.assertEqual(handoff["requirements"][0]["proposed_correction"], gap["correction"])
+        self.assertEqual(review.chain_decision(obj, [FILE], 3), ("escalate", {}))
+        manual = criterion("Listen and approve", "manual_required")
+        self.assertEqual(review.chain_decision(result(manual), [FILE], 1), ("ready", {}))
+        infrastructure = criterion("CI metadata available", "unverified")
+        self.assertEqual(review.chain_decision(result(infrastructure), [FILE], 1), ("escalate", {}))
+
+    def test_no_progress_and_relevant_source_change(self):
+        gap = criterion("Early MIDI coverage", "unverified", "Add early MIDI case")
+        old, _ = prior(gap)
+        self.assertTrue(assessments.no_actionable_progress(old, result(gap), CTX, POLICY, HEAD, FINGERPRINTS))
+        self.assertFalse(assessments.no_actionable_progress(old, result(gap), CTX, POLICY,
+                    "9" * 40, {FILE: "1" * 40}))
+
+    def test_exact_tree_revalidation_and_uncertain_impact(self):
+        old, _ = prior(criterion("Advance"))
+        self.assertTrue(assessments.exact_tree_revalidation(old, CTX, POLICY, TREE, FINGERPRINTS))
+        self.assertFalse(assessments.exact_tree_revalidation(old, CTX, POLICY, "9" * 40, FINGERPRINTS))
+        self.assertFalse(assessments.exact_tree_revalidation(old, CTX, POLICY, TREE,
+                         {FILE: "1" * 40}))
+        self.assertEqual(assessments.impact(old, CTX, POLICY, FINGERPRINTS, "9" * 40), "incremental")
+        self.assertEqual(assessments.impact(old, CTX, POLICY, {FILE: "1" * 40}, "9" * 40), "full")
+        unchanged = assessments.impact_report(old, CTX, POLICY, "9" * 40, "8" * 40,
+                                              TREE, FINGERPRINTS, ["docs/unrelated.md"])
+        self.assertEqual(unchanged["mode"], "incremental")
+        self.assertEqual(unchanged["retained_candidates"], [assessments.criterion_id(criterion("Advance"))])
+        changed = assessments.impact_report(old, CTX, POLICY, "9" * 40, "8" * 40,
+                                            "0" * 40, FINGERPRINTS, None)
+        self.assertEqual(changed["mode"], "full")
+        self.assertEqual(changed["reason"], "uncertain_dependency_impact")
+
+    def test_malformed_or_untrusted_history_is_ignored(self):
+        old, comment = prior(criterion("Advance"))
+        self.assertIsNone(assessments.parse({**comment, "updated_at": "edited"}, ISSUE_URL))
+        self.assertIsNone(assessments.parse({**comment, "user": {"login": "attacker", "type": "User"}}, ISSUE_URL))
+        self.assertIsNone(assessments.parse({**comment, "body": comment["body"][:-1]}, ISSUE_URL))
+        claim = {**comment, "id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n### Independent AI review: pass"}
+        self.assertEqual(assessments.latest([comment, claim], ISSUE_URL)["id"], old["id"])
+        self.assertIsNone(assessments.latest([comment], ISSUE_URL))
+
+    def test_incremental_claim_requires_mandatory_current_head_ci(self):
+        old, _ = prior(criterion("Advance"))
+        next_head = "9" * 40
+        p = {"number": 42, "state": "open", "head": {"sha": next_head}, "base": {"sha": BASE}}
+        old_claim = {"body": f"<!-- central-ai-advisory-review comment=5 -->\n"
+                     f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n"
+                     f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={CTX} merge=1 -->",
+                     "user": {"login": "github-actions[bot]", "type": "Bot"}, "issue_url": ISSUE_URL}
+        env = {"GITHUB_REPOSITORY": "example/project", "PR_NUMBER": "42", "COMMENT_ID": "5",
+               "REVIEW_CONTEXT_DIGEST": CTX, "PREVIOUS_ASSESSMENT_ID": "8", "CENTRAL_SHA": POLICY,
+               "REQUIRED_CHECKS": '["CI"]', "AUTO_ROUND": "1"}
+        with patch.dict(os.environ, env), patch.object(review, "check_pr", return_value={"body": "issue"}), \
+             patch.object(review, "assert_comment"), patch.object(review, "review_context", return_value={}), \
+             patch.object(review, "context_digest", return_value=CTX), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(assessments, "latest", return_value=old), \
+             patch.object(review, "api", return_value=old_claim), \
+             patch.object(review, "reviewed_file_fingerprints", return_value=FINGERPRINTS), \
+             patch.object(review, "commit_tree", return_value=TREE), \
+             patch.object(review, "required_checks_green", return_value=False), \
+             patch.object(review, "gh") as write, patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "Mandatory exact-head CI"):
+                review.publish_revalidated(p, "5", "7", next_head, BASE)
+            write.assert_not_called()
+            finish.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,7 +44,9 @@ class Recovery(unittest.TestCase):
         self.assertEqual(decide([request(), verdict]), ("verdict", 0))
         self.assertEqual(decide([request(), {**verdict, "body": verdict["body"].replace(": pass", ": incomplete")}]), ("dispatch", 1))
         handoff = comment(f"<!-- central-ai-chain-handoff run=11 attempt=1 round=1 head={HEAD} base={BASE} -->")
-        self.assertEqual(decide([handoff]), ("unsafe-handoff", 0))
+        self.assertEqual(decide([handoff]), ("grace", 0))
+        self.assertEqual(policy.decide(PR, [handoff], [], NOW, {"11": {"status": "in_progress"}}), ("active", 0))
+        self.assertEqual(policy.decide(PR, [handoff], [], NOW, {"11": {"status": "completed"}}), ("abandoned-handoff", 0))
         self.assertEqual(decide([handoff, comment("<!-- central-ai-chain-status run=11 -->")]), ("revision-handoff",0))
         spoof = {**reservation(3), "user": {"login":"untrusted","type":"User"}}
         self.assertEqual(decide([spoof]), ("dispatch",1))
@@ -74,14 +76,15 @@ class Recovery(unittest.TestCase):
         newer = copy.deepcopy(PR)
         newer["head"]["sha"] = "c" * 40
         self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
-        self.assertEqual(policy.decide(newer, [handoff], [], NOW), ("unsafe-handoff", 0))
+        self.assertEqual(policy.decide(newer, [handoff], [], NOW), ("grace", 0))
+        self.assertEqual(policy.decide(newer, [handoff], [], NOW, {"11": {"status": "completed"}}), ("dispatch", 1))
         newer = copy.deepcopy(PR)
         newer["base"]["sha"] = "d" * 40
         self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
 
     def test_isolated_runtime_has_policy_module(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertIn("{parse_events,review,recovery_policy}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
+        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
 
     def test_eligibility_and_dispatch_origin(self):
@@ -110,6 +113,11 @@ class Recovery(unittest.TestCase):
         failed = {**ready, "id": ready["id"] + 1,
                   "body": ready["body"].replace("status=ready-for-review", "status=in_progress")}
         self.assertFalse(policy.checkpoint_recovered(checkpoint, [ready, failed]))
+        passing = comment(f"<!-- central-ai-advisory-review comment=7 -->\n"
+                          f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                          f"```text\nCoverage: 1 file\n```\n"
+                          f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=0 -->", id=12)
+        self.assertTrue(policy.checkpoint_recovered(checkpoint, [ready, failed, passing]))
         self.assertFalse(policy.checkpoint_recovered(checkpoint, [{**ready, "user": {"login": "other", "type": "User"}}]))
         self.assertTrue(policy.checkpoint_recovered({**checkpoint, "head": {**checkpoint["head"], "sha": "c"*40}}, [ready]))
 

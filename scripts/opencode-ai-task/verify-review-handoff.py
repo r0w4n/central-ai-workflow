@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import subprocess
+import hashlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
@@ -51,7 +52,22 @@ def verify(p, c, event, env, live_origin=None):
     require(sep and marker == f"<!-- central-ai-chain-handoff run={run} attempt={attempt} round={round_number} head={head} base={base} -->")
     require(len(payload.encode()) <= 40000)
     obj = json.loads(payload)
-    require(isinstance(obj, dict) and set(obj) == {"findings", "requirements"})
+    require(isinstance(obj, dict) and set(obj) in ({"findings", "requirements"},
+            {"findings", "requirements", "prior_attempts"}))
+    if "prior_attempts" in obj:
+        require(isinstance(obj["prior_attempts"], list) and len(obj["prior_attempts"]) <= 2)
+        for attempt_record in obj["prior_attempts"]:
+            require(isinstance(attempt_record, dict) and set(attempt_record) ==
+                    {"assessment_record_id", "head", "criteria"} and
+                    type(attempt_record["assessment_record_id"]) is int and
+                    attempt_record["assessment_record_id"] > 0 and
+                    re.fullmatch(r"[0-9a-f]{40}", attempt_record["head"]) and
+                    isinstance(attempt_record["criteria"], list) and len(attempt_record["criteria"]) <= 60)
+            for row in attempt_record["criteria"]:
+                require(isinstance(row, dict) and set(row) == {"criterion_id", "status", "correction"} and
+                        re.fullmatch(r"AC-[0-9a-f]{12}", row["criterion_id"]) and
+                        row["status"] in ("unmet", "unverified") and
+                        isinstance(row["correction"], str) and len(row["correction"]) <= 2000)
     findings, requirements = obj["findings"], obj["requirements"]
     require(isinstance(findings, list) and isinstance(requirements, list) and
             len(findings) <= 30 and len(requirements) <= 60 and bool(findings or requirements))
@@ -62,9 +78,19 @@ def verify(p, c, event, env, live_origin=None):
                 type(f["line"]) is int and f["line"] > 0 and
                 all(isinstance(f[k], str) and f[k].strip() for k in ("path", "evidence", "impact", "correction")))
     for c in requirements:
-        require(isinstance(c, dict) and set(c) == {"requirement", "source", "status", "evidence", "correction", "priority"} and
-                c["priority"] == "P1" and c["status"] == "unmet" and
+        require(isinstance(c, dict) and set(c) in (
+                    {"requirement", "source", "status", "evidence", "correction", "priority"},
+                    {"requirement", "source", "status", "evidence", "correction", "priority", "criterion_id"},
+                    {"requirement", "source", "status", "evidence", "correction", "priority", "criterion_id", "evidence_gap", "proposed_correction"}) and
+                c["priority"] == "P1" and c["status"] in ("unmet", "unverified") and
                 all(isinstance(c[k], str) and c[k].strip() for k in ("requirement", "source", "evidence", "correction")))
+        if c["status"] == "unverified":
+            require(c.get("evidence_gap") == c["evidence"] and
+                    c.get("proposed_correction") == c["correction"])
+        if "criterion_id" in c:
+            stable = "AC-" + hashlib.sha256((c["source"].strip().casefold() + "\0" +
+                " ".join(c["requirement"].split()).casefold()).encode()).hexdigest()[:12]
+            require(c["criterion_id"] == stable)
 
 if __name__ == "__main__":
     try:

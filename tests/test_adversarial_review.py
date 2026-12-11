@@ -78,6 +78,8 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "changes_required")
         with self.assertRaises(ValueError):
             review.result(json.dumps({**payload, "requirements": [{**absent, "correction": ""}]}), ["a.py"])
+        with self.assertRaisesRegex(ValueError, "Duplicate acceptance criterion ID"):
+            review.result(json.dumps({**self.valid, "requirements": [self.criterion, self.criterion]}), ["a.py"])
         unknown = {**self.criterion, "status": "unverified"}
         payload = {**self.valid, "verdict": "incomplete", "requirements": [unknown]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "incomplete")
@@ -269,7 +271,7 @@ class ReviewTests(unittest.TestCase):
                    "pr_review_comments": [], "requirements_owner": "r0w4n"}
         with tempfile.TemporaryDirectory() as root:
             env = {**self.env, "REVIEW_INPUT": str(Path(root) / "input"),
-                   "GITHUB_OUTPUT": str(Path(root) / "outputs")}
+                   "GITHUB_OUTPUT": str(Path(root) / "outputs"), "CENTRAL_SHA": "c" * 40}
             with patch.dict(os.environ, env), \
                  patch.object(review, "pr", return_value=self.p), \
                  patch.object(review, "assert_comment", return_value="123"), \
@@ -277,12 +279,15 @@ class ReviewTests(unittest.TestCase):
                  patch.object(review, "claim", return_value="456"), \
                  patch.object(review, "review_context", return_value=context), \
                   patch.object(review, "collect_ci_evidence", return_value={"head_sha": self.sha, "availability": "complete", "runs": []}), \
+                 patch.object(review, "pages", return_value=[[]]), \
+                 patch.object(review, "reviewed_file_fingerprints", return_value={"a.py": "e" * 40}), \
+                 patch.object(review, "commit_tree", return_value="f" * 40), \
                  patch.object(review.subprocess, "check_output",
                               return_value="model=opencode-go/glm-5.3-flash\nvariant=high\n"):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
-                             {"context.json", "context.txt", "ci-evidence.json", "model.txt"})
+                             {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json", "review-impact.json", "model.txt"})
             self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
             self.assertIn("original requirement", (input_dir / "context.txt").read_text())
             self.assertEqual(json.loads((input_dir / "ci-evidence.json").read_text())["head_sha"], self.sha)
@@ -416,15 +421,17 @@ class ReviewTests(unittest.TestCase):
                    "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
                    "REVIEW_JOB_RESULT": "success", "REVIEW_CONTEXT_DIGEST": "d" * 64,
                    "REVIEW_RESULT": "/not-used", "GITHUB_OUTPUT": str(Path(tmp) / "out"),
-                   "AUTO_MERGE_ENABLED": "true"}
+                   "AUTO_MERGE_ENABLED": "true", "CENTRAL_SHA": "c" * 40}
             with patch.dict(os.environ, env), \
                  patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
                  patch.object(review, "check_pr", return_value=self.issue), \
                  patch.object(review, "assert_comment"), \
                  patch.object(review, "review_context", return_value={}), \
                  patch.object(review, "context_digest", return_value="d" * 64), \
-                 patch.object(review, "pages", return_value=[[{"filename": "a.py"}]]), \
+                 patch.object(review, "pages", side_effect=lambda endpoint: [[{"filename": "a.py", "sha": "e" * 40}]] if "/files?" in endpoint else [[]]), \
                  patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
+                 patch.object(review, "gh", return_value=b'{"id": 789}'), \
+                 patch.object(review, "commit_tree", return_value="f" * 40), \
                  patch.object(review, "finish") as finish:
                 review.publish()
             self.assertIn("central-ai-review-ready", finish.call_args.args[2])

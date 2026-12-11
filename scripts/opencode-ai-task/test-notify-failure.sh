@@ -38,6 +38,12 @@ check "implementation failure is reported" \
   "grep -q 'implementation' '$tmp/impl.md' && grep -q 'opencode-task-issue-5-diagnostics' '$tmp/impl.md'"
 check "no other stage listed for implementation failure" \
   "! grep -qE '^-( validation| publication)' '$tmp/impl.md'"
+AGENT_EXIT_CODE=124 IMPLEMENT_RESULT=failure run_notify "$tmp/timeout.md"
+check "budget exhaustion is distinct" \
+  "grep -q 'execution budget exhausted' '$tmp/timeout.md'"
+AGENT_EXIT_CODE=42 IMPLEMENT_RESULT=failure run_notify "$tmp/guard.md"
+check "diagnostic guard failure is distinct" \
+  "grep -q 'focused validation unfinished' '$tmp/guard.md'"
 
 # Validation failure.
 run_notify "$tmp/val.md"

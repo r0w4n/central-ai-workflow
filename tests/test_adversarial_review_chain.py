@@ -58,7 +58,8 @@ class ChainTests(unittest.TestCase):
             unmet = {**CRITERION, "status": "unmet", "correction": "implement functional behavior"}
             blocked = review.result(json.dumps({**obj, "requirements": [unmet]}), ["a.py"])
             self.assertEqual(review.chain_decision(blocked, ["a.py"], 1),
-                             ("revise", {"findings": [], "requirements": [{**unmet, "priority": "P1"}]}))
+                             ("revise", {"findings": [], "requirements": [{**unmet, "priority": "P1",
+                                  "criterion_id": review.criterion_id(unmet)}]}))
 
     def test_unmet_criteria_and_incomplete_evidence(self):
         obj = {**RESULT, "verdict": "changes_required",
@@ -123,6 +124,17 @@ class ChainTests(unittest.TestCase):
              "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
              "created_at": "a", "updated_at": "a", "body": marker + "\n" + json.dumps(work)}
         gate.verify(p, c, event, env)
+        actionable = {"requirement": "Exercise the missing boundary", "source": "issue #3",
+                      "status": "unverified", "evidence": "No browser boundary assertion",
+                      "correction": "Add a focused browser assertion", "priority": "P1"}
+        actionable.update(criterion_id=review.criterion_id(actionable),
+                          evidence_gap=actionable["evidence"],
+                          proposed_correction=actionable["correction"])
+        scoped = {"findings": [], "requirements": [actionable]}
+        gate.verify(p, {**c, "body": marker + "\n" + json.dumps(scoped)}, event, env)
+        with self.assertRaises(ValueError):
+            gate.verify(p, {**c, "body": marker + "\n" + json.dumps(
+                {"findings": [], "requirements": [{**actionable, "status": "manual_required"}]})}, event, env)
         for changed in ({"AUTO_REVIEW_ROUND": "3"}, {"AUTO_REVIEW_ROUND": "2"},
                         {"GITHUB_RUN_ID": "11"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"COMMENT_ID": "6"}):
             with self.assertRaises(ValueError):

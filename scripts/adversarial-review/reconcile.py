@@ -7,7 +7,8 @@ import time
 from datetime import datetime, timezone
 
 import review
-from recovery_policy import eligible, checkpoint_recovered, decide
+from recovery_policy import eligible, checkpoint_recovered, decide, handoff_run_ids, trusted, first, REMEDIATION
+from recovery_policy import GRACE_SECONDS
 
 # A short observation window absorbs CI visibility delays. Completion events
 # and the consumer's scheduled fallback resume durable reservations after it.
@@ -15,6 +16,99 @@ from recovery_policy import eligible, checkpoint_recovered, decide
 POLL_SECONDS = 30
 WATCH_SECONDS = 5 * 60 + 50
 CHECK_SETTLE_SECONDS = 5 * 60
+
+
+def reconcile_terminal_statuses(p, comments, observed, now):
+    """Close stale live-status claims from completed workers without replaying AI."""
+    endpoint = review.repo()
+    changed = False
+    for c in comments:
+        if not trusted(c, p) or type(c.get("id")) is not int:
+            continue
+        line = first(c)
+        remediation = REMEDIATION.fullmatch(line)
+        revision = re.fullmatch(r"<!-- central-ai-revision comment=([1-9][0-9]*) status=accepted run=([1-9][0-9]*) -->", line)
+        if remediation and (int(remediation[1]) != p["number"] or remediation[5] != "in_progress"):
+            continue
+        if not remediation and not revision:
+            continue
+        rid = remediation[6] if remediation else revision[2]
+        run = observed.get(rid, {})
+        if run.get("status") != "completed":
+            continue
+        stamp = datetime.fromisoformat(c["updated_at"].replace("Z", "+00:00"))
+        if (now - stamp).total_seconds() < GRACE_SECONDS:
+            continue
+        current = review.api(f"{endpoint}/issues/comments/{c['id']}")
+        if current.get("body") != c.get("body"):
+            continue
+        if remediation:
+            marker = line.replace("status=in_progress", "status=escalated")
+            reason = ("The remediation workflow finished without updating its status. "
+                      "Inspect the run and exact-head CI; the current PR head is " + p["head"]["sha"] +
+                      ". No coding run was replayed.")
+        else:
+            marker = line.replace("status=accepted", "status=failed")
+            reason = ("The revision workflow finished without a terminal status. "
+                      "Inspect its run and current PR head before requesting a new review; "
+                      "the coding handoff was not replayed.")
+        review.gh(f"{endpoint}/issues/comments/{c['id']}", "-X", "PATCH", "-f",
+                  "body=" + marker + "\n### Central AI status reconciled: owner attention required\n\n" +
+                  reason + "\n\nWorkflow run: " + run.get("html_url", ""))
+        print(f"PR #{p['number']}: reconciled completed worker run {rid}")
+        changed = True
+    return changed
+
+
+def stale_status_run_ids(p, comments, now):
+    ids = set()
+    for c in comments:
+        if not trusted(c, p):
+            continue
+        line = first(c)
+        remediation = REMEDIATION.fullmatch(line)
+        revision = re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=accepted run=([1-9][0-9]*) -->", line)
+        if remediation and remediation[5] == "in_progress" and remediation[6] != "0":
+            rid = remediation[6]
+        elif revision:
+            rid = revision[1]
+        else:
+            continue
+        stamp = datetime.fromisoformat(c["updated_at"].replace("Z", "+00:00"))
+        if (now - stamp).total_seconds() >= GRACE_SECONDS:
+            ids.add(rid)
+    return ids
+
+
+def discover_status():
+    endpoint = review.repo()
+    base = os.environ["APPROVED_BASE"]
+    prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    candidates = []
+    for p in prs:
+        if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, os.environ["AUTOMATION_PR_AUTHOR"]):
+            continue
+        comments = [c for page in review.pages(f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if stale_status_run_ids(p, comments, datetime.now(timezone.utc)):
+            candidates.append(p["number"])
+    review.require(len(candidates) <= 100, "Too many stale status candidates")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("prs=" + json.dumps(candidates, separators=(",", ":")) + "\n")
+
+
+def reconcile_status_one():
+    endpoint = review.repo()
+    review.require(os.environ["GITHUB_REF"] == f"refs/heads/{os.environ['APPROVED_BASE']}",
+                   "Status reconciliation must run from the default branch")
+    p = review.pr()
+    review.require(eligible(p, os.environ["GITHUB_REPOSITORY"], os.environ["APPROVED_BASE"],
+                            os.environ["AUTOMATION_PR_AUTHOR"]), "Status PR is no longer eligible")
+    comments = [c for page in review.pages(f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    ids = stale_status_run_ids(p, comments, datetime.now(timezone.utc))
+    observed = {}
+    for rid in ids:
+        observed[rid] = review.api(f"{endpoint}/actions/runs/{rid}")
+    reconcile_terminal_statuses(p, comments, observed, datetime.now(timezone.utc))
 
 
 def scan(wait_for_checks=False):
@@ -61,19 +155,49 @@ def scan(wait_for_checks=False):
                 print(f"PR #{n}: waiting for branch synchronization")
                 continue
             comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+            # A handoff's own bounded-review run and the branch-writing
+            # revision/remediation workers are authoritative lifecycle signals.
+            # Workflow-dispatch runs often have the default branch as their
+            # head, so a branch-name search cannot identify them reliably.
+            run_ids = handoff_run_ids(comments, p)
+            for c in comments:
+                if not trusted(c, p):
+                    continue
+                line = first(c)
+                m = re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=(?:accepted|checkpoint-pending-ci|published-pending-reconciliation) run=([1-9][0-9]*) -->", line)
+                if m:
+                    run_ids.add(m[1])
+                m = REMEDIATION.fullmatch(line)
+                if m and int(m[1]) == n and m[5] in ("in_progress", "ci-retry") and m[6] != "0":
+                    run_ids.add(m[6])
+            observed = {}
+            for rid in run_ids:
+                try:
+                    observed[rid] = review.api(f"{endpoint}/actions/runs/{rid}")
+                except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError):
+                    # Unknown lifecycle is not evidence of abandonment.
+                    observed[rid] = {"status": "unknown"}
+            active_workers = any(row.get("status") != "completed" for row in observed.values())
+            if any(trusted(c, p) and (
+                    re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=accepted run=[1-9][0-9]* -->", first(c)) or
+                    ((m := REMEDIATION.fullmatch(first(c))) and m[5] == "in_progress")) for c in comments):
+                print(f"PR #{n}: awaiting branch-locked worker status reconciliation")
+                pending = True
+                continue
             if not checkpoint_recovered(p, comments):
                 print(f"PR #{n}: recovery checkpoint still pending")
                 continue
-            action, attempt = decide(p, comments, runs, datetime.now(timezone.utc))
+            action, attempt = ("active", 0) if active_workers else decide(
+                p, comments, runs, datetime.now(timezone.utc), observed)
             print(f"PR #{n}: {action}")
             if action in ("active", "grace"):
                 pending = True
                 continue
-            if action in ("unsafe-handoff", "exhausted"):
+            if action in ("abandoned-handoff", "exhausted"):
                 marker = f"<!-- central-ai-chain-recovery-escalated head={sha} base={base_sha} -->"
                 body = marker + "\n### AI review recovery: owner attention required\n\n" + (
-                    "A revision handoff has no final outcome. Inspect its run and current PR head before retrying; automatic replay is unsafe."
-                    if action == "unsafe-handoff" else
+                    "The revision workflow completed without a final outcome on this head. Inspect its run, checkpoint, and exact-head CI; replaying the coding handoff is unsafe."
+                    if action == "abandoned-handoff" else
                     "Three recovery attempts were reserved without a completed review. Inspect Actions and issue a new /ai review when safe.")
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
@@ -132,4 +256,6 @@ def watch():
         time.sleep(POLL_SECONDS)
 
 if __name__ == "__main__":
-    watch()
+    command = __import__("sys").argv[1] if len(__import__("sys").argv) > 1 else "watch"
+    {"watch": watch, "discover-status": discover_status,
+     "reconcile-status": reconcile_status_one}[command]()
