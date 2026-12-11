@@ -90,22 +90,24 @@ PR coverage and trusted source isolation.
 
 The product owner chose to freeze the issue contract **when the agent claims
 the issue**, rather than at review approval. Later issue edits are follow-up
-work, not changes to the active PR's acceptance criteria. This decision makes
-an immutable, trusted claim snapshot a prerequisite for native auto-merge.
+work, not changes to the active PR's acceptance criteria; the owner files a
+new issue for those changes. This decision makes an immutable, trusted claim
+snapshot a prerequisite for native auto-merge.
 It is **not implemented by this status-only change**: the current implementation
 job rereads the live issue after authorisation, and review, merge and issue
 closure also use its current body. A separate change must capture the claimed
 title/body durably, bind implementation and all later policy decisions to it,
-handle duplicate/recovered claims, and define how later edits survive native
+handle duplicate/recovered claims, and make the claim visible before native
 closure of the original issue. Until then, the direct gate and live-issue
 invalidation remain in force. A best-effort status invalidation/cancellation
 scheme must not be silently substituted for the claim snapshot.
 
-The live `ai-no-merge` label is a separate post-claim veto. Native draft
-conversion can provide an immediate GitHub-owned hold when the owner performs
-it directly, while reacting to a label with an event-driven draft conversion
-still has a delay. Its final policy must be settled before arming native
-auto-merge.
+The product owner also chose GitHub's **draft PR state** as the post-claim
+hold, replacing a later `ai-no-merge` label as the native merge control. A
+direct draft conversion is enforced by GitHub; reacting to a label with an
+event-driven draft conversion would reintroduce a delay. Existing labels
+remain live holds under the current direct gate until the native migration is
+implemented and validated.
 
 If a future design is approved, use one universal source-restricted AI-policy
 check, native required CI and reviews, a head-bound squash auto-merge request,
