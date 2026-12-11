@@ -91,7 +91,7 @@ def native_pr():
       query($owner:String!, $name:String!, $number:Int!) {
         repository(owner:$owner, name:$name) {
           pullRequest(number:$number) {
-            headRefOid baseRefOid isDraft merged mergeable mergeStateStatus reviewDecision
+            headRefOid baseRefOid isDraft merged mergeStateStatus reviewDecision
             viewerCanMergeAsAdmin
             baseRef { branchProtectionRule {
               requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts
@@ -123,25 +123,20 @@ def native_strict_checks(native, required):
             "Native strict up-to-date protection does not cover all configured checks")
 
 
-def check_native(native, sha, base, status_only=False):
+def check_native(native, sha, base):
     require(native.get("headRefOid") == sha and native.get("baseRefOid") == base,
             "Native PR snapshot changed")
     require(native.get("isDraft") is False and native.get("merged") is False,
             "Draft or merged PR")
-    if status_only and native.get("mergeable") != "MERGEABLE":
-        raise MergeDeferred("mergeability", "GitHub has not verified a conflict-free merge")
-    # A non-passing advisory status makes GitHub report UNSTABLE, including
-    # while this very status is being computed. Only publication may ignore
-    # that feedback; the actual merge gate still requires CLEAN.
-    state = native.get("mergeStateStatus")
-    if state != "CLEAN" and not (status_only and state == "UNSTABLE"):
+    if native.get("mergeStateStatus") != "CLEAN":
         raise MergeDeferred("mergeability", "GitHub merge state is not clean")
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
     require(native.get("reviewDecision") != "CHANGES_REQUESTED", "Human review requests changes")
 
 
-def assert_live_candidate(p, sha, base, status_only=False):
+def assert_delivery_policy(p, sha, base):
+    """Check current AI authorisation without interpreting GitHub mergeability."""
     issue = policy.check_pr(p)
     require(not policy.manual_acceptance_criteria(issue), "Owner-declared manual acceptance prevents automatic merge")
     if os.environ.get("MERGE_RECOVERY") == "true":
@@ -159,9 +154,6 @@ def assert_live_candidate(p, sha, base, status_only=False):
     if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
         raise MergeDeferred("base", "Approved base moved since review")
     require(policy.same_snapshot(p, sha, base), "Reviewed PR snapshot changed")
-    states = ("clean", "unstable") if status_only else ("clean",)
-    if p.get("mergeable") is not True or p.get("mergeable_state") not in states:
-        raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
     for source, candidate in (("PR", p), ("linked issue", issue)):
         labels = candidate.get("labels")
         require(isinstance(labels, list)
@@ -173,6 +165,13 @@ def assert_live_candidate(p, sha, base, status_only=False):
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
     if live["object"]["sha"] != base:
         raise MergeDeferred("base", "Approved base moved since review")
+    return issue
+
+
+def assert_live_candidate(p, sha, base):
+    issue = assert_delivery_policy(p, sha, base)
+    if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
+        raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
     return issue
 
 
@@ -280,12 +279,12 @@ def complete_issue(p, number, commit, body_digest):
     return "closed as completed"
 
 
-def merge_candidate(dry_run=False):
+def merge_candidate():
     require(os.environ.get("AUTO_MERGE_ENABLED") == "true", "Auto-merge is not enabled")
     require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "A rerun cannot auto-merge")
     number, sha, base, digest, claim, request = selected_review()
     p = policy.pr()
-    issue = assert_live_candidate(p, sha, base, status_only=dry_run)
+    issue = assert_live_candidate(p, sha, base)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     if not policy.required_checks_green(sha, required):
@@ -296,12 +295,12 @@ def merge_candidate(dry_run=False):
             "Reviewed head does not contain the reviewed base")
     human_veto(p)
     native = native_pr()
-    check_native(native, sha, base, status_only=dry_run)
+    check_native(native, sha, base)
     native_strict_checks(native, required)
     # Re-read mutable evidence immediately before the native head-conditional
     # squash merge. GitHub also enforces its own strict up-to-date checks.
     p = policy.pr()
-    issue = assert_live_candidate(p, sha, base, status_only=dry_run)
+    issue = assert_live_candidate(p, sha, base)
     verify_context(p, issue, number, sha, base, digest, claim, request)
     if not policy.required_checks_green(sha, required):
         raise MergeDeferred("checks", "Mandatory CI changed before merge")
@@ -312,12 +311,10 @@ def merge_candidate(dry_run=False):
             "Reviewed head no longer contains the approved base")
     native = native_pr()
     native_strict_checks(native, required)
-    check_native(native, sha, base, status_only=dry_run)
+    check_native(native, sha, base)
     linked = linked_issue_number(p, issue)
     default_branch = policy.api(policy.repo())["default_branch"]
     require(p["base"]["ref"] == default_branch, "Issue-closing merge must target the default branch")
-    if dry_run:
-        return sha, base, p, linked
     digest_body = issue_body_digest(issue.get("body"))
     attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]

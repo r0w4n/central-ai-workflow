@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish native commit statuses from trusted, current review and merge policy."""
+"""Publish AI-specific review and delivery policy without GitHub merge checks."""
 import json
 import os
 import re
@@ -51,8 +51,6 @@ def engineering(p, comments):
                    and latest["policy"] == os.environ["CENTRAL_SHA"]
                    and latest["chain_ready"] and latest["verdict"] == "pass",
                    "Trusted current acceptance record is missing")
-    review.require(review.required_checks_green(record["head"], json.loads(os.environ["REQUIRED_CHECKS"])),
-                   "Mandatory exact-head CI is not green")
     live_base = review.api(f"{review.repo()}/git/ref/heads/{os.environ['APPROVED_BASE']}")
     review.require(live_base["object"]["sha"] == record["base"]
                    and review.same_snapshot(review.pr(), record["head"], record["base"]),
@@ -68,12 +66,17 @@ def delivery(p, engineering_state, record):
     if record["merge"] != "1" or os.environ.get("AUTO_MERGE_ENABLED") != "true":
         return "failure", "Human acceptance or explicit auto-merge opt-in required"
     try:
-        merge.merge_candidate(dry_run=True)
+        current = review.pr()
+        issue = merge.assert_delivery_policy(current, record["head"], record["base"])
+        merge.linked_issue_number(current, issue)
+        merge.verify_context(current, issue, int(record["round"]), record["head"],
+                             record["base"], record["digest"], record["claim"], record["request"])
+        merge.human_veto(current)
     except merge.MergeDeferred as exc:
         return "pending", str(exc)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-        return "failure", "Current merge policy blocks unattended delivery"
-    return "success", "AI policy passes; trusted merge gate rechecks GitHub before merge"
+        return "failure", "Current AI policy blocks unattended delivery"
+    return "success", "AI policy passes; GitHub merge requirements are assessed separately"
 
 
 def publish(sha, context, state, description):

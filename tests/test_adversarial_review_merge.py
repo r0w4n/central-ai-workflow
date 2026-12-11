@@ -32,8 +32,7 @@ ENV = {"GITHUB_REPOSITORY": "r0w4n/example", "PR_NUMBER": "42", "APPROVED_BASE":
        "REVIEW2": json.dumps(SKIPPED), "REVIEW3": json.dumps(SKIPPED),
        "REQUEST1": "50", "REQUEST2": "", "REQUEST3": "", "MERGE_TOKEN": "test"}
 NATIVE = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False, "merged": False,
-          "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
-          "viewerCanMergeAsAdmin": False, "reviewDecision": None}
+          "mergeStateStatus": "CLEAN", "viewerCanMergeAsAdmin": False, "reviewDecision": None}
 PR = {"number": 42, "state": "open", "merged": False, "draft": False,
       "mergeable": True, "mergeable_state": "clean", "labels": [],
       "body": "<!-- central-ai-generated-pr -->\n\nCloses #3\n",
@@ -112,61 +111,27 @@ class MergeGateTests(unittest.TestCase):
                       "requiredStatusCheckContexts": ["CI"]}
             merge.native_strict_checks({**NATIVE, "baseRef": {"branchProtectionRule": legacy}}, ["CI"])
 
-    def test_advisory_status_does_not_block_its_own_assessment(self):
+    def test_ai_delivery_policy_does_not_consult_github_mergeability(self):
         unstable = {**NATIVE, "mergeStateStatus": "UNSTABLE"}
-        merge.check_native(unstable, HEAD, BASE, status_only=True)
         with self.assertRaisesRegex(merge.MergeDeferred, "merge state"):
             merge.check_native(unstable, HEAD, BASE)
-        for change in ({"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"},
-                       {"mergeStateStatus": "BLOCKED"}, {"mergeStateStatus": "DIRTY"},
+        for change in ({"mergeStateStatus": "BLOCKED"}, {"mergeStateStatus": "DIRTY"},
                        {"reviewDecision": "CHANGES_REQUESTED"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                merge.check_native({**unstable, **change}, HEAD, BASE, status_only=True)
+                merge.check_native({**NATIVE, **change}, HEAD, BASE)
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
-             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
-            unstable_pr = {**PR, "mergeable_state": "unstable"}
-            merge.assert_live_candidate(unstable_pr, HEAD, BASE, status_only=True)
-            with self.assertRaisesRegex(merge.MergeDeferred, "mergeability"):
-                merge.assert_live_candidate(unstable_pr, HEAD, BASE)
-            with self.assertRaisesRegex(merge.MergeDeferred, "mergeability"):
-                merge.assert_live_candidate({**PR, "mergeable_state": "blocked"},
-                                            HEAD, BASE, status_only=True)
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}), \
+             patch.object(merge, "native_pr") as native:
+            for state in ("unstable", "dirty", "blocked", "unknown"):
+                candidate = {**PR, "mergeable": None, "mergeable_state": state}
+                merge.assert_delivery_policy(candidate, HEAD, BASE)
+                with self.assertRaisesRegex(merge.MergeDeferred, "mergeability"):
+                    merge.assert_live_candidate(candidate, HEAD, BASE)
+            native.assert_not_called()
             with self.assertRaisesRegex(ValueError, "hold on linked issue"):
                 with patch.object(review, "check_pr", return_value={"labels": [{"name": "ai-no-merge"}]}):
-                    merge.assert_live_candidate(unstable_pr, HEAD, BASE, status_only=True)
-
-    def test_status_only_policy_reuses_live_evidence_without_merging(self):
-        unstable_pr = {**PR, "mergeable_state": "unstable"}
-        unstable_native = {**NATIVE, "mergeStateStatus": "UNSTABLE"}
-        ref = {"object": {"sha": BASE}}
-        comparison = {"status": "ahead", "behind_by": 0,
-                      "merge_base_commit": {"sha": BASE}}
-        issue = {"number": 3, "labels": [], "body": "spec"}
-        with patch.object(review, "pr", return_value=unstable_pr), \
-             patch.object(review, "check_pr", return_value=issue), \
-             patch.object(review, "manual_acceptance_criteria", return_value=[]), \
-             patch.object(review, "assert_chain_origin"), \
-             patch.object(review, "same_snapshot", return_value=True), \
-             patch.object(review, "required_checks_green", return_value=True), \
-             patch.object(review, "api", side_effect=[ref, comparison, ref, comparison,
-                                                     {"default_branch": "main"}]), \
-             patch.object(merge, "verify_context"), \
-             patch.object(merge, "human_veto"), \
-             patch.object(merge, "native_pr", return_value=unstable_native), \
-             patch.object(merge, "native_strict_checks"), \
-             patch.object(merge, "app_api") as api:
-            self.assertEqual(merge.merge_candidate(dry_run=True), (HEAD, BASE, unstable_pr, 3))
-            api.assert_not_called()
-        with patch.object(review, "pr", return_value=unstable_pr), \
-             patch.object(review, "check_pr", return_value=issue), \
-             patch.object(review, "manual_acceptance_criteria", return_value=[]), \
-             patch.object(review, "assert_chain_origin"), \
-             patch.object(review, "same_snapshot", return_value=True), \
-             patch.object(merge, "app_api") as api:
-            with self.assertRaisesRegex(merge.MergeDeferred, "mergeability"):
-                merge.merge_candidate()
-            api.assert_not_called()
+                    merge.assert_delivery_policy({**PR, "mergeable_state": "unstable"}, HEAD, BASE)
 
     def test_live_candidate(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
@@ -439,8 +404,9 @@ class MergeGateTests(unittest.TestCase):
                 api.assert_not_called()
 
     def test_transient_merge_state_is_deferred_once_per_snapshot(self):
-        with patch.object(review, "check_pr", return_value={}), \
-             patch.object(review, "assert_chain_origin"):
+        with patch.object(review, "check_pr", return_value={"labels": []}), \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             with self.assertRaisesRegex(merge.MergeDeferred, "mergeability") as raised:
                 merge.assert_live_candidate({**PR, "mergeable_state": "blocked"}, HEAD, BASE)
             self.assertEqual(raised.exception.reason, "mergeability")

@@ -79,14 +79,16 @@ merge, but verified closure failures are reported separately.
 Trusted jobs publish `central-ai/engineering-review` and
 `central-ai/merge-eligibility` as commit statuses on the current PR head. The
 first requires a current passing bounded review, the immutable acceptance
-record, unchanged issue and review context, current base, and mandatory
-exact-head CI. Advisory P2/P3 findings can pass; missing or stale evidence
+record, unchanged issue and review context, and the reviewed head and base.
+Advisory P2/P3 findings can pass; missing or stale evidence
 cannot. A manual acceptance criterion leaves engineering green with an
 explicit description while delivery is blocked. The second reuses the trusted
-merge gate in read-only mode, including live `ai-no-merge` labels, human vetoes,
-native strict protection, App permissions, mergeability and head/base checks.
-The existing merge job still repeats its own checks immediately before the
-native squash merge; a historical green status is never its authority.
+AI authorisation policy, including live `ai-no-merge` labels, manual acceptance,
+human vetoes, trusted provenance and the reviewed head and base. Neither status
+assesses aggregate GitHub mergeability, conflicts, branch protection or current
+CI. GitHub owns those checks; the existing merge job independently rechecks
+them immediately before its protected squash merge. A historical green status
+is never the merge gate's authority.
 
 The bounded review publishes statuses after its final handover. The existing
 reconciliation workflow republishes them on consumer CI completion, base
@@ -94,8 +96,8 @@ push, schedule, issue/PR edits and label changes, review decisions and
 discussion changes. Event-specific scans target the affected AI PR; scheduled
 scans repair missed events. Publication runs on pinned central code with a
 `statuses: write` Actions token; the read-only reviewer and consumer setup
-receive no status credential. The merge-policy query uses the same scoped
-App identity as the merge gate. These status writes do not dispatch another
+receive no status credential. Status publication does not mint a merge App
+token. These status writes do not dispatch another
 AI review. The status contexts are informational during this stage; do not
 add `central-ai/merge-eligibility` as a required check or enable native
 auto-merge until hosted invalidation, source restriction, and check ordering
@@ -107,4 +109,6 @@ caller jobs `statuses: write`, and route the metadata events shown in
 `examples/reconcile-review.yml`. Callers that omit the input retain their
 previous behavior and permissions. When pinning an immutable release, update
 both callers to the same reviewed central SHA; do not point one caller at an
-unreleased feature branch.
+unreleased feature branch. Keep the consumer CI contexts required in native
+protection: a green AI status no longer implies passing CI or conflict-free
+mergeability, and the trusted direct merge gate remains authoritative.

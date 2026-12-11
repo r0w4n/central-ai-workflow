@@ -70,8 +70,9 @@ write token must never be available to the model process.
 - Only pinned trusted review and reconciliation jobs may publish the
   `central-ai/engineering-review` and `central-ai/merge-eligibility` commit
   statuses. Their `statuses: write` grant never enters the agent workspace or
-  the tokenless reviewer. The latter status calls the same live merge policy
-  as the trusted merge gate; the gate never trusts a historical status result.
+  the tokenless reviewer. The latter status checks live AI authorisation
+  without minting a merge token or querying GitHub's aggregate mergeability;
+  the gate never trusts a historical status result.
   New PR descriptions have one canonical closing footer derived from trusted
   issue provenance, and the merge gate rejects manipulated closing references.
 - OpenCode receives `OPENCODE_API_KEY`, but no `GH_TOKEN`, `GITHUB_TOKEN`,
