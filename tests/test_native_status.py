@@ -41,6 +41,63 @@ class NativeStatusTests(unittest.TestCase):
         self.assertTrue(issue_reference.valid("Summary\n" + safe + "\n\nCloses #3\n", 3))
         self.assertFalse(issue_reference.valid("Summary\n" + text + "\n\nCloses #3\n", 3))
 
+    def early_draft(self):
+        return {**PR, "draft": True, "changed_files": 0,
+                "user": {"login": ENV["AUTOMATION_PR_AUTHOR"]},
+                "body": "<!-- central-ai-generated-pr -->\n"
+                        "<!-- central-ai-implementation-pending -->\n\nRelated to #3"}
+
+    def test_empty_implementation_draft_publishes_both_statuses_pending(self):
+        p = self.early_draft()
+        with patch.object(status.review, "check_pr", return_value={"number": 3}) as authorised, \
+             patch.object(status, "comments_for", return_value=[]), \
+             patch.object(status, "pending_handover") as handover, \
+             patch.object(status.review, "pr", return_value=p), \
+             patch.object(status, "publish") as published:
+            status.one(p)
+            authorised.assert_called_once_with(p)
+            handover.assert_not_called()
+            self.assertEqual([(c.args[0], c.args[1], c.args[2])
+                              for c in published.call_args_list],
+                             [(HEAD, status.ENGINEERING, "pending"),
+                              (HEAD, status.DELIVERY, "pending")])
+
+    def test_only_verified_empty_draft_defers_closing_reference_validation(self):
+        p = self.early_draft()
+        invalid = (
+            {**p, "draft": False},
+            {**p, "changed_files": 1},
+            {**p, "changed_files": None},
+            {**p, "changed_files": False},
+            {**p, "body": p["body"].replace("Related to #3", "Related to #4")},
+            {**p, "body": "Fixes #9\n" + p["body"]},
+            {**p, "body": p["body"].replace("<!-- central-ai-implementation-pending -->", "")},
+            {**p, "body": p["body"].replace("<!-- central-ai-generated-pr -->", "")},
+        )
+        with patch.object(status.review, "check_pr", return_value={"number": 3}):
+            for invalid_pr in invalid:
+                with self.subTest(pr=invalid_pr):
+                    with self.assertRaisesRegex(ValueError, "issue-closing references"):
+                        status.engineering(invalid_pr, [])
+
+    def test_early_draft_does_not_bypass_authorisation(self):
+        p = self.early_draft()
+        with patch.object(status.review, "check_pr", side_effect=ValueError("Unapproved base")), \
+             patch.object(status, "comments_for", return_value=[]), \
+             patch.object(status.review, "pr", return_value=p), \
+             patch.object(status, "publish") as published:
+            status.one(p)
+            self.assertEqual([c.args[2] for c in published.call_args_list], ["error", "error"])
+
+    def test_published_implementation_uses_normal_review_policy(self):
+        p = {**self.early_draft(), "changed_files": 1,
+             "body": "<!-- central-ai-generated-pr -->\n\nCloses #3"}
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status, "pending_handover", return_value=None) as handover, \
+             patch.object(status.assessments, "latest", return_value=None):
+            self.assertEqual(status.engineering(p, [])[0], "pending")
+            handover.assert_called_once_with(p, [])
+
     def test_engineering_pass_and_manual_acceptance_are_distinct(self):
         with patch.object(status.review, "check_pr", return_value={"number": 3}), \
              patch.object(status.merge, "linked_issue_number", return_value=3), \
