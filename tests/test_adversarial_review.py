@@ -511,6 +511,42 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("review result schema: Invalid review schema", body)
         self.assertNotIn("PRIVATE_MODEL_CONTENT", body)
 
+    def test_acceptance_history_failure_after_valid_schema_fails_closed(self):
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
+               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/not-used",
+               "CENTRAL_SHA": "c" * 40, "PREVIOUS_ASSESSMENT_ID": "0"}
+        for error, expected in (
+            (review.assessments.AcceptancePolicyError("Previous acceptance criterion omitted or reclassified"),
+             "Previous acceptance criterion omitted or reclassified"),
+            (ValueError("PRIVATE_MODEL_CONTENT"), "ValueError"),
+        ):
+            with self.subTest(error=error), patch.dict(os.environ, env), \
+                 patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
+                 patch.object(review, "check_pr", return_value=self.issue), \
+                 patch.object(review, "assert_comment"), \
+                 patch.object(review, "review_context", return_value={}), \
+                 patch.object(review, "context_digest", return_value="digest"), \
+                 patch.object(review, "pages", side_effect=lambda endpoint: [[{"filename": "a.py", "sha": "e" * 40}]] if "/files?" in endpoint else [[]]), \
+                 patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
+                 patch.object(review.assessments, "transition", side_effect=error) as transition, \
+                 patch.object(review.assessments, "record") as record, \
+                 patch.object(review, "chain_decision") as decision, \
+                 patch.object(review, "gh") as gh, \
+                 patch.object(review, "finish") as finish:
+                with self.assertRaisesRegex(ValueError, "Review validation failed"):
+                    review.publish()
+                transition.assert_called_once()
+                record.assert_not_called()
+                decision.assert_not_called()
+                gh.assert_not_called()
+                finish.assert_called_once()
+                body = finish.call_args.args[2]
+                self.assertIn("review: incomplete", body)
+                self.assertIn("acceptance history: " + expected, body)
+                self.assertNotIn("PRIVATE_MODEL_CONTENT", body)
+                self.assertNotIn("central-ai-review-ready", body)
+
     def test_ready_claim_is_durable_before_final_handover_record(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**self.env, "AUTO_ROUND": "1", "REVIEW_SHA": self.sha,
