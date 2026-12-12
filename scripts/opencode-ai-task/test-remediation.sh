@@ -573,5 +573,46 @@ check "failed CI-only retry escalates without a second model call" "grep -q 'act
 OUT="$(env GATE_EPISODE_STATUS=ci-retry GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" GATE_HEAD_RELATION=identical GATE_CI_RETRY_COMPLETE=true GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_ISSUE_STATUS_CATEGORY=started GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_REVISION_STATUS='' GATE_RECOVERY_CHECKPOINT=false bash "$here/remediation-authorise.sh")"
 check "successful CI-only retry closes through normal verification" "grep -q 'action=close-episode' <<<\"$OUT\""
 
+# Exact conflict handoff: the REST projection reports an older base, but
+# the live branch ref and trusted App marker independently identify the pair.
+PIN_HEAD=1111111111111111111111111111111111111111
+PIN_BASE=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export PIN_HEAD PIN_BASE
+export LIVE_BASE="$PIN_BASE" MARKER_AUTHOR='central-ai-publisher[bot]'
+jq --arg head "$PIN_HEAD" '.head.sha=$head | .base.sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" | .base.repo.full_name="r0w4n/example" | .mergeable=null | .mergeable_state="unknown"' \
+  "$fixtures/pull-request.json" >"$tmp/stale-pr.json"
+export STALE_PR="$tmp/stale-pr.json" CONFLICT_ISSUE="$fixtures/issue.json"
+cat >"$tmp/bin/gh" <<'FAKEGH'
+#!/usr/bin/env bash
+case "$*" in
+  *"git/ref/heads/main"*) echo "$LIVE_BASE" ;;
+  *"pulls/42"*) cat "$STALE_PR" ;;
+  *"issues/17"*) cat "$CONFLICT_ISSUE" ;;
+  *"issues/42/comments"*) printf '%s\t%s\t%s\t%s\t%s\n' 9200 "2026-11-27T10:00:00Z" "<!-- central-ai-sync-conflict pr=42 head=$PIN_HEAD base=$PIN_BASE -->" "$MARKER_AUTHOR" "Conflict confirmed" ;;
+  *"check-runs"*) : ;;
+  *) echo "unexpected gh call" >&2; exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/bin/gh"
+exact_gate() {
+  PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
+    REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+    APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 \
+    EXPECTED_CONFLICT_HEAD="$PIN_HEAD" EXPECTED_CONFLICT_BASE="$PIN_BASE" \
+    bash "$here/remediation-gate.sh"
+}
+OUT="$(exact_gate)"
+check "stale REST base accepts trusted exact conflict against live target" "grep -q '^proceed=true' <<<\"\$OUT\""
+if LIVE_BASE=cccccccccccccccccccccccccccccccccccccccc exact_gate >"$tmp/exact.out" 2>"$tmp/exact.err"; then
+  ko "changed live target rejects conflict handoff"
+else
+  check "changed live target rejects conflict handoff" "grep -q 'confirmed conflict base changed' '$tmp/exact.err'"
+fi
+if MARKER_AUTHOR=untrusted-bot exact_gate >"$tmp/exact.out" 2>"$tmp/exact.err"; then
+  ko "untrusted conflict marker rejects handoff"
+else
+  check "untrusted conflict marker rejects handoff" "grep -q 'trusted exact conflict marker missing' '$tmp/exact.err'"
+fi
+
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

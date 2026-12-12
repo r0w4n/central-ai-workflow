@@ -201,8 +201,15 @@ revision and conflict remediation cannot publish a ready PR. The task, handover
 and branch-sync jobs share a per-repository/per-PR queue. Branch synchronization
 rechecks open, same-repository AI provenance, including drafts, under that queue and uses
 GitHub's native update-branch operation with the expected head. Only a
-confirmed dirty mergeability state dispatches conflict remediation; API
-uncertainty leaves the branch unchanged. The App-authored update wakes the
+confirmed dirty mergeability state for the live base dispatches conflict
+remediation. After a native update rejection with stale dirty metadata, a
+bounded exact-SHA Git merge-tree probe in an isolated bare repository can
+independently confirm conflict. It fetches using the caller token with Contents read
+scope, never checks out or executes consumer files, and exposes no App
+publication credential to Git. Only the transport subprocess receives the
+caller token; the merge calculation has neither token. Uncertain probes do not dispatch. The exact
+App-authored conflict marker and authoritative live target ref are checked
+again by the remediation gate before agent work or draft transition. The App-authored update wakes the
 consumer's CI and review obligations, while branch protection and human
 protection and exact-head consumer checks remain authoritative.
 Only a recorded caller opt-in permits recovered automatic merge. It uses the
