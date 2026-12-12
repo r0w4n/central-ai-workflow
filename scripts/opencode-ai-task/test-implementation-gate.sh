@@ -149,6 +149,15 @@ set_issue "$ISSUE_IN_PROGRESS"
 OUT="$(run_gate TRIGGER=dispatch)"
 check "manual dispatch recovery of an interrupted In progress run is authorised" \
   "grep -q '^proceed=true' <<<\"\$OUT\""
+
+# Production uses a GitHub Actions token for dispatch, not the publisher App.
+OUT="$(run_gate TRIGGER=dispatch GATE_SENDER='github-actions[bot]' TRUSTED_RESUME=true AUTOMATION_ACTOR='github-actions[bot]')"
+check "verified bot checkpoint continuation passes live issue gate" "grep -q '^proceed=true' <<<\"\$OUT\""
+OUT="$(run_gate TRIGGER=dispatch GATE_SENDER='github-actions[bot]' TRUSTED_RESUME=false AUTOMATION_ACTOR='github-actions[bot]')"
+check "bot cannot start a fresh implementation" "grep -q '^proceed=false' <<<\"\$OUT\""
+OUT="$(run_gate TRIGGER=dispatch GATE_SENDER='central-ai-publisher[bot]' TRUSTED_RESUME=true AUTOMATION_ACTOR='github-actions[bot]')"
+check "publisher identity cannot authorise a continuation dispatch" "grep -q '^proceed=false' <<<\"\$OUT\""
+
 set_issue "$ISSUE_BACKLOG"
 OUT="$(run_gate TRIGGER=dispatch)"
 check "manual dispatch from Backlog is refused" "grep -q 'dispatch recovery requires' <<<\"\$OUT\""

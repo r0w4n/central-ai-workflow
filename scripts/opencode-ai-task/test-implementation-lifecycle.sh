@@ -196,10 +196,31 @@ out="$(bash "$here/implementation-lifecycle.sh" state)"
 check "in-progress implementation resumes" "grep -qx 'state=resume' <<<'$out'"
 check "resume starts from the checkpoint branch" "grep -qx 'work_head=cccccccccccccccccccccccccccccccccccccccc' <<<'$out'"
 
+# Automatic recovery is narrower than owner recovery. Its authority comes
+# from the live trusted checkpoint record, not merely a resumable branch.
+check "in-progress state alone is not bot authority" "grep -qx 'automatic_resume=false' <<<'$out'"
+printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=checkpoint attempt=1 max=3 head=cccccccccccccccccccccccccccccccccccccccc checkpoint=cccccccccccccccccccccccccccccccccccccccc run=1 -->\n### status"}' >"$tmp/comments.json"
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "matching trusted checkpoint permits automatic continuation" "grep -qx 'automatic_resume=true' <<<'$out'"
+# Simulate a changed checkpoint ref, which must not inherit the old authority.
+export MOCK_CHECKPOINT_HEAD=dddddddddddddddddddddddddddddddddddddddd
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "mismatched checkpoint ref denies automatic continuation" "grep -qx 'automatic_resume=false' <<<'$out'"
+export MOCK_CHECKPOINT_HEAD=cccccccccccccccccccccccccccccccccccccccc
+# Even a matching checkpoint is not authoritative after its recorded budget.
+printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=checkpoint attempt=1 max=1 head=cccccccccccccccccccccccccccccccccccccccc checkpoint=cccccccccccccccccccccccccccccccccccccccc run=1 -->\n### status"}' >"$tmp/comments.json"
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "recorded attempt limit denies automatic continuation" "grep -qx 'automatic_resume=false' <<<'$out'"
+# A user-authored lookalike is never a trusted checkpoint.
+printf '%s\n' '{"id":10,"user":{"login":"r0w4n","type":"User"},"body":"<!-- central-ai-implementation issue=7 phase=checkpoint attempt=1 max=3 head=cccccccccccccccccccccccccccccccccccccccc checkpoint=cccccccccccccccccccccccccccccccccccccccc run=1 -->\n### status"}' >"$tmp/comments.json"
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "user-authored checkpoint marker cannot authorise bot continuation" "grep -qx 'automatic_resume=false' <<<'$out'"
+
 # 3. Exhausted attempt budget does not resume automatically.
 printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=checkpoint attempt=3 max=3 head=cccccccccccccccccccccccccccccccccccccccc checkpoint=cccccccccccccccccccccccccccccccccccccccc run=1 -->\n### status"}' >"$tmp/comments.json"
 out="$(bash "$here/implementation-lifecycle.sh" state)"
 check "exhausted budget is a duplicate" "grep -qx 'state=duplicate' <<<'$out'"
+check "exhausted budget denies automatic continuation" "grep -qx 'automatic_resume=false' <<<'$out'"
 
 # 4. A blocked implementation needs an explicit owner dispatch.
 printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=blocked attempt=3 max=3 head=cccccccccccccccccccccccccccccccccccccccc checkpoint=cccccccccccccccccccccccccccccccccccccccc run=1 -->\n### status"}' >"$tmp/comments.json"
