@@ -59,6 +59,7 @@ jobs:
   eligibility:
     permissions:
       contents: read
+      checks: read
     uses: r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main
     with:
       automation_pr_author: central-ai-publisher[bot]
