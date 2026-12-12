@@ -51,6 +51,11 @@ VALIDATE_RESULT=failure run_notify "$tmp/val.md"
 check "validation failure is reported" \
   "grep -q 'validation (the implementation artifact was rejected)' '$tmp/val.md'"
 
+# Early draft PR preparation failure.
+PREPARE_RESULT=failure run_notify "$tmp/prep.md"
+check "early pull request preparation failure is reported" \
+  "grep -q 'early draft pull request preparation' '$tmp/prep.md'"
+
 # Publication failure.
 run_notify "$tmp/pub.md"
 PUBLISH_RESULT=failure run_notify "$tmp/pub.md"
@@ -76,8 +81,10 @@ check "comment confirms nothing merged or deployed" \
   "grep -q 'Nothing was merged, pushed to .main. or deployed' '$tmp/impl.md'"
 
 IMPLEMENT_RESULT=failure PUBLISH_RESULT=success run_notify "$tmp/recovered.md"
-check "recovered failure identifies the draft checkpoint" \
-  "grep -q 'recoverable checkpoint.*draft pull request' '$tmp/recovered.md'"
+check "recovered failure identifies the preserved checkpoint" \
+  "grep -q 'recoverable checkpoint.*preserved for automatic continuation' '$tmp/recovered.md'"
+check "recovered failure does not request CI or review for incomplete work" \
+  "grep -q 'does not request consumer CI, independent review or a merge' '$tmp/recovered.md'"
 
 # A failing gh call exits non-zero (continue-on-error in the workflow keeps
 # the original failure authoritative).

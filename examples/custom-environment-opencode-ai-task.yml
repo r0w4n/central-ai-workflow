@@ -91,7 +91,8 @@ jobs:
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       setup: true
       # The agent runs focused checks; consumer PR CI runs the full suite.
-      # A validated checkpoint from an interrupted run opens as a draft PR.
+      # The draft PR is created before the agent. An interrupted run keeps its
+      # validated checkpoint on a separate branch and resumes automatically.
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       # Required for revision and remediation modes so branch pushes trigger

@@ -49,7 +49,7 @@ step_range() { # echoes "start end" of the named step inside the workflow
 }
 
 # --- Stages exist --------------------------------------------------------------
-for job in authorise implement validate publish notify; do
+for job in authorise prepare implement validate publish notify; do
   job_block "$job" | grep -qv '^0 0$' && ok "stage job present: $job" \
     || ko "stage job present: $job"
 done
@@ -263,6 +263,50 @@ else
   ko "caller setup checkout drops persisted credentials"
 fi
 
+# --- Early draft PR and implementation recovery --------------------------------
+assert_in "$workflow" "implementation state is resolved before the trigger gate" \
+  'implementation-lifecycle\.sh state'
+assert_in "$workflow" "the early draft PR is prepared before implementation" \
+  'implementation-lifecycle\.sh prepare'
+assert_in "$workflow" "a bot dispatch is authorised only for a verified resume" \
+  'TRUSTED_RESUME="\$\{TRUSTED_RESUME\}" AUTOMATION_ACTOR='
+assert_in "$here/authorise.sh" "trusted resume is limited to dispatch" \
+  '\[ "\$\{trigger\}" != dispatch \]'
+assert_in "$workflow" "incomplete implementation dispatches a bounded continuation" \
+  'Reconcile incomplete implementation'
+assert_in "$workflow" "continuation is dispatched through the caller workflow" \
+  'actions/workflows/\$\{CALLER_WORKFLOW\}/dispatches'
+assert_in "$workflow" "continuation stops when the checkpoint did not advance" \
+  'continuing would repeat unchanged work'
+assert_in "$workflow" "continuation stops when the attempt budget is exhausted" \
+  'bounded implementation attempt budget is exhausted'
+assert_in "$here/publish-pr.sh" "incomplete work never reaches the pull-request branch" \
+  'Incomplete work never reaches the PR branch'
+assert_in "$here/publish-pr.sh" "completed work updates the existing early pull request" \
+  'Completed implementation published to draft pull request'
+assert_in "$here/implementation-lifecycle.sh" "the early PR is a draft marker commit, not placeholder code" \
+  'placeholder application'
+assert_in "$here/implementation-lifecycle.sh" "the initial status records model and effort" \
+  'Model and effort'
+assert_in "$here/implementation-lifecycle.sh" "the initial status records timeout and retry policy" \
+  'Retry policy'
+pb="$(job_block prepare)"; ib="$(job_block implement)"
+if [ "${pb%% *}" -gt 0 ] && [ "${pb%% *}" -lt "${ib%% *}" ]; then
+  ok "the draft PR job runs before the implementation job"
+else
+  ko "the draft PR job runs before the implementation job"
+fi
+if sed -n "${pb%% *},${pb##* }p" "$workflow" | grep -q 'contents: write'; then
+  ok "the early PR job can create the task branch"
+else
+  ko "the early PR job can create the task branch"
+fi
+if sed -n "${ib%% *},${ib##* }p" "$workflow" | grep -q 'contents: write'; then
+  ko "the implementation job still has no write permissions"
+else
+  ok "the implementation job still has no write permissions"
+fi
+
 # --- Agent working directory ----------------------------------------------------
 assert_in "$workflow" "target checkout is the runner workspace root" \
   'path: \.$'
@@ -279,9 +323,9 @@ assert_in "$workflow" "agent logs the resolved repository root" \
 [ "$(grep -c "persist-credentials: false" "$workflow")" -ge 3 ] &&
   ok "every checkout drops persisted credentials" ||
   ko "every checkout drops persisted credentials"
-[ "$(grep -c "ref: \${{ needs.authorise.outputs.base_sha }}" "$workflow")" -eq 3 ] &&
-  ok "implement/validate/publish check out the pinned base revision" ||
-  ko "implement/validate/publish check out the pinned base revision"
+[ "$(grep -c 'ref: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}' "$workflow")" -eq 3 ] &&
+  ok "implement/validate/publish check out the pinned work head" ||
+  ko "implement/validate/publish check out the pinned work head"
 
 os="$(step_range "Implement the task")"; o_start=${os%% *}; o_end=${os##* }
 if sed -n "${o_start},${o_end}p" "$workflow" | grep -qE "GH_TOKEN|github\.token|GITHUB_TOKEN"; then
@@ -542,7 +586,7 @@ assert_in "$here/validate-changes.sh" \
 assert_not_in "$workflow" "no deploy actions" "deploy-pages"
 
 # --- Gate scripts executable ---------------------------------------------------
-for s in authorise.sh authorise-revision.sh dedup-check.sh revision-gate.sh revision-status.sh checkpoint-on-failure.sh consumer-setup-actions.sh export-changes.sh validate-changes.sh apply-validated.sh redact.sh select-model.sh verify-trusted-checkout.sh; do
+for s in authorise.sh authorise-revision.sh dedup-check.sh revision-gate.sh revision-status.sh checkpoint-on-failure.sh consumer-setup-actions.sh export-changes.sh validate-changes.sh apply-validated.sh redact.sh select-model.sh verify-trusted-checkout.sh implementation-lifecycle.sh; do
   if [ -x "$here/$s" ]; then ok "gate script executable: $s"; else ko "gate script executable: $s"; fi
 done
 

@@ -142,6 +142,19 @@ class Lifecycle(unittest.TestCase):
             sync.run()
             gh.assert_not_called()
 
+    def test_implementation_checkpoint_is_deferred_without_mutation(self):
+        pending = {**PR, "draft": True,
+                   "body": PR["body"] + "\n<!-- central-ai-implementation-pending -->"}
+        comment = {"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                   "body": f"<!-- central-ai-implementation issue=3 phase=checkpoint attempt=1 max=3 head={HEAD} checkpoint={HEAD} run=1 -->\n### status"}
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", return_value=pending), \
+                patch.object(sync.review, "api", side_effect=[pending, {"status": "diverged"}]), \
+                patch.object(sync.review, "pages", return_value=[[comment]]), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+            gh.assert_not_called()
+
     def test_idle_draft_can_merge_without_promotion(self):
         draft = {**PR, "draft": True, "mergeable": True}
         updated = copy.deepcopy(draft)

@@ -16,6 +16,9 @@
 #                     pr-summary.md, issue-title.txt)
 #   BRANCH, ISSUE_NUMBER, BASE_SHA, DEFAULT_BRANCH
 #   PR_DRAFT          must be true; trusted bounded review owns handover
+#   PR_CHECKPOINT     true when this is an incomplete implementation checkpoint
+#   PR_NUMBER, PR_HEAD  the early draft PR and its pinned head (0/empty legacy)
+#   CHECKPOINT_BRANCH separate branch that preserves incomplete work
 #   USING_APP_TOKEN   "true" when GH_TOKEN is a GitHub App installation token;
 #                     adjusts the automation notes in the pull request body
 #   GH_TOKEN          write token (via askpass; not stored anywhere)
@@ -44,7 +47,10 @@ USING_APP_TOKEN="${USING_APP_TOKEN:-false}"
 PR_BODY_FILE="${PR_BODY_FILE:-${RUNNER_TEMP:-/tmp}/opencode-pr-body.md}"
 TASK_MODE="${TASK_MODE:-implementation}"
 PR_NUMBER="${PR_NUMBER:-0}"
+PR_HEAD="${PR_HEAD:-}"
 COMMENT_ID="${COMMENT_ID:-0}"
+PR_CHECKPOINT="${PR_CHECKPOINT:-false}"
+CHECKPOINT_BRANCH="${CHECKPOINT_BRANCH:-ai/checkpoint/issue-${ISSUE_NUMBER}}"
 PUBLICATION_RESULT_FILE="${PUBLICATION_RESULT_FILE:-${RUNNER_TEMP:-/tmp}/opencode-publication-result}"
 
 fail() { echo "::error::$1" >&2; exit 1; }
@@ -61,6 +67,10 @@ if [ "${TASK_MODE}" != implementation ]; then
 fi
 case "${PR_DRAFT}" in true) ;; *) fail "agent PRs must be drafts until trusted handover" ;; esac
 case "${USING_APP_TOKEN}" in true|false) ;; *) fail "USING_APP_TOKEN must be true or false" ;; esac
+case "${PR_CHECKPOINT}" in true|false) ;; *) fail "PR_CHECKPOINT must be true or false" ;; esac
+if [ "${TASK_MODE}" = implementation ] && [ "${PR_NUMBER}" -gt 0 ] && ! [[ "${PR_HEAD:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  fail "PR_HEAD is required when publishing to an existing pull request"
+fi
 
 # --- Validate the artifact metadata BEFORE any push ---------------------------
 META="${ARTIFACT_DIR}/meta.json"
@@ -283,6 +293,77 @@ if [ "${TASK_MODE}" != implementation ]; then
     verify_live_target
   fi
 else
+  if [ "${PR_NUMBER}" -gt 0 ]; then
+    # The early draft PR already exists. Re-verify its exact pinned state; the
+    # implementation branch is only advanced for completed work.
+    PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" || fail "could not re-read pull request #${PR_NUMBER}"
+    [ "$(jq -r '.state // ""' <<<"${PR_DATA}")" = open ] || fail "pull request is no longer open"
+    [ "$(jq -r '.merged // false' <<<"${PR_DATA}")" = false ] || fail "pull request is already merged"
+    [ "$(jq -r '.draft // false' <<<"${PR_DATA}")" = true ] || fail "pull request left draft; owner handover owns it"
+    [ "$(jq -r '.base.ref // ""' <<<"${PR_DATA}")" = "${DEFAULT_BRANCH}" ] || fail "pull request base changed"
+    [ "$(jq -r '.head.repo.full_name // ""' <<<"${PR_DATA}")" = "${REPOSITORY}" ] || fail "pull request head repository changed"
+    [ "$(jq -r '.head.ref // ""' <<<"${PR_DATA}")" = "${BRANCH}" ] || fail "pull request head branch changed"
+    [ "$(jq -r '.head.sha // ""' <<<"${PR_DATA}")" = "${PR_HEAD}" ] || fail "pull request head changed while the implementation was running"
+
+    REMOTE_HEAD="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${BRANCH}" | awk 'NR == 1 {print $1}')"
+    [ "${REMOTE_HEAD}" = "${PR_HEAD}" ] || fail "remote pull-request branch changed while the implementation was running"
+    git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${PR_HEAD}" HEAD ||
+      fail "the implementation does not descend from the early pull-request head"
+
+    if [ "${PR_CHECKPOINT}" = true ]; then
+      # Incomplete work never reaches the PR branch: that would start consumer
+      # CI, previews, review and CI remediation for an unfinished change.
+      REMOTE_CHECKPOINT="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${CHECKPOINT_BRANCH}" | awk 'NR == 1 {print $1}')"
+      if [ -n "${REMOTE_CHECKPOINT}" ] && [ "${REMOTE_CHECKPOINT}" != "${BASE_SHA}" ]; then
+        fail "checkpoint branch changed while the implementation was running"
+      fi
+      git -C "${PUBLISH_WORK}" push --no-verify \
+        publish-origin "HEAD:refs/heads/${CHECKPOINT_BRANCH}" ||
+        fail "checkpoint push was rejected because the checkpoint branch changed"
+      NEW_HEAD="$(git -C "${PUBLISH_WORK}" rev-parse HEAD)"
+      CONFIRMED_CHECKPOINT="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${CHECKPOINT_BRANCH}" | awk 'NR == 1 {print $1}')"
+      [ "${CONFIRMED_CHECKPOINT}" = "${NEW_HEAD}" ] || fail "checkpoint push could not be confirmed"
+      if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        echo "checkpoint_published=true" >>"${GITHUB_OUTPUT}"
+        echo "checkpoint_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+        echo "implementation_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+        echo "implementation_outcome=checkpoint" >>"${GITHUB_OUTPUT}"
+      fi
+      cleanup
+      echo "CHECKPOINT_HEAD=${NEW_HEAD}"
+      echo "::notice::Incomplete checkpoint preserved on ${CHECKPOINT_BRANCH}; the draft pull request was not updated."
+      exit 0
+    fi
+
+    git -C "${PUBLISH_WORK}" push --no-verify \
+      publish-origin "HEAD:refs/heads/${BRANCH}" ||
+      fail "implementation push was rejected because the PR branch changed"
+    NEW_HEAD="$(git -C "${PUBLISH_WORK}" rev-parse HEAD)"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "published_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+    fi
+    verify_published_head "${NEW_HEAD}" "${PR_HEAD}" ||
+      fail "the completed implementation could not be confirmed on the pull request"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "implementation_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
+      echo "implementation_outcome=completed" >>"${GITHUB_OUTPUT}"
+    fi
+    if ! gh api -X PATCH "repos/${REPOSITORY}/pulls/${PR_NUMBER}" -F body=@"${PR_BODY_FILE}" >/dev/null; then
+      echo "::warning::The completed implementation was pushed but the pull request body could not be updated."
+    fi
+    {
+      echo "commit_sha=${NEW_HEAD}"
+      echo "pr_url=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
+    } >"${PUBLICATION_RESULT_FILE}"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "implementation_completed=true" >>"${GITHUB_OUTPUT}"
+    fi
+    cleanup
+    echo "PR_URL=https://github.com/${REPOSITORY}/pull/${PR_NUMBER}"
+    echo "COMMIT_SHA=${NEW_HEAD}"
+    echo "::notice::Completed implementation published to draft pull request #${PR_NUMBER}."
+    exit 0
+  fi
   git -C "${PUBLISH_WORK}" push --no-verify publish-origin "${BRANCH}:${BRANCH}" ||
     fail "pushing ${BRANCH} failed"
 fi

@@ -19,6 +19,8 @@
 #   EVENT_STATUS_FROM_CATEGORY     category the event moved the issue from
 #   EVENT_ISSUE_UPDATED_AT         issue.updated_at of the event payload (ISO)
 #   AUTHORISED_USER                login allowed to author and trigger
+#   TRUSTED_RESUME                 true only for a verified checkpoint resume
+#   AUTOMATION_ACTOR               approved automation login for that resume
 #   ASSIGNMENT_WINDOW_SECONDS      assignment events this many seconds before
 #                                  the transition are treated as its cause
 #                                  (default 15)
@@ -105,6 +107,8 @@ DECISION="$(GATE_REQUIRED_AUTHOR="${AUTHORISED_USER}" \
   GATE_EVENT_STATUS_CATEGORY="${EVENT_STATUS_CATEGORY:-}" \
   GATE_EVENT_STATUS_FROM_CATEGORY="${EVENT_STATUS_FROM_CATEGORY:-}" \
   GATE_ASSIGNMENT_TRIGGERED="${ASSIGNMENT_TRIGGERED}" \
+  GATE_TRUSTED_RESUME="${TRUSTED_RESUME:-false}" \
+  GATE_AUTOMATION_ACTOR="${AUTOMATION_ACTOR:-}" \
   bash "$(dirname "$0")/authorise.sh")"
 
 printf '%s\n' "${DECISION}"

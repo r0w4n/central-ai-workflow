@@ -34,6 +34,8 @@
 #                            (accepted = a revision run is still in flight)
 #   GATE_REVIEW_ACTIVE       true while the latest independent review claim
 #                            is in progress and not stale
+#   GATE_IMPLEMENTATION_PENDING  true while the early draft PR records an
+#                            incomplete implementation (CI is not authoritative)
 #   GATE_NOW                 epoch seconds now (test injection)
 #   GATE_STALE_SECONDS       in-progress state older than this is abandoned
 #
@@ -83,6 +85,13 @@ case "${GATE_REMEDIATION_EVENT:-}" in
   checks-failed | checks-passed) ;;
   *) deny "remediation_event must be checks-failed or checks-passed" silent ;;
 esac
+
+# Incomplete implementation recovery owns this PR. Passing CI on a checkpoint
+# is never evidence that the acceptance criteria are met, and failing CI must
+# not start a separate remediation agent while implementation is resumable.
+if [ "${GATE_IMPLEMENTATION_PENDING:-false}" = true ]; then
+  deny "implementation recovery is still in progress; CI remediation does not apply" silent
+fi
 
 # --- Pull-request provenance (same trust level as manual revisions) ----------
 [ "${GATE_PR_STATE:-}" = open ] || deny "pull request is not open"

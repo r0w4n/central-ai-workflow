@@ -114,8 +114,10 @@ write token must never be available to the model process.
   artifact path. It has no publication credential. A checkpoint is never
   trusted because it was committed; fresh-runner validation applies every
   protected-path, mode, integrity, and pinned-base check before publication.
-  A recovered initial task opens a draft PR only. A later independent-review
-  handover may use the separate trusted merge gate after caller opt-in.
+  An incomplete initial implementation is preserved on a separate checkpoint
+  branch and never updates the draft PR branch. Only a completed implementation
+  does, after which a later independent-review handover may use the separate
+  trusted merge gate after caller opt-in.
 - Validation uses a fresh pinned target checkout and trusted central script.
   It disables hooks and credential helpers before applying patches, performs
   text and resulting-tree checks, and regenerates the validated artifact.
@@ -129,7 +131,9 @@ write token must never be available to the model process.
   supplies its token through `GIT_ASKPASS`. Revision mode requires App
   credentials and uses a non-force push after proving the new head
   descends from the pinned head; a concurrent update therefore fails instead
-  of being overwritten. Initial mode creates one draft PR and
+  of being overwritten. Initial mode creates or reuses one early draft PR; a
+  completed implementation updates it, while an incomplete checkpoint is
+  pushed only to its separate checkpoint branch. It
   preserves the validated branch after an uncertain PR-create response. It
   reconciles an already-created PR before reporting failure; it never deletes
   a branch merely because an API response failed.

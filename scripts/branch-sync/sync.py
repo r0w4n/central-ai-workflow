@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
 import review
-from recovery_policy import eligible, active_for, REMEDIATION, trusted
+from recovery_policy import eligible, active_for, REMEDIATION, trusted, checkpoint_recovered
 
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -177,6 +177,14 @@ def run():
         if busy(p):
             outcome(n, "deferred", "active AI work")
             return
+        body = p.get("body") or ""
+        if ("<!-- central-ai-implementation-pending -->" in body
+                or "<!-- central-ai-checkpoint-pending -->" in body
+                or "**Incomplete recovery checkpoint.**" in body):
+            comments = [c for page in review.pages(f"{review.repo()}/issues/{n}/comments?per_page=100") for c in page]
+            if not checkpoint_recovered(p, comments):
+                outcome(n, "deferred", "implementation recovery in progress")
+                return
         for settle in range(6):
             p = current(n)
             if p["head"]["sha"] != head or base_tip() != base:

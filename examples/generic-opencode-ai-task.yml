@@ -97,6 +97,9 @@ jobs:
       # setup: true
       # Optional fresh code graph for coding agents (default false).
       # graphify: true
+      # Optional: bound automatic implementation checkpoint continuations
+      # (default 3; the caller's workflow_dispatch inputs are reused).
+      # implementation_max_attempts: '3'
       # Initial PRs always start in draft. The bounded review chain marks
       # successful work ready after required checks and review pass.
     secrets:

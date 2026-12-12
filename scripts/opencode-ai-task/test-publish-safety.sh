@@ -345,6 +345,79 @@ FAKE_BRANCH=1 FAKE_PRS=0 PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/exam
   bash "$here/dedup-check.sh" 5 >/dev/null 2>&1 && DEDUP3_RC=0 || DEDUP3_RC=$?
 check "stale branch surfaces an error (dedup exit 2)" "[ '$DEDUP3_RC' -eq 2 ]"
 
+# ------------------- early draft PR: checkpoint vs completed publication ------
+TRUSTED="$tmp/early-trusted"
+make_trusted_repo "$TRUSTED"
+EARLY_BASE="$(git -C "$TRUSTED" rev-parse HEAD)"
+make_artifact "$tmp/early-art" "$TRUSTED"
+jq -c '.pr_number = 5' "$tmp/early-art/meta.json" >"$tmp/early-meta.json" &&
+  mv "$tmp/early-meta.json" "$tmp/early-art/meta.json"
+printf 'Early test issue\n' >"$tmp/early-art/issue-title.txt"
+printf 'Checkpoint summary for the remaining work.\n' >"$tmp/early-art/pr-summary.md"
+(
+  cd "$tmp/early-art"
+  shasum -a 256 patches/*.patch meta.json pr-summary.md issue-title.txt >SHA256SUMS
+)
+ARTIFACT_DIR="$tmp/early-art" TRUSTED_REPO="$TRUSTED" BASE_SHA="$EARLY_BASE" \
+  BRANCH=ai/issue-5 ISSUE_NUMBER=5 PR_NUMBER=5 WORK_DIR="$tmp/early-work" \
+  bash "$here/apply-validated.sh" >"$tmp/early-apply.out"
+EARLY_WORK="$(sed -n 's/^WORK=//p' "$tmp/early-apply.out")"
+(
+  cd "$EARLY_WORK"
+  git config user.email publish@example.com
+  git config user.name publish
+)
+EARLY_BARE="$tmp/early-bare.git"
+git clone -q --bare "$TRUSTED" "$EARLY_BARE"
+git --git-dir="$EARLY_BARE" update-ref refs/heads/ai/issue-5 "$EARLY_BASE"
+mkdir -p "$tmp/early-bin"
+cat >"$tmp/early-bin/gh" <<FAKEGH
+#!/bin/sh
+echo "\$@" >>"$tmp/early-gh.log"
+jqexpr=""; prev=""
+for a in "\$@"; do [ "\$prev" = "--jq" ] && jqexpr="\$a"; prev="\$a"; done
+if [ "\${1:-}" = api ] && printf '%s ' "\$@" | grep -q -- '-X PATCH'; then
+  for a in "\$@"; do case "\$a" in body=@*) cp "\${a#body=@}" "$tmp/early-pr-body.md" ;; esac; done
+  exit 0
+fi
+case "\$1 \$2" in
+  "api repos/"*)
+    head="\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)"
+    json="\$(printf '{"state":"open","merged":false,"draft":true,"base":{"ref":"main"},"head":{"ref":"ai/issue-5","sha":"%s","repo":{"full_name":"r0w4n/example"}}}' "\$head")"
+    if [ -n "\$jqexpr" ]; then printf '%s' "\$json" | jq -r "\$jqexpr"; else printf '%s\n' "\$json"; fi
+    ;;
+  *) exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/early-bin/gh"
+: >"$tmp/early-gh.log"
+rm -f "$tmp/early-pr-body.md"
+PATH="$tmp/early-bin:$PATH" GH_TOKEN="$DUMMY_TOKEN" \
+  PUBLISH_WORK="$EARLY_WORK" ARTIFACT_DIR="$tmp/early-art" \
+  BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$EARLY_BASE" DEFAULT_BRANCH=main \
+  REPOSITORY=r0w4n/example REMOTE_URL="$EARLY_BARE" PR_NUMBER=5 PR_HEAD="$EARLY_BASE" \
+  PR_CHECKPOINT=true PR_DRAFT=true PR_BODY_FILE="$tmp/early-new-body.md" \
+  bash "$here/publish-pr.sh" >"$tmp/early-checkpoint.out" 2>"$tmp/early-checkpoint.err" && ECRC=0 || ECRC=$?
+check "incomplete checkpoint publication succeeds" "[ '$ECRC' -eq 0 ]"
+check "incomplete checkpoint leaves the pull-request branch untouched" \
+  "[ \"\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)\" = '$EARLY_BASE' ]"
+check "incomplete checkpoint is preserved on the checkpoint branch" \
+  "[ \"\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/checkpoint/issue-5)\" = \"\$(git -C '$EARLY_WORK' rev-parse HEAD)\" ]"
+check "incomplete checkpoint does not edit the pull request" "[ ! -f '$tmp/early-pr-body.md' ]"
+check "incomplete checkpoint creates no second pull request" "! grep -q 'pr create' '$tmp/early-gh.log'"
+
+PATH="$tmp/early-bin:$PATH" GH_TOKEN="$DUMMY_TOKEN" \
+  PUBLISH_WORK="$EARLY_WORK" ARTIFACT_DIR="$tmp/early-art" \
+  BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$EARLY_BASE" DEFAULT_BRANCH=main \
+  REPOSITORY=r0w4n/example REMOTE_URL="$EARLY_BARE" PR_NUMBER=5 PR_HEAD="$EARLY_BASE" \
+  PR_CHECKPOINT=false PR_DRAFT=true PR_BODY_FILE="$tmp/early-new-body.md" \
+  bash "$here/publish-pr.sh" >"$tmp/early-complete.out" 2>"$tmp/early-complete.err" && ECRC2=0 || ECRC2=$?
+check "completed implementation publication succeeds" "[ '$ECRC2' -eq 0 ]"
+check "completed implementation advances the existing pull-request branch" \
+  "[ \"\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)\" = \"\$(git -C '$EARLY_WORK' rev-parse HEAD)\" ]"
+check "completed implementation replaces the pending body" \
+  "grep -q 'Closes #5' '$tmp/early-pr-body.md' && ! grep -q 'implementation-pending' '$tmp/early-pr-body.md'"
+
 echo
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

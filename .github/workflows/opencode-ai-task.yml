@@ -1,7 +1,10 @@
 name: OpenCode AI task (reusable)
 
 # Shared isolated stages for initial implementation, PR revision and automated
-# CI-failure remediation: authorise -> implement -> validate -> publish.
+# CI-failure remediation: authorise -> prepare (initial implementation only)
+# -> implement -> validate -> publish. The draft pull request exists before the
+# initial implementation agent starts, and incomplete checkpoints are preserved
+# off the pull-request branch so they cannot trigger consumer CI or review.
 # Consumer build, test, cache and preview behavior remains in the caller
 # repository.
 #
@@ -44,6 +47,11 @@ on:
         type: string
       remediation_max_attempts:
         description: Maximum automatic remediation attempts per failure episode
+        required: false
+        default: '3'
+        type: string
+      implementation_max_attempts:
+        description: Maximum bounded implementation runs, including automatic checkpoint resumes
         required: false
         default: '3'
         type: string
@@ -212,6 +220,10 @@ jobs:
       max_attempts: ${{ steps.decision.outputs.max_attempts }}
       episode_sha: ${{ steps.decision.outputs.episode_sha }}
       failed_checks: ${{ steps.decision.outputs.failed_checks }}
+      model: ${{ steps.model.outputs.model }}
+      model_variant: ${{ steps.model.outputs.variant }}
+      complexity: ${{ steps.model.outputs.complexity }}
+      resume: ${{ steps.decision.outputs.resume }}
     steps:
       - name: Check out trusted central automation
         uses: actions/checkout@v7
@@ -242,6 +254,7 @@ jobs:
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
           INPUT_REMEDIATION_EVENT: ${{ inputs.remediation_event }}
           INPUT_REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
+          INPUT_IMPLEMENTATION_MAX_ATTEMPTS: ${{ inputs.implementation_max_attempts }}
           INPUT_REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
           EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
@@ -266,36 +279,58 @@ jobs:
 
           if [ "${TASK_MODE}" = implementation ]; then
             ISSUE_NUMBER="${INPUT_ISSUE_NUMBER}"
+            export ISSUE_NUMBER
             [[ "${ISSUE_NUMBER}" =~ ^[0-9]+$ ]] || {
               echo "::error::issue_number must be numeric in implementation mode"
               exit 1
             }
+            # Resolve the durable implementation state before the trigger gate:
+            # an automatic dispatch may resume a verified checkpoint, and that
+            # fact is the only reason a bot sender is allowed to dispatch.
+            IMPL_STATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" \
+              BRANCH="ai/issue-${ISSUE_NUMBER}" DEFAULT_BRANCH="${APPROVED_BASE_BRANCH}" \
+              MAX_ATTEMPTS="${INPUT_IMPLEMENTATION_MAX_ATTEMPTS}" \
+              TRIGGER="${GATE_TRIGGER}" SENDER="${GATE_SENDER}" AUTHORISED_USER="${AUTHORISED_USER}" \
+              bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh state)"
+            echo "${IMPL_STATE_OUT}"
+            IMPL_STATE="$(sed -n 's/^state=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_REASON="$(sed -n 's/^reason=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_PR_NUMBER="$(sed -n 's/^pr_number=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_WORK_HEAD="$(sed -n 's/^work_head=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_CHECKPOINT="$(sed -n 's/^checkpoint_head=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_ATTEMPT="$(sed -n 's/^attempt=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_MAX="$(sed -n 's/^max_attempts=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_PHASE="$(sed -n 's/^phase=//p' <<<"${IMPL_STATE_OUT}")"
+            IMPL_STATUS_COMMENT="$(sed -n 's/^status_comment_id=//p' <<<"${IMPL_STATE_OUT}")"
+            TRUSTED_RESUME=false
+            [ "${IMPL_STATE}" = resume ] && TRUSTED_RESUME=true
             # implementation-gate.sh fetches the LIVE issue (a stale, delayed
             # or redelivered event must not start an agent), correlates
             # status_changed events with the issue-event timeline so GitHub's
             # automatic assignment transitions never start an agent, and
             # applies the pure trigger policy in authorise.sh. Dispatch
             # recovery by the authorised user revalidates the same fields.
-            GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+            GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" \
               TRIGGER="${GATE_TRIGGER}" \
               EVENT_LABEL="${GATE_EVENT_LABEL}" \
               EVENT_STATUS_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS:-null}")" \
               EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
               EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
               AUTHORISED_USER="${AUTHORISED_USER}" GATE_SENDER="${GATE_SENDER}" \
+              TRUSTED_RESUME="${TRUSTED_RESUME}" AUTOMATION_ACTOR="${EXPECTED_PR_AUTHOR}" \
               bash automation/scripts/opencode-ai-task/implementation-gate.sh)"
             echo "${GATE_OUT}"
             PROCEED="$(sed -n 's/^proceed=\([a-z]*\).*/\1/p' <<<"${GATE_OUT}")"
             REASON="$(sed -n 's/^proceed=[a-z]* reason=\(.*\)$/\1/p' <<<"${GATE_OUT}")"
             if [ "${PROCEED}" = true ]; then
-              DEDUP_RC=0
-              bash automation/scripts/opencode-ai-task/dedup-check.sh "${ISSUE_NUMBER}" || DEDUP_RC=$?
-              if [ "${DEDUP_RC}" -eq 3 ]; then
-                PROCEED=false
-                REASON="duplicate: active branch and pull request exist"
-              elif [ "${DEDUP_RC}" -ne 0 ]; then
-                exit "${DEDUP_RC}"
-              fi
+              case "${IMPL_STATE}" in
+                fresh | resume) ;;
+                duplicate)
+                  PROCEED=false
+                  REASON="duplicate: ${IMPL_REASON}"
+                  ;;
+                *) echo "::error::${IMPL_REASON}"; exit 1 ;;
+              esac
             fi
             # Lifecycle: the agent is implementing this issue. GitHub moves a
             # linked issue to In review when the AI pull request is published
@@ -307,7 +342,7 @@ jobs:
               CLAIM_ID="$(sed -n 's/^claim_id=//p' <<<"${CLAIM_OUT}")"
               CLAIM_SHA="$(sed -n 's/^claim_sha256=//p' <<<"${CLAIM_OUT}")"
               [[ "${CLAIM_ID}" =~ ^[1-9][0-9]*$ && "${CLAIM_SHA}" =~ ^[0-9a-f]{64}$ ]] || exit 1
-              REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+              REPOSITORY="${GITHUB_REPOSITORY}" \
                 STATUS="In progress" GH_TOKEN="${GH_TOKEN}" \
                 bash automation/scripts/opencode-ai-task/set-issue-status.sh || true
             fi
@@ -318,11 +353,17 @@ jobs:
               echo "issue_number=${ISSUE_NUMBER}"
               echo "issue_claim_id=${CLAIM_ID:-}"
               echo "issue_claim_sha256=${CLAIM_SHA:-}"
-              echo "pr_number=0"
+              echo "pr_number=${IMPL_PR_NUMBER:-0}"
               echo "comment_id=0"
-              echo "status_comment_id="
+              echo "status_comment_id=${IMPL_STATUS_COMMENT:-}"
               echo "branch=ai/issue-${ISSUE_NUMBER}"
               echo "base_sha=${GITHUB_SHA}"
+              echo "resume=${TRUSTED_RESUME}"
+              echo "work_head=${IMPL_WORK_HEAD:-}"
+              echo "checkpoint_head=${IMPL_CHECKPOINT:-}"
+              echo "attempt=${IMPL_ATTEMPT:-0}"
+              echo "max_attempts=${IMPL_MAX:-${INPUT_IMPLEMENTATION_MAX_ATTEMPTS}}"
+              echo "phase=${IMPL_PHASE:-none}"
             } >>"${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -455,6 +496,37 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Resolve implementation model and reasoning effort
+        id: model
+        if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode == 'implementation' && inputs.dry_run == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.decision.outputs.issue_number }}
+          ISSUE_CLAIM_ID: ${{ steps.decision.outputs.issue_claim_id }}
+          ISSUE_CLAIM_SHA256: ${{ steps.decision.outputs.issue_claim_sha256 }}
+        run: |
+          set -euo pipefail
+          issue_file="${RUNNER_TEMP}/implementation-issue.json"
+          spec_file="${RUNNER_TEMP}/implementation-issue-spec.md"
+          python3 automation/scripts/adversarial-review/issue_contract.py read \
+            "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256}" >"${issue_file}"
+          jq -r '"# " + .title + "\n\n" + (.body // "")' "${issue_file}" >"${spec_file}"
+          selection="$(SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${issue_file}" \
+            MODEL_CONFIG=automation/config/models.conf \
+            bash automation/scripts/opencode-ai-task/select-model.sh)"
+          model="$(sed -n 's/^model=//p' <<<"${selection}")"
+          variant="$(sed -n 's/^variant=//p' <<<"${selection}")"
+          complexity="$(sed -n 's/^complexity=//p' <<<"${selection}")"
+          [ -n "${model}" ] && [ "${variant}" = high ] && [ -n "${complexity}" ] || {
+            echo "::error::Model selection failed closed"; exit 1
+          }
+          {
+            echo "model=${model}"
+            echo "variant=${variant}"
+            echo "complexity=${complexity}"
+          } >>"${GITHUB_OUTPUT}"
+          echo "::notice title=Selected AI model::${model}#${variant} (complexity: ${complexity})"
+
       - name: Mint scoped draft-transition token
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode != 'implementation' && steps.decision.outputs.action == 'remediate' && steps.decision.outputs.pr_kind != 'dependabot' && inputs.dry_run == false
         id: draft-token
@@ -517,12 +589,85 @@ jobs:
           USING_APP_TOKEN: ${{ secrets.APP_ID != '' && secrets.APP_PRIVATE_KEY != '' && 'true' || 'false' }}
         run: bash automation/scripts/opencode-ai-task/check-publish-permissions.sh
 
+  prepare:
+    name: B. Prepare draft pull request before implementation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: authorise
+    if: needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.authorise.outputs.task_mode == 'implementation'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.lifecycle.outputs.pr_number }}
+      pr_url: ${{ steps.lifecycle.outputs.pr_url }}
+      pr_head: ${{ steps.lifecycle.outputs.pr_head }}
+      work_head: ${{ steps.lifecycle.outputs.work_head }}
+      checkpoint_head: ${{ steps.lifecycle.outputs.checkpoint_head }}
+      previous_checkpoint: ${{ steps.lifecycle.outputs.previous_checkpoint }}
+      attempt: ${{ steps.lifecycle.outputs.attempt }}
+      max_attempts: ${{ steps.lifecycle.outputs.max_attempts }}
+      status_comment_id: ${{ steps.lifecycle.outputs.status_comment_id }}
+    steps:
+      - name: Check out trusted central automation
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify trusted automation revision
+        env:
+          AUTOMATION_REPO: ${{ github.workspace }}/automation
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Mint early pull request token
+        id: app-token
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        if: env.APP_ID != '' && env.APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Create or recover the early draft pull request
+        id: lifecycle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+          BRANCH: ${{ needs.authorise.outputs.branch }}
+          BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+          DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+          MAX_ATTEMPTS: ${{ inputs.implementation_max_attempts }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          COMPLEXITY: ${{ needs.authorise.outputs.complexity }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
+          ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
+          EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          set -euo pipefail
+          bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh prepare | tee -a "${GITHUB_OUTPUT}"
+
   implement:
-    name: B. Implement with OpenCode
+    name: C. Implement with OpenCode
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.task_mode == 'implementation' && 140 || 60 }}
-    needs: authorise
-    if: needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false
+    needs: [authorise, prepare]
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && (needs.authorise.outputs.task_mode != 'implementation' || needs.prepare.result == 'success')
     permissions:
       contents: read
       issues: read
@@ -543,10 +688,10 @@ jobs:
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
       ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
       ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
-      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      PR_NUMBER: ${{ needs.prepare.outputs.pr_number || needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
-      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
@@ -558,6 +703,11 @@ jobs:
       ATTEMPT: ${{ needs.authorise.outputs.attempt }}
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
       FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
+      PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
+      IMPLEMENTATION_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+      AUTHORISED_MODEL: ${{ needs.authorise.outputs.model }}
+      AUTHORISED_MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+      AUTHORISED_COMPLEXITY: ${{ needs.authorise.outputs.complexity }}
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
       EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
@@ -565,7 +715,7 @@ jobs:
       - name: Check out target repository at pinned base
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.authorise.outputs.base_sha }}
+          ref: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
           path: .
           persist-credentials: false
           fetch-depth: 0
@@ -650,6 +800,17 @@ jobs:
             }
             exit 0
           fi
+          # The early draft PR is the only publication target for this work.
+          # If another writer moved it after prepare, stop before spending an
+          # agent run: publication would refuse the stale head anyway.
+          PR_DATA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")" ||
+            { echo "::error::Could not read the early draft pull request."; exit 1; }
+          [ "$(jq -r '.state // ""' <<<"${PR_DATA}")" = open ] &&
+            [ "$(jq -r '.draft // false' <<<"${PR_DATA}")" = true ] &&
+            [ "$(jq -r '.head.sha // ""' <<<"${PR_DATA}")" = "${PR_HEAD}" ] || {
+              echo "::error::The early draft pull request moved or left draft after preparation; refusing to start on a stale snapshot."
+              exit 1
+            }
           # Authorization was completed at claim time. Later edits do not
           # change the claimed requirements, but closing the issue aborts work.
           python3 "${TRUSTED_SCRIPTS}/issue_contract.py" read "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" \
@@ -780,11 +941,22 @@ jobs:
           case "${GRAPHIFY_ENABLED}" in true|false) ;; *) exit 1 ;; esac
           echo "graphify_enabled=${GRAPHIFY_ENABLED}" >>"${GITHUB_OUTPUT}"
           printf '### Graphify policy\n\nEnabled: %s (%s)\n' "${GRAPHIFY_ENABLED}" "${GRAPHIFY_REASON}" >>"${GITHUB_STEP_SUMMARY}"
-          # Comments cannot select models; policy is derived from the original issue only.
-          SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_DATA_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
-          MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
-          COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
-          MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"
+          # Comments cannot select models; policy is derived from the original
+          # issue only. Implementation already resolved the model in the
+          # authorise job so the early draft PR can record it before the agent.
+          if [ "${TASK_MODE}" = implementation ]; then
+            MODEL="${AUTHORISED_MODEL:-}"
+            MODEL_VARIANT="${AUTHORISED_MODEL_VARIANT:-}"
+            COMPLEXITY="${AUTHORISED_COMPLEXITY:-}"
+            [ -n "${MODEL}" ] && [ -n "${COMPLEXITY}" ] || {
+              echo "::error::The authorised implementation model is missing"; exit 1;
+            }
+          else
+            SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_DATA_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+            MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
+            COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
+            MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"
+          fi
           [ "${MODEL_VARIANT}" = high ] || { echo "::error::High reasoning variant is required"; exit 1; }
           {
             echo "MODEL=${MODEL}"
@@ -867,6 +1039,10 @@ jobs:
           cd "${GITHUB_WORKSPACE}"
           echo "Agent working directory: $(pwd)"
           echo "Git repository root: $(git rev-parse --show-toplevel)"
+          implementation_start_note="Work from the current checkout, pinned to a clean base commit."
+          if [ "${TASK_MODE}" = implementation ] && [ "${IMPLEMENTATION_ATTEMPT:-1}" -gt 1 ]; then
+            implementation_start_note="This run resumes a preserved implementation checkpoint at ${BASE_SHA}. Inspect the existing changes against the issue requirements, retain useful work, and complete only the outstanding requirements and focused validation. Do not recreate or reset the branch, stage or commit."
+          fi
           if [ "${PR_KIND}" = dependabot ]; then
             cat >"${INSTRUCTIONS_FILE}" <<EOF
           Repair compatibility failures on Dependabot PR #${PR_NUMBER} at pinned head ${BASE_SHA}.
@@ -921,7 +1097,7 @@ jobs:
             cat >"${INSTRUCTIONS_FILE}" <<EOF
           You are implementing a development task in ${GITHUB_REPOSITORY} for GitHub issue ${ISSUE_NUMBER}.
 
-          The attached issue body is the requirement specification. Work from the current checkout, pinned to a clean base commit.
+          The attached issue body is the requirement specification. ${implementation_start_note}
 
           Required workflow:
           1. Work only on the existing local snapshot. The trusted workflow owns branch creation and commits; Git metadata is read-only and the checkout has no remote. Do not fetch, pull, push, switch, rebase, merge, or commit.
@@ -1140,10 +1316,10 @@ jobs:
           retention-days: 7
 
   validate:
-    name: C. Validate implementation artifact
+    name: D. Validate implementation artifact
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [authorise, implement]
+    needs: [authorise, prepare, implement]
     if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.implement.outputs.artifact_ready == 'true'
     permissions:
       contents: read
@@ -1152,10 +1328,10 @@ jobs:
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
       ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
       ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
-      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      PR_NUMBER: ${{ needs.prepare.outputs.pr_number || needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
-      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
@@ -1164,7 +1340,7 @@ jobs:
       - name: Check out target repository at pinned base
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.authorise.outputs.base_sha }}
+          ref: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
           path: target
           persist-credentials: false
           fetch-depth: 0
@@ -1203,16 +1379,21 @@ jobs:
           retention-days: 7
 
   publish:
-    name: D. Publish initial PR or revision
+    name: E. Publish initial PR or revision
     outputs:
       target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
       published_head: ${{ steps.publish_result.outputs.published_head }}
       publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
       revision_head: ${{ steps.revision_complete.outputs.revision_head }}
       revision_recorded: ${{ steps.revision_complete.outputs.recorded }}
+      checkpoint_published: ${{ steps.publish_result.outputs.checkpoint_published }}
+      checkpoint_head: ${{ steps.publish_result.outputs.checkpoint_head }}
+      implementation_completed: ${{ steps.publish_result.outputs.implementation_completed }}
+      implementation_head: ${{ steps.publish_result.outputs.implementation_head }}
+      implementation_outcome: ${{ steps.publish_result.outputs.implementation_outcome }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [authorise, implement, validate]
+    needs: [authorise, prepare, implement, validate]
     if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.validate.result == 'success'
     permissions:
       contents: write
@@ -1223,11 +1404,11 @@ jobs:
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
       ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
       ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
-      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      PR_NUMBER: ${{ needs.prepare.outputs.pr_number || needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
-      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
@@ -1237,13 +1418,18 @@ jobs:
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
       FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+      PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
+      CHECKPOINT_BRANCH: ai/checkpoint/issue-${{ needs.authorise.outputs.issue_number }}
+      IMPLEMENTATION_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+      IMPLEMENTATION_MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts }}
+      IMPLEMENTATION_STATUS_COMMENT_ID: ${{ needs.prepare.outputs.status_comment_id }}
       PR_DRAFT: 'true'
       PR_CHECKPOINT: ${{ needs.implement.result != 'success' && 'true' || 'false' }}
     steps:
       - name: Check out target repository at pinned base
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.authorise.outputs.base_sha }}
+          ref: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
           path: target
           persist-credentials: false
           fetch-depth: 0
@@ -1302,6 +1488,36 @@ jobs:
           PUBLICATION_RESULT_FILE: ${{ runner.temp }}/opencode-publication-result
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/publish-pr.sh
+      - name: Record implementation checkpoint or completion
+        if: always() && needs.authorise.outputs.task_mode == 'implementation' && steps.publish_result.outputs.implementation_head != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          BRANCH: ${{ needs.authorise.outputs.branch }}
+          DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+          MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts }}
+          ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+          STATUS_COMMENT_ID: ${{ needs.prepare.outputs.status_comment_id }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          COMPLEXITY: ${{ needs.authorise.outputs.complexity }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CHECKPOINT_HEAD: ${{ steps.publish_result.outputs.checkpoint_head }}
+          COMPLETED_HEAD: ${{ steps.publish_result.outputs.implementation_head }}
+          IMPLEMENTATION_OUTCOME: ${{ steps.publish_result.outputs.implementation_outcome }}
+          SUMMARY_FILE: ${{ runner.temp }}/opencode-validated/pr-summary.md
+          AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+        run: |
+          set -euo pipefail
+          if [ "${IMPLEMENTATION_OUTCOME}" = checkpoint ]; then
+            REASON="the implementation agent stopped before completing validation (exit ${AGENT_EXIT_CODE:-unknown})" \
+              bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh checkpoint
+          else
+            bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh completed
+          fi
       - name: Record completed revision on the pull request
         id: revision_complete
         if: needs.authorise.outputs.task_mode == 'revision' && (needs.implement.result == 'success' || needs.implement.outputs.checkpoint_ready == 'true')
@@ -1355,7 +1571,7 @@ jobs:
     name: Report task failure or no-change diagnosis
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [authorise, implement, validate, publish]
+    needs: [authorise, prepare, implement, validate, publish]
     if: always() && (failure() || needs.implement.outputs.diagnosis_only == 'true') && needs.authorise.outputs.proceed == 'true'
     permissions:
       issues: write
@@ -1367,11 +1583,11 @@ jobs:
       EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
-      PR_NUMBER: ${{ needs.authorise.outputs.pr_number }}
+      PR_NUMBER: ${{ needs.prepare.outputs.pr_number || needs.authorise.outputs.pr_number }}
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       STATUS_COMMENT_ID: ${{ needs.authorise.outputs.status_comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
-      BASE_SHA: ${{ needs.authorise.outputs.base_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
@@ -1555,13 +1771,87 @@ jobs:
           # PR and enforces the existing per-episode attempt limit.
           jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
             gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
+      - name: Reconcile incomplete implementation
+        id: reconcile_implementation
+        if: always() && needs.authorise.outputs.task_mode == 'implementation'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          CHECKPOINT_PUBLISHED: ${{ needs.publish.outputs.checkpoint_published }}
+          IMPLEMENTATION_COMPLETED: ${{ needs.publish.outputs.implementation_completed }}
+          IMPLEMENTATION_HEAD: ${{ needs.publish.outputs.implementation_head }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          CHECKPOINT_HEAD: ${{ needs.publish.outputs.checkpoint_head }}
+          PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
+          PREVIOUS_CHECKPOINT: ${{ needs.prepare.outputs.previous_checkpoint }}
+          ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+          MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts }}
+          STATUS_COMMENT_ID: ${{ needs.prepare.outputs.status_comment_id }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          COMPLEXITY: ${{ needs.authorise.outputs.complexity }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_NUMBER}" ]; then
+            current_phase="$(bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh phase |
+              sed -n 's/^phase=//p')"
+            if [ "${current_phase}" = completed ]; then
+              echo "completed=true" >>"${GITHUB_OUTPUT}"
+              echo "::notice::Implementation is already complete; no recovery dispatch or blocker is recorded."
+              exit 0
+            fi
+          fi
+          if [ "${IMPLEMENTATION_COMPLETED}" = true ]; then
+            if [ -n "${IMPLEMENTATION_HEAD}" ]; then
+              COMPLETED_HEAD="${IMPLEMENTATION_HEAD}" \
+                REASON="reconciled completed implementation after a partial status update" \
+                bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh completed ||
+                echo "::warning::Could not reconcile the completed implementation status."
+            fi
+            echo "completed=true" >>"${GITHUB_OUTPUT}"
+            echo "::notice::Completed implementation was recorded; no recovery dispatch is needed."
+            exit 0
+          fi
+          blocked_reason=""
+          if [ "${CHECKPOINT_PUBLISHED}" != true ]; then
+            blocked_reason="no validated checkpoint was published (validate=${VALIDATE_RESULT}, publish=${PUBLISH_RESULT}); inspect the run diagnostics"
+          elif [ -n "${PREVIOUS_CHECKPOINT}" ] && [ "${CHECKPOINT_HEAD}" = "${PREVIOUS_CHECKPOINT}" ]; then
+            blocked_reason="the checkpoint did not advance (${CHECKPOINT_HEAD}); continuing would repeat unchanged work"
+          elif [ "${ATTEMPT}" -ge "${MAX_ATTEMPTS}" ]; then
+            blocked_reason="the bounded implementation attempt budget is exhausted (${ATTEMPT} of ${MAX_ATTEMPTS})"
+          elif [ -z "${CALLER_WORKFLOW}" ]; then
+            blocked_reason="caller_workflow is not configured, so automatic continuation cannot be dispatched"
+          fi
+          if [ -z "${blocked_reason}" ]; then
+            payload="$(jq -n --arg ref "${DEFAULT_BRANCH}" --arg issue "${ISSUE_NUMBER}" \
+              '{ref:$ref,inputs:{task_mode:"implementation",issue_number:$issue,dry_run:"false"}}')"
+            if gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input - <<<"${payload}"; then
+              echo "::notice::Dispatched automatic implementation continuation for issue #${ISSUE_NUMBER} (attempt ${ATTEMPT} of ${MAX_ATTEMPTS})."
+              exit 0
+            fi
+            blocked_reason="the automatic continuation dispatch failed; the checkpoint and draft pull request were preserved"
+          fi
+          REASON="${blocked_reason}" WORK_HEAD="${CHECKPOINT_HEAD:-${PR_HEAD}}" \
+            bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh blocked ||
+            echo "::warning::Could not record the implementation blocker on the pull request."
+          echo "::notice::Implementation continuation stopped: ${blocked_reason}"
+
       - name: Comment on the source issue
-        if: needs.authorise.outputs.task_mode == 'implementation'
+        if: needs.authorise.outputs.task_mode == 'implementation' && steps.reconcile_implementation.outputs.completed != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           IMPLEMENT_RESULT: ${{ needs.implement.result }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}

@@ -8,6 +8,7 @@
 #
 # Inputs (environment):
 #   IMPLEMENT_RESULT  needs.implement.result  ("failure", "skipped", ...)
+#   PREPARE_RESULT    needs.prepare.result
 #   VALIDATE_RESULT   needs.validate.result
 #   PUBLISH_RESULT    needs.publish.result
 #   ISSUE_NUMBER      the originating issue
@@ -27,6 +28,7 @@ ISSUE_NUMBER="${ISSUE_NUMBER:?ISSUE_NUMBER is required}"
 BRANCH="${BRANCH:-}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
 IMPLEMENT_RESULT="${IMPLEMENT_RESULT:-success}"
+PREPARE_RESULT="${PREPARE_RESULT:-success}"
 VALIDATE_RESULT="${VALIDATE_RESULT:-success}"
 PUBLISH_RESULT="${PUBLISH_RESULT:-success}"
 AGENT_EXIT_CODE="${AGENT_EXIT_CODE:-}"
@@ -37,13 +39,17 @@ NOTIFY_DRY_RUN="${NOTIFY_DRY_RUN:-0}"
 
 {
   if [ "${IMPLEMENT_RESULT}" = failure ] && [ "${PUBLISH_RESULT}" = success ]; then
-    echo "The OpenCode AI task stopped early. Its recoverable checkpoint passed central artifact validation and was published as a draft pull request for review and continuation. The implementation and project tests remain incomplete."
+    echo "The OpenCode AI task stopped early. Its recoverable checkpoint passed central artifact validation and was preserved for automatic continuation. The implementation and project tests remain incomplete."
   else
-    echo "The OpenCode AI task for this issue failed before a pull request could be opened."
+    echo "The OpenCode AI task for this issue failed before a completed implementation could be published."
   fi
   echo
   echo "Failed stages:"
   STAGES=0
+  if [ "${PREPARE_RESULT}" = "failure" ]; then
+    echo "- early draft pull request preparation (task branch, pull request or initial status)"
+    STAGES=$((STAGES + 1))
+  fi
   if [ "${IMPLEMENT_RESULT}" = "failure" ]; then
     diagnostic="(diagnostics artifact: opencode-task-issue-${ISSUE_NUMBER}-diagnostics)"
     case "$AGENT_EXIT_CODE" in
@@ -73,7 +79,7 @@ NOTIFY_DRY_RUN="${NOTIFY_DRY_RUN:-0}"
     echo "Run: ${RUN_URL}"
     echo
   fi
-  echo "Nothing was merged, pushed to \`${DEFAULT_BRANCH}\` or deployed. If a checkpoint draft PR exists, continue on that branch through authorised PR feedback. Otherwise, if \`${BRANCH}\` was pushed without a PR, delete it to retrigger the task."
+  echo "Nothing was merged, pushed to \`${DEFAULT_BRANCH}\` or deployed. An existing draft pull request stays in draft: automatic continuation resumes from the preserved checkpoint within its bounded attempt budget, and exhausted or non-advancing work escalates on the pull request with the precise blocker. Incomplete work does not request consumer CI, independent review or a merge. If \`${BRANCH}\` was pushed without a pull request, delete it to retrigger the task."
 } >"${COMMENT_FILE}"
 
 if [ "${NOTIFY_DRY_RUN}" = "1" ]; then

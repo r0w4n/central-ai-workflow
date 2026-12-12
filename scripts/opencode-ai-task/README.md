@@ -26,9 +26,11 @@ the four-stage patch-artifact architecture.
   (an accepted implementation moves it to In progress; GitHub moves a linked
   issue to In review on PR publication and to Done on merge). Failures are
   warnings, not authorisation failures, and never re-trigger anything.
-- `dedup-check.sh` prevents duplicate implementations: an existing task branch
-  with an open PR skips quietly; a branch without a PR fails loudly so a
-  previous incomplete run cannot be silently overwritten.
+- `dedup-check.sh` is the low-level duplicate guard retained for compatibility:
+  an existing task branch with an open PR skips quietly; a branch without a PR
+  fails loudly. The workflow's implementation-lifecycle state machine now owns
+  the richer decision (resume, duplicate, blocked), so this script alone never
+  authorises a new agent run.
 - `revision-gate.sh` re-reads the PR, immutable comment, and linked issue;
   `authorise-revision.sh` applies the pure generic policy. The gate is repeated
   before agent execution, and publication performs a final head check.
@@ -63,7 +65,17 @@ the four-stage patch-artifact architecture.
   the manual retry inputs without producing a bot-trigger loop.
 - `checkpoint-on-failure.sh` commits non-ignored work left by a failed or
   timed-out agent so the existing restricted exporter can preserve it. The
-  checkpoint is still untrusted until fresh-runner validation succeeds.
+  checkpoint is still untrusted until fresh-runner validation succeeds; it is
+  then preserved on a checkpoint branch, not pushed to the pull-request branch.
+- `implementation-lifecycle.sh` owns the early draft pull request and durable
+  implementation state. It creates or recovers `ai/issue-<n>` and its draft PR
+  (using one empty marker commit as the smallest native way to open a PR before
+  code exists), maintains one trusted sticky status comment with the model,
+  run link, phase and bounded attempt budget, and records checkpoint,
+  completion or a blocker. Incomplete checkpoints live on
+  `ai/checkpoint/issue-<n>`; only a completed implementation updates the PR
+  branch, so consumer CI, previews and independent review are not run for
+  unfinished work.
 - `publish-pr.sh` uses the same validated artifact path for all modes. Initial
   mode creates one draft PR; revision and remediation modes append to the
   existing branch only when the remote still equals the pinned base and never

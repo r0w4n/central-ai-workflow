@@ -22,6 +22,7 @@ CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA}) -->")
 HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
+IMPLEMENTATION_STATUS = re.compile(rf"<!-- central-ai-implementation issue=({NUM}) phase=([a-z-]+) attempt=({NUM}) max=({NUM}) head=([^ ]+) checkpoint=([^ ]+) run=({NUM}) -->")
 CLARIFICATION = re.compile(rf"<!-- central-ai-owner-clarification head=({SHA}) base=({SHA}) -->")
 CLAIM_HEAD = re.compile(rf"^Reviewed commit: `({SHA})`", re.M)
 COMPLETED_REVIEW = re.compile(r"^### Independent AI review: (?:pass|changes_required)$", re.M)
@@ -112,6 +113,22 @@ def eligible(p, repo, base, author):
 
 def checkpoint_recovered(p, comments):
     body = p.get("body") or ""
+    if "<!-- central-ai-implementation-pending -->" in body:
+        # The early draft PR exists before the agent starts. Only the trusted
+        # implementation status can release review; a passing CI run on the
+        # initial or checkpoint head is not evidence of a complete change.
+        phases = [(c["id"], m) for c in comments
+                  if trusted(c, p) and type(c.get("id")) is int
+                  and (m := IMPLEMENTATION_STATUS.fullmatch(first(c)))
+                  and int(m[1]) == p["number"]]
+        if not phases:
+            return False
+        latest = max(phases, key=lambda row: row[0])[1]
+        if latest[2] != "completed" or latest[5] != p["head"]["sha"]:
+            return False
+        # A trusted completed implementation supersedes an older checkpoint
+        # marker that may still be present for a legacy PR.
+        return True
     if "<!-- central-ai-checkpoint-pending -->" not in body and "**Incomplete recovery checkpoint.**" not in body:
         return True
     # A later exact-snapshot passing claim supersedes the historical draft
