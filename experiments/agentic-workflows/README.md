@@ -54,8 +54,18 @@ Rationale:
 
 ## Rollback
 
-Restore the four files from Rudiment's Git history (the commit before the
-retirement PR), reinstall the `gh-aw` CLI at the recorded version and run
-`gh aw compile` to regenerate the lock files. Re-verify the App secrets, the
-issue #258 trigger restriction and the provider evidence before enabling it.
-The archived sources here are identical to the removed Rudiment sources.
+The removed files are recoverable from Rudiment commit
+`355a405b3f94e86c7a02113c7997f4e8a864321b` (the last commit that contained all
+four files; the retirement commit follows it). Both generated lock headers
+record `gh-aw` **v1.4.6**, which is the compiler version to reinstall.
+
+1. In Rudiment, restore `.github/workflows/gh-aw-ai-native-issue.md`,
+   `gh-aw-ai-native-issue.lock.yml`, `gh-aw-codex-go-smoke.md` and
+   `gh-aw-codex-go-smoke.lock.yml` from that commit.
+2. Reinstall `gh-aw` v1.4.6 and run `gh aw compile` to regenerate the locks; do
+   not hand-edit generated files.
+3. Re-verify the App secrets, the issue #258 trigger restriction, the provider
+   evidence and the admin-only trigger policy before enabling it.
+
+The archived sources here are identical to the removed Rudiment sources at the
+paired PR base.
