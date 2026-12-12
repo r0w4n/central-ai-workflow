@@ -16,4 +16,12 @@ Consumer integration must be verified against a live PR. Rerun API permission an
 - An accepted revision owns the branch; remediation waits for its result.
 - An in-progress remediation episode owns the branch; the bounded review defers until it completes.
 - Only the bounded review final handover promotes the PR to ready. A green remediation episode closes the CI episode and reports the CI outcome; it never declares human readiness.
+- Use the native `workflow_run: completed` event from both consumer CI and the green-remediation close run. A CI completion can precede the episode update; the second event lets the existing serialized reconciler observe the updated marker. Keep the workflow names and run title aligned with the examples. The title only filters jobs. No event payload, artifact or previous checkout supplies review evidence. The scheduled run remains a fallback.
 - All branch writers still serialise through the existing per-PR concurrency queue. No second controller or polling infrastructure was added.
+
+Install the caller change on its default branch. For an immutable Central pin,
+coordinate the reviewed SHA across the task, reconcile and review callers using
+the release guide. Roll back the caller trigger by restoring its previous
+workflow list and condition. Verify both event orders in an isolated consumer
+before expanding rollout. Include a duplicate wakeup, a superseded head and an
+interrupted reconciliation with an existing durable review reservation.

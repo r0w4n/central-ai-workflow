@@ -7,7 +7,8 @@ on:
     # Replace these with consumer-owned mandatory CI workflow *names*.
     # At least one must run on PR ready_for_review as well as opened,
     # synchronize and reopened, so promoting a draft wakes discovery too.
-    workflows: [CI]
+    # Keep the AI task caller name and close-run title in sync with its example.
+    workflows: [CI, OpenCode AI task]
     types: [completed]
   push:
     branches: [main]
@@ -21,6 +22,13 @@ on:
 permissions: {}
 jobs:
   reconcile:
+    # Both CI completion and the episode close wake the same controller.
+    # The run title narrows wakeups only. Live PR state is authoritative.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.name != 'OpenCode AI task' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+       startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #'))
     permissions:
       contents: read
       pull-requests: write

@@ -7,21 +7,19 @@ shell="$1"; command="$2"; requested_ms="$3"
 state="$AI_GUARD_STATE"
 mkdir -p "$state"
 budget=60
-project_check=0
 validation_check=0
 identity="$command"
 # A longer project check needs an explicit reason. Do not count a changed
 # reason as new evidence for an otherwise identical command.
 if [[ "$command" == '# ai-project-check: '?*$'\n'* ]]; then
   budget=300
-  project_check=1
   identity="${command#*$'\n'}"
   validation_check=1
 elif [[ "$command" == '# ai-validation: '?*$'\n'* ]]; then
   identity="${command#*$'\n'}"
   validation_check=1
 fi
-key="$(printf '%s\0%s' "$PWD" "$identity" | sha256sum | cut -d' ' -f1)"
+key="$(printf '%s\0%s\0%s' "$PWD" "$shell" "$identity" | sha256sum | cut -d' ' -f1)"
 # Use current changed source rather than HEAD, including untracked source.
 # A checkpoint commit of identical files must not reset the allowance.
 evidence="$(python3 "$(dirname "$0")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
@@ -31,6 +29,11 @@ pending="$state/$key.pending"
 record_pending() {
   printf '%s\n%s\n' "$evidence" "$1" >"$pending"
   printf 'Diagnostic pending: fingerprint=%s evidence=%s reason=%s\n' "$key" "$evidence" "$1" >&2
+}
+validation_blocked() {
+  if (( validation_check == 1 )) || [ -f "$pending" ]; then
+    record_pending "$1"
+  fi
 }
 exec 9>"$state/$key.lock"
 if ! flock -n 9; then
@@ -51,7 +54,7 @@ if (( remaining <= 0 )); then
         "$command" != *'<'* && "$command" != *'>'* ]]; then
     budget=15
   else
-    record_pending 'finalization window reached'
+    validation_blocked 'finalization window reached'
     echo 'Diagnostic budget exhausted; commit useful work and report unresolved validation now.' >&2
     exit 75
   fi
@@ -64,18 +67,24 @@ requested=$(( requested_ms / 1000 - 2 ))
 (( requested >= 1 )) || requested=1
 (( budget <= requested )) || budget="$requested"
 if (( budget <= 2 )); then
-  record_pending 'insufficient diagnostic time remaining'
+  validation_blocked 'insufficient diagnostic time remaining'
   echo 'Insufficient diagnostic time; report the blocker.' >&2
   exit 75
 fi
 count="$(cat "$attempt_file" 2>/dev/null || echo 0)"
 if (( count >= 2 )); then
-  record_pending 'repeated unsuccessful diagnostic'
+  validation_blocked 'repeated unsuccessful diagnostic'
   echo 'Diagnostic blocked after two unsuccessful attempts with unchanged tracked evidence. Make a specific fix or report the blocker.' >&2
   exit 75
 fi
 rc=0
 command_started="$(date +%s)"
+# Reserve the execution before launch. A cancelled check has no verified result.
+count=$((count + 1))
+printf '%s\n' "$count" >"$attempt_file"
+if (( validation_check == 1 )); then
+  printf '%s\n%s\n' "$evidence" 'validation did not finish' >"$pending"
+fi
 # GNU timeout creates a process group; do not use --foreground.
 timeout --kill-after=2s "$((budget - 2))s" "$shell" -c "$command" 9>&- || rc=$?
 if (( validation_check == 1 )); then
@@ -91,13 +100,16 @@ if (( rc == 0 )); then
       printf 'Diagnostic resolved: fingerprint=%s evidence=%s exit=0\n' "$key" "$evidence" >&2
     fi
     rm -f "$pending" "$attempt_file"
+  else
+    validation_blocked 'source changed during validation'
   fi
 else
-  count=$((count + 1))
-  printf '%s\n' "$count" >"$attempt_file"
-  if (( rc == 124 || rc == 137 || count >= 2 || project_check == 1 )); then
-    record_pending "diagnostic failed (exit $rc; attempt $count)"
-  fi
+  case "$rc" in
+    124) reason="diagnostic timed out (exit $rc; attempt $count)" ;;
+    126 | 127 | 137) reason="diagnostic could not complete (exit $rc; attempt $count)" ;;
+    *) reason="diagnostic failed (exit $rc; attempt $count)" ;;
+  esac
+  validation_blocked "$reason"
   echo "Guarded command exited $rc (unsuccessful attempt $count/2 for this evidence)." >&2
 fi
 exit "$rc"

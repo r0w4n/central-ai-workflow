@@ -228,7 +228,6 @@ class Recovery(unittest.TestCase):
 
 
         root = Path(__file__).resolve().parents[1]
-        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
 
     def test_owner_clarification_is_terminal_for_the_source(self):
@@ -273,12 +272,6 @@ class Recovery(unittest.TestCase):
 
     def test_isolated_runtime_has_policy_module(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
-        self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
-
-
-        root = Path(__file__).resolve().parents[1]
-        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
 
     def test_eligibility_and_dispatch_origin(self):

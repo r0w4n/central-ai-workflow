@@ -469,6 +469,12 @@ state and execution:
    a green remediation episode reports the CI outcome and never declares human
    readiness. Nothing is ever auto-approved or merged, and human-created PRs
    are never touched.
+7. Wake the existing review reconciler on both consumer CI completion and
+   completion of the AI task that closes a green remediation episode. Install
+   the matching caller names and run title from `examples/` so ordinary task
+   completions do not start reconciliation jobs. The reconciler uses the
+   event as a wakeup and verifies live PR ownership and required checks for
+   the current head before reserving an independent review.
 
 Consumers need `actions: write` in the calling workflow's permissions. The
 reusable workflow's notify job statically requests `actions: write` to
@@ -582,7 +588,7 @@ sufficient shell timeout; the hard cap is five minutes. The consumer still
 owns its authoritative PR checks. Do not use this exception for exploratory
 browser reproductions or blocked locators.
 
-After two unsuccessful runs of an identical command in the same directory
+After two unsuccessful runs of an identical command in the same shell and directory
 with the same tracked patch, the guard refuses further runs. A specific
 tracked change permits a focused retry; merely committing the same patch or
 continuing after a timeout does not reset the count. The guard preserves
@@ -594,17 +600,18 @@ shell checks use `# ai-validation: <specific check>` or the existing longer
 The trusted log records the 600-second reserve and time spent in marked
 focused commands. After 30 minutes of each 35-minute attempt,
 only short, simple Git finalization commands are allowed through the shell;
-write the summary using file editing tools. A timeout, repeated failure or
-failed explicitly declared project check remains unverified until a
-successful retry of that command. An unresolved blocker or missing hook
-registration cannot convert an otherwise successful agent exit into a
-successful validation. Existing checkpoint, artifact validation and
-publication rules continue to apply.
+write the summary using file editing tools. Mark every check used to verify
+the implementation. Unmarked exploration retains its exit code and retry cap.
+Failed or interrupted marked validation remains a blocker until the guard
+observes the same command succeed on stable source. The retry can use the
+longer marker without changing its identity. A missing hook or unresolved
+validation prevents an otherwise successful agent exit from completing.
+Existing checkpoint, artifact validation and publication rules continue to apply.
 
 This is an operational control, not a security boundary: the agent runner
 and consumer setup remain untrusted. Exact-command matching does not infer
-semantic equivalence between different commands, and only tracked changes
-are treated as new evidence. Project-specific checks and tests remain in
+semantic equivalence between different commands. Changed tracked and nonignored
+untracked source enter the evidence fingerprint. Project checks remain in
 consumer repositories. Review and validate hook compatibility with the
 pinned OpenCode CLI before releasing a new immutable workflow SHA.
 

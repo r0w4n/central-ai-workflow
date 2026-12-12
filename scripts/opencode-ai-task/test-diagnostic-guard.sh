@@ -37,7 +37,7 @@ echo 'PASS: real blocked command bounded, repeated execution refused'
 start_diagnostic_attempt
 expect 75 guard "$cmd" 5000
 printf 'registered\n' >"$AI_GUARD_STATE/loaded"
-expect 42 finish_diagnostic_attempt 0
+expect 0 finish_diagnostic_attempt 0
 expect 124 finish_diagnostic_attempt 124
 # An actual tracked patch allows a focused retry; committing the same patch
 # does not reset the retry allowance.
@@ -47,6 +47,15 @@ git commit -qam checkpoint
 expect 124 guard "$cmd" 5000
 expect 75 guard "$cmd" 5000
 echo 'PASS: repeat state persists through attempts and equivalent checkpoint commits'
+# A focused timeout cannot be cleared by a summary or another validation.
+# The identical shell command with the longer marker is equivalent evidence.
+focus='sleep 2'
+expect 124 guard "# ai-validation: focused regression"$'\n'"$focus" 5000
+expect 0 guard $'# ai-validation: unrelated check\ntrue'
+expect 42 finish_diagnostic_attempt 0
+expect 0 guard "# ai-project-check: allow focused regression to finish"$'\n'"$focus" 15000
+expect 0 finish_diagnostic_attempt 0
+echo 'PASS: a verified longer retry clears the same timed-out validation'
 # Preserve normal status and a genuinely successful retry after a code fix.
 cmd='grep -qx corrected source.txt'
 expect 1 guard "$cmd"
@@ -59,8 +68,9 @@ echo 'PASS: fixed command can succeed without suppressing other failures'
 # test must grant a fresh attempt, while checkpointing the same contents does not.
 rm -f "$AI_GUARD_STATE"/*.pending
 printf 'bad\n' >new-test.txt
-cmd='grep -qx good new-test.txt'
+cmd=$'# ai-validation: focused new test\ngrep -qx good new-test.txt'
 expect 1 guard "$cmd"
+expect 42 finish_diagnostic_attempt 0
 expect 1 guard "$cmd"
 expect 75 guard "$cmd"
 fingerprint_before="$(python3 "$here/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
@@ -95,6 +105,9 @@ expect 0 guard "$cmd"
 # Unrelated current failures still block.
 expect 42 finish_diagnostic_attempt 0
 echo 'PASS: unrelated success cannot clear a blocker; exact relevant rerun resolves it'
+# A successful command that changed the source tree is not verification.
+expect 0 guard $'# ai-validation: check must be read only\necho changed >> source.txt'
+expect 42 finish_diagnostic_attempt 0
 # Inspect production caps without waiting five minutes.
 mkdir -p "$tmp/mock-bin"
 cat >"$tmp/mock-bin/timeout" <<'MOCK'

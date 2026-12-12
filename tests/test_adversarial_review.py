@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import textwrap
 import unittest
 import tempfile
 from datetime import datetime, timezone
@@ -436,6 +438,34 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py"', workflow)
         self.assertNotIn('.central-review/evidence.json', workflow)
         self.assertNotIn('--file "$REVIEW_INPUT/', workflow)
+
+    def test_packaged_validator_runs_in_isolation_before_model(self):
+        root = path.parents[2]
+        workflow = (root / ".github/workflows/adversarial-review.yml").read_text()
+        # Run the exact packaging step, then invoke the same CLI as the reviewer.
+        package = workflow.split("- name: Package trusted event parser (no PR code)\n", 1)[1]
+        package = textwrap.dedent(package.split("run: |\n", 1)[1].split("      - uses:", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "review-input"
+            staged.mkdir()
+            (Path(tmp) / "automation").symlink_to(root, target_is_directory=True)
+            subprocess.run(["bash", "-e", "-c", package], cwd=tmp,
+                           env={**os.environ, "RUNNER_TEMP": tmp}, check=True)
+            manifest = staged / "manifest.json"
+            manifest.write_text(json.dumps({"changed_paths": ["a.py"]}))
+            candidate = staged / "result.json"
+            candidate.write_text(json.dumps(self.valid))
+            command = ["python3", "-I", str(staged / "review.py"), "validate-local", str(manifest), str(candidate)]
+            self.assertEqual(subprocess.run(command, cwd=tmp, capture_output=True).returncode, 0)
+            requirement = {**self.criterion, "status": "private model text"}
+            candidate.write_text(json.dumps({**self.valid, "requirements": [requirement]}))
+            failed = subprocess.run(command, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("Review operation failed: requirements[0].status:", failed.stderr)
+            self.assertNotIn("private model text", failed.stderr)
+            manifest.unlink()
+            outage = subprocess.run(command, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(outage.returncode, 2)
 
     def test_duplicate_claim_is_rejected_even_on_new_head(self):
         c = {**self.comment, "user": {"login": "github-actions[bot]", "type": "Bot"},

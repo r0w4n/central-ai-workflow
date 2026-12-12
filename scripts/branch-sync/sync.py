@@ -71,6 +71,9 @@ def active_task_for(runs, p):
     for row in runs:
         title = row.get("display_title") or ""
         match = re.fullmatch(r"AI task (issue|PR) #([1-9][0-9]*)", title)
+        close = re.fullmatch(r"Close AI CI remediation for PR #([1-9][0-9]*)", title)
+        if close and close[1] != str(p["number"]):
+            continue
         # Older callers have no structured run name. Defer conservatively.
         if not match or (match[1] == "issue" and match[2] == issue) or (
                 match[1] == "PR" and match[2] == str(p["number"])):

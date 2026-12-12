@@ -101,8 +101,10 @@ jobs:
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
         run: |
-          cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy,assessments}.py "$RUNNER_TEMP/review-input/"
+          cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy,assessments,issue_contract}.py "$RUNNER_TEMP/review-input/"
           cp automation/scripts/opencode-ai-task/observe-events.py "$RUNNER_TEMP/review-input/"
+          # Load the staged validator in isolation before starting a model job.
+          python3 -I -c 'import runpy, sys; runpy.run_path(sys.argv[1])' "$RUNNER_TEMP/review-input/review.py"
       - uses: actions/upload-artifact@v4
         with:
           name: adversarial-input-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
@@ -372,17 +374,25 @@ jobs:
               attempt_record "$attempt" "$model" "$repair" valid
               echo "exit_code=0" >> "$GITHUB_OUTPUT"
               exit 0
+            else
+              validation_status=$?
             fi
             # The validator emits static, sanitized diagnostics, never model text.
             # Reject unexpected multiline output rather than replaying a traceback.
             case "$validation_error" in
-              *$'\n'*) validation_error="Invalid review schema" ;;
+              *$'\n'*) validation_error='' ;;
               "Review operation failed: "*) ;;
-              *) validation_error="Invalid review schema" ;;
+              *) validation_error='' ;;
             esac
+            if [ "$validation_status" -ne 1 ] || [ -z "$validation_error" ]; then
+              attempt_record "$attempt" "$model" "$repair" validator_error
+              echo "exit_code=1" >> "$GITHUB_OUTPUT"
+              echo '::error::The isolated review validator failed to execute; no model repair was attempted for this failure.'
+              exit 1
+            fi
             printf '%s\n' "$validation_error"
+            attempt_record "$attempt" "$model" "$repair" invalid
             if [ "$attempt" -eq 2 ] || [ "$((deadline - SECONDS))" -lt 60 ]; then
-              attempt_record "$attempt" "$model" "$repair" invalid
               echo "exit_code=1" >> "$GITHUB_OUTPUT"
               exit 1
             fi
