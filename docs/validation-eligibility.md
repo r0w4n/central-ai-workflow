@@ -10,9 +10,10 @@ into those jobs.
 | Item | Value |
 | --- | --- |
 | Input | `automation_pr_author` (required): the App identity that authors AI pull requests |
-| Output | `run_validation`: `true` unless the event is a verified empty early implementation draft |
+| Input | `required_checks` (optional): JSON list of required check names, used to prove exact-head evidence on promotion |
+| Output | `run_validation`: `true` (run), `false` (verified empty draft) or `blocked` (the required check must fail) |
 | Output | `reason`: short explanation, also printed to the job log |
-| Caller job permissions | `contents: read` (the policy is checked out read-only from `job.workflow_sha`) |
+| Caller job permissions | `contents: read`, `checks: read` (read-only checkout at `job.workflow_sha` plus exact-head check runs) |
 | Secrets | none |
 
 The reusable workflow performs no API mutation and receives no write scope. It
@@ -41,38 +42,62 @@ request and therefore produces no validation events.
 Manual dispatch, schedules, `main` pushes, human pull requests, fork heads and
 preview cleanup are unaffected.
 
+## Ready promotion is never skipped evidence
+
+A `ready_for_review` promotion must not turn a skipped required job into
+passing evidence:
+
+- An **empty** head (zero changed files) is `blocked`: nothing was ever
+  implemented, so the required check fails with an actionable message instead
+  of reporting success.
+- A **non-empty** head is reused (`false`) only when every name in
+  `required_checks` already has a completed `success` on the exact head, and no
+  attempt of that name failed, was skipped, was cancelled or is still pending.
+  The check-run listing excludes the current run's own in-progress rows.
+- Otherwise it is `blocked` with the offending check names. It never silently
+  reruns the expensive suites, and it never accepts stale evidence.
+- Missing/malformed `required_checks`, a missing head SHA, or an API failure run
+  validation (`true`) rather than suppressing it.
+
+Callers must therefore wire the required jobs fail-closed (see the Rudiment
+reference callers):
+
+```yaml
+  code-and-unit:
+    name: Code quality, unit tests, and build
+    needs: validation-eligibility
+    if: always()
+    steps:
+      - name: Refuse a missing eligibility decision
+        if: needs.validation-eligibility.result != 'success' || needs.validation-eligibility.outputs.run_validation == ''
+        run: exit 1
+      - name: Refuse unproven promotion
+        if: needs.validation-eligibility.outputs.run_validation == 'blocked'
+        run: exit 1
+      # ... real steps gated on run_validation == 'true'
+```
+
 ## Skipped checks and protection
 
 A job skipped by a job-level condition still reports a check run, and GitHub may
 treat a skipped required check as satisfied for some protection purposes. The
-deferral therefore only applies to a draft that cannot be merged. The Central
-merge gate independently rejects skipped, failed, pending or missing check runs
-(`required_checks_green` requires an actual `success` for every required check
-name), so a deferred draft can never be handed over or auto-merged as if it were
-validated.
-
-A draft with no changed files that an owner manually promotes without any push
-has never run application validation. Its required checks are skipped, so native
-protection can consider them satisfied even though Central's merge gate refuses
-the merge. Do not merge such a pull request: push the completed implementation
-first. This residual native-protection behaviour is exactly why the shared policy
-never defers a push or a non-empty head.
+deferral therefore only applies to a draft that cannot be merged, and the
+required jobs are wired to run (`if: always()`) and fail when the gate did not
+produce a decision. The Central merge gate independently rejects skipped,
+failed, pending or missing check runs, so a deferred draft can never be handed
+over or auto-merged as if it were validated.
 
 ## Consumer integration
-
-The Rudiment callers are the reference integration:
 
 ```yaml
   validation-eligibility:
     permissions:
       contents: read
+      checks: read
     uses: r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main
     with:
       automation_pr_author: central-ai-publisher[bot]
-
-  build:
-    needs: validation-eligibility
-    if: needs.validation-eligibility.outputs.run_validation == 'true'
+      required_checks: ${{ vars.AI_REQUIRED_CHECKS || '["Integration tests"]' }}
 ```
 
 Callers must not duplicate the predicate or interpret lifecycle markers
@@ -81,12 +106,12 @@ locally. Required check names and triggers stay with the consumer.
 ## Evidence
 
 Local unit tests cover the full metadata truth table, the marker-timing case,
-checkpoint branch naming, non-pull-request events and the wiring contract that
-keeps the policy out of YAML. The Central merge-gate test pins the rejection of
-skipped check runs, including a skipped row beside an earlier success, which is
-how GitHub retains duplicate check runs for one job name.
+checkpoint branch naming, non-pull-request events, promotion refusal of an empty
+head, promotion reuse only with complete exact-head success, exclusion of the
+current run, and API/config failure defaults. The Central merge-gate test pins
+the rejection of skipped check runs, including a skipped row beside an earlier
+success.
 
-Hosted evidence for the empty-draft → completed-push → ready transition requires
-an eligible AI pull request in a consumer repository. It is not claimed here;
-the shared policy's conservative default is to run validation whenever that
-transition is not verifiable.
+Hosted evidence for the empty-draft → completed-push → ready transition and for
+the gate-failure path requires an eligible AI pull request in a consumer
+repository. It is not claimed here.
