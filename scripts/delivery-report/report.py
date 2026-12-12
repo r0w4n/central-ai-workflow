@@ -125,7 +125,18 @@ def merge_record(records, incoming):
         if record_key(existing) != key:
             kept.append(existing)
             continue
-        if record_priority(incoming) >= record_priority(existing):
+        # A same-run observation cannot erase an explicit blocker. Only a
+        # newer explicit outcome can resolve or replace that decision.
+        if (not existing.get("job") and existing.get("source") == "explicit"
+                and existing.get("status") == "blocked"
+                and not (incoming.get("source") == "explicit"
+                         and incoming.get("status") in ("blocked", "succeeded"))):
+            kept.append(existing)
+        elif (not existing.get("job") and existing.get("source") == "explicit"
+                and existing.get("status") == "succeeded"
+                and incoming.get("status") in ("queued", "waiting", "started", "skipped")):
+            kept.append(existing)
+        elif record_priority(incoming) >= record_priority(existing):
             kept.append(incoming)
         else:
             kept.append(existing)
