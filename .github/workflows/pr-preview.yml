@@ -1,0 +1,169 @@
+name: PR preview publication (reusable)
+on:
+  workflow_call:
+    inputs:
+      enabled:
+        description: Explicit consumer opt-in for previews
+        type: boolean
+        default: true
+      artifact_name:
+        description: Build artifact uploaded by the consumer's untrusted build job (publish only)
+        type: string
+        default: ''
+      preview_repository_owner:
+        description: Owner of the GitHub Pages preview repository
+        type: string
+        required: true
+      preview_repository_name:
+        description: Name of the GitHub Pages preview repository
+        type: string
+        required: true
+      preview_base_url:
+        description: Public base URL of the preview site (no per-PR suffix)
+        type: string
+        required: true
+      comment_marker:
+        description: Sticky comment marker owned by this preview
+        type: string
+        required: true
+      comment_title:
+        description: Short human title for the sticky comment
+        type: string
+        default: Preview
+      preview_prefix:
+        description: Per-PR directory prefix
+        type: string
+        default: pr-
+      pages_branch:
+        description: Target Pages branch
+        type: string
+        default: gh-pages
+      required_files:
+        description: Newline-separated exact files that must exist in the artifact
+        type: string
+        default: ''
+      required_globs:
+        description: Newline-separated globs of which at least one must match
+        type: string
+        default: ''
+      forbidden_paths:
+        description: Newline-separated paths that must not exist in the artifact
+        type: string
+        default: ''
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+permissions: {}
+jobs:
+  publish:
+    name: Publish preview
+    # Untrusted PR code built the artifact; this fresh job only treats it as
+    # data and holds the scoped publication credential.
+    if: inputs.enabled && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      # Serialise writes to the shared Pages branch across pull requests.
+      group: pr-preview-pages-${{ inputs.preview_repository_owner }}-${{ inputs.preview_repository_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Require a built artifact
+        run: test -n "${{ inputs.artifact_name }}"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: preview
+      - name: Mint scoped preview publication token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.preview_repository_owner }}
+          repositories: ${{ inputs.preview_repository_name }}
+          permission-contents: write
+      - name: Validate and publish the preview
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ARTIFACT_DIR: preview
+          PREVIEW_REPOSITORY: ${{ inputs.preview_repository_owner }}/${{ inputs.preview_repository_name }}
+          PREVIEW_PREFIX: ${{ inputs.preview_prefix }}
+          PAGES_BRANCH: ${{ inputs.pages_branch }}
+          PREVIEW_BASE_URL: ${{ inputs.preview_base_url }}
+          COMMENT_MARKER: ${{ inputs.comment_marker }}
+          COMMENT_TITLE: ${{ inputs.comment_title }}
+          REQUIRED_FILES: ${{ inputs.required_files }}
+          REQUIRED_GLOBS: ${{ inputs.required_globs }}
+          FORBIDDEN_PATHS: ${{ inputs.forbidden_paths }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/preview-publication/publish.py publish
+      - name: Record the preview failure on the PR
+        if: failure()
+        env:
+          COMMENT_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_MARKER: ${{ inputs.comment_marker }}
+          COMMENT_TITLE: ${{ inputs.comment_title }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 automation/scripts/preview-publication/publish.py failure
+
+  cleanup:
+    name: Remove preview on close
+    if: inputs.enabled && github.event.action == 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: pr-preview-pages-${{ inputs.preview_repository_owner }}-${{ inputs.preview_repository_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Mint scoped preview publication token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.preview_repository_owner }}
+          repositories: ${{ inputs.preview_repository_name }}
+          permission-contents: write
+      - name: Remove this PR's preview
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PREVIEW_REPOSITORY: ${{ inputs.preview_repository_owner }}/${{ inputs.preview_repository_name }}
+          PREVIEW_PREFIX: ${{ inputs.preview_prefix }}
+          PAGES_BRANCH: ${{ inputs.pages_branch }}
+          PREVIEW_BASE_URL: ${{ inputs.preview_base_url }}
+          COMMENT_MARKER: ${{ inputs.comment_marker }}
+          COMMENT_TITLE: ${{ inputs.comment_title }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/preview-publication/publish.py cleanup
