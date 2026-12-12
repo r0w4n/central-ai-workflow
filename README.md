@@ -768,16 +768,19 @@ consumer workflow token. See [issue closure and rollout](docs/bounded-review.md#
 for permission approval and recovery of eligible previously merged issues.
 The trusted PR publisher provides a canonical native closing reference, and
 GitHub's automatic merged-branch deletion setting handles AI branch cleanup.
-Current App merges still need the verified closure fallback; the hosted evidence
-and native review/delivery status rollout are documented in
+The trusted merge token also requests Issues write to enable native issue
+closure; approve the installation permission before rollout. The verified
+closure fallback remains until a hosted App merge proves native closure without
+an explicit issue update. The native review/delivery status rollout is documented in
 [bounded review](docs/bounded-review.md#native-review-and-delivery-statuses).
 
 Expected policy states are not workflow failures. An owner `ai-no-merge` hold,
 a draft or owner draft hold, outstanding manual acceptance, a human change
 request or a stale review produces one structured decline comment, no merge and
 a successful run; the next meaningful state change re-evaluates eligibility.
-A missing issue-closure App permission is recorded once as an actionable
-capability notice rather than a repeated red reconciliation. Grant the
+An unapproved Issues write permission prevents minting the trusted merge token.
+For previously merged PRs, a missing fallback closure permission is recorded
+once as an actionable capability notice rather than a repeated red reconciliation. Grant the
 permission (or delete the notice to retry immediately); the next bounded probe
 resumes closure against the existing merge commit without replaying the merge.
 

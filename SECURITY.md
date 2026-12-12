@@ -81,6 +81,11 @@ write token must never be available to the model process.
   the gate never trusts a historical status result.
   New PR descriptions have one canonical closing footer derived from trusted
   issue provenance, and the merge gate rejects manipulated closing references.
+  Only the trusted native merge jobs request Issues write alongside Contents
+  and Pull requests write on the repository-scoped merge App token, so GitHub
+  can attempt native closure as the merge actor. The separate closure recovery
+  token remains Issues-only; no additional permission is granted to the
+  consumer Actions token, agent, reviewer or untrusted runner.
 - OpenCode receives `OPENCODE_API_KEY`, but no `GH_TOKEN`, `GITHUB_TOKEN`,
   persisted checkout credential, or repository write permission.
 - An optional consumer-owned `.github/actions/setup-ai-task` action runs only
