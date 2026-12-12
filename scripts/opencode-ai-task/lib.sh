@@ -88,6 +88,28 @@ snapshot_patch_base() {
   printf "%s\n" "$target"
 }
 
+# A zero-delta success requires a separately pinned checkpoint with real,
+# linear changes ahead of the draft PR. Authority comes from trusted workflow
+# outputs, never from the agent artifact. The workflow supplies the resume SHA
+# only on the successful implementation path.
+require_unchanged_checkpoint() {
+  local root="${1:-.}" head merges changed
+  [ "${TASK_MODE:-implementation}" = implementation ] &&
+    [ "${PR_KIND:-ai}" = ai ] &&
+    [ "${PR_CHECKPOINT:-false}" = false ] &&
+    [[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]] &&
+    [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${PR_HEAD:-}" =~ ^[0-9a-f]{40}$ ]] &&
+    [ "${RESUME_CHECKPOINT_SHA:-}" = "$BASE_SHA" ] &&
+    [ "$PR_HEAD" != "$BASE_SHA" ] || return 1
+  head="$(git -C "$root" rev-parse HEAD)" || return 1
+  [ "$head" = "$BASE_SHA" ] || return 1
+  git -C "$root" merge-base --is-ancestor "$PR_HEAD" "$BASE_SHA" || return 1
+  merges="$(git -C "$root" rev-list --merges "$PR_HEAD..$BASE_SHA")" || return 1
+  [ -z "$merges" ] || return 1
+  changed="$(git -C "$root" diff --name-only "$PR_HEAD..$BASE_SHA")" || return 1
+  [ -n "$changed" ]
+}
+
 # Confirm a just-pushed PR commit. The REST projection can lag behind Git.
 # Retry only a failed/empty read or the exact pre-push head; any other head
 # or closed PR is not ours to acknowledge as complete.
