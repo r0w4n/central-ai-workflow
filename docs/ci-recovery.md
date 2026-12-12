@@ -22,7 +22,9 @@ automatic retry; it never turns a failing check green.
 
 The trusted validator and the fresh publication runner independently enforce
 the path boundary on the reconstructed candidate tree. By default remediation
-may change only paths already in the original PR diff. An owner may explicitly
+may change only paths in the first completed implementation's diff. The trusted
+implementation completion record and verified empty early-draft commit fix the
+baseline; later revisions, branch synchronisation and remediation cannot expand it. An owner may explicitly
 authorise additional exact repository-relative paths in the claimed issue body:
 
 ```text
@@ -40,8 +42,11 @@ The boundary is deliberately conservative: an in-scope repair requiring a
 previously unlisted file needs owner follow-up. Path membership is not proof of
 semantic relevance, and free-form issue requirements cannot be fully enforced
 by a path checker; independent review and required CI remain mandatory.
-Pre-claim legacy PRs use the existing live-issue compatibility fallback.
-Initial implementation and manual revision policy are unchanged.
+A missing, mismatched or ambiguous frozen claim blocks automated remediation;
+removing a PR claim marker never falls back to the mutable issue body. Existing
+claimed PRs without a verifiable implementation baseline must have explicit
+frozen allowed paths or receive owner attention. Pre-claim legacy PRs require
+owner attention. Initial implementation and manual revision policy are unchanged.
 
 ## One authoritative agent loop per pull request
 
