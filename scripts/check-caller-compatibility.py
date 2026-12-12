@@ -17,8 +17,10 @@ import sys
 from pathlib import Path
 
 CENTRAL = re.compile(
-    r"^r0w4n/central-ai-workflow/\.github/workflows/([A-Za-z0-9_.-]+\.yml)@\S+$")
+    r"^r0w4n/central-ai-workflow/\.github/workflows/([A-Za-z0-9_.-]+\.yml)@(\S+)$")
 LEVEL = {"none": 0, "read": 1, "write": 2}
+SHA = re.compile(r"[0-9a-f]{40}")
+NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
 
 
 def indent(line):
@@ -121,7 +123,7 @@ def job_blocks(lines, jobs_index):
 
 def call_interface(path):
     lines = path.read_text().splitlines()
-    inputs, secrets = {}, {}
+    inputs, secrets, outputs = {}, {}, set()
     section, name = None, None
     for i, line in enumerate(lines):
         if line.lstrip().startswith("#"):
@@ -142,10 +144,12 @@ def call_interface(path):
         if indent(line) == 6 and section in ("inputs", "secrets") and content(line).endswith(":"):
             name = content(line)[:-1]
             (inputs if section == "inputs" else secrets)[name] = False
+        elif indent(line) == 6 and section == "outputs" and content(line).endswith(":"):
+            outputs.add(content(line)[:-1])
         elif indent(line) >= 8 and name and content(line).startswith("required:"):
             required = content(line).partition(":")[2].strip() == "true"
             (inputs if section == "inputs" else secrets)[name] = required
-    return {"inputs": inputs, "secrets": secrets,
+    return {"inputs": inputs, "secrets": secrets, "outputs": outputs,
             "permissions": effective_permissions(lines)}
 
 
@@ -170,15 +174,20 @@ def check(central_root, caller):
         return []
     base = workflow_permissions(lines)
     problems = []
+    job_outputs = {}
     for job in job_blocks(lines, jobs_index):
         match = CENTRAL.fullmatch(job["uses"] or "")
         if not match:
             continue
+        reference = match[2]
+        if reference != "main" and not SHA.fullmatch(reference):
+            problems.append(f"{caller}::{job['name']}: central ref must be protected main or a full commit SHA, got {reference}")
         target = root / ".github/workflows" / match[1]
         if not target.exists():
             problems.append(f"{caller}::{job['name']}: unknown reusable workflow {match[1]}")
             continue
         interface = call_interface(target)
+        job_outputs[job["name"]] = interface["outputs"]
         for name, required in sorted(interface["inputs"].items()):
             if required and name not in job["inputs"]:
                 problems.append(f"{caller}::{job['name']}: missing required input {name}")
@@ -189,6 +198,10 @@ def check(central_root, caller):
         granted = job["permissions"] if job["permissions"] is not None else base
         for gap in satisfied(granted, interface["permissions"]):
             problems.append(f"{caller}::{job['name']}: permission {gap}")
+    text = "\n".join(lines)
+    for job_name, output in sorted(set(NEEDS_OUTPUT.findall(text))):
+        if job_name in job_outputs and output not in job_outputs[job_name]:
+            problems.append(f"{caller}::{job_name}: undeclared central output {output}")
     return problems
 
 

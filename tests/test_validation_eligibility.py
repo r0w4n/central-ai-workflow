@@ -192,6 +192,19 @@ class EligibilityDecisionTests(unittest.TestCase):
         # The checked-out policy must match the immutable workflow revision.
         self.assertIn('test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"', text)
 
+    def test_integration_consumer_wiring_exercises_the_documented_contract(self):
+        fixture = (ROOT / "examples/integration-consumer/.github/workflows/quality.yml").read_text()
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", fixture)
+        self.assertIn("      contents: read\n      checks: read\n", fixture)
+        self.assertIn("required_checks: '", fixture)
+        self.assertIn("if: always()", fixture)
+        self.assertIn("needs.validation-eligibility.result != 'success'", fixture)
+        self.assertIn("needs.validation-eligibility.outputs.run_validation == 'blocked'", fixture)
+        self.assertIn("needs.validation-eligibility.outputs.run_validation == 'true'", fixture)
+        # The required job must not be gated by a bare job-level condition that
+        # would silently skip it.
+        self.assertNotIn("    if: needs.validation-eligibility.outputs.run_validation == 'true'\n    runs-on", fixture)
+
 
 if __name__ == "__main__":
     unittest.main()
