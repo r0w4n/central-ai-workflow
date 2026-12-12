@@ -121,6 +121,35 @@ for mode in revision remediation; do
   fi
 done
 
+# Simulate a competing creation after ls-remote but before the push. Even a
+# fast-forward update would overwrite that checkpoint without the empty lease.
+real_git="$(command -v git)"
+cat >"$tmp/bin/git" <<'RACE_GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--force-with-lease=$RACE_REF:" ]; then
+    "$REAL_GIT" --git-dir="$RACE_REMOTE" update-ref "$RACE_REF" "$RACE_HEAD"
+    break
+  fi
+done
+exec "$REAL_GIT" "$@"
+RACE_GIT
+chmod +x "$tmp/bin/git"
+race_ref="refs/heads/ai/checkpoint/pr-42/revision/12346-1"
+: >"$tmp/race-output"
+if PATH="$tmp/bin:$PATH" REAL_GIT="$real_git" RACE_REMOTE="$tmp/remote.git" RACE_REF="$race_ref" RACE_HEAD="$BASE1" \
+  TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9001 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$BASE1" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+  REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$WORK1" ARTIFACT_DIR="$tmp/first-validated" \
+  PR_CHECKPOINT=true GITHUB_RUN_ID=12346 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/race-output" \
+  PUBLICATION_RESULT_FILE="$tmp/race-result" bash "$here/publish-pr.sh" >"$tmp/race.log" 2>&1; then
+  ko "create-only lease rejects a concurrent checkpoint creation"
+else
+  check "create-only lease rejects a concurrent checkpoint creation" "grep -q 'isolated checkpoint create rejected' '$tmp/race.log' && [ \"$(git -C "$tmp/remote.git" rev-parse "$race_ref")\" = '$BASE1' ] && [ ! -s '$tmp/race-output' ] && [ ! -e '$tmp/race-result' ]"
+fi
+rm "$tmp/bin/git"
+
 write_fake_gh "$BASE1"
 : >"$tmp/gh.log"
 PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9001 ISSUE_NUMBER=17 \
