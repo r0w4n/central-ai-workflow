@@ -41,6 +41,14 @@ checkout isolation, the optional consumer setup contract, the no-setup default,
 absence of project-specific production logic, and target repositories with
 different structures.
 
+The publication safety suite also exercises a second hosted-style run that
+successfully verifies a previously published checkpoint without changing it.
+The real capture, export, fresh validation, revalidation and publication
+scripts preserve its exact commit SHA. Empty patch directories are removed to
+simulate artifact transport. Unauthorised, mismatched, failed and empty-draft
+resumes remain rejected, as do zero-count artifacts carrying patches.
+Hosted validation still requires a real successful unchanged-checkpoint run.
+
 `test-checkpoint.sh` simulates a timed-out agent on a detached checkout with
 tracked and new files. It verifies that a checkpoint commit exports as a patch
 artifact, passes the fresh-base validator, and refuses an unexpected branch.

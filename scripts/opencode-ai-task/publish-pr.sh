@@ -310,6 +310,14 @@ else
     git -C "${PUBLISH_WORK}" merge-base --is-ancestor "${PR_HEAD}" HEAD ||
       fail "the implementation does not descend from the early pull-request head"
 
+    if [ "$(json_number_value "$META" commit_count)" = 0 ]; then
+      require_unchanged_checkpoint "$PUBLISH_WORK" ||
+        fail "cannot publish an unauthorised unchanged checkpoint"
+      REMOTE_CHECKPOINT="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "refs/heads/${CHECKPOINT_BRANCH}" | awk 'NR == 1 {print $1}')"
+      [ "$REMOTE_CHECKPOINT" = "$BASE_SHA" ] ||
+        fail "checkpoint branch changed while the implementation was running"
+    fi
+
     if [ "${PR_CHECKPOINT}" = true ]; then
       # Incomplete work never reaches the PR branch: that would start consumer
       # CI, previews, review and CI remediation for an unfinished change.

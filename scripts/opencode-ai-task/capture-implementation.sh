@@ -40,6 +40,12 @@ if ! git diff --cached --quiet; then
     commit -m "$message"
 fi
 if [ "${TASK_MODE:-implementation}" = implementation ]; then
-  [ "$(git rev-list --count "$BASE_SHA"..HEAD)" -ge 1 ]
+  if [ "$(git rev-list --count "$BASE_SHA"..HEAD)" -lt 1 ]; then
+    require_unchanged_checkpoint || {
+      echo "::error::No new commits and no authorised unchanged implementation checkpoint" >&2
+      exit 1
+    }
+    echo "::notice::Successful implementation retained the pinned checkpoint unchanged; fresh validation is required."
+  fi
 fi
 [ -z "$(git status --porcelain)" ]
