@@ -19,7 +19,7 @@ The four shell suites that fail on a macOS developer host (`test-checkpoint`,
 on Linux tools or sandbox setup (`flock`, `timeout`, `bwrap`) and pass on the
 Ubuntu runner; they are host limitations, not flakes.
 
-## Python suite (14 files)
+## Python suite (19 files)
 
 | File | Contract covered | Disposition |
 | --- | --- | --- |

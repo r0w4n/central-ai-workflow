@@ -51,6 +51,37 @@ jobs:
         self.assertEqual(compat.satisfied({"*": "read"}, {"contents": "write"}),
                          ["contents: read < write"])
 
+    def test_output_references_and_central_refs(self):
+        caller = """name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  eligibility:
+    permissions:
+      contents: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+  consume:
+    needs: eligibility
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ${{ needs.eligibility.outputs.run_validation }} ${{ needs.eligibility.outputs.reason }}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(caller)
+            self.assertEqual(compat.check(ROOT, path), [])
+            path.write_text(caller.replace("outputs.run_validation", "outputs.run_validaton"))
+            self.assertIn("undeclared central output run_validaton",
+                          "\n".join(compat.check(ROOT, path)))
+            path.write_text(caller.replace("@main", "@feature/stack"))
+            self.assertIn("central ref must be protected main or a full commit SHA",
+                          "\n".join(compat.check(ROOT, path)))
+            path.write_text(caller.replace("      contents: read", "      contents: admin"))
+            self.assertIn("permission contents: admin < read",
+                          "\n".join(compat.check(ROOT, path)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,34 @@
+name: Quality assurance
+
+# Minimal consumer validation. It is fast enough to run the full lifecycle in a
+# hosted trial without waiting for a real application toolchain.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+  schedule:
+    - cron: '41 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  validation-eligibility:
+    permissions:
+      contents: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+
+  test:
+    name: Integration tests
+    needs: validation-eligibility
+    if: needs.validation-eligibility.outputs.run_validation == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
