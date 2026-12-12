@@ -38,7 +38,7 @@ def require(condition, message):
 
 def diagnostic(exc):
     # Never expose raw API responses, paths, or model-generated exception text.
-    if isinstance(exc, ReviewPolicyError):
+    if isinstance(exc, (ReviewPolicyError, assessments.AcceptancePolicyError)):
         return str(exc)
     if isinstance(exc, json.JSONDecodeError):
         return "Invalid JSON data"
