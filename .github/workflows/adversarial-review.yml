@@ -82,6 +82,7 @@ jobs:
       context_digest: ${{ steps.authorise.outputs.context_digest }}
       previous_id: ${{ steps.authorise.outputs.previous_id }}
       reuse: ${{ steps.authorise.outputs.reuse }}
+      reuse_mode: ${{ steps.authorise.outputs.reuse_mode }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -436,6 +437,7 @@ jobs:
           REVIEW_CONTEXT_DIGEST: ${{ needs.authorise.outputs.context_digest }}
           PREVIOUS_ASSESSMENT_ID: ${{ needs.authorise.outputs.previous_id }}
           REUSE_ASSESSMENT: ${{ needs.authorise.outputs.reuse }}
+          REUSE_MODE: ${{ needs.authorise.outputs.reuse_mode }}
           REVIEW_JOB_RESULT: ${{ needs.review.result }}
           REVIEW_EXIT_CODE: ${{ needs.review.outputs.exit_code }}
           REVIEW_RESULT: ${{ runner.temp }}/review-output/result.json

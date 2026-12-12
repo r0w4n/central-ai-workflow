@@ -98,6 +98,35 @@ class Assessments(unittest.TestCase):
         fixed = criterion("Early MIDI coverage", "met", "", "added early MIDI case")
         self.assertFalse(assessments.no_actionable_progress(old, result(fixed), CTX, POLICY))
 
+    def test_base_only_revalidation_is_conservative(self):
+        row = criterion("Advance")
+        old, _ = prior(row)
+        self.assertTrue(assessments.base_only_revalidation(old, CTX, POLICY, FINGERPRINTS,
+                                                           ["docs/other.md"]))
+        for files, base_files in ((FINGERPRINTS, [FILE]), ({FILE: "1" * 40}, ["docs/other.md"]),
+                                  (FINGERPRINTS, None)):
+            self.assertFalse(assessments.base_only_revalidation(old, CTX, POLICY, files, base_files))
+        self.assertFalse(assessments.base_only_revalidation(old, "0" * 64, POLICY, FINGERPRINTS, []))
+        self.assertFalse(assessments.base_only_revalidation(old, CTX, "0" * 40, FINGERPRINTS, []))
+        head_bound, _ = prior({**row, "evidence": "inspected manually"})
+        self.assertFalse(assessments.base_only_revalidation(head_bound, CTX, POLICY, FINGERPRINTS, []))
+        self.assertFalse(assessments.base_only_revalidation(
+            {**old, "findings": [{"severity": "low"}]}, CTX, POLICY, FINGERPRINTS, []))
+
+    def test_base_only_ancestry_needs_both_commits(self):
+        with patch.object(review, "repo", return_value="repos/r0w4n/example"), \
+             patch.object(review, "api", side_effect=[{"status": "ahead"}, {"status": "ahead"}]):
+            self.assertTrue(review.base_only_ancestry(HEAD, "9" * 40, "8" * 40))
+        for rows in ([{"status": "diverged"}, {"status": "ahead"}],
+                     [{"status": "ahead"}, {"status": "behind"}]):
+            with patch.object(review, "repo", return_value="repos/r0w4n/example"), \
+                 patch.object(review, "api", side_effect=rows):
+                self.assertFalse(review.base_only_ancestry(HEAD, "9" * 40, "8" * 40))
+        with patch.object(review, "repo", return_value="repos/r0w4n/example"), \
+             patch.object(review, "api", side_effect=ValueError("unavailable")):
+            self.assertFalse(review.base_only_ancestry(HEAD, "9" * 40, "8" * 40))
+
+
     def test_exact_tree_revalidation_and_uncertain_impact(self):
         old, _ = prior(criterion("Advance"))
         self.assertTrue(assessments.exact_tree_revalidation(old, CTX, POLICY, TREE, FINGERPRINTS))
@@ -189,6 +218,39 @@ class Assessments(unittest.TestCase):
         claim = {**comment, "id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n### Independent AI review: pass"}
         self.assertEqual(assessments.latest([comment, claim], ISSUE_URL)["id"], old["id"])
         self.assertIsNone(assessments.latest([comment], ISSUE_URL))
+
+    def test_base_only_claim_rejects_overlapping_base_change(self):
+        old, _ = prior(criterion("Advance"))
+        next_head, new_base = "9" * 40, "8" * 40
+        p = {"number": 42, "state": "open", "head": {"sha": next_head}, "base": {"sha": new_base}}
+        old_claim = {"body": f"<!-- central-ai-advisory-review comment=5 -->\n"
+                     f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n"
+                     f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={CTX} merge=1 -->",
+                     "user": {"login": "github-actions[bot]", "type": "Bot"}, "issue_url": ISSUE_URL}
+        env = {"GITHUB_REPOSITORY": "example/project", "PR_NUMBER": "42", "COMMENT_ID": "5",
+               "REVIEW_CONTEXT_DIGEST": CTX, "PREVIOUS_ASSESSMENT_ID": "8", "CENTRAL_SHA": POLICY,
+               "REQUIRED_CHECKS": '["CI"]', "AUTO_ROUND": "1", "REUSE_MODE": "base-only"}
+
+        def api(endpoint):
+            if "/issues/comments/" in endpoint:
+                return old_claim
+            if "/compare/" in endpoint:
+                return {"files": [{"filename": FILE}]}
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, env), patch.object(review, "check_pr", return_value={"body": "issue"}), \
+             patch.object(review, "assert_comment"), patch.object(review, "review_context", return_value={}), \
+             patch.object(review, "context_digest", return_value=CTX), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(assessments, "latest", return_value=old), \
+             patch.object(review, "api", side_effect=api), \
+             patch.object(review, "reviewed_file_fingerprints", return_value=FINGERPRINTS), \
+             patch.object(review, "commit_tree", return_value=TREE), \
+             patch.object(review, "gh") as write, patch.object(review, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "Full review required"):
+                review.publish_revalidated(p, "5", "7", next_head, new_base)
+            write.assert_not_called()
+            finish.assert_not_called()
 
     def test_incremental_claim_requires_mandatory_current_head_ci(self):
         old, _ = prior(criterion("Advance"))

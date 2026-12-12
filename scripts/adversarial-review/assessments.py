@@ -157,6 +157,30 @@ def exact_tree_revalidation(previous, context, policy, tree, changed_files):
                     for r in previous["criteria"]))
 
 
+def base_only_revalidation(previous, context, policy, changed_files, base_files):
+    """A verified base-only merge can retain a complete prior assessment.
+
+    The caller must separately prove that the current head descends from the
+    reviewed head and contains the current base. Identical PR file blobs and a
+    complete, disjoint base change list mean no reviewed file changed; fresh
+    mandatory CI covers the merged snapshot. Any head-bound criterion, cited
+    base-changed file, finding, limitation or non-pass state forces a full
+    review. Dependency interactions remain a documented residual risk.
+    """
+    if (previous is None or not previous["chain_ready"] or previous["verdict"] != "pass"
+            or previous["context"] != context or previous["policy"] != policy
+            or previous["changed_files"] != changed_files
+            or not isinstance(base_files, list)
+            or set(base_files) & set(changed_files)
+            or previous["findings"] or previous["limitations"]):
+        return False
+    for row in previous["criteria"]:
+        if (row["head_bound"] or set(row["files"]) & set(base_files)
+                or row["status"] not in ("met", "advisory", "manual_required")):
+            return False
+    return True
+
+
 def no_actionable_progress(previous, current, context, policy):
     """No new information since the prior assessment.
 
