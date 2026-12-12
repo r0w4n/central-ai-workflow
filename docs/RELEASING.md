@@ -27,3 +27,19 @@
 An auto-merge opt-in belongs in the consumer's bounded-review caller. Central
 does not replace consumer CI or bypass native branch protection. A human veto,
 stale review, moving base or unresolved conflict keeps the PR unmerged.
+
+## Compatibility and rollback
+
+The caller interface (inputs, secrets, permissions, outputs) is recorded in
+[compatibility.md](compatibility.md). Before merging a central interface
+change, run:
+
+```sh
+python3 scripts/check-caller-compatibility.py examples/*.yml
+python3 scripts/check-caller-compatibility.py --central-root . /path/to/consumer/.github/workflows/*.yml
+```
+
+For a quick rollback, pin all related consumer callers to the previous reviewed
+central commit SHA in one PR. Tags are optional human-readable anchors only;
+never treat a mutable tag as an immutable release. Reverting central `main`
+through a reviewed PR is the alternative, never a force push.
