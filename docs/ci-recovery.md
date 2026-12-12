@@ -37,14 +37,21 @@ exact head, waits in a bounded way for concurrent checks, classifies failed
 check runs and dispatches the consumer's AI task workflow in remediation mode.
 It never runs pull-request code, posts a comment or merges.
 
-The router no longer holds a runner while checks are pending and nothing has
-failed yet: every monitored completion wakes it again, and the final completion
-evaluates the green handover with no pending checks. The bounded quiesce wait is
-retained only once a failure exists, so one agent still sees every concurrent
-failure; `quiesce_timeout_seconds` bounds stuck or path-filtered checks. In the
-Rudiment reference consumer this reduces `ai-ci-remediation.yml` from 274 lines
-to a thin caller and removes up to 18 minutes of avoidable waiting per early
-green completion. Central gate deduplication, not router state, prevents
+The router's quiesce behaviour is an explicit policy. `QUIESCE_POLICY=wait`
+(default) keeps the bounded poll-and-timeout fallback, so a pending check never
+outlives the run silently. `QUIESCE_POLICY=reenter` exits immediately while
+checks are pending and nothing has failed; it is only valid when the consumer
+monitors **every** workflow that creates check runs on the head through
+`workflow_run` and configures `queue: max` on its concurrency group, so the
+final completion is guaranteed to wake the router instead of replacing a pending
+wakeup. The default remains `wait` for consumers that cannot make that guarantee.
+A draft that still carries the implementation-pending marker never queues the
+green episode closure, because its skipped application checks are not
+validation evidence.
+
+In the Rudiment reference consumer this reduces `ai-ci-remediation.yml` from
+274 lines to a thin caller and removes up to 18 minutes of avoidable waiting per
+early green completion. Central gate deduplication, not router state, prevents
 duplicate remediation agents.
 
 Tests live with the mechanism: `scripts/ci-remediation/test-router.sh` runs the
