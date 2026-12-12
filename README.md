@@ -129,9 +129,10 @@ For agent integration, set `graphify: true` in the reusable `opencode-ai-task.ym
 ## Architecture and trust boundaries
 
 ```text
-authorise (trusted API gate) -> implement (read + model secret) -> validate (read)
-                                                                  -> publish (write)
-                               failures --------------------------> notify (issue write)
+authorise (trusted API gate) -> prepare (branch + draft PR + status)
+                             -> implement (read + model secret) -> validate (read)
+                                                               -> publish (write)
+                               failures ----------------------> notify (issue/PR write)
 ```
 
 1. **Authorise** supports two modes. Initial implementation starts only when
@@ -153,11 +154,18 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
    `ai/issue-<n>` head, linked active issue, and exact current head SHA. The
    central policy requires the authorised user `r0w4n`; `ai-task` is a generic
    supported trigger, configured in the consumer caller.
-2. **Implement** checks out the caller at the runner workspace root, so
+2. **Prepare** runs only for initial implementation. It resolves the approved
+   model and high reasoning effort, creates or recovers `ai/issue-<n>`, and
+   creates or recovers its **draft** pull request before the agent starts. One
+   empty marker commit is the smallest native way to open a PR before code
+   exists; no placeholder application code is added. It publishes one trusted
+   sticky status comment with the model and effort, workflow run link, current
+   phase, timeout and bounded retry policy.
+3. **Implement** checks out the caller at the runner workspace root, so
    `$GITHUB_WORKSPACE` is the Git repository root, and the central workflow
    under a temporary `automation/` directory that is removed before the agent
    starts. It proves the central checkout equals `job.workflow_sha`, snapshots
-   the scripts before the agent starts, selects an approved model, optionally
+   the scripts before the agent starts, optionally
    runs the consumer's `.github/actions/setup-ai-task` local action, and
    verifies the central runtime (working directory, Git checkout, and required
    orchestration tools) in a trusted preflight before giving the agent only
@@ -167,22 +175,24 @@ authorise (trusted API gate) -> implement (read + model secret) -> validate (rea
    the consumer PR workflows remain the comprehensive regression gate. If the
    agent step fails or times out, a trusted snapshot commits its remaining
    non-ignored work and exports the same restricted patch format.
-3. **Validate** starts on a fresh runner, verifies checksums and metadata,
+4. **Validate** starts on a fresh runner, verifies checksums and metadata,
    applies patches with hooks and credential helpers disabled, and rejects
    protected paths, traversal, symlinks, submodules, malformed patches, merge
    commits, or central-version drift.
-4. **Publish** starts on another fresh runner with GitHub write permission and
-   re-runs validation. Initial mode pushes only `ai/issue-<n>` and opens one
-   PR. Revision mode requires a GitHub App token, verifies the remote head still
-   equals the pinned SHA, then uses an exact lease to append commits to the
-   same branch. Publication never merges or updates the default branch.
-   A failed implementation with a valid checkpoint is published only as a
-   **draft recovery PR** after fresh-runner validation. A failed revision can
-   append a validated checkpoint to the existing PR, preserving its history.
-   The original run still reports failure. Project checks and a fresh
-   independent review must pass before any opted-in merge.
-5. **Notify** updates one comment-ID-keyed revision audit comment or reports an
-   initial failure on the source issue.
+5. **Publish** starts on another fresh runner with GitHub write permission and
+   re-runs validation. For a completed initial implementation it pushes
+   `ai/issue-<n>` to the existing early PR and records the summary; incomplete
+   work is preserved on `ai/checkpoint/issue-<n>` and never reaches the PR
+   branch. Revision mode requires a GitHub App token, verifies the remote head
+   still equals the pinned SHA, then uses an exact lease to append commits to
+   the same branch. Publication never merges or updates the default branch.
+   A failed revision can append a validated checkpoint to the existing PR,
+   preserving its history. The original run still reports failure. Project
+   checks and a fresh independent review must pass before any opted-in merge.
+6. **Notify** updates one comment-ID-keyed revision audit comment, dispatches a
+   bounded automatic continuation of a recoverable implementation checkpoint,
+   records a precise blocker when continuation is exhausted or not advancing,
+   or reports an initial failure on the source issue.
 
 Untrusted issue text is written to a file and passed to OpenCode as data. It is
 never interpolated into executable shell. Agent-created Git metadata never
@@ -276,16 +286,21 @@ used later in the same implementation job, so consumers must review their base
 setup action with the same care as any other code that runs alongside the
 agent.
 
-Publication always starts as a **draft** pull request. The bounded review
-chain marks it ready only after required checks and review pass; merging
-remains subject to the consumer's branch protection and merge policy. The `draft` input is
-retained for caller compatibility but no longer permits ready publication.
+Implementation starts with a **draft** pull request created before the agent
+runs; the bounded review chain marks it ready only after required checks and
+review pass, and merging remains subject to the consumer's branch protection
+and merge policy. The `draft` input is retained for caller compatibility but no
+longer permits ready publication. Opening the draft PR can trigger the
+consumer's normal `pull_request` workflows once on the unchanged base commit;
+that is the consumer's policy. Central does not update the PR branch with
+incomplete work, so checkpoints do not trigger further CI, previews, review or
+CI remediation.
 When callers also provide the optional
 `APP_ID` and `APP_PRIVATE_KEY` secrets for a GitHub App installed on
 the target repository (with contents: write and pull requests: write), the
-publish stage mints a
-short-lived App installation token for the branch push and pull request
-creation. Pull requests created with an App token trigger the target
+prepare and publish stages mint a
+short-lived App installation token for branch creation, the branch push and
+pull request creation. Pull requests created with an App token trigger the target
 repository's own `pull_request` workflows automatically, without the
 held-for-approval gate that GitHub applies to `GITHUB_TOKEN`-created pull
 requests. Without App credentials the reusable workflow falls back to
@@ -319,6 +334,38 @@ The authorise stage queries
 remediation instructions before implementation begins; if the API cannot
 verify the settings with the available token, it warns so the settings can be
 checked manually.
+
+## Early draft PR and implementation recovery
+
+For initial implementation, Central creates the `ai/issue-<n>` branch and its
+draft pull request before OpenCode starts. One empty marker commit makes the PR
+possible without placeholder application code. A single trusted status comment
+records the selected model and high reasoning effort, the run link, the current
+phase (`in-progress`, `checkpoint`, `completed` or `blocked`), the attempt
+number and the timeout/retry policy.
+
+- **Incomplete and recoverable:** a timed-out, interrupted or otherwise
+  incomplete agent attempt is checkpointed, validated on a fresh runner and
+  preserved on `ai/checkpoint/issue-<n>`. The status comment records the reason
+  and the remaining work from the agent summary. Central immediately dispatches
+  a bounded continuation of the caller workflow; it does not wait for consumer
+  CI. Incomplete checkpoints never update the PR branch, so consumer CI,
+  performance tests, preview deployments, independent review and CI
+  remediation do not run for them.
+- **Completed:** only a successful implementation that passes the
+  implementation-stage artifact validation updates the PR branch. The PR body
+  receives the completion summary and the normal closing reference, and the
+  consumer's CI, review and remediation mechanisms apply to that exact head.
+- **Blocked:** when the attempt budget is exhausted, the checkpoint did not
+  advance, or safe continuation is impossible, the checkpoint is retained, the
+  PR stays draft, and the status comment records the precise blocker and
+  evidence. Owner attention is requested only there.
+
+The optional `implementation_max_attempts` input (default `3`) bounds
+continuation runs. Existing callers need no change: automatic continuation uses
+the same `workflow_dispatch` inputs as a normal implementation run. Passing CI
+on an incomplete checkpoint is never treated as evidence that the acceptance
+criteria are satisfied.
 
 ## Review feedback and repeated revisions
 
@@ -490,11 +537,12 @@ the issue status; both paths produce the same `issues.status_changed` event.
 
 Dry-run performs authorisation, live-status and duplicate/idempotency checks
 only. For a live end-to-end test, use an open issue authored by `r0w4n`, move
-it from Backlog to Todo, and confirm that a `ai/issue-<n>` PR is created, that
-a second move (after resetting to Backlog) is rejected as a duplicate while the
-pull request is open, and that `/ai revise` feedback appends a descendant
-commit with reruns of the consumer checks. Close the scratch PR and delete its
-branch afterward.
+it from Backlog to Todo, and confirm that a `ai/issue-<n>` draft PR is created
+before the agent starts, that a repeated move while work is active is queued
+rather than starting a second agent, that a completed task is rejected as a
+duplicate while its pull request is open, and that `/ai revise` feedback appends
+a descendant commit with reruns of the consumer checks. Close the scratch PR and
+delete its branch afterward.
 
 ## Production settings
 
@@ -689,10 +737,12 @@ handover only; they have no durable merge opt-in and cannot auto-merge on
 recovery. Consumers using the protected central `main` branch receive this
 path on new runs without changing caller references. Consumers using immutable
 SHA references should update the review, reconciliation, and sync callers
-together. Recovered
-implementation checkpoints become reviewable after a trusted
-ready-for-review remediation status; later branch updates require fresh CI
-and review but do not reinstate the historical checkpoint block.
+together. A recovered
+implementation checkpoint becomes reviewable after the trusted implementation
+status records completion on the exact pull-request head; a legacy checkpoint
+PR can still be released by a trusted ready-for-review remediation status.
+Later branch updates require fresh CI and review but do not reinstate the
+historical checkpoint block.
 
 Automatic issue closure after a verified merge additionally requires **Issues:
 Read and write** on the publication GitHub App installation, not on the

@@ -102,6 +102,7 @@ SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_
 REVIEW_COMMENT_ID=0
 REVIEW_STATUS=""
 REVIEW_UPDATED_AT=0
+IMPLEMENTATION_PHASE=""
 while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR COMMENT_SECOND; do
   if [ "${COMMENT_AUTHOR}" = "${EXPECTED_PR_AUTHOR}" ] &&
      [ "${COMMENT_BODY}" = "${SYNC_CONFLICT_MARKER}" ]; then
@@ -115,6 +116,13 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR C
       # run is still in flight (status=accepted): an outstanding revision must
       # block a ready-for-review declaration.
       REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z-]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+      continue
+      ;;
+    "<!-- central-ai-implementation "*)
+      # The early draft PR records implementation progress separately from CI.
+      # Incomplete implementation recovery must not be mistaken for a failing
+      # completed change.
+      IMPLEMENTATION_PHASE="$(sed -n 's/.* phase=\([a-z-]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
       continue
       ;;
     "<!-- central-ai-advisory-review comment="*)
@@ -143,6 +151,11 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR C
 done <<<"${COMMENTS}"
 [ -z "${STATE_COMMENT_ID}" ] && STATE_STATUS=none
 [ -n "${REVISION_STATUS:-}" ] || REVISION_STATUS=""
+IMPLEMENTATION_PENDING=false
+if grep -Fq '<!-- central-ai-implementation-pending -->' <<<"${PR_BODY}" &&
+   [ "${IMPLEMENTATION_PHASE:-}" != completed ]; then
+  IMPLEMENTATION_PENDING=true
+fi
 REVIEW_ACTIVE=false
 if [ "${REVIEW_STATUS:-}" = "in progress" ] &&
    [ "$(( $(date +%s) - REVIEW_UPDATED_AT ))" -lt 5400 ]; then
@@ -260,6 +273,7 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_SYNC_CONFLICT_CONFIRMED="${SYNC_CONFLICT_CONFIRMED}" \
   GATE_REVISION_STATUS="${REVISION_STATUS}" \
   GATE_REVIEW_ACTIVE="${REVIEW_ACTIVE}" \
+  GATE_IMPLEMENTATION_PENDING="${IMPLEMENTATION_PENDING}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \
   bash "$(dirname "$0")/remediation-authorise.sh")"

@@ -119,6 +119,18 @@ GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY= run_gate deny
 scenario="rejected: dispatch by another user"
 GATE_TRIGGER=dispatch GATE_SENDER=someone-else run_gate deny
 
+scenario="allowed: verified checkpoint resume dispatched by the approved automation"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=started GATE_SENDER='github-actions[bot]' \
+  GATE_TRUSTED_RESUME=true GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate allow
+
+scenario="rejected: trusted-resume claim from an unapproved actor"
+GATE_TRIGGER=dispatch GATE_SENDER=someone-else \
+  GATE_TRUSTED_RESUME=true GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate deny
+
+scenario="rejected: trusted resume is not accepted for a non-dispatch trigger"
+GATE_SENDER='github-actions[bot]' GATE_TRUSTED_RESUME=true \
+  GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate deny
+
 # Label-based implementation: verify the event and current label independently.
 scenario="allowed: authorised user adds ai-task label"
 GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=true run_gate allow

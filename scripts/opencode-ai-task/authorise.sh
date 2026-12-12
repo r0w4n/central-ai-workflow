@@ -31,6 +31,9 @@
 #                                 an assignment (GitHub automatic transition),
 #                                 "false" when verified otherwise. Required for
 #                                 status_changed triggers; fail-closed.
+#   GATE_TRUSTED_RESUME          "true" when a dispatch resumes a verified
+#                                 implementation checkpoint owned by this issue.
+#   GATE_AUTOMATION_ACTOR        Approved automation login for a trusted resume.
 #
 # Output:
 #   A single line "proceed=<true|false> reason=<text>".
@@ -89,9 +92,17 @@ if [ "$(lowercase "$issue_author")" != "$(lowercase "$required_author")" ]; then
 fi
 
 # The triggering action must come from the authorised user: labels, automatic
-# transitions and other users' activity never start an agent.
+# transitions and other users' activity never start an agent. The one exception
+# is an automatic dispatch that resumes a verified implementation checkpoint;
+# the caller proves that state from trusted PR markers before setting the flag.
 if [ "$(lowercase "$sender")" != "$(lowercase "$required_author")" ]; then
-  deny_because "triggered by '${sender}', not '${required_author}'"
+  trusted_resume="${GATE_TRUSTED_RESUME:-false}"
+  automation_actor="${GATE_AUTOMATION_ACTOR:-}"
+  if [ "${trigger}" != dispatch ] || [ "${trusted_resume}" != true ] ||
+    [ -z "${automation_actor}" ] ||
+    [ "$(lowercase "$sender")" != "$(lowercase "$automation_actor")" ]; then
+    deny_because "triggered by '${sender}', not '${required_author}'"
+  fi
 fi
 
 # Closed issues never start new work.
