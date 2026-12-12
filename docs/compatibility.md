@@ -15,6 +15,7 @@ called job may request; the caller must grant at least that level.
 | `bounded-review.yml` | `pr_number`, `automation_pr_author`, `approved_base`, `required_checks` | `OPENCODE_GO_API_KEY`, `APP_ID`, `APP_PRIVATE_KEY` (`OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | `merge_candidate`, head/base, `handover` |
 | `reconcile-review.yml` | `automation_pr_author`, `approved_base`, `required_checks` | none required (`APP_ID`, `APP_PRIVATE_KEY` optional for handover recovery) | `contents: read`, `issues: read`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | none (status publication) |
 | `sync-ready-prs.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `issues: read`, `pull-requests: write`, `actions: write` | conflict reservation |
+| `validation-eligibility.yml` | `automation_pr_author` | none | `contents: read` | `run_validation`, `reason` |
 | `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
 | `graphify.yml` | none | none | `contents: read` | graph artifact |
 

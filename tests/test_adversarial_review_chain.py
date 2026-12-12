@@ -132,6 +132,9 @@ class ChainTests(unittest.TestCase):
             for rows, expected in (([good], True), ([], False),
                     ([{**good, "head_sha": BASE}], False),
                     ([{**good, "conclusion": "skipped"}], False),
+                    # GitHub keeps one check run per job attempt, so a deferred
+                    # draft can leave a skipped row beside an earlier success.
+                    ([good, {**good, "conclusion": "skipped"}], False),
                     ([good, {**good, "status": "in_progress"}], False)):
                 with patch.object(review, "pages", return_value=[{"check_runs": rows}]):
                     self.assertEqual(review.required_checks_green(HEAD, ["CI"]), expected)

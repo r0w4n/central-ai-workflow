@@ -60,6 +60,12 @@ cancellation and timeout mapping, partial execution failure, API failure
 isolation and the authoritative run reconciliation.
 `scripts/delivery-report/test-delivery-status.sh` verifies the stable shell
 interface, the no-PR no-op and that a reporting failure cannot fail delivery.
+`tests/test_validation_eligibility.py` pins the shared consumer validation
+eligibility policy (see [docs/validation-eligibility.md](docs/validation-eligibility.md)):
+only a verified empty same-repository automation draft on an `ai/issue-<n>`
+branch is deferred, every other event or missing metadata runs validation, a
+completed push is validated even with the pending marker still present, and the
+workflow stays a metadata-only wrapper around the tested policy.
 Consumer CI remains responsible for the full application test suite; the agent
 runs only focused checks while implementing.
 

@@ -9,23 +9,40 @@ on:
       run_validation:
         description: Run consumer validation unless this is a verified empty early draft
         value: ${{ jobs.eligibility.outputs.run_validation }}
+      reason:
+        description: Short explanation of the eligibility decision
+        value: ${{ jobs.eligibility.outputs.reason }}
 permissions: {}
 jobs:
   eligibility:
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    permissions:
+      contents: read
     outputs:
       run_validation: ${{ steps.decide.outputs.run_validation }}
+      reason: ${{ steps.decide.outputs.reason }}
     steps:
-      - name: Determine validation eligibility from native event metadata
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Decide from native event metadata
         id: decide
         env:
-          DEFER: ${{ github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'reopened') && github.event.pull_request.draft == true && github.event.pull_request.user.login == inputs.automation_pr_author && inputs.automation_pr_author != '' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'ai/issue-') && contains(github.event.pull_request.body, '<!-- central-ai-implementation-pending -->') && format('{0}', github.event.pull_request.changed_files) == '0' }}
-        shell: bash
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          REPOSITORY: ${{ github.repository }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
         run: |
-          if [ "$DEFER" = true ]; then
-            echo 'run_validation=false' >> "$GITHUB_OUTPUT"
-            echo 'Deferring validation of empty early implementation draft.'
-          else
-            echo 'run_validation=true' >> "$GITHUB_OUTPUT"
-          fi
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          python3 automation/scripts/validation-eligibility/decide.py
