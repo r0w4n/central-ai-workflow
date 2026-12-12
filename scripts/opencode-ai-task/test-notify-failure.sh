@@ -89,7 +89,7 @@ exit 1
 FAKEGH
 chmod +x "$tmp/fb/gh"
 if IMPLEMENT_RESULT=failure ISSUE_NUMBER=5 BRANCH=ai/issue-5 DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment PATH="$tmp/fb:$PATH" \
+  REPOSITORY=r0w4n/example PATH="$tmp/fb:$PATH" \
   COMMENT_FILE="$tmp/ghfail.md" bash "$here/notify-failure.sh" \
   >/dev/null 2>"$tmp/ghfail.err"; then
   GHFAIL_RC=0
@@ -107,7 +107,7 @@ exit 0
 FAKEGH
 chmod +x "$tmp/fb/gh"
 IMPLEMENT_RESULT=failure ISSUE_NUMBER=5 BRANCH=ai/issue-5 DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment PATH="$tmp/fb:$PATH" \
+  REPOSITORY=r0w4n/example PATH="$tmp/fb:$PATH" \
   COMMENT_FILE="$tmp/ghok.md" \
   bash "$here/notify-failure.sh" >/dev/null 2>&1 && GHOK_RC=0 || GHOK_RC=$?
 check "successful gh call posts the comment" "[ '$GHOK_RC' -eq 0 ]"

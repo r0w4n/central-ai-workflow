@@ -9,22 +9,22 @@ cat >"$tmp/gh" <<'MOCK'
 set -euo pipefail
 [ "$1" = api ] || exit 1
 case "$2" in
-  repos/r0w4n/Rudiment/pulls/84) cat "$FIXTURES/pr.json" ;;
-  repos/r0w4n/Rudiment/issues/comments/123) cat "$FIXTURES/comment.json" ;;
-  repos/r0w4n/Rudiment/git/ref/heads/main) cat "$FIXTURES/target" ;;
+  repos/r0w4n/example/pulls/84) cat "$FIXTURES/pr.json" ;;
+  repos/r0w4n/example/issues/comments/123) cat "$FIXTURES/comment.json" ;;
+  repos/r0w4n/example/git/ref/heads/main) cat "$FIXTURES/target" ;;
   *) exit 1 ;;
 esac
 MOCK
 chmod +x "$tmp/gh"
 export PATH="$tmp:$PATH"
-export REPOSITORY=r0w4n/Rudiment PR_NUMBER=84 COMMENT_ID=123 REQUIRED_AUTHOR=r0w4n TRIGGER_ACTOR=r0w4n APPROVED_BASE_BRANCH=main
+export REPOSITORY=r0w4n/example PR_NUMBER=84 COMMENT_ID=123 REQUIRED_AUTHOR=r0w4n TRIGGER_ACTOR=r0w4n APPROVED_BASE_BRANCH=main
 export GITHUB_API_URL=https://api.github.com
 unset EXPECTED_HEAD_SHA EXPECTED_TARGET_SHA EXPECTED_COMMENT_SHA256 EXPECTED_BRANCH
 head=1111111111111111111111111111111111111111
 base=2222222222222222222222222222222222222222
 branch=dependabot/cargo/sha2
-fixture_pr='{"number":84,"state":"open","merged":false,"user":{"login":"dependabot[bot]","type":"Bot"},"base":{"ref":"main","repo":{"full_name":"r0w4n/Rudiment"},"sha":"2222222222222222222222222222222222222222"},"head":{"ref":"dependabot/cargo/sha2","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"r0w4n/Rudiment"}}}'
-fixture_comment='{"id":123,"issue_url":"https://api.github.com/repos/r0w4n/Rudiment/issues/84","user":{"login":"r0w4n","type":"User"},"body":"/ai revise Fix failing checks\n"}'
+fixture_pr='{"number":84,"state":"open","merged":false,"user":{"login":"dependabot[bot]","type":"Bot"},"base":{"ref":"main","repo":{"full_name":"r0w4n/example"},"sha":"2222222222222222222222222222222222222222"},"head":{"ref":"dependabot/cargo/sha2","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"r0w4n/example"}}}'
+fixture_comment='{"id":123,"issue_url":"https://api.github.com/repos/r0w4n/example/issues/84","user":{"login":"r0w4n","type":"User"},"body":"/ai revise Fix failing checks\n"}'
 reset() {
   printf '%s\n' "$fixture_pr" >"$tmp/pr.json"
   printf '%s\n' "$fixture_comment" >"$tmp/comment.json"
