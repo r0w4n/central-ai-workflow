@@ -10,6 +10,39 @@ The diagnostic guard still fails the local agent step if validation is incomplet
 
 Consumer integration must be verified against a live PR. Rerun API permission and workflow-run event delivery are not established by unit tests.
 
+## Remediation scope and attribution
+
+A red check on a PR head is not, by itself, proof that the PR caused the failure.
+The remediation agent receives the complete PR path diff and available exact-base
+check outcomes as diagnostic evidence. It must establish attribution before
+editing, leave unrelated or unproven failures unchanged, and recommend separate
+follow-up work. A clean no-change diagnosis marked
+`Remediation disposition: unrelated or unproven` escalates without another
+automatic retry; it never turns a failing check green.
+
+The trusted validator and the fresh publication runner independently enforce
+the path boundary on the reconstructed candidate tree. By default remediation
+may change only paths already in the original PR diff. An owner may explicitly
+authorise additional exact repository-relative paths in the claimed issue body:
+
+```text
+Remediation allowed paths: ["tests/test_app.py", "src/app.py"]
+```
+
+No glob patterns, traversal, or agent-provided scope extensions are accepted.
+A recognised explicit documentation-only restriction takes precedence: only
+Markdown under `docs/` and the root `README.md`, `CHANGELOG.md` and
+`CONTRIBUTING.md` are permitted. Renames are represented as both source and
+destination paths. Scope violations stop publication and escalate without a
+further automatic coding retry. Existing protected-path restrictions remain.
+
+The boundary is deliberately conservative: an in-scope repair requiring a
+previously unlisted file needs owner follow-up. Path membership is not proof of
+semantic relevance, and free-form issue requirements cannot be fully enforced
+by a path checker; independent review and required CI remain mandatory.
+Pre-claim legacy PRs use the existing live-issue compatibility fallback.
+Initial implementation and manual revision policy are unchanged.
+
 ## One authoritative agent loop per pull request
 
 - An independent review claim that is in progress owns the PR; CI remediation waits for its verdict.
