@@ -772,7 +772,10 @@ def manual_acceptance_criteria(issue):
 
 def result(text, expected_paths, manual_criteria=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
-    obj = json.loads(text)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ReviewPolicyError("Review result must be valid JSON") from exc
     require(isinstance(obj, dict), "Invalid review schema: expected one JSON object")
     # The summary verdict is mechanical: it is re-derived from validated
     # evidence below. Never default a missing verdict to approval.
@@ -904,7 +907,8 @@ def validate_repair(previous, repaired, paths):
 def validate_local():
     manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
     paths = manifest["changed_paths"]
-    require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid changed-file inventory")
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        raise ValueError("Invalid changed-file inventory")
     candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
     if len(sys.argv) == 5:
         validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
@@ -1148,4 +1152,5 @@ if __name__ == "__main__":
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", diagnostic(exc), file=sys.stderr)
-        sys.exit(1)
+        # Only an actual policy rejection may request a model schema repair.
+        sys.exit(2 if sys.argv[1] == "validate-local" and not isinstance(exc, ReviewPolicyError) else 1)

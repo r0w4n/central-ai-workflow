@@ -29,6 +29,7 @@ class GitHub:
         self.now = datetime(2026, 12, 5, tzinfo=timezone.utc)
         self.clock, self.sleeps, self.workers = 0, 0, 0
         self.delivery, self.green = delivery, True
+        self.check_head = None
 
     def comment(self, body):
         stamp = self.now.isoformat()
@@ -64,7 +65,7 @@ class GitHub:
             return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
         if "/check-runs?" in endpoint:
             sha = endpoint.split("/commits/")[1].split("/")[0]
-            return [{"check_runs": [{"name": "CI", "head_sha": sha, "status": "completed",
+            return [{"check_runs": [{"name": "CI", "head_sha": self.check_head or sha, "status": "completed",
                                      "conclusion": "success" if self.green else "failure"}]}]
         raise AssertionError(endpoint)
 
@@ -235,13 +236,31 @@ class EventRecovery(unittest.TestCase):
                 self.run_controller(hub)
                 self.assertEqual(hub.dispatches, [])
 
-    def test_recovered_checkpoint_enters_review_discovery(self):
+    def test_ci_and_remediation_completion_wake_review_in_either_order(self):
+        for ci_first in (True, False):
+            with self.subTest(ci_first=ci_first):
+                hub = GitHub()
+                hub.p["draft"] = True
+                hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
+                hub.green = ci_first
+                status = "failed" if ci_first else "ready-for-review"
+                marker = hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status={status} run=21 head={HEAD} -->")
+                self.run_controller(hub)
+                self.assertEqual(hub.dispatches, [])
+                marker["body"] = marker["body"].replace("status=failed", "status=ready-for-review")
+                hub.green = True
+                self.run_controller(hub)
+                self.run_controller(hub)
+                self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+
+    def test_remediation_wake_cannot_reuse_ci_for_superseded_head(self):
         hub = GitHub()
-        hub.p["draft"] = True
         hub.p["body"] += "\n<!-- central-ai-checkpoint-pending -->"
-        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=10 head={HEAD} -->")
+        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 status=ready-for-review run=21 head={HEAD} -->")
+        hub.p["head"]["sha"] = "c" * 40
+        hub.check_head = HEAD
         self.run_controller(hub)
-        self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
+        self.assertEqual(hub.dispatches, [])
 
     def test_check_api_eventual_visibility_needs_no_second_event(self):
         hub = GitHub()

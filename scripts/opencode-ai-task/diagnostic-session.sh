@@ -39,7 +39,7 @@ finish_diagnostic_attempt() {
     # Logs expose only generated fingerprints and enumerated guard reasons,
     # never raw command strings or paths that may contain credentials.
     if [[ "$key" =~ ^[0-9a-f]{64}$ && "$recorded" =~ ^[0-9a-f]{64}$ &&
-          "$reason" =~ ^(finalization\ window\ reached|insufficient\ diagnostic\ time\ remaining|repeated\ unsuccessful\ diagnostic|diagnostic\ failed\ \(exit\ [0-9]+\;\ attempt\ [0-9]+\))$ ]]; then
+          "$reason" =~ ^(finalization\ window\ reached|insufficient\ diagnostic\ time\ remaining|repeated\ unsuccessful\ diagnostic|validation\ did\ not\ finish|source\ changed\ during\ validation|diagnostic\ (failed|timed\ out|could\ not\ complete)\ \(exit\ [0-9]+\;\ attempt\ [0-9]+\))$ ]]; then
       printf 'Unresolved diagnostic: fingerprint=%s evidence=%s reason=%s\n' "$key" "$recorded" "$reason"
       if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         printf 'Unresolved diagnostic: fingerprint=%s evidence=%s reason=%s\n' "$key" "$recorded" "$reason" >>"$GITHUB_STEP_SUMMARY"

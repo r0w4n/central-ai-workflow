@@ -207,11 +207,17 @@ context tests reject assumptions about consumer-specific report artifacts.
 `test_review_event_recovery.py` exercises the real discovery/observation loop
 with fault-injected GitHub responses and a simulated clock, including lost POST
 responses, dispatches that create no run, failed workers, persisted reservations,
-duplicate events, exact-head/base invalidation, eventual check visibility and
+duplicate events, CI and remediation completing in either order, stale check
+SHAs, exact-head/base invalidation, eventual check visibility and
 bounded outages. It makes no claim about hosted GitHub event delivery or model
 execution. [REVIEW-RECOVERY.md](REVIEW-RECOVERY.md) records the root cause and the
 required live unattended acceptance gates; YAML validation, a dispatch response,
 or manual `/ai review` alone cannot close that incident.
+
+The reviewer tests also execute the workflow's packaging step and load the
+validator with only the staged files available. They check that a valid
+candidate passes, a malformed field yields a safe field-level diagnostic and
+missing trusted input is reported as a validator failure.
 
 The held Rudiment [issue #298](https://github.com/r0w4n/Rudiment/issues/298) and
 [PR #299](https://github.com/r0w4n/Rudiment/pull/299) verified the claim-time

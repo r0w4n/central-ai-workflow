@@ -102,6 +102,8 @@ def pr_facts(comments, labels):
     owner = owner_rows(comments)
     commands = [c.get("body", "").strip() for c in owner
                 if c.get("body", "").strip().startswith("/ai ")]
+    review_commands = sum(bool(re.match(r"^/ai review(?:\s|$)", c)) for c in commands)
+    revise_commands = sum(bool(re.match(r"^/ai revise(?:\s|$)", c)) for c in commands)
     holds = sorted(label["name"] for label in labels
                    if isinstance(label, dict) and isinstance(label.get("name"), str)
                    and label["name"].lower() == "ai-no-merge")
@@ -119,8 +121,9 @@ def pr_facts(comments, labels):
         "owner_hold": bool(holds),
         "owner_comments": len(owner),
         "owner_commands": len(commands),
-        "owner_revise_commands": sum(c.startswith("/ai revise") for c in commands),
-        "owner_review_commands": sum(c.startswith("/ai review") for c in commands),
+        "owner_revise_commands": revise_commands,
+        "owner_review_commands": review_commands,
+        "owner_recovery_command_observed": bool(review_commands or revise_commands),
         "manual_acceptance": any(MANUAL in (c.get("body") or "") for c in comments),
         "owner_clarification": any(CLARIFICATION.fullmatch((c.get("body") or "").split("\n")[-1])
                                    for c in comments),
@@ -219,7 +222,11 @@ def summarise(records, runs, ai_pattern, since, until, repo):
         "manual_intervention": {"owner_comments": sum(r["facts"]["owner_comments"] for r in records),
                                 "owner_commands": sum(r["facts"]["owner_commands"] for r in records),
                                 "owner_review_commands": sum(r["facts"]["owner_review_commands"] for r in records),
-                                "owner_revise_commands": sum(r["facts"]["owner_revise_commands"] for r in records)},
+                                "owner_revise_commands": sum(r["facts"]["owner_revise_commands"] for r in records),
+                                "merged_with_owner_recovery_command": sum(
+                                    r["facts"]["owner_recovery_command_observed"] for r in merged),
+                                "merged_without_observed_owner_recovery_command": sum(
+                                    not r["facts"]["owner_recovery_command_observed"] for r in merged)},
         "control_plane": workflow_minutes(runs, ai_pattern),
         "unknown": {"escaped_defect_rate": None, "actual_billing": None,
                     "hosted_event_delivery": None},
@@ -253,7 +260,9 @@ def markdown(report):
               f"- Remediation attempts: {cy['remediation_attempts']['total']}; PRs>=2: {cy['remediation_attempts']['prs_with_2_or_more']}", ""]
     m = report["manual_intervention"]
     lines += ["## Manual intervention",
-              f"- Owner comments: {m['owner_comments']}; /ai commands: {m['owner_commands']} (review {m['owner_review_commands']}, revise {m['owner_revise_commands']})", ""]
+              f"- Owner comments: {m['owner_comments']}; /ai commands: {m['owner_commands']} (review {m['owner_review_commands']}, revise {m['owner_revise_commands']})",
+              f"- Merged with an owner recovery command: {m['merged_with_owner_recovery_command']}; without one observed: {m['merged_without_observed_owner_recovery_command']}.",
+              "- This comment-based count cannot verify whether Actions reruns, manual dispatches or other interventions occurred.", ""]
     a = report["agent_invocations"]
     lines += ["## Agent invocations",
               f"- Task workflow runs: {a['task_workflow_runs']}; review claims: {a['review_claims']}; revision markers: {a['revision_markers']}; remediation markers: {a['remediation_markers']}",
@@ -283,7 +292,11 @@ def collect(repo, since, until, ai_pattern, limit):
         prs = compare.pages(f"repos/{repo}/pulls?state=all&head={owner}:ai/issue-{issue['number']}")
         pr = prs[0] if prs else None
         comments = compare.pages(f"repos/{repo}/issues/{pr['number']}/comments") if pr else []
-        facts = pr_facts(comments, (pr or {}).get("labels", []))
+        # Commands after a merge cannot have intervened in its delivery.
+        merged_at = (pr or {}).get("merged_at")
+        delivery_comments = [c for c in comments if not merged_at or not c.get("created_at")
+                             or c["created_at"] <= merged_at]
+        facts = pr_facts(delivery_comments, (pr or {}).get("labels", []))
         records.append({
             "issue": issue["number"], "issue_url": issue.get("html_url"),
             "pr": pr["number"] if pr else None,

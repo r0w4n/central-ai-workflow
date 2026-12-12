@@ -1,4 +1,8 @@
 name: OpenCode AI task
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
+      inputs.remediation_event == 'checks-passed' && !inputs.dry_run &&
+      format('Close AI CI remediation for PR #{0}', inputs.pr_number) || 'OpenCode AI task' }}
 
 on:
   # An explicit move of an issue from Backlog to Todo starts the

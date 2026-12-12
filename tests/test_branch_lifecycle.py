@@ -216,10 +216,11 @@ class Lifecycle(unittest.TestCase):
             api.assert_called_once_with(f"repos/{REPO}/git/ref/heads/main")
 
     def test_task_run_matching(self):
-        for title in ("AI task issue #3", "AI task PR #42", "legacy run"):
+        for title in ("AI task issue #3", "AI task PR #42", "Close AI CI remediation for PR #42", "legacy run"):
             self.assertTrue(sync.active_task_for([{"display_title": title}], PR))
         self.assertFalse(sync.active_task_for([{"display_title": "AI task issue #42"},
-                                              {"display_title": "AI task PR #3"}], PR))
+                                              {"display_title": "AI task PR #3"},
+                                              {"display_title": "Close AI CI remediation for PR #3"}], PR))
 
     def test_busy_reads_actions_using_caller_token(self):
         env = {**ENV, "CALLER_WORKFLOW": "opencode-ai-task.yml",

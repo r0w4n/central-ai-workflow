@@ -57,6 +57,8 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(facts["owner_clarification"])
         self.assertEqual((facts["owner_comments"], facts["owner_commands"],
                           facts["owner_review_commands"], facts["owner_revise_commands"]), (3, 2, 1, 1))
+        self.assertTrue(facts["owner_recovery_command_observed"])
+        self.assertFalse(baseline.pr_facts([row("/ai review", BOT), row("/ai reviewer", OWNER)], [])["owner_recovery_command_observed"])
 
     def test_terminal_reason_separates_hold_pending_and_failure(self):
         facts = baseline.pr_facts([], [])
@@ -90,7 +92,7 @@ class BaselineTests(unittest.TestCase):
                             "review_outcomes": {"pass": 2, "changes_required": 1, "incomplete": 1,
                                                 "timed out": 0, "stale": 0},
                             "owner_comments": 2, "owner_commands": 1, "owner_review_commands": 1,
-                            "owner_revise_commands": 0}}
+                            "owner_revise_commands": 0, "owner_recovery_command_observed": True}}
         open_pr = {"issue": 2, "pr": 11, "terminal_reason": "pending", "hours_to_merge": None,
                    "facts": {"claims": 1, "revision_attempts": 0, "remediation_attempts": 0,
                              "review_outcomes": {"pass": 0, "changes_required": 0, "incomplete": 1,
@@ -115,6 +117,8 @@ class BaselineTests(unittest.TestCase):
         self.assertIsNone(report["unknown"]["escaped_defect_rate"])
         self.assertEqual(report["cycles"]["reviews_per_pr"]["max"], 3)
         self.assertIn("Reliability baseline", baseline.markdown(report))
+        self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
+        self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
 
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))
