@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import assessments
+import issue_reference
 import merge
 import review
 from recovery_policy import pending_handover
@@ -33,6 +34,20 @@ def comments_for(p):
 def engineering(p, comments):
     """Revalidate an independent bounded review, including its assessment record."""
     issue = review.check_pr(p)
+    body = p.get("body") or ""
+    number = issue.get("number")
+    # The publisher intentionally uses a non-closing reference until it
+    # publishes the implementation. Defer only a verified empty early draft,
+    # never a populated draft or a PR with an unexpected closing reference.
+    if (p.get("draft") is True and type(p.get("changed_files")) is int
+            and p["changed_files"] == 0
+            and type(number) is int and number > 0
+            and p["head"]["ref"] == f"ai/issue-{number}"
+            and "<!-- central-ai-generated-pr -->" in body
+            and "<!-- central-ai-implementation-pending -->" in body
+            and body.rstrip().split("\n")[-1] == f"Related to #{number}"
+            and not issue_reference.CLOSING.search(body)):
+        return "pending", "Awaiting implementation publication and independent review", None
     merge.linked_issue_number(p, issue)
     record = pending_handover(p, comments)
     if record is None:
