@@ -394,6 +394,13 @@ if [ "$s_start" -gt 0 ] && [ "$s_end" -le "$i_start" ]; then
 else
   ko "trusted scripts snapshotted before the agent runs"
 fi
+assert_in "$workflow" "capture receives the pinned checkpoint after agent success" \
+  'RESUME_CHECKPOINT_SHA: \$\{\{ needs.prepare.outputs.checkpoint_head \}\}'
+assert_in "$workflow" "export authorises unchanged checkpoint only after successful capture" \
+  'RESUME_CHECKPOINT_SHA: \$\{\{ steps.capture.outcome == .success. && needs.prepare.outputs.checkpoint_head'
+[ "$(grep -Fc "RESUME_CHECKPOINT_SHA: \${{ needs.implement.result == 'success' && needs.prepare.outputs.checkpoint_head || '' }}" "$workflow")" -eq 2 ] &&
+  ok "fresh validation and publication receive checkpoint authority only on success" ||
+  ko "fresh validation and publication receive checkpoint authority only on success"
 assert_in "$workflow" "export runs from the trusted snapshot" \
   'bash "\$\{TRUSTED_SCRIPTS\}/export-changes.sh"'
 assert_in "$workflow" "failed agent work is checkpointed from the trusted snapshot" \

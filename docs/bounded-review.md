@@ -32,7 +32,7 @@ and writes the same trusted reference into the squash commit message. GitHub
 can therefore close the issue natively when its default-branch merge event
 processes the reference.
 
-The verified closure fallback remains necessary. On 10 December 2026,
+The verified closure fallback is retained pending hosted verification of native closure. On 10 December 2026,
 Rudiment PR #289 was App-merged at 21:18 UTC with `Closes #286` in both the PR
 description and squash commit, yet issue #286 remained open until a later
 manual closure at 23:07 UTC. A native reference alone is not a verified
@@ -50,9 +50,13 @@ another repository.
 
 The direct merge, merge recovery, and issue-closure recovery paths use a
 separate App installation token scoped to the consumer repository with
-**Issues: Read and write**. The token used for native merge keeps its existing
-permissions; consumer workflow tokens do not need Issues write. Failure to
-mint or use the closure token cannot prevent an otherwise eligible native
+**Issues: Read and write**. Both trusted native merge paths now also request
+Issues write on the merge token itself, in addition to Contents and Pull
+requests write, to test whether the merge actor's token can trigger GitHub's
+native issue closure. Consumer workflow tokens do not need Issues write.
+An installation without approved Issues write permission will fail to mint
+the merge token before merging; approve the permission before rollout.
+Failure to mint or use the separate fallback token does not itself prevent a
 merge, but verified closure failures are reported separately.
 
 1. In the publication App's settings on GitHub, open **Permissions &
@@ -66,7 +70,14 @@ merge, but verified closure failures are reported separately.
    full central SHA. Do not grant Issues write to the consumer workflow token.
 3. To verify on a live consumer, observe the next authorized auto-merge:
    confirm the PR landed on the default branch and its linked issue was
-   closed as completed. For a prior eligible merge, use the existing
+   closed as completed. Record the merge job's exact trusted Central SHA,
+   successful merge-token mint, PR and issue timeline. The native closure
+   test passes only if the post-merge report says `already closed` (the
+   fallback PATCH was not called) and the timeline attributes the closure to
+   the merge/closing reference rather than a manual or explicit issue update.
+   A report of `closed as completed` proves fallback closure, not native
+   closure. Do not remove the fallback until hosted evidence confirms native
+   behaviour. For a prior eligible merge, use the existing
    scheduled reconciliation or have the repository owner run the consumer's
    reconciliation workflow manually with handover recovery enabled. Verify
    that the recovery job closed the issue against the existing merge commit,
@@ -74,7 +85,9 @@ merge, but verified closure failures are reported separately.
    issue edits do not change the closing contract; legacy PRs still require
    an unchanged body. Deliberate reopening or missing trusted merge evidence
    blocks closure.
-4. If the App token cannot be minted (HTTP 422 or a refused issue update),
+4. If the merge token cannot be minted, approve the updated installation
+   permissions before starting a fresh review/merge run; do not bypass the
+   gate. If the separate closure token cannot be minted (HTTP 422 or a refused issue update),
    the gate records one `central-ai-closure-capability` notice on the PR and
    exits successfully; the merge is preserved and never replayed. The notice
    suppresses further token probes for six hours. Grant the permission, then
