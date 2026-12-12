@@ -1,0 +1,89 @@
+name: CI remediation routing (reusable)
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        description: App identity that authors AI pull requests
+        type: string
+        required: true
+      approved_base:
+        description: Approved base branch for AI pull requests
+        type: string
+        required: true
+      caller_workflow:
+        description: Consumer AI task workflow filename used for bounded remediation dispatch
+        type: string
+        required: true
+      remediation_max_attempts:
+        description: Maximum remediation attempts per failure episode
+        type: string
+        default: '3'
+      quiesce_timeout_seconds:
+        description: Maximum wait for concurrently running checks once a failure exists
+        type: string
+        default: '1080'
+      quiesce_poll_seconds:
+        description: Poll interval while waiting for concurrent checks
+        type: string
+        default: '60'
+      quiesce_policy:
+        description: wait (bounded fallback) or reenter (caller guarantees a wakeup for every check-producing workflow and uses queue max)
+        type: string
+        default: wait
+      pr_number:
+        description: Existing AI pull request for manual recovery (workflow_dispatch only)
+        type: string
+        default: ''
+      dry_run:
+        description: Evaluate and report without dispatching remediation
+        type: boolean
+        default: false
+    outputs:
+      green_pr:
+        description: Pull request number whose checks are green, when episode closure should run
+        value: ${{ jobs.route.outputs.green_pr }}
+permissions: {}
+jobs:
+  route:
+    name: Route completed checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      green_pr: ${{ steps.route.outputs.green_pr }}
+    permissions:
+      contents: read
+      pull-requests: read
+      # Dispatch the consumer's AI task workflow for bounded remediation.
+      actions: write
+      # List the check runs of the evaluated head (separate GITHUB_TOKEN scope).
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Evaluate checks and dispatch remediation
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          TRIGGER_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          TRIGGER_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REMEDIATION_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE_BRANCH: ${{ inputs.approved_base }}
+          AI_TASK_WORKFLOW: ${{ inputs.caller_workflow }}
+          REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
+          QUIESCE_TIMEOUT_SECONDS: ${{ inputs.quiesce_timeout_seconds }}
+          QUIESCE_POLL_SECONDS: ${{ inputs.quiesce_poll_seconds }}
+          QUIESCE_POLICY: ${{ inputs.quiesce_policy }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
+          bash automation/scripts/ci-remediation/router.sh

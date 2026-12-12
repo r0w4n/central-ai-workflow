@@ -38,7 +38,7 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_validation_eligibility.py` | Shared validation-eligibility metadata truth table, completed-push safety and YAML wiring boundary | Retain |
 | `test_workflow_queues.py` | Concurrency queue enum and cancellation constraints | Retain |
 
-## Shell suites (33 files)
+## Shell suites (34 files)
 
 They cover the same trusted boundaries at the process level:
 
@@ -58,6 +58,10 @@ They cover the same trusted boundaries at the process level:
   `test-delivery-status` cover the sticky status state machine, stale and
   concurrent merges, authoritative run reconciliation, API failure isolation
   and the stable shell interface.
+- **CI remediation routing:** `scripts/ci-remediation/test-router.sh` runs the
+  production router against a deterministic API stub for authorisation, forks,
+  humans, stale heads, mixed/pending checks, pagination, API failures,
+  cancellation, dry run, manual recovery and the bounded quiesce wait.
 
 Disposition: retain. The real-world Rudiment PR #44 comment remains an explicit
 historical regression fixture in `test-feedback-classify` and `test-revision`.

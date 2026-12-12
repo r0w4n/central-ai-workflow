@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Generic CI-remediation routing for AI pull requests.
+#
+# Central-owned deterministic policy: resolve the authorised open AI pull
+# request for a completed check-suite commit, re-verify the exact head,
+# bounded-quiesce concurrent checks, classify failed check runs and dispatch
+# the consumer's AI task workflow in remediation mode. It never runs pull
+# request code and never posts a comment; the Central remediation gate owns
+# episode accounting, authorisation, agent execution and publication.
+#
+# The consumer owns the native `workflow_run`/`workflow_dispatch` events, its
+# permissions, its application check names and the queued concurrency group.
+set -euo pipefail
+
+# Only actionable completion conclusions are routed; the consumer's native
+# event gate and this policy agree so a cancelled or skipped run is a no-op.
+if [ "${EVENT_NAME}" != workflow_dispatch ]; then
+  case "${TRIGGER_CONCLUSION:-}" in
+    success | failure | timed_out | startup_failure) ;;
+    *)
+      echo "::notice::Workflow conclusion '${TRIGGER_CONCLUSION:-}' is not actionable; nothing to do."
+      exit 0
+      ;;
+  esac
+fi
+auth_pr_for_commit() {
+  # Resolve the open AI PR owning a head commit; verifies author,
+  # base and same-repository head. Prints the PR JSON, returns 1
+  # when no authorised PR matches, and returns 2 when the API
+  # request itself failed (never treated as "no PR").
+  #
+  # Uses the commit-association endpoint because the plain
+  # pulls-list endpoint (GET /repos/<owner>/<repo>/pulls) is
+  # denied to the repository's own Actions token (HTTP 403
+  # "Resource not accessible by integration", observed on
+  # workflow_run events), while this one is allowed and binds the
+  # PR to the exact commit under evaluation. Candidates are read
+  # page-safely as numbers and each is fetched individually:
+  # 'gh api --slurp' cannot be combined with --jq.
+  local sha="$1" candidates pr_number pr_json
+  if ! candidates="$(gh api --paginate "repos/${REPOSITORY}/commits/${sha}/pulls" \
+      --jq '.[] | select(.state == "open") | .number')"; then
+    echo "::error::PR lookup for commit ${sha:0:12} failed (GET /repos/${REPOSITORY}/commits/<sha>/pulls); no remediation decision can be made from a failed API request." >&2
+    return 2
+  fi
+  [ -n "${candidates}" ] || return 1
+  for pr_number in ${candidates}; do
+    if ! pr_json="$(gh api "repos/${REPOSITORY}/pulls/${pr_number}")"; then
+      echo "::error::Could not read PR #${pr_number} (GET /repos/${REPOSITORY}/pulls/${pr_number})." >&2
+      return 2
+    fi
+    if jq -e --arg author "${AUTOMATION_PR_AUTHOR}" --arg base "${APPROVED_BASE_BRANCH}" \
+        --arg repository "${REPOSITORY}" \
+        '.user.login == $author and .base.ref == $base
+         and .head.repo.full_name == $repository
+         and (.head.ref | test("^ai/issue-[0-9]+$"))' \
+        <<<"${pr_json}" >/dev/null; then
+      printf '%s' "${pr_json}"
+      return 0
+    fi
+  done
+  echo "::notice::The pull request on commit ${sha:0:12} is not an authorised AI pull request (author, base, fork or branch mismatch); nothing to do." >&2
+  return 1
+}
+
+head_of_pr() {
+  local pr_number="$1" head
+  if ! head="$(gh api "repos/${REPOSITORY}/pulls/${pr_number}" --jq '.head.sha')"; then
+    echo "::error::Could not read PR #${pr_number} (GET /repos/${REPOSITORY}/pulls/${pr_number})." >&2
+    exit 1
+  fi
+  printf '%s' "${head}"
+}
+
+list_check_runs() {
+  # One TSV row per check run of the head; fails loudly so an API
+  # error can never be mistaken for "no pending" or "no failing"
+  # checks. Job needs 'checks: read' for this endpoint.
+  local sha="$1"
+  gh api --paginate "repos/${REPOSITORY}/commits/${sha}/check-runs?per_page=100" \
+    --jq '.check_runs[] | [.status, (.conclusion // ""), (.name // "")] | @tsv' || {
+    echo "::error::Could not list check runs for ${sha:0:12} (GET /repos/${REPOSITORY}/commits/<sha>/check-runs); the router needs 'checks: read'." >&2
+    return 2
+  }
+}
+
+quiesce_checks() {
+  # Wait until no check run of the head is pending, re-verifying the
+  # PR head so a superseded commit never dispatches remediation.
+  local sha="$1" pr_number="$2" elapsed=0 rows pending failed
+  while :; do
+    local current_head
+    current_head="$(head_of_pr "${pr_number}")"
+    [ "${current_head}" = "${sha}" ] || {
+      echo "::notice::PR #${pr_number} head moved during evaluation; dropping stale event."
+      exit 0
+    }
+    # One listing per iteration; count across pages.
+    rows="$(list_check_runs "${sha}")" || exit 1
+    pending="$(awk -F'\t' '$1 != "completed"' <<<"${rows}" | wc -l | tr -d '[:space:]')"
+    [ "${pending}" -eq 0 ] && return 0
+    failed="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required")' <<<"${rows}" | wc -l | tr -d '[:space:]')"
+    if [ "${failed}" -eq 0 ] && [ "${QUIESCE_POLICY:-wait}" = reenter ]; then
+      # Re-enter mode: the caller guarantees that every workflow producing a
+      # check run on this head is a monitored workflow_run trigger and that
+      # its concurrency queue preserves pending runs (queue: max). The final
+      # completion therefore wakes this router again, and waiting on a runner
+      # adds no information.
+      echo "::notice::Pending checks remain but nothing has failed; re-entering on the next monitored completion. No runner time is spent waiting."
+      exit 0
+    fi
+    [ "${elapsed}" -lt "${QUIESCE_TIMEOUT_SECONDS}" ] || {
+      # Path-filtered or stuck workflows: proceed with what exists.
+      echo "::warning::Checks did not quiesce within ${QUIESCE_TIMEOUT_SECONDS}s; evaluating current results."
+      return 0
+    }
+    sleep "${QUIESCE_POLL_SECONDS}"
+    elapsed=$((elapsed + QUIESCE_POLL_SECONDS))
+  done
+}
+
+dispatch_remediation() {
+  local pr_number="$1" event="$2"
+  if [ "${DRY_RUN:-}" = true ]; then
+    echo "::notice::Dry run: would dispatch ${AI_TASK_WORKFLOW} (task_mode=remediation, pr_number=${pr_number}, remediation_event=${event}, remediation_run_id=${REMEDIATION_RUN_ID:-none})."
+    return 0
+  fi
+  # REST dispatch instead of 'gh workflow run': the latter probes
+  # the local Git repository to resolve the workflow file, and this
+  # job deliberately has no checkout (it never runs PR code).
+  if ! jq -n --arg ref "${APPROVED_BASE_BRANCH}" \
+      --arg mode remediation \
+      --arg pr "${pr_number}" \
+      --arg event "${event}" \
+      --arg max "${REMEDIATION_MAX_ATTEMPTS}" \
+      --arg run_id "${REMEDIATION_RUN_ID:-}" \
+      '{ref: $ref, inputs: {task_mode: $mode, pr_number: $pr, remediation_event: $event, remediation_max_attempts: $max, remediation_run_id: $run_id, dry_run: "false"}}' |
+      gh api "repos/${REPOSITORY}/actions/workflows/${AI_TASK_WORKFLOW}/dispatches" --input -; then
+    echo "::error::Dispatching ${AI_TASK_WORKFLOW} failed (POST /repos/${REPOSITORY}/actions/workflows/${AI_TASK_WORKFLOW}/dispatches); the router needs 'actions: write'." >&2
+    exit 1
+  fi
+  echo "::notice::Dispatched ${event} remediation for PR #${pr_number} (trigger run ${REMEDIATION_RUN_ID:-n/a})."
+}
+
+if [ "${EVENT_NAME}" = workflow_dispatch ]; then
+  PR_NUMBER="${INPUT_PR_NUMBER}"
+  [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be numeric"; exit 1; }
+  if ! PR_JSON="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"; then
+    echo "::error::Could not read PR #${PR_NUMBER} (GET /repos/${REPOSITORY}/pulls/${PR_NUMBER})." >&2
+    exit 1
+  fi
+  HEAD_SHA="$(jq -r '.head.sha' <<<"${PR_JSON}")"
+  HEAD_BRANCH="$(jq -r '.head.ref' <<<"${PR_JSON}")"
+  if ! jq -e --arg author "${AUTOMATION_PR_AUTHOR}" --arg base "${APPROVED_BASE_BRANCH}" \
+      --arg repository "${REPOSITORY}" \
+      '.state == "open" and .user.login == $author and .base.ref == $base
+       and .head.repo.full_name == $repository
+       and (.head.ref | test("^ai/issue-[0-9]+$"))' \
+      <<<"${PR_JSON}" >/dev/null; then
+    echo "::notice::PR #${PR_NUMBER} is not an open AI pull request; nothing to recover."
+    exit 0
+  fi
+  echo "::notice::Recovering AI PR #${PR_NUMBER} from head ${HEAD_SHA:0:12} (router run: ${RUN_URL:-})."
+else
+  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[0-9]+$ ]] || {
+    echo "::notice::Head branch is not an AI task branch; nothing to do."
+    exit 0
+  }
+  HEAD_BRANCH="${TRIGGER_HEAD_BRANCH}"
+  HEAD_SHA="${TRIGGER_HEAD_SHA}"
+  PR_JSON=""
+  RC=0
+  PR_JSON="$(auth_pr_for_commit "${HEAD_SHA}")" || RC=$?
+  if [ "${RC}" -ne 0 ]; then
+    [ "${RC}" -eq 1 ] || exit "${RC}"
+    echo "::notice::No open authorised AI PR for ${HEAD_BRANCH}; nothing to do."
+    exit 0
+  fi
+  PR_NUMBER="$(jq -r '.number' <<<"${PR_JSON}")"
+  [ "$(jq -r '.head.sha' <<<"${PR_JSON}")" = "${HEAD_SHA}" ] || {
+    echo "::notice::Event head is not the PR head; dropping stale event."
+    exit 0
+  }
+fi
+
+quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
+
+# Re-verify the head after quiescing: a push that lands between the
+# last poll and this check must not receive remediation for an old
+# head. Central revalidates the head authoritatively as well.
+[ "$(head_of_pr "${PR_NUMBER}")" = "${HEAD_SHA}" ] || {
+  echo "::notice::PR #${PR_NUMBER} head moved after quiesce; dropping stale event."
+  exit 0
+}
+
+CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
+FAILED_CHECKS="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print $3}' <<<"${CHECK_ROWS}" | sort -u)"
+FAILED_COUNT="$(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
+
+if [ "${FAILED_COUNT}" -gt 0 ]; then
+  echo "::notice::Failing checks on ${HEAD_SHA:0:12}: $(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | paste -sd', ' -); dispatching remediation."
+  dispatch_remediation "${PR_NUMBER}" checks-failed
+  exit 0
+fi
+
+if [ "${EVENT_NAME}" = workflow_dispatch ] || [ "${TRIGGER_CONCLUSION:-}" != success ]; then
+  echo "::notice::No failing checks found for ${HEAD_SHA:0:12}; nothing to dispatch."
+  exit 0
+fi
+
+if [ "${DRY_RUN:-}" = true ]; then
+  echo "::notice::Dry run: would evaluate episode closure for PR #${PR_NUMBER}."
+  exit 0
+fi
+
+# A deferred early implementation draft has skipped application checks; its
+# eligibility gate is not validation evidence. Never queue an episode-closure
+# handover for it: Central's gate would reject the handover anyway, at the cost
+# of a needless run.
+PR_DRAFT="$(jq -r '.draft // false' <<<"${PR_JSON}")"
+PR_BODY_HAS_MARKER=false
+if grep -Fq '<!-- central-ai-implementation-pending -->' <<<"$(jq -r '.body // ""' <<<"${PR_JSON}")"; then
+  PR_BODY_HAS_MARKER=true
+fi
+if [ "${PR_DRAFT}" = true ] && [ "${PR_BODY_HAS_MARKER}" = true ]; then
+  echo "::notice::Early implementation draft has no completed validation evidence; not queueing episode closure."
+  exit 0
+fi
+
+echo "::notice::All checks green on ${HEAD_SHA:0:12}; evaluating episode closure for PR #${PR_NUMBER}."
+echo "green_pr=${PR_NUMBER}" >>"${GITHUB_OUTPUT}"
+

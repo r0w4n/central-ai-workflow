@@ -25,3 +25,36 @@ the release guide. Roll back the caller trigger by restoring its previous
 workflow list and condition. Verify both event orders in an isolated consumer
 before expanding rollout. Include a duplicate wakeup, a superseded head and an
 interrupted reconciliation with an existing durable review reservation.
+
+## Remediation routing ownership
+
+`ci-remediation.yml` is the generic Central router. The consumer keeps only its
+native `workflow_run`/`workflow_dispatch` events, its permissions, its
+application check names and the queued per-PR concurrency group; it passes the
+automation identity, approved base and AI task workflow filename. Central
+resolves the authorised open AI PR for the completed commit, re-verifies the
+exact head, waits in a bounded way for concurrent checks, classifies failed
+check runs and dispatches the consumer's AI task workflow in remediation mode.
+It never runs pull-request code, posts a comment or merges.
+
+The router's quiesce behaviour is an explicit policy. `QUIESCE_POLICY=wait`
+(default) keeps the bounded poll-and-timeout fallback, so a pending check never
+outlives the run silently. `QUIESCE_POLICY=reenter` exits immediately while
+checks are pending and nothing has failed; it is only valid when the consumer
+monitors **every** workflow that creates check runs on the head through
+`workflow_run` and configures `queue: max` on its concurrency group, so the
+final completion is guaranteed to wake the router instead of replacing a pending
+wakeup. The default remains `wait` for consumers that cannot make that guarantee.
+A draft that still carries the implementation-pending marker never queues the
+green episode closure, because its skipped application checks are not
+validation evidence.
+
+In the Rudiment reference consumer this reduces `ai-ci-remediation.yml` from
+274 lines to a thin caller and removes up to 18 minutes of avoidable waiting per
+early green completion. Central gate deduplication, not router state, prevents
+duplicate remediation agents.
+
+Tests live with the mechanism: `scripts/ci-remediation/test-router.sh` runs the
+real production script against a deterministic API stub covering authorisation,
+forks, humans, stale heads, mixed and pending checks, pagination, API failures,
+cancellation, dry run, manual recovery and the bounded wait.

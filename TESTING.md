@@ -7,7 +7,7 @@ cross-repository ownership are recorded in
 Run the complete local suite from the repository root:
 
 ```sh
-for test_file in scripts/opencode-ai-task/test-*.sh scripts/delivery-report/test-*.sh; do
+for test_file in scripts/opencode-ai-task/test-*.sh scripts/delivery-report/test-*.sh scripts/ci-remediation/test-*.sh; do
   bash "$test_file"
 done
 ```
