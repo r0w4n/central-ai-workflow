@@ -54,8 +54,9 @@ fi
 cat >"$PR_SUMMARY_FILE" <<'SUMMARY'
 **Incomplete recovery checkpoint.** The agent stopped before finishing validation.
 This branch preserves its commits and remaining tracked changes for a focused
-revision. Treat all test results as unverified until the consumer's pull-request
-checks run. Review the diff and request `/ai revise` to continue the work.
+revision. Local validation is unverified. The isolated checkpoint is not the
+pull-request head and CI evidence from the existing PR does not validate it.
+Review the preserved diff before authorising further work; do not merge it directly.
 SUMMARY
 if [ -d "$RUNNER_TEMP/central-diagnostic-state" ]; then
   pending="$(find "$RUNNER_TEMP/central-diagnostic-state" -maxdepth 1 -name '*.pending' -type f | wc -l)"
