@@ -616,17 +616,30 @@ must change) and may post `/ai review` to re-run the review explicitly.
 
 After branch synchronization, a full source tree and PR diff identical to the
 prior passing review, with unchanged requirements and policy, can receive a
-trusted incremental revalidation claim without another model call. Required
-CI must pass on the new exact head. Any source-tree or diff uncertainty falls
-back to the independent reviewer; unchanged file names alone never authorise
-reuse. That reviewer receives a trusted change-impact inventory of PR diff
-blobs, base paths (when GitHub comparison is complete), and criteria whose
-cited evidence changed; it starts with affected areas and checks possible
-indirect dependencies before retaining any earlier assessment. The existing
-merge gate still requires current-base ancestry, exact-head
-CI, protection and human veto checks. Reconciliation checks active worker run
-IDs before declaring a handoff abandoned and closes stale status comments only
-after a completed run and observation window.
+trusted incremental revalidation claim without another model call. When the
+head is a verified merge that contains both the prior reviewed commit and the
+current base, reuse is also possible if the PR diff blobs are identical and the
+complete base change list touches no reviewed file and no file cited by a
+criterion; this is base-only revalidation, and fresh mandatory CI covers the
+merged snapshot rather than a new AI read. Required CI must pass on the new
+exact head. Any source-tree, base-file or diff uncertainty falls back to the
+independent reviewer; unchanged file names alone never authorise reuse. That
+reviewer receives a trusted change-impact inventory of PR diff blobs, base
+paths (when GitHub comparison is complete), and criteria whose cited evidence
+changed; it starts with affected areas and checks possible indirect
+dependencies before retaining any earlier assessment. The existing merge gate
+still requires current-base ancestry, exact-head CI, protection and human veto
+checks. Reconciliation checks active worker run IDs before declaring a handoff
+abandoned and closes stale status comments only after a completed run and
+observation window.
+
+GitHub's merge queue is the native mechanism for keeping a reviewed change
+current with a moving base. It is not enabled or assumed here: the repository's
+rulesets do not configure it, and enabling it would change merge mechanics that
+need hosted validation. The direct merge executor remains authoritative, with
+base-only reuse reducing redundant reviews where the comparison is provably
+disjoint.
+
 
 For before/after measurement, run `python3 scripts/compare-ai-delivery.py`
 with matched issue/run/PR pairs (see `--help`). It combines existing Actions

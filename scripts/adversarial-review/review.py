@@ -237,6 +237,17 @@ def base_fresh(sha, base):
     return status in ("ahead", "identical")
 
 
+def base_only_ancestry(previous_head, sha, base):
+    """Trusted proof that head contains both the reviewed head and current base."""
+    try:
+        old = api(f"{repo()}/compare/{previous_head}...{sha}")
+        new = api(f"{repo()}/compare/{base}...{sha}")
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+    return (old.get("status") in ("ahead", "identical")
+            and new.get("status") in ("ahead", "identical"))
+
+
 def same_snapshot(p, sha, base):
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
 
@@ -694,16 +705,28 @@ def authorise():
         previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
         files = reviewed_file_fingerprints(p)
         tree = commit_tree(sha)
-        impact = assessments.impact_report(previous, context_digest(context), os.environ["CENTRAL_SHA"],
-                                           sha, base, tree, files, changed_base_files(previous, base))
-        reuse = assessments.exact_tree_revalidation(previous, context_digest(context),
-            os.environ["CENTRAL_SHA"], tree, files) and previous["head"] != sha
+        digest = context_digest(context)
+        base_files = changed_base_files(previous, base)
+        impact = assessments.impact_report(previous, digest, os.environ["CENTRAL_SHA"],
+                                           sha, base, tree, files, base_files)
+        reuse_mode = ""
+        if previous and previous["head"] != sha:
+            if assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
+                                                    tree, files):
+                reuse_mode = "exact"
+            elif (assessments.base_only_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
+                                                     files, base_files)
+                  and base_only_ancestry(previous["head"], sha, base)):
+                reuse_mode = "base-only"
+        reuse = bool(reuse_mode)
         if reuse:
             old_claim = api(f"{repo()}/issues/comments/{previous['claim']}")
             reuse = bool(bot_comment(old_claim) and re.search(
                 rf"<!-- central-ai-review-ready head={previous['head']} base={previous['base']} "
                 rf"round=[1-3] digest={previous['context']} merge=[01] -->$",
                 old_claim.get("body") or ""))
+            if not reuse:
+                reuse_mode = ""
         # Only requirements and discussion cross the jobs boundary. The reviewer
         # fetches the exact commit and builds its own local diff on a tokenless
         # runner, instead of serialising old/new source files into JSON.
@@ -729,7 +752,8 @@ def authorise():
         (out / "issue.md").unlink()
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\ncontext_digest={context_digest(context)}\n"
-                    f"previous_id={previous['id'] if previous else 0}\nreuse={'true' if reuse else 'false'}\n")
+                    f"previous_id={previous['id'] if previous else 0}\nreuse={'true' if reuse else 'false'}\n"
+                    f"reuse_mode={reuse_mode or 'none'}\n")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
                "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
@@ -1019,7 +1043,7 @@ def publish():
 
 
 def publish_revalidated(p, cid, claim_id, sha, base):
-    """Issue a fresh exact-head claim only for an identical complete source tree."""
+    """Issue a fresh exact-head claim for unchanged reviewed work."""
     issue = check_pr(p)
     assert_comment(p)
     require(same_snapshot(p, sha, base), "Revalidation snapshot changed")
@@ -1040,8 +1064,15 @@ def publish_revalidated(p, cid, claim_id, sha, base):
             "Prior bounded review was not ready")
     fingerprints = reviewed_file_fingerprints(p)
     tree = commit_tree(sha)
-    require(assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
-                                               tree, fingerprints), "Full review required")
+    base_files = changed_base_files(previous, base)
+    base_only = os.environ.get("REUSE_MODE") == "base-only"
+    if base_only:
+        require(assessments.base_only_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
+                                                   fingerprints, base_files), "Full review required")
+        require(base_only_ancestry(previous["head"], sha, base), "Base-only ancestry changed")
+    else:
+        require(assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
+                                                   tree, fingerprints), "Full review required")
     require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
             "Mandatory exact-head CI did not pass")
     require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
@@ -1057,17 +1088,22 @@ def publish_revalidated(p, cid, claim_id, sha, base):
                                 counts={"retained": len(obj["requirements"]), "reassessed": 0, "invalidated": 0},
                                 chain_ready=True, impact=assessments.impact_report(previous, digest,
                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
-                                    changed_base_files(previous, base)))
+                                    base_files))
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + record))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Revalidation record publication uncertain")
     ready = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
              f"digest={digest} merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
              if auto_round() else "")
     manual_record = "\n<!-- central-ai-human-acceptance-required -->" if manual and auto_round() else ""
+    evidence = ((f"Trusted base-only revalidation: identical PR diff file blobs to prior passing review claim {previous['claim']} "
+                 "and a current head that contains both the prior reviewed commit and the current base. Base changes touched no "
+                 "reviewed file; fresh mandatory CI covers the merged snapshot, not a new AI read.")
+                if base_only else
+                (f"Trusted incremental revalidation: identical full source tree and PR diff file blobs to prior passing review claim {previous['claim']}; "
+                 "requirements and review policy unchanged."))
     finish(cid, claim_id, f"### Independent AI review: pass\nReviewed commit: `{sha}` (base `{base}`).\n\n"
            f"```text\nCoverage: {len(fingerprints)} changed file(s) reviewed.\n```\n\n"
-           f"Trusted incremental revalidation: identical full source tree and PR diff file blobs to prior passing review claim {previous['claim']}; "
-           "requirements and review policy unchanged. Mandatory CI passed on this exact head."
+           + evidence + " Mandatory CI passed on this exact head."
            + manual_record + ready)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("decision=ready\n")
