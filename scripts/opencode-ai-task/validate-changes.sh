@@ -100,7 +100,20 @@ require_numeric "${META_COUNT}" || fail "artifact commit_count invalid"
 [ "${META_AUTOMATION_SHA}" = "${AUTOMATION_SHA}" ] || fail "artifact automation version mismatch"
 case "${META_COMPLEXITY}" in simple|medium|complex) ;; *) fail "artifact complexity invalid" ;; esac
 [ -n "${META_MODEL}" ] || fail "artifact model is missing"
-[ -d "${ARTIFACT_DIR}/patches" ] || fail "patches directory missing"
+# GitHub artifact transport omits empty directories. Zero incremental patches
+# are only valid for an independently authorised unchanged checkpoint.
+if [ "${META_COUNT}" = 0 ]; then
+  [ "$PATCH_BASE" = "$BASE_SHA" ] &&
+    [ "$(json_string_value "$META" head_sha)" = "$BASE_SHA" ] ||
+    fail "unchanged checkpoint artifact head mismatch"
+  if [ -e "${ARTIFACT_DIR}/patches" ] || [ -L "${ARTIFACT_DIR}/patches" ]; then
+    [ -d "${ARTIFACT_DIR}/patches" ] && [ ! -L "${ARTIFACT_DIR}/patches" ] &&
+      [ -z "$(find "${ARTIFACT_DIR}/patches" -mindepth 1 -print)" ] ||
+      fail "unchanged checkpoint artifact contains unexpected patches"
+  fi
+else
+  [ -d "${ARTIFACT_DIR}/patches" ] || fail "patches directory missing"
+fi
 
 # --- 3. patch text pre-scan ----------------------------------------------------
 # Reject structures before Git ever sees them.
@@ -141,19 +154,28 @@ fi
 git -C "${WORK_DIR}" checkout -q -b "${BRANCH}" "${PATCH_BASE}" ||
   fail "could not create the task branch in the validation clone"
 
-if ! git -C "${WORK_DIR}" am "${ARTIFACT_DIR}"/patches/*.patch >"${WORK_DIR}.am.log" 2>&1; then
-  tail -n 20 "${WORK_DIR}.am.log" >&2
+DIFF_BASE="$PATCH_BASE"
+if [ "${META_COUNT}" = 0 ]; then
+  require_unchanged_checkpoint "$WORK_DIR" ||
+    fail "zero-commit artifact is not an authorised unchanged implementation checkpoint"
+  # Recheck the full preserved checkpoint against the draft PR on a fresh
+  # runner without trusting the agent or recreating the checkpoint commits.
+  DIFF_BASE="$PR_HEAD"
+else
+  if ! git -C "${WORK_DIR}" am "${ARTIFACT_DIR}"/patches/*.patch >"${WORK_DIR}.am.log" 2>&1; then
+    tail -n 20 "${WORK_DIR}.am.log" >&2
+    rm -f "${WORK_DIR}.am.log"
+    fail "patch series could not be applied cleanly"
+  fi
   rm -f "${WORK_DIR}.am.log"
-  fail "patch series could not be applied cleanly"
 fi
-rm -f "${WORK_DIR}.am.log"
 
 # --- 5. inspect the resulting tree --------------------------------------------
 if [ -n "$(git -C "${WORK_DIR}" status --porcelain)" ]; then
   fail "applied changes left an unclean tree"
 fi
 
-TREE_DIFF="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}")"
+TREE_DIFF="$(git -C "${WORK_DIR}" diff --name-only "${DIFF_BASE}..${BRANCH}")"
 if [ -z "${TREE_DIFF}" ]; then
   fail "the patch series produces no file changes"
 fi
@@ -167,7 +189,7 @@ if [ "$PATCH_BASE" != "$BASE_SHA" ]; then
   fi
 fi
 
-PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}" -- \
+PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${DIFF_BASE}..${BRANCH}" -- \
   .github/ .githooks/ scripts/opencode-ai-task/ scripts/delivery-report/ || true)"
 if [ -n "${PROTECTED}" ]; then
   echo "::error::The implementation modifies protected CI, hook or automation security paths:" >&2
