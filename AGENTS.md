@@ -50,7 +50,14 @@ and review across the central workflow and its consumer interfaces.
 4. **Efficiency and simplicity.** Minimise unnecessary agent calls, tokens,
    context, runner minutes, duplicated tests and infrastructure. Use native
    deterministic operations for mechanical work and reserve AI for tasks
-   requiring reasoning. Prefer focused agent checks and consumer-owned
+   requiring reasoning. Do not delegate deterministic workflow functions to
+   an AI agent. Trusted workflow components own authorisation, execution
+   control, progress and failure reporting, validation, bounded retries,
+   state transitions, publication and merge enforcement. Reuse a single
+   deterministic implementation for each shared function; reporting must
+   remain independent of agent output and preserve credential isolation.
+   Agents interpret requirements, implement changes, independently assess
+   evidence and reason about novel failures. Prefer focused agent checks and consumer-owned
    comprehensive CI, reuse validated evidence only while it is current, and
    avoid unbounded loops, repeated unchanged tests and speculative complexity.
    Measure total delivery time and human effort, not merely agent runtime.
