@@ -127,7 +127,7 @@ jobs:
 
   cleanup:
     name: Remove preview on close
-    if: github.event.action == 'closed'
+    if: inputs.enabled && github.event.action == 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
