@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Read-only reliability baseline from existing GitHub delivery telemetry.
+
+Reuses the parsing helpers of compare-ai-delivery.py. It performs GET requests
+only, writes no repository state and never gates a merge. Run it with a token
+that can read issues, pull requests, comments and Actions runs.
+
+  python3 scripts/reliability-baseline.py --repo OWNER/REPO \
+    --since 2026-12-01 --until 2026-12-12 --output baseline.json
+
+Unknown values stay null. Counts are observed records, not proof of
+correctness; reported model cost is an estimate, not billing.
+"""
+import argparse
+import collections
+import importlib.util
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "compare_delivery", ROOT / "scripts/compare-ai-delivery.py")
+compare = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(compare)
+
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+CLAIM = re.compile(r"^<!-- central-ai-advisory-review comment=([1-9][0-9]*) -->$")
+CHAIN_STATUS = re.compile(r"^<!-- central-ai-chain-status run=([1-9][0-9]*) -->$")
+RECOVERY = re.compile(r"^<!-- central-ai-chain-recovery-escalated head=([0-9a-f]{40}) base=([0-9a-f]{40})")
+DECLINED = re.compile(r"^<!-- central-ai-merge-declined head=[0-9a-f]{40} base=[0-9a-f]{40} reason=([a-z-]+) -->$")
+DEFERRED = re.compile(r"^<!-- central-ai-merge-deferred head=[0-9a-f]{40} base=[0-9a-f]{40} reason=([a-z-]+) -->$")
+CLARIFICATION = re.compile(r"^<!-- central-ai-owner-clarification head=[0-9a-f]{40} base=[0-9a-f]{40} -->$")
+MANUAL = "<!-- central-ai-human-acceptance-required -->"
+OUTCOMES = ("pass", "changes_required", "incomplete", "timed out", "stale")
+AI_WORKFLOW = re.compile(
+    r"(?i)(opencode|ai task|adversarial|reconcil|branch sync|synchroniz|"
+    r"remediation|graphify|central ai)")
+
+
+def stamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def hours(start, end):
+    if not start or not end:
+        return None
+    return round((stamp(end) - stamp(start)).total_seconds() / 3600, 3)
+
+
+def percentile(values, fraction):
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    position = (len(values) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(values) - 1)
+    return round(values[lower] + (values[upper] - values[lower]) * (position - lower), 3)
+
+
+OWNER_LOGIN = "r0w4n"
+
+
+def owner_rows(comments):
+    return [c for c in comments
+            if (c.get("user") or {}).get("type") == "User"
+            and (c.get("user") or {}).get("login", "").lower() == OWNER_LOGIN]
+
+
+def pr_facts(comments, labels):
+    """Trusted lifecycle facts from one PR's comment stream."""
+    outcomes = collections.Counter()
+    claims = 0
+    for c in comments:
+        line, _, rest = (c.get("body") or "").partition("\n")
+        user = c.get("user") or {}
+        if (not CLAIM.fullmatch(line) or user.get("login") != BOT["login"]
+                or user.get("type") != BOT["type"]):
+            continue
+        claims += 1
+        match = re.search(r"^### Independent AI review: ([a-z_ ]+)$", rest, re.M)
+        if match:
+            value = match[1].strip()
+            outcomes[value if value in OUTCOMES else "other"] += 1
+    events = compare.delivery_events(comments)
+    declined = [m[1] for c in comments if (m := DECLINED.fullmatch(
+        (c.get("body") or "").split("\n", 1)[0]))]
+    deferred = [m[1] for c in comments if (m := DEFERRED.fullmatch(
+        (c.get("body") or "").split("\n", 1)[0]))]
+    statuses = []
+    for c in comments:
+        if not CHAIN_STATUS.fullmatch((c.get("body") or "").split("\n", 1)[0]):
+            continue
+        match = re.search(r"^### Bounded AI review: (.+)$", c.get("body") or "", re.M)
+        if match:
+            statuses.append(match[1].strip())
+    owner = owner_rows(comments)
+    commands = [c.get("body", "").strip() for c in owner
+                if c.get("body", "").strip().startswith("/ai ")]
+    holds = sorted(label["name"] for label in labels
+                   if isinstance(label, dict) and isinstance(label.get("name"), str)
+                   and label["name"].lower() == "ai-no-merge")
+    return {
+        "claims": claims,
+        "review_outcomes": {key: outcomes[key] for key in OUTCOMES},
+        "review_other_outcomes": outcomes["other"],
+        "revision_attempts": events["revision_attempts"],
+        "remediation_attempts": events["remediation_attempts"],
+        "chain_statuses": statuses,
+        "recovery_escalated": any(RECOVERY.match((c.get("body") or "").split("\n", 1)[0])
+                                  for c in comments),
+        "merge_declined_reasons": declined,
+        "merge_deferred_reasons": deferred,
+        "owner_hold": bool(holds),
+        "owner_comments": len(owner),
+        "owner_commands": len(commands),
+        "owner_revise_commands": sum(c.startswith("/ai revise") for c in commands),
+        "owner_review_commands": sum(c.startswith("/ai review") for c in commands),
+        "manual_acceptance": any(MANUAL in (c.get("body") or "") for c in comments),
+        "owner_clarification": any(CLARIFICATION.fullmatch((c.get("body") or "").split("\n")[-1])
+                                   for c in comments),
+    }
+
+
+def terminal_reason(pr, facts):
+    """Separate a deliberate hold or pending work from a failed loop."""
+    if pr is None:
+        return "no-pr"
+    if pr.get("merged_at"):
+        return "merged"
+    if pr.get("state") != "open":
+        return "closed-unmerged"
+    if facts["owner_clarification"]:
+        return "owner-clarification"
+    if facts["manual_acceptance"]:
+        return "manual-acceptance"
+    if facts["owner_hold"]:
+        return "owner-hold"
+    if facts["recovery_escalated"] or any("escalated to human" in s for s in facts["chain_statuses"]):
+        return "review-escalated"
+    if facts["merge_declined_reasons"]:
+        return "merge-declined:" + facts["merge_declined_reasons"][-1]
+    if facts["merge_deferred_reasons"]:
+        return "merge-deferred:" + facts["merge_deferred_reasons"][-1]
+    return "pending"
+
+
+def workflow_minutes(runs, ai_pattern):
+    total, ai = 0.0, 0.0
+    for run in runs:
+        if run.get("status") != "completed":
+            continue
+        start = run.get("run_started_at") or run.get("created_at")
+        duration = hours(start, run.get("updated_at"))
+        if duration is None:
+            continue
+        minutes = duration * 60
+        total += minutes
+        if ai_pattern.search(run.get("name") or ""):
+            ai += minutes
+    return {"total_runner_minutes": round(total, 1),
+            "ai_system_runner_minutes": round(ai, 1),
+            "control_plane_share": round(ai / total, 4) if total else None}
+
+
+def summarise(records, runs, ai_pattern, since, until, repo):
+    terminal = [r for r in records if r["terminal_reason"] not in ("pending",)]
+    merged = [r for r in records if r["terminal_reason"] == "merged"]
+    time_to_merge = [r["hours_to_merge"] for r in merged if r["hours_to_merge"] is not None]
+    reviews = [r["facts"]["claims"] for r in records if r["pr"]]
+    revisions = [r["facts"]["revision_attempts"] for r in records if r["pr"]]
+    remediations = [r["facts"]["remediation_attempts"] for r in records if r["pr"]]
+    outcome_totals = collections.Counter()
+    for r in records:
+        outcome_totals.update({k: v for k, v in r["facts"]["review_outcomes"].items() if v})
+    claims = sum(outcome_totals.values())
+    incomplete = outcome_totals["incomplete"] + outcome_totals["timed out"]
+    task_runs = sum(1 for r in runs if r.get("status") == "completed"
+                    and re.search(r"(?i)opencode|\bai task\b", r.get("name") or ""))
+    reasons = collections.Counter(r["terminal_reason"] for r in records)
+    return {
+        "repo": repo, "since": since, "until": until,
+        "cohort": {"eligible_issues": len(records),
+                   "with_pr": sum(r["pr"] is not None for r in records),
+                   "without_pr": sum(r["pr"] is None for r in records)},
+        "outcomes": {"merged": len(merged),
+                     "closed_unmerged": sum(r["terminal_reason"] == "closed-unmerged" for r in records),
+                     "open_excluded_from_terminal_denominator": sum(
+                         r["terminal_reason"] == "pending" for r in records),
+                     "terminal_denominator": len(terminal),
+                     "denominator_definition":
+                         "non-pending automation outcomes; an open PR with a terminal hold or "
+                         "escalation is included and counts as not delivered",
+                     "merge_rate_of_terminal": round(len(merged) / len(terminal), 4) if terminal else None},
+        "terminal_reasons": dict(sorted(reasons.items())),
+        "time_to_merge_hours": {"count": len(time_to_merge),
+                                "median": percentile(time_to_merge, 0.5),
+                                "p95": percentile(time_to_merge, 0.95)},
+        "review": {"claims_observed": claims,
+                   "outcomes": dict(outcome_totals),
+                   "incomplete_or_timed_out": incomplete,
+                   "incomplete_rate": round(incomplete / claims, 4) if claims else None,
+                   "valid_rate_by_model": None,
+                   "valid_rate_by_model_reason":
+                       "Model names live in job logs (CENTRAL_REVIEW_ATTEMPT); use compare-ai-delivery.py with retained logs."},
+        "cycles": {"reviews_per_pr": {"count": len(reviews), "median": percentile(reviews, 0.5),
+                                      "p95": percentile(reviews, 0.95), "max": max(reviews, default=None),
+                                      "prs_with_3_or_more": sum(v >= 3 for v in reviews)},
+                   "revision_attempts": {"total": sum(revisions), "prs_with_2_or_more": sum(v >= 2 for v in revisions)},
+                   "remediation_attempts": {"total": sum(remediations), "prs_with_2_or_more": sum(v >= 2 for v in remediations)}},
+        "agent_invocations": {"task_workflow_runs": task_runs, "review_claims": claims,
+                              "revision_markers": sum(revisions), "remediation_markers": sum(remediations),
+                              "note": "task runs include implementation, revision and remediation; markers are durable but may be incomplete"},
+        "manual_intervention": {"owner_comments": sum(r["facts"]["owner_comments"] for r in records),
+                                "owner_commands": sum(r["facts"]["owner_commands"] for r in records),
+                                "owner_review_commands": sum(r["facts"]["owner_review_commands"] for r in records),
+                                "owner_revise_commands": sum(r["facts"]["owner_revise_commands"] for r in records)},
+        "control_plane": workflow_minutes(runs, ai_pattern),
+        "unknown": {"escaped_defect_rate": None, "actual_billing": None,
+                    "hosted_event_delivery": None},
+        "records": records,
+    }
+
+
+def markdown(report):
+    lines = [f"# Reliability baseline: {report['repo']}",
+             f"Window: {report['since']} to {report['until']} (inclusive)", ""]
+    c = report["cohort"]
+    lines += ["## Cohort", f"- Eligible issues: {c['eligible_issues']}",
+              f"- With PR: {c['with_pr']}; without PR: {c['without_pr']}", ""]
+    o = report["outcomes"]
+    lines += ["## Outcomes", f"- Merged: {o['merged']}",
+              f"- Closed unmerged: {o['closed_unmerged']}",
+              f"- Still open (excluded from terminal denominator): {o['open_excluded_from_terminal_denominator']}",
+              f"- Terminal denominator: {o['terminal_denominator']}",
+              f"- Merge rate of terminal: {o['merge_rate_of_terminal']}", "",
+              "Terminal reasons: " + ", ".join(f"{k}={v}" for k, v in report["terminal_reasons"].items()), ""]
+    t = report["time_to_merge_hours"]
+    lines += ["## Time to merge (hours)", f"- n={t['count']}, median={t['median']}, p95={t['p95']}", ""]
+    r = report["review"]
+    lines += ["## Review validity",
+              f"- Claims observed: {r['claims_observed']}; incomplete/timed out: {r['incomplete_or_timed_out']}; rate: {r['incomplete_rate']}",
+              f"- Per-model valid rate: unknown. {r['valid_rate_by_model_reason']}", ""]
+    cy = report["cycles"]
+    lines += ["## Repeated cycles",
+              f"- Reviews/PR: median={cy['reviews_per_pr']['median']}, p95={cy['reviews_per_pr']['p95']}, max={cy['reviews_per_pr']['max']}, PRs>=3: {cy['reviews_per_pr']['prs_with_3_or_more']}",
+              f"- Revision attempts: {cy['revision_attempts']['total']}; PRs>=2: {cy['revision_attempts']['prs_with_2_or_more']}",
+              f"- Remediation attempts: {cy['remediation_attempts']['total']}; PRs>=2: {cy['remediation_attempts']['prs_with_2_or_more']}", ""]
+    m = report["manual_intervention"]
+    lines += ["## Manual intervention",
+              f"- Owner comments: {m['owner_comments']}; /ai commands: {m['owner_commands']} (review {m['owner_review_commands']}, revise {m['owner_revise_commands']})", ""]
+    a = report["agent_invocations"]
+    lines += ["## Agent invocations",
+              f"- Task workflow runs: {a['task_workflow_runs']}; review claims: {a['review_claims']}; revision markers: {a['revision_markers']}; remediation markers: {a['remediation_markers']}",
+              f"- {a['note']}", ""]
+    p = report["control_plane"]
+    lines += ["## Runner time (estimate)", f"- Total: {p['total_runner_minutes']} min",
+              f"- AI-system: {p['ai_system_runner_minutes']} min",
+              f"- Control-plane share: {p['control_plane_share']}",
+              "- Workflow names are classified by regex; durations are wall-clock runner minutes, not billing.", ""]
+    lines += ["## Unknowns", *[f"- {k}: {v}" for k, v in report["unknown"].items()],
+              "", "Source: GitHub REST API reads plus trusted PR comment markers. "
+              "Single-commit merges are a proxy, not proof of first-pass success.",
+              "The 11 December audit used a larger PR/run cohort and different definitions; "
+              "recompute both before claiming any change. This report never claims a cost saving."]
+    return "\n".join(lines) + "\n"
+
+
+def collect(repo, since, until, ai_pattern, limit):
+    owner = repo.split("/")[0]
+    query = urlencode({"labels": "ai-task", "state": "all", "per_page": 100})
+    issues = [i for i in compare.pages(f"repos/{repo}/issues?{query}")
+              if not i.get("pull_request")
+              and (i.get("user") or {}).get("login", "").lower() == "r0w4n"
+              and since <= (i.get("created_at") or "")[:10] <= until]
+    records = []
+    for issue in issues[:limit]:
+        prs = compare.pages(f"repos/{repo}/pulls?state=all&head={owner}:ai/issue-{issue['number']}")
+        pr = prs[0] if prs else None
+        comments = compare.pages(f"repos/{repo}/issues/{pr['number']}/comments") if pr else []
+        facts = pr_facts(comments, (pr or {}).get("labels", []))
+        records.append({
+            "issue": issue["number"], "issue_url": issue.get("html_url"),
+            "pr": pr["number"] if pr else None,
+            "pr_url": pr.get("html_url") if pr else None,
+            "pr_state": pr.get("state") if pr else None,
+            "merged": bool(pr.get("merged_at")) if pr else False,
+            "hours_to_merge": hours(issue.get("created_at"), pr.get("merged_at")) if pr else None,
+            "terminal_reason": terminal_reason(pr, facts), "facts": facts})
+    runs = compare.pages(
+        f"repos/{repo}/actions/runs?per_page=100&created={since}T00:00:00Z..{until}T23:59:59Z",
+        "workflow_runs")
+    return records, runs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--since", required=True, help="YYYY-MM-DD inclusive")
+    parser.add_argument("--until", required=True, help="YYYY-MM-DD inclusive")
+    parser.add_argument("--limit-issues", type=int, default=100)
+    parser.add_argument("--ai-workflow-regex", default=AI_WORKFLOW.pattern)
+    parser.add_argument("--output", help="Write JSON here; Markdown goes to stdout")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
+        parser.error("Expected owner/repository")
+    for value in (args.since, args.until):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            parser.error("Dates must be YYYY-MM-DD")
+    records, runs = collect(args.repo, args.since, args.until,
+                            re.compile(args.ai_workflow_regex), args.limit_issues)
+    report = summarise(records, runs, re.compile(args.ai_workflow_regex),
+                       args.since, args.until, args.repo)
+    print(markdown(report))
+    if args.output:
+        Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

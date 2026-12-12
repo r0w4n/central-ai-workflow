@@ -33,6 +33,35 @@ The numbers are examples. Supply the actual initial workflow run ID for each iss
 - Independent review history, latest verdict on the exact PR head, P0–P3 findings and acceptance-criteria counts, plus exact-head CI check status. Readiness alone does not prove that all branch protections are met.
 - Per-model review validity: attempts, valid verdicts, repair attempts and successes, observed review seconds and calls per valid result. The sample size is whatever retained logs provide; a missing outcome is unknown, not invalid.
 
+## Reliability baseline
+
+For a cohort view rather than a matched pair, run the read-only baseline over a
+date window:
+
+```bash
+python3 scripts/reliability-baseline.py \
+  --repo OWNER/REPO --since 2026-12-01 --until 2026-12-12 \
+  --output baseline.json
+```
+
+It reuses the same GitHub reads and trusted comment markers. It reports the
+eligible `ai-task` issue cohort (including issues with no PR), delivery outcomes
+and terminal reasons, median/p95 time to merge, review outcomes and incomplete
+rate, reviews/revisions/remediations per PR, owner interventions, agent-run
+markers, and estimated runner minutes split between AI-system and all
+workflows. Workflow names are
+classified by an overridable regex, so the control-plane share is an estimate,
+not billing. Per-model validity needs job logs and is reported as unknown here;
+use the paired comparison with retained logs. The Markdown summary is printed
+and the full JSON (with issue/PR links) is written to `--output`.
+
+The report separates a deliberate hold, manual acceptance, owner clarification
+or pending work from a failed loop. An open PR with a terminal hold or
+escalation is included in the non-pending denominator and counts as not
+delivered. The 11 December audit used different cohorts and definitions;
+reconcile them before claiming any improvement. Escaped-defect rate and actual
+billing remain unknown.
+
 ## Interpret results
 
 Start both arms from the same base with identical issue text, model/variant, CI, workflow revision and review policy. Apply `no-graphify` only to the control and hold automatic merges on both, so human merge timing does not determine the result. Compare actual effective enablement and prompt availability, not just labels. The bounded-review revision caller currently does not opt in to Graphify; this change measures that existing policy rather than changing it. Verify each recorded attempt.
