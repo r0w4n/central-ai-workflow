@@ -1,0 +1,56 @@
+"""Static caller/interface compatibility for Central reusable workflows."""
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "caller_compatibility", ROOT / "scripts/check-caller-compatibility.py")
+compat = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(compat)
+
+
+class CallerCompatibility(unittest.TestCase):
+    def test_examples_match_reusable_interfaces(self):
+        callers = sorted((ROOT / "examples").glob("*.yml"))
+        self.assertTrue(callers)
+        problems = [problem for caller in callers
+                    for problem in compat.check(ROOT, caller)]
+        self.assertEqual(problems, [])
+
+    def test_missing_permission_input_and_secret_are_detected(self):
+        caller = """name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main
+    with:
+      pr_number: '1'
+    secrets:
+      OPENCODE_GO_API_KEY: token
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(caller)
+            text = "\n".join(compat.check(ROOT, path))
+        for expected in ("missing required input automation_pr_author",
+                         "missing required input approved_base",
+                         "missing required input required_checks",
+                         "missing required secret APP_ID",
+                         "missing required secret APP_PRIVATE_KEY",
+                         "permission contents: none < write",
+                         "permission statuses: none < write"):
+            self.assertIn(expected, text)
+
+    def test_inline_and_wildcard_permissions(self):
+        self.assertEqual(compat.permissions(["permissions: {}"], 0, 0), {})
+        self.assertEqual(compat.permissions(["permissions: read-all"], 0, 0), {"*": "read"})
+        self.assertEqual(compat.satisfied({"*": "write"}, {"contents": "read"}), [])
+        self.assertEqual(compat.satisfied({"*": "read"}, {"contents": "write"}),
+                         ["contents: read < write"])
+
+
+if __name__ == "__main__":
+    unittest.main()

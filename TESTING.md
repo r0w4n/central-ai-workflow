@@ -20,7 +20,9 @@ python3 scripts/check-workflow-queues.py .github/workflows/*.yml
 actionlint \
   -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
   -ignore 'invalid activity type "status_changed" for "issues" Webhook event' \
-  -ignore 'unexpected key "queue" for "concurrency" section'
+  -ignore 'unexpected key "queue" for "concurrency" section' \
+  .github/workflows/*.yml examples/*.yml
+python3 scripts/check-caller-compatibility.py examples/*.yml
 git diff --check
 ```
 

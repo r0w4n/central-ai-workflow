@@ -1,0 +1,89 @@
+# Consumer compatibility contract
+
+Central's reusable workflows are a cross-repository interface. This contract
+lists what a consumer caller must provide. GitHub validates a caller's granted
+permissions **statically for every called workflow**, even when an input is
+false or a job would be skipped, so an omitted permission can startup-fail the
+whole caller.
+
+`*` marks a required input or secret. Permission levels are the maximum any
+called job may request; the caller must grant at least that level.
+
+| Reusable workflow | Required inputs | Required secrets | Caller job permissions | Main outputs |
+| --- | --- | --- | --- | --- |
+| `adversarial-review.yml` | `pr_number`, `automation_pr_author`, `approved_base` | none (`OPENCODE_GO_API_KEY`, `OPENAI_API_KEY` optional) | `contents: read`, `issues: read`, `pull-requests: write`, `actions: read` | `decision`, `handoff_id`, reviewed head/base/context, `review_claim_id` |
+| `bounded-review.yml` | `pr_number`, `automation_pr_author`, `approved_base`, `required_checks` | `OPENCODE_GO_API_KEY`, `APP_ID`, `APP_PRIVATE_KEY` (`OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | `merge_candidate`, head/base, `handover` |
+| `reconcile-review.yml` | `automation_pr_author`, `approved_base`, `required_checks` | none required (`APP_ID`, `APP_PRIVATE_KEY` optional for handover recovery) | `contents: read`, `issues: read`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | none (status publication) |
+| `sync-ready-prs.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `issues: read`, `pull-requests: write`, `actions: write` | conflict reservation |
+| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
+| `graphify.yml` | none | none | `contents: read` | graph artifact |
+
+Optional inputs and their defaults are declared in each workflow's
+`on.workflow_call` block; a consumer must not assume an input that is not
+declared there.
+
+## Release model
+
+- **Default: follow protected central `main`.** This is the owner's preferred
+  simple adoption path. Every merged central change was reviewed and passed the
+  required checks, and each run records an immutable `job.workflow_sha`.
+- **Strict reproducibility: pin every related caller to one reviewed 40-character
+  central commit SHA.** This is the fastest rollback and is required when a
+  consumer must not receive central changes until it has validated them.
+- **Tags are optional anchors, not a promotion gate.** An annotated tag on a
+  validated commit gives a human-readable rollback reference, but tags can be
+  moved, so a SHA pin is the authoritative immutable reference. No release
+  workflow, canary service or promotion automation is introduced.
+- Never pin to an unmerged branch or rely on a mutable tag for protection.
+
+## Rollout checklist
+
+1. Open the central PR; run the required `review-policy` and security
+   regression checks and obtain the required central approval.
+2. Run `python3 scripts/check-caller-compatibility.py examples/*.yml` and, with
+   a consumer checkout, `python3 scripts/check-caller-compatibility.py
+   --central-root <central> <consumer>/.github/workflows/*.yml`.
+3. If permissions, events, concurrency, inputs, secrets or publication changed,
+   update every related consumer caller in a coordinated PR before broad
+   rollout. Grant the minimum permission; never grant a consumer workflow token
+   a permission that belongs to the publication App.
+4. Merge central first, then the consumer caller. Watch the first run for
+   `startup_failure`; a startup failure means a static caller/interface
+   mismatch, not a flaky job.
+5. Verify the resolved `job.workflow_sha`, exact head/base, the normal happy
+   path, owner hold and release, missed-wakeup recovery and a duplicate no-op.
+6. Record the run links and the observed outcomes. A green workflow alone is
+   not proof that delivery completed.
+
+## Rollback checklist
+
+1. Fastest: change all related consumer `uses:` references back to the prior
+   reviewed central SHA (or protected `main` if the defect is fixed there) in
+   one consumer PR. Do not leave callers on mixed releases.
+2. Alternatively, revert the central merge commit through a new reviewed PR.
+   Never force-push central `main`.
+3. Keep the caller permissions at the union required by the *older* workflow
+   during rollback; remove extra permissions only after the rollback run
+   succeeds.
+4. Re-run the compatibility checker and verify a normal consumer run before
+   closing the rollback.
+
+## What still requires the owner
+
+- Approving changes to the publication GitHub App's repository permissions and
+  the installation approval prompt.
+- Approving a consumer PR when its protection requires it.
+- Deciding any model policy or paid-model authorisation.
+- Enabling a native merge queue or auto-merge. Central does not enable either.
+
+## Evidence and unvalidated transitions
+
+- The checker covers all seven example calls and was run against the controlled
+  consumer's 13 caller workflows with no mismatch.
+- It found a real pre-existing gap: `examples/adversarial-review.yml` did not
+  grant `actions: read` required by the review workflow. It is fixed here.
+- Hosted conflict recovery (#61), live event delivery, App permission changes
+  and branch-protection behaviour remain consumer-environment validations, not
+  local proofs. No startup failure attributable to incompatible permissions
+  occurred during this programme's central PR runs, but that is not a broad
+  consumer trial.

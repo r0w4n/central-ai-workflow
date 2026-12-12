@@ -51,7 +51,8 @@ jobs:
           actionlint \
             -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
             -ignore 'invalid activity type "status_changed" for "issues" Webhook event' \
-            -ignore 'unexpected key "queue" for "concurrency" section'
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            .github/workflows/*.yml examples/*.yml
 
       - name: Check shell syntax
         run: |

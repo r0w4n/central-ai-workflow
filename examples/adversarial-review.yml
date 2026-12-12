@@ -6,6 +6,7 @@ permissions:
   contents: read
   issues: read
   pull-requests: write
+  actions: read
 jobs:
   review:
     if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && (github.event.comment.body == '/ai review' || startsWith(github.event.comment.body, '/ai review '))
