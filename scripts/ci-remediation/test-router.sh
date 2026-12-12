@@ -262,11 +262,39 @@ started=${SECONDS}
 OUT="$(run_router \
   EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure \
   TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
-  QUIESCE_TIMEOUT_SECONDS=1080 QUIESCE_POLL_SECONDS=60 2>&1)"
+  QUIESCE_POLICY=reenter QUIESCE_TIMEOUT_SECONDS=1080 QUIESCE_POLL_SECONDS=60 2>&1)"
 elapsed=$((SECONDS - started))
-check "pending checks without failures exit immediately instead of polling" "[ ${elapsed} -lt 10 ]"
-check "the event-driven early exit is explained" "grep -q 'nothing has failed' <<<\"\$OUT\""
+check "re-enter mode exits immediately instead of polling" "[ ${elapsed} -lt 10 ]"
+check "the re-enter guarantee is explained" "grep -q 're-entering' <<<\"\$OUT\""
 expect_no_dispatch && ok "pending checks without failures dispatch nothing" || ko "pending checks without failures dispatch nothing"
+
+# Wait mode keeps the bounded fallback: a zero budget proceeds with what exists.
+make_stub "[${PR48}]" "$PR48" "$CHECKS_PENDING_ONLY"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  QUIESCE_POLICY=wait QUIESCE_TIMEOUT_SECONDS=0 QUIESCE_POLL_SECONDS=60 2>&1)"
+check "wait mode keeps the bounded quiesce fallback" "grep -q 'did not quiesce' <<<\"\$OUT\""
+
+# A deferred early draft (draft + pending marker) must not queue episode closure
+# merely because its application checks were skipped.
+PR48_EARLY="$(jq -c '.draft = true | .body = "<!-- central-ai-implementation-pending -->"' <<<"$PR48")"
+make_stub "[${PR48_EARLY}]" "$PR48_EARLY" "$CHECKS_GREEN"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=success \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 2>&1)"
+check "an early implementation draft does not queue episode closure" \
+  "grep -q 'no completed validation evidence' <<<\"\$OUT\""
+check "an early implementation draft writes no green handover" "[ ! -s '$GREEN_OUTPUT' ]"
+PR48_DONE="$(jq -c '.draft = true | .body = "<!-- central-ai-generated-pr -->"' <<<"$PR48")"
+make_stub "[${PR48_DONE}]" "$PR48_DONE" "$CHECKS_GREEN"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=success \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 2>&1)"
+check "a completed head still queues episode closure" "grep -qx 'green_pr=48' '$GREEN_OUTPUT'"
 
 # A cancelled completion is a no-op, even if check runs look failed.
 make_stub "[${PR48}]" "$PR48" "$CHECKS_FAILED"
