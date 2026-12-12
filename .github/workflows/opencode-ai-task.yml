@@ -302,8 +302,17 @@ jobs:
             IMPL_MAX="$(sed -n 's/^max_attempts=//p' <<<"${IMPL_STATE_OUT}")"
             IMPL_PHASE="$(sed -n 's/^phase=//p' <<<"${IMPL_STATE_OUT}")"
             IMPL_STATUS_COMMENT="$(sed -n 's/^status_comment_id=//p' <<<"${IMPL_STATE_OUT}")"
+            RESUME=false
+            [ "${IMPL_STATE}" = resume ] && RESUME=true
             TRUSTED_RESUME=false
-            [ "${IMPL_STATE}" = resume ] && TRUSTED_RESUME=true
+            # The publisher App is not the actor that dispatches a continuation.
+            # Only the protected-branch dispatch of a verified checkpoint may
+            # use the automation exception; owner recovery is unchanged.
+            if [ "${GATE_TRIGGER}" = dispatch ] &&
+               [ "${GITHUB_REF}" = "refs/heads/${APPROVED_BASE_BRANCH}" ] &&
+               grep -qx "automatic_resume=true" <<<"${IMPL_STATE_OUT}"; then
+              TRUSTED_RESUME=true
+            fi
             # implementation-gate.sh fetches the LIVE issue (a stale, delayed
             # or redelivered event must not start an agent), correlates
             # status_changed events with the issue-event timeline so GitHub's
@@ -317,7 +326,7 @@ jobs:
               EVENT_STATUS_FROM_CATEGORY="$(jq -r '.category // ""' <<<"${GATE_EVENT_STATUS_FROM:-null}")" \
               EVENT_ISSUE_UPDATED_AT="${GATE_EVENT_ISSUE_UPDATED_AT}" \
               AUTHORISED_USER="${AUTHORISED_USER}" GATE_SENDER="${GATE_SENDER}" \
-              TRUSTED_RESUME="${TRUSTED_RESUME}" AUTOMATION_ACTOR="${EXPECTED_PR_AUTHOR}" \
+              TRUSTED_RESUME="${TRUSTED_RESUME}" AUTOMATION_ACTOR="github-actions[bot]" \
               bash automation/scripts/opencode-ai-task/implementation-gate.sh)"
             echo "${GATE_OUT}"
             PROCEED="$(sed -n 's/^proceed=\([a-z]*\).*/\1/p' <<<"${GATE_OUT}")"
@@ -358,7 +367,7 @@ jobs:
               echo "status_comment_id=${IMPL_STATUS_COMMENT:-}"
               echo "branch=ai/issue-${ISSUE_NUMBER}"
               echo "base_sha=${GITHUB_SHA}"
-              echo "resume=${TRUSTED_RESUME}"
+              echo "resume=${RESUME}"
               echo "work_head=${IMPL_WORK_HEAD:-}"
               echo "checkpoint_head=${IMPL_CHECKPOINT:-}"
               echo "attempt=${IMPL_ATTEMPT:-0}"
