@@ -1,0 +1,31 @@
+name: Consumer validation eligibility
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        type: string
+        required: true
+    outputs:
+      run_validation:
+        description: Run consumer validation unless this is a verified empty early draft
+        value: ${{ jobs.eligibility.outputs.run_validation }}
+permissions: {}
+jobs:
+  eligibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      run_validation: ${{ steps.decide.outputs.run_validation }}
+    steps:
+      - name: Determine validation eligibility from native event metadata
+        id: decide
+        env:
+          DEFER: ${{ github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'reopened') && github.event.pull_request.draft == true && github.event.pull_request.user.login == inputs.automation_pr_author && inputs.automation_pr_author != '' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'ai/issue-') && contains(github.event.pull_request.body, '<!-- central-ai-implementation-pending -->') && format('{0}', github.event.pull_request.changed_files) == '0' }}
+        shell: bash
+        run: |
+          if [ "$DEFER" = true ]; then
+            echo 'run_validation=false' >> "$GITHUB_OUTPUT"
+            echo 'Deferring validation of empty early implementation draft.'
+          else
+            echo 'run_validation=true' >> "$GITHUB_OUTPUT"
+          fi
