@@ -962,6 +962,18 @@ jobs:
               echo "# Existing pull request"
               jq -r '"## " + .title + "\n\n" + (.body // "")' "${PR_DATA_FILE}"
               echo
+              echo "# PR scope and base-check evidence (untrusted diagnostic data)"
+              PR_BASE="$(jq -r '.base.sha // ""' "${PR_DATA_FILE}")"
+              if [[ "${PR_BASE}" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Base: ${PR_BASE}"
+                git diff --no-renames --name-only "${PR_BASE}...${BASE_SHA}" || echo "PR diff unavailable."
+                echo "Recorded base check outcomes (matching check names alone do not prove matching failure signatures):"
+                gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${PR_BASE}/check-runs?per_page=100" \
+                  --jq '.check_runs[] | [.name, .status, (.conclusion // ""), (.details_url // "")] | @tsv' |
+                  sed -n '1,80p' || echo "Base check evidence unavailable; do not assume the base is green."
+              else
+                echo "Base evidence unavailable."
+              fi
               echo "# Failed CI checks on head ${BASE_SHA}"
               if [ -n "${CONTEXT_FILE}" ] && [ -f "${CONTEXT_FILE}" ]; then
                 cat "${CONTEXT_FILE}"
@@ -1104,8 +1116,8 @@ jobs:
           1. Work only in the supplied pinned snapshot; the trusted workflow owns Git writes.
           2. Follow AGENTS.md and project guidance.
           3. For an incomplete recovery checkpoint, review every original issue acceptance criterion against the existing diff and the fresh PR CI results, even when there are no failing checks. Fix omissions only. If no change is needed, run focused verification and write a summary of the requirements checked; include the exact line "Completion review: complete" only when all requirements and focused validation are satisfied. Otherwise explain the unresolved work. For normal remediation, reproduce each failing check locally where practical before changing anything. Distinguish application defects from transient infrastructure failures: do not change code for a failure you cannot reproduce and that shows no product defect.
-          4. Fix the root cause of every listed failing check and any confirmed original requirement omission. Preserve the original issue requirements and all previously approved behaviour; make only the focused changes the failures require. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
-          5. Run the focused project checks that failed, plus directly affected neighbours, before finishing. Do not run the full browser or regression suite when focused checks cover the requested work; leave comprehensive validation to PR CI. Use the consumer's verified build freshness mechanism before browser tests.
+          4. Attribute each failure to the PR change or a confirmed original requirement omission before editing. Compare the complete PR diff and available base evidence; a failed check on the PR head is not proof of causation. Fix only attributable failures within the original claimed issue and PR scope. Do not introduce new changed paths unless the owner included them in the original issue's explicit "Remediation allowed paths" field. A documentation-only issue must remain documentation-only. For an unrelated, pre-existing, flaky, infrastructure or unproven failure, do not modify unrelated code/tests; report evidence and a separate follow-up recommendation. If no in-scope repair is justified, leave the working tree unchanged and write the exact line "Remediation disposition: unrelated or unproven" in the summary. Do not claim success or waive required checks. Never weaken or delete meaningful test assertions, disable checks, increase timeouts to mask slowness, or skip failing work to manufacture a pass.
+          5. Run the focused project checks relevant to an in-scope repair, plus directly affected neighbours, before finishing. If no in-scope repair is justified, gather only the evidence necessary to explain why and stop. Do not run the full browser or regression suite when focused checks cover the requested work; leave comprehensive validation to PR CI. Use the consumer's verified build freshness mechanism before browser tests.
           6. Preserve the existing PR changes. Resolve prepared text conflicts when explicitly indicated by the execution context; do not attempt to rebase, merge, stage or commit.
           7. Write a concise summary to ${PR_SUMMARY_FILE}: the root cause, what you changed for each failing check, validation results, and anything uncertain. This summary is published on the pull request.
 
@@ -1357,6 +1369,8 @@ jobs:
           retention-days: 7
 
   validate:
+    outputs:
+      scope_blocked: ${{ steps.scope.outputs.scope_blocked }}
     name: D. Validate implementation artifact
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1364,6 +1378,8 @@ jobs:
     if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.implement.outputs.artifact_ready == 'true'
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
@@ -1414,6 +1430,20 @@ jobs:
           VALIDATED_OUT: ${{ runner.temp }}/opencode-validated
           AUTOMATION_SHA: ${{ job.workflow_sha }}
         run: bash automation/scripts/opencode-ai-task/validate-changes.sh
+      - name: Enforce claimed remediation scope
+        id: scope
+        if: env.TASK_MODE == 'remediation' && env.PR_KIND == 'ai'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOPE_WORK: ${{ runner.temp }}/validate-work
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "scope_blocked=true" >>"${GITHUB_OUTPUT}"
+          fi
+          exit "$rc"
       - name: Upload validated artifact
         uses: actions/upload-artifact@v7
         with:
@@ -1424,6 +1454,7 @@ jobs:
   publish:
     name: E. Publish initial PR or revision
     outputs:
+      scope_blocked: ${{ steps.scope.outputs.scope_blocked }}
       target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
       published_head: ${{ steps.publish_result.outputs.published_head }}
       publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
@@ -1507,6 +1538,20 @@ jobs:
           set -euo pipefail
           WORK="$(bash automation/scripts/opencode-ai-task/apply-validated.sh | sed -n 's/^WORK=//p')"
           echo "PUBLISH_WORK=${WORK}" >>"${GITHUB_ENV}"
+      - name: Enforce claimed remediation scope
+        id: scope
+        if: env.TASK_MODE == 'remediation' && env.PR_KIND == 'ai'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOPE_WORK: ${{ runner.temp }}/publish-work
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "scope_blocked=true" >>"${GITHUB_OUTPUT}"
+          fi
+          exit "$rc"
       - name: Mint GitHub App publication token
         id: app-token
         env:
@@ -1786,6 +1831,12 @@ jobs:
               exit 0
             fi
           fi
+          if grep -Fxq 'Remediation disposition: unrelated or unproven' "${SUMMARY_FILE}"; then
+            STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+              REASON="CI failure is unrelated to the claimed scope or attribution is unproven. Keep required checks intact; investigate in separate follow-up work." \
+              SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/remediation-status.sh
+            exit 0
+          fi
           if [ "${REMEDIATION_EVENT}" = checks-failed ] &&
              SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
             exit 0
@@ -1796,8 +1847,19 @@ jobs:
             bash automation/scripts/opencode-ai-task/remediation-status.sh
           echo "::notice::No-change diagnosis escalated without consuming another automatic attempt."
 
+      - name: Escalate out-of-scope remediation without retry
+        if: needs.authorise.outputs.task_mode == 'remediation' && (needs.validate.outputs.scope_blocked == 'true' || needs.publish.outputs.scope_blocked == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
+            REASON="Trusted scope validation rejected the candidate; no patch was published. Inspect the scope gate log and file separate follow-up work if needed." \
+            bash automation/scripts/opencode-ai-task/remediation-status.sh
       - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == ''
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == '' && needs.validate.outputs.scope_blocked != 'true' && needs.publish.outputs.scope_blocked != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
