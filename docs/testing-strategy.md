@@ -19,7 +19,7 @@ The four shell suites that fail on a macOS developer host (`test-checkpoint`,
 on Linux tools or sandbox setup (`flock`, `timeout`, `bwrap`) and pass on the
 Ubuntu runner; they are host limitations, not flakes.
 
-## Python suite (13 files, 182 tests)
+## Python suite (14 files)
 
 | File | Contract covered | Disposition |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_native_status.py` | Advisory engineering/delivery statuses, never GitHub merge readiness | Retain |
 | `test_reconcile_status.py` | Stale worker status reconciliation | Retain |
 | `test_review_event_recovery.py` | Real controller loop under fault injection (lost POST, failed worker, duplicates, base/head changes) | Retain |
+| `test_validation_eligibility.py` | Shared validation-eligibility metadata truth table, completed-push safety and YAML wiring boundary | Retain |
 | `test_workflow_queues.py` | Concurrency queue enum and cancellation constraints | Retain |
 
 ## Shell suites (33 files)
