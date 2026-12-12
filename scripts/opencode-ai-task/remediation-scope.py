@@ -116,7 +116,10 @@ def first_line(c):
 
 
 def load_contract(repo, issue, pr):
-    marker = issue_contract.marker_from_pr(pr.get("body"))
+    try:
+        marker = issue_contract.marker_from_pr(pr.get("body"))
+    except ValueError as exc:
+        raise ScopeViolation("Malformed or ambiguous PR claim marker") from exc
     claims = [c for c in comments(repo, issue) if bot_comment(c, repo, issue)
               and first_line(c).startswith("<!-- central-ai-issue-claim")]
     if len(claims) != 1 or marker is None or claims[0]["id"] != marker[0]:
