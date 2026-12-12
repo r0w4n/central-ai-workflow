@@ -25,3 +25,29 @@ the release guide. Roll back the caller trigger by restoring its previous
 workflow list and condition. Verify both event orders in an isolated consumer
 before expanding rollout. Include a duplicate wakeup, a superseded head and an
 interrupted reconciliation with an existing durable review reservation.
+
+## Remediation routing ownership
+
+`ci-remediation.yml` is the generic Central router. The consumer keeps only its
+native `workflow_run`/`workflow_dispatch` events, its permissions, its
+application check names and the queued per-PR concurrency group; it passes the
+automation identity, approved base and AI task workflow filename. Central
+resolves the authorised open AI PR for the completed commit, re-verifies the
+exact head, waits in a bounded way for concurrent checks, classifies failed
+check runs and dispatches the consumer's AI task workflow in remediation mode.
+It never runs pull-request code, posts a comment or merges.
+
+The router no longer holds a runner while checks are pending and nothing has
+failed yet: every monitored completion wakes it again, and the final completion
+evaluates the green handover with no pending checks. The bounded quiesce wait is
+retained only once a failure exists, so one agent still sees every concurrent
+failure; `quiesce_timeout_seconds` bounds stuck or path-filtered checks. In the
+Rudiment reference consumer this reduces `ai-ci-remediation.yml` from 274 lines
+to a thin caller and removes up to 18 minutes of avoidable waiting per early
+green completion. Central gate deduplication, not router state, prevents
+duplicate remediation agents.
+
+Tests live with the mechanism: `scripts/ci-remediation/test-router.sh` runs the
+real production script against a deterministic API stub covering authorisation,
+forks, humans, stale heads, mixed and pending checks, pagination, API failures,
+cancellation, dry run, manual recovery and the bounded wait.

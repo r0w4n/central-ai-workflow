@@ -1,0 +1,50 @@
+name: AI CI remediation
+
+# Thin consumer event entry point. Central owns PR resolution, provenance,
+# exact-head checks, bounded quiescence, failure classification and dispatch.
+# The consumer owns this native trigger list, its permissions and its checks.
+on:
+  workflow_run:
+    workflows: [Application QA]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Recover an existing AI pull request by evaluating its current head
+        required: true
+        type: string
+      dry_run:
+        description: Evaluate and report without dispatching remediation
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  # Serialise per PR; completions arrive per workflow and re-verify state.
+  group: ai-ci-remediation-${{ github.event.workflow_run.head_branch || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  route:
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+      checks: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/ci-remediation.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      caller_workflow: opencode-ai-task.yml
+      remediation_max_attempts: '3'
+      pr_number: ${{ inputs.pr_number }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+  # Consumer-owned handover after a green episode; the Central remediation
+  # gate still owns episode reconciliation and the ready-for-review decision.
+  # close_green_episode:
+  #   needs: route
+  #   if: needs.route.outputs.green_pr != ''
+  #   ...

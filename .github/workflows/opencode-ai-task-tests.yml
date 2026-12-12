@@ -72,7 +72,7 @@ jobs:
         run: |
           set -uo pipefail
           failures=0
-          for test_file in scripts/opencode-ai-task/test-*.sh scripts/delivery-report/test-*.sh; do
+          for test_file in scripts/opencode-ai-task/test-*.sh scripts/delivery-report/test-*.sh scripts/ci-remediation/test-*.sh; do
             echo "::group::${test_file}"
             if bash "${test_file}"; then
               echo "::notice::${test_file} passed"
