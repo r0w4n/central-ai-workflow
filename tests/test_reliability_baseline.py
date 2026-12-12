@@ -1,0 +1,126 @@
+"""Pure aggregation tests for the read-only reliability baseline."""
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("reliability_baseline",
+                                              ROOT / "scripts/reliability-baseline.py")
+baseline = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(baseline)
+
+HEAD, BASE = "a" * 40, "b" * 40
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+OWNER = {"login": "r0w4n", "type": "User"}
+
+
+def row(body, user=BOT):
+    return {"user": user, "body": body}
+
+
+class BaselineTests(unittest.TestCase):
+    def test_pr_facts_reads_trusted_markers_only(self):
+        comments = [
+            row(f"<!-- central-ai-advisory-review comment=5 -->\n"
+                "### Independent AI review: pass\nReviewed commit"),
+            row(f"<!-- central-ai-advisory-review comment=6 -->\n"
+                "### Independent AI review: incomplete\nReview validation failed"),
+            row(f"<!-- central-ai-advisory-review comment=7 -->\n"
+                "### Independent AI review: timed out\nReviewed commit"),
+            row("<!-- central-ai-revision comment=8 status=accepted run=12 -->"),
+            row(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+                f"status=in_progress run=13 head={HEAD} -->"),
+            row(f"<!-- central-ai-merge-declined head={HEAD} base={BASE} reason=owner-hold -->"),
+            row(f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} reason=checks -->"),
+            row(f"<!-- central-ai-chain-status run=14 -->\n### Bounded AI review: escalated to human\n"),
+            row(f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} "
+                f"signature={'c' * 64} scope={'d' * 64} reason=signature -->"),
+            row(f"<!-- central-ai-owner-clarification head={HEAD} base={BASE} -->"),
+            row("<!-- central-ai-human-acceptance-required -->"),
+            row("/ai review", OWNER),
+            row("/ai revise please add a test", OWNER),
+            row("ordinary owner comment", OWNER),
+            row("<!-- central-ai-advisory-review comment=9 -->\n### Independent AI review: pass",
+                {"login": "untrusted", "type": "User"}),
+        ]
+        facts = baseline.pr_facts(comments, [{"name": "ai-no-merge"}])
+        self.assertEqual(facts["claims"], 3)
+        self.assertEqual(facts["review_outcomes"],
+                         {"pass": 1, "changes_required": 0, "incomplete": 1, "timed out": 1, "stale": 0})
+        self.assertEqual(facts["revision_attempts"], 1)
+        self.assertEqual(facts["remediation_attempts"], 1)
+        self.assertEqual(facts["merge_declined_reasons"], ["owner-hold"])
+        self.assertEqual(facts["merge_deferred_reasons"], ["checks"])
+        self.assertTrue(facts["recovery_escalated"])
+        self.assertTrue(facts["owner_hold"])
+        self.assertTrue(facts["manual_acceptance"])
+        self.assertTrue(facts["owner_clarification"])
+        self.assertEqual((facts["owner_comments"], facts["owner_commands"],
+                          facts["owner_review_commands"], facts["owner_revise_commands"]), (3, 2, 1, 1))
+
+    def test_terminal_reason_separates_hold_pending_and_failure(self):
+        facts = baseline.pr_facts([], [])
+        self.assertEqual(baseline.terminal_reason(None, facts), "no-pr")
+        self.assertEqual(baseline.terminal_reason({"merged_at": "2026-12-01T00:00:00Z"}, facts), "merged")
+        self.assertEqual(baseline.terminal_reason({"state": "closed"}, facts), "closed-unmerged")
+        self.assertEqual(baseline.terminal_reason({"state": "open"}, facts), "pending")
+        for change, expected in (
+                ({"owner_clarification": True}, "owner-clarification"),
+                ({"manual_acceptance": True}, "manual-acceptance"),
+                ({"owner_hold": True}, "owner-hold"),
+                ({"recovery_escalated": True}, "review-escalated"),
+                ({"merge_declined_reasons": ["human-veto"]}, "merge-declined:human-veto"),
+                ({"merge_deferred_reasons": ["base"]}, "merge-deferred:base")):
+            self.assertEqual(baseline.terminal_reason({"state": "open"}, {**facts, **change}), expected)
+
+    def test_runner_minutes_are_wall_clock_estimates(self):
+        runs = [{"name": "OpenCode AI task", "status": "completed",
+                 "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"},
+                {"name": "Quality assurance", "status": "completed",
+                 "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T03:00:00Z"},
+                {"name": "OpenCode AI task", "status": "in_progress",
+                 "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T09:00:00Z"}]
+        totals = baseline.workflow_minutes(runs, baseline.AI_WORKFLOW)
+        self.assertEqual((totals["total_runner_minutes"], totals["ai_system_runner_minutes"]), (240.0, 60.0))
+        self.assertEqual(totals["control_plane_share"], 0.25)
+
+    def test_summary_keeps_denominators_and_unknowns(self):
+        merged = {"issue": 1, "pr": 10, "terminal_reason": "merged", "hours_to_merge": 2.0,
+                  "facts": {"claims": 3, "revision_attempts": 2, "remediation_attempts": 0,
+                            "review_outcomes": {"pass": 2, "changes_required": 1, "incomplete": 1,
+                                                "timed out": 0, "stale": 0},
+                            "owner_comments": 2, "owner_commands": 1, "owner_review_commands": 1,
+                            "owner_revise_commands": 0}}
+        open_pr = {"issue": 2, "pr": 11, "terminal_reason": "pending", "hours_to_merge": None,
+                   "facts": {"claims": 1, "revision_attempts": 0, "remediation_attempts": 0,
+                             "review_outcomes": {"pass": 0, "changes_required": 0, "incomplete": 1,
+                                                 "timed out": 0, "stale": 0},
+                             "owner_comments": 0, "owner_commands": 0, "owner_review_commands": 0,
+                             "owner_revise_commands": 0}}
+        no_pr = {"issue": 3, "pr": None, "terminal_reason": "no-pr", "hours_to_merge": None,
+                 "facts": {"claims": 0, "revision_attempts": 0, "remediation_attempts": 0,
+                           "review_outcomes": {"pass": 0, "changes_required": 0, "incomplete": 0,
+                                               "timed out": 0, "stale": 0},
+                           "owner_comments": 0, "owner_commands": 0, "owner_review_commands": 0,
+                           "owner_revise_commands": 0}}
+        report = baseline.summarise([merged, open_pr, no_pr], [], baseline.AI_WORKFLOW,
+                                    "2026-12-01", "2026-12-12", "r0w4n/example")
+        self.assertEqual(report["cohort"], {"eligible_issues": 3, "with_pr": 2, "without_pr": 1})
+        self.assertEqual(report["outcomes"]["terminal_denominator"], 2)
+        self.assertEqual(report["outcomes"]["merge_rate_of_terminal"], 0.5)
+        self.assertEqual(report["time_to_merge_hours"], {"count": 1, "median": 2.0, "p95": 2.0})
+        self.assertEqual(report["review"]["incomplete_rate"], 0.4)
+        self.assertEqual(report["review"]["claims_observed"], 5)
+        self.assertIsNone(report["review"]["valid_rate_by_model"])
+        self.assertIsNone(report["unknown"]["escaped_defect_rate"])
+        self.assertEqual(report["cycles"]["reviews_per_pr"]["max"], 3)
+        self.assertIn("Reliability baseline", baseline.markdown(report))
+
+    def test_percentile_is_bounded(self):
+        self.assertIsNone(baseline.percentile([], 0.5))
+        self.assertEqual(baseline.percentile([4], 0.95), 4)
+        self.assertEqual(baseline.percentile([1, 2, 3, 4], 0.5), 2.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -136,7 +136,7 @@ def delivery_events(comments):
         match = re.fullmatch(r"<!-- central-ai-revision comment=(\d+) status=([a-z-]+) run=(\d+) -->", line)
         if match:
             revisions.append({"comment": int(match[1]), "status": match[2], "run": int(match[3])})
-        match = re.fullmatch(r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) max=(\d+) status=([a-z-]+) run=(\d+) head=([0-9a-f]{40}) -->", line)
+        match = re.fullmatch(r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) max=(\d+) status=([a-z_-]+) run=(\d+) head=([0-9a-f]{40}) -->", line)
         if match:
             remediations.append({"episode": match[2], "attempt": int(match[3]), "status": match[5]})
         if line.startswith("<!-- central-ai-merge-deferred "):
