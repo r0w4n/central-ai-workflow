@@ -269,6 +269,36 @@ def active_for(runs, p):
     return False
 
 
+def age_seconds(comment, now):
+    stamp = comment.get("created_at") or comment.get("updated_at")
+    if not stamp or now is None:
+        return 0
+    return (now - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
+
+
+def remediation_active(comments, p, now=None, stale_seconds=7200):
+    """A CI-remediation worker currently owns the branch for this PR."""
+    rows = [c for c in comments if trusted(c, p)]
+    states = [(c, m) for c in rows
+              if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
+    if not states:
+        return False
+    c, m = max(states, key=lambda row: row[0]["id"])
+    return m[5] in ("in_progress", "ci-retry") and age_seconds(c, now) < stale_seconds
+
+
+def review_claim_active(comments, p, now=None, stale_seconds=5400):
+    """A read-only independent review is producing a verdict for this PR."""
+    rows = [c for c in comments if trusted(c, p)]
+    claims = [c for c in rows if re.fullmatch(
+        r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
+    if not claims:
+        return False
+    c = max(claims, key=lambda row: row["id"])
+    return ("\n### Independent AI review: in progress" in (c.get("body") or "")
+            and age_seconds(c, now) < stale_seconds)
+
+
 def handoff_run_ids(comments, p):
     """Run IDs of trusted revision handoffs without a terminal chain record."""
     rows = [c for c in comments if trusted(c, p)]

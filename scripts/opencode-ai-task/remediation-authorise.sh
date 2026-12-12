@@ -32,6 +32,8 @@
 #   GATE_CURRENT_RUN_ID      this workflow run (recheck bookkeeping)
 #   GATE_REVISION_STATUS     status of the latest revision on the PR
 #                            (accepted = a revision run is still in flight)
+#   GATE_REVIEW_ACTIVE       true while the latest independent review claim
+#                            is in progress and not stale
 #   GATE_NOW                 epoch seconds now (test injection)
 #   GATE_STALE_SECONDS       in-progress state older than this is abandoned
 #
@@ -202,6 +204,9 @@ case "${GATE_REMEDIATION_EVENT}" in
     if [ "${GATE_REVISION_STATUS:-}" = accepted ]; then
       deny "a revision run is still in progress; readiness cannot be declared yet" silent
     fi
+    if [ "${GATE_REVIEW_ACTIVE:-false}" = true ]; then
+      deny "an independent review is still in progress; readiness cannot be declared yet" silent
+    fi
     if [ "${STATUS}" = in_progress ] && [ "${CURRENT_RUN:-}" != "${EPISODE_RUN:-}" ] &&
       [ "$((NOW - UPDATED_AT))" -lt "${STALE_SECONDS}" ]; then
       deny "a remediation run is still in progress; readiness cannot be declared yet" silent
@@ -240,6 +245,12 @@ case "${GATE_REMEDIATION_EVENT}" in
        ! { [ "${GATE_PR_MERGEABLE:-}" = false ] && [ "${GATE_PR_MERGEABLE_STATE:-}" = dirty ]; } &&
        [ "${GATE_SYNC_CONFLICT_CONFIRMED:-false}" != true ]; then
       deny "no failed checks could be verified for the current head" silent
+    fi
+    if [ "${GATE_REVISION_STATUS:-}" = accepted ]; then
+      deny "a revision run is in progress; remediation waits for its result" silent
+    fi
+    if [ "${GATE_REVIEW_ACTIVE:-false}" = true ]; then
+      deny "an independent review is in progress; remediation waits for its verdict" silent
     fi
     case "${STATUS}" in
       none)

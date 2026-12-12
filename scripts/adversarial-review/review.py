@@ -7,10 +7,12 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from recovery_policy import verify_origin, terminal_evidence, reservation_consumed, checkpoint_recovered
+from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
+                             checkpoint_recovered, remediation_active)
 import assessments
 import issue_contract
 
@@ -496,8 +498,16 @@ def prepare_round():
         return
     if number == 1:
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if remediation_active(comments, p, datetime.now(timezone.utc)):
+            print("Automatic review deferred until CI remediation completes")
+            return
         if not checkpoint_recovered(p, comments):
             print("Review deferred until checkpoint recovery completes")
+            return
+    else:
+        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+        if remediation_active(comments, p, datetime.now(timezone.utc)):
+            print("Automatic review deferred until CI remediation completes")
             return
     if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":

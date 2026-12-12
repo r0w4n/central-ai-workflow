@@ -45,11 +45,11 @@ the four-stage patch-artifact architecture.
   state and the failing check runs of the current head, and re-verifies the
   head after listing check runs so a concurrent push cannot make the decision
   stale; `remediation-authorise.sh` applies the pure episode policy (attempt
-  bounds, deduplication, stale takeover, escalation). A ready-for-review close
+  bounds, deduplication, stale takeover, escalation). A CI-close
   additionally requires verified mergeability (an unknown state is pending
-  verification) and no in-flight revision or remediation run. The gate is
-  repeated before agent execution, and publication performs the same final
-  head check as revisions.
+  verification) and no in-flight independent review, revision or remediation
+  run. The gate is repeated before agent execution, and publication performs
+  the same final head check as revisions.
 - `remediation-status.sh` maintains one persistent remediation status comment
   per PR carrying the episode marker, failing checks, attempt/limit, summaries
   and workflow links, including the ready-for-review and human-intervention

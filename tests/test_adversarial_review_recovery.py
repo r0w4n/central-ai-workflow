@@ -254,7 +254,29 @@ class Recovery(unittest.TestCase):
         passed["body"] = passed["body"].replace("comment=6", "comment=60")
         self.assertEqual(policy.decide(PR, [request, clarify, passed], [], NOW), ("verdict", 0))
 
+    def test_agent_loop_ownership_markers(self):
+        active = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+                         f"status=in_progress run=10 head={HEAD} -->")
+        done = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+                       f"status=ready-for-review run=10 head={HEAD} -->", id=6)
+        self.assertTrue(policy.remediation_active([active], PR, NOW))
+        self.assertFalse(policy.remediation_active([done], PR, NOW))
+        self.assertFalse(policy.remediation_active([comment(
+            active["body"], age=8000)], PR, NOW))
+        self.assertTrue(policy.review_claim_active(
+            [claim("### Independent AI review: in progress\nRequested commit", id=80)], PR, NOW))
+        self.assertFalse(policy.review_claim_active(
+            [claim("### Independent AI review: pass\nReviewed commit", id=81)], PR, NOW))
+        stale = comment("<!-- central-ai-advisory-review comment=6 -->\n"
+                        "### Independent AI review: in progress\nRequested commit", id=83, age=6000)
+        self.assertFalse(policy.review_claim_active([stale], PR, NOW))
+
     def test_isolated_runtime_has_policy_module(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
+        self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
+
+
         root = Path(__file__).resolve().parents[1]
         self.assertIn("{parse_events,review,recovery_policy,assessments}.py", (root / ".github/workflows/adversarial-review.yml").read_text())
         self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())

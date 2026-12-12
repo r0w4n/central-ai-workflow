@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +84,25 @@ class ReviewTests(unittest.TestCase):
         unknown = {**self.criterion, "status": "unverified"}
         payload = {**self.valid, "verdict": "incomplete", "requirements": [unknown]}
         self.assertEqual(review.result(json.dumps(payload), ["a.py"])["verdict"], "incomplete")
+
+    def test_prepare_defers_while_remediation_owns_the_branch(self):
+        stamp = datetime.now(timezone.utc).isoformat()
+        marker = {"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                  "created_at": stamp, "updated_at": stamp,
+                  "body": f"<!-- central-ai-remediation pr=42 episode={self.sha} attempt=1 "
+                          f"max=3 status=in_progress run=10 head={self.sha} -->"}
+        p = {**self.p, "base": {**self.p["base"], "sha": "b" * 40,
+                                "repo": {"full_name": "r0w4n/example"}}}
+        env = {**self.env, "AUTO_ROUND": "1", "EXPECTED_HEAD": self.sha,
+               "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "pull_request_target"}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=p), \
+             patch.object(review, "check_pr", return_value=self.issue), \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "pages", return_value=[[marker]]), \
+             patch.object(review, "gh") as write:
+            review.prepare_round()
+            write.assert_not_called()
 
     def test_requirement_schema_diagnostic_is_precise_and_sanitized(self):
         missing = {k: v for k, v in self.criterion.items() if k != "correction"}
