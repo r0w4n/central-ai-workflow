@@ -640,7 +640,7 @@ assert_not_in "$workflow" "no deploy actions" "deploy-pages"
   trap 'rm -rf "$tmp"' EXIT
   mkdir -p "$tmp/automation/scripts/delivery-report"
   sed -n '/# An authorised checkpoint obligation is not an unsolicited event\./,/# Lifecycle: the agent is implementing this issue\./p' "$workflow" | sed '$d' >"$tmp/rejection.sh"
-  grep -q 'Automatic implementation continuation rejected' "$tmp/rejection.sh"
+  grep -q 'Automatic implementation continuation rejected' "$tmp/rejection.sh" || exit 1
   cat >"$tmp/automation/scripts/delivery-report/delivery-status.sh" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s|%s|%s|%s\n' "$*" "$PR_NUMBER" "$DELIVERY_REASON" "$DELIVERY_NEXT" >>"$REPORT_LOG"
@@ -652,20 +652,20 @@ MOCK
   export TRUSTED_RESUME=true GATE_SENDER='github-actions[bot]' DRY_RUN=false PROCEED=false
   rc=0
   bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
-  test "$rc" -eq 1
-  grep -Fq '::error::Automatic implementation continuation rejected: issue status requires owner attention' "$tmp/log"
-  grep -Fq 'https://example.invalid/run/123' "$GITHUB_STEP_SUMMARY"
-  grep -Fq 'stage implementation blocked|323|Automatic continuation rejected:' "$REPORT_LOG"
+  test "$rc" -eq 1 || exit 1
+  grep -Fq '::error::Automatic implementation continuation rejected: issue status requires owner attention' "$tmp/log" || exit 1
+  grep -Fq 'https://example.invalid/run/123' "$GITHUB_STEP_SUMMARY" || exit 1
+  grep -Fq 'stage implementation blocked|323|Automatic continuation rejected:' "$REPORT_LOG" || exit 1
   # Reporting errors must never turn the rejected continuation green.
   rc=0
   MOCK_REPORT_EXIT=1 bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
-  test "$rc" -eq 1
+  test "$rc" -eq 1 || exit 1
   : >"$REPORT_LOG"
-  TRUSTED_RESUME=false bash "$tmp/rejection.sh"
-  GATE_SENDER=r0w4n bash "$tmp/rejection.sh"
-  DRY_RUN=true bash "$tmp/rejection.sh"
-  PROCEED=true bash "$tmp/rejection.sh"
-  test ! -s "$REPORT_LOG"
+  TRUSTED_RESUME=false bash "$tmp/rejection.sh" || exit 1
+  GATE_SENDER=r0w4n bash "$tmp/rejection.sh" || exit 1
+  DRY_RUN=true bash "$tmp/rejection.sh" || exit 1
+  PROCEED=true bash "$tmp/rejection.sh" || exit 1
+  test ! -s "$REPORT_LOG" || exit 1
 ) && ok "trusted denied continuation fails and reports; normal no-ops remain unchanged" ||
   ko "trusted denied continuation fails and reports; normal no-ops remain unchanged"
 
