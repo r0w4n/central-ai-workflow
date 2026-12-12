@@ -1,0 +1,35 @@
+# Automation scope and deferred experiments
+
+This records the deliberate keep/remove/defer decisions after the reliability
+review. The rule is measurable value first: no new agent loop, integration or
+dependency without evidence that it improves unattended delivery.
+
+## Removed
+
+| Item | Where | Why | Rollback |
+| --- | --- | --- | --- |
+| Standalone Graphify caller | Consumer repository | Four enabled Central runs executed **zero** Graphify queries; the caller adds a workflow and build time without measured benefit. | Restore the small caller file and opt in again; Central's reusable workflow and `graphify` input remain. |
+| Explicit `graphify: false` wiring | Consumer AI task caller | It is Central's default. Removing it reduces configuration noise. | Add `graphify: true` (plus the caller) to opt in. |
+
+Central's `graphify.yml`, the `graphify` task input and the extraction/query
+implementation are **kept** as an explicit, reversible opt-in. They stay off by
+default. Re-enable only after a matched A/B shows fewer tokens or less time for
+an equal delivery outcome; a graph build alone is not evidence of value.
+
+## Deliberately kept or deferred
+
+| Item | Decision | Reason |
+| --- | --- | --- |
+| Advisory AI statuses (`publish_native_statuses`) | Keep as opt-in; do not make required | They duplicate policy evaluation without replacing the direct merge gate. Active consumers rely on them. Retire only after hosted invalidation, source restriction and ordering are proven. |
+| Direct trusted merge executor | Keep | It remains the only authority; no second merge executor, native auto-merge or merge queue is enabled without hosted evidence. |
+| Complexity metadata (`ai-task-config complexity`) | Keep | Every complexity currently selects the same approved model. Removing the parsed contract would break existing issues; make it meaningful only with a deliberate model-policy change and migration. |
+| Legacy caller inputs (for example `draft`) | Keep | Existing consumer callers still pass them. Removal requires a deprecation window and coordinated caller updates. |
+| Central Graphify opt-in | Keep, off by default | Reversible capability with documented cost; no rollout. |
+| Self-hosting bootstrap (#58/#63) | Reject | Central maintenance must remain independent of the automation being repaired. |
+
+## Not done
+
+- No new workflow, agent, controller, polling loop or dependency.
+- No Graphify rollout, no required AI status, no native auto-merge migration and
+  no competing merge mechanism.
+- No speculative rewrite of configuration that consumers may still use.
