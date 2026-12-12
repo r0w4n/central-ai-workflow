@@ -186,6 +186,7 @@ cmd_state() {
   STATE_ATTEMPT=0
   STATE_REASON="no existing task branch or pull request"
   STATE_STATUS_COMMENT_ID=""
+  STATE_AUTOMATIC_RESUME=false
 
   pr="$(open_pr_json)"
   if [ -n "${pr}" ]; then
@@ -263,6 +264,20 @@ cmd_state() {
       STATE=duplicate
       STATE_REASON="the pull request is not draft; review or owner handover owns it"
     fi
+    # Only a published, trusted checkpoint authorises a bot continuation.
+    # Other resumable states (legacy PR, interrupted preparation, owner retry)
+    # remain available to the owner but are not authority for a bot dispatch.
+    if [ "${STATE}" = resume ] && [ "${STATUS_PHASE}" = checkpoint ] &&
+       [ -n "${STATUS_COMMENT_ID}" ] && [ "${STATUS_ATTEMPT}" -ge 1 ] &&
+       [ "${STATUS_ATTEMPT}" -lt "${STATUS_MAX}" ] &&
+       [ "${STATUS_ATTEMPT}" -lt "${MAX_ATTEMPTS}" ] &&
+       [[ "${STATE_CHECKPOINT_HEAD}" =~ ^[0-9a-f]{40}$ ]] &&
+       [ "${STATE_CHECKPOINT_HEAD}" = "${STATUS_CHECKPOINT}" ] &&
+       [ "${STATE_CHECKPOINT_HEAD}" = "${STATUS_HEAD}" ] &&
+       [ "${STATE_CHECKPOINT_HEAD}" != "${STATE_PR_HEAD}" ] &&
+       grep -Fq "${IMPLEMENTATION_PENDING_MARKER}" <<<"$(jq -r '.body // ""' <<<"${live_pr}")"; then
+      STATE_AUTOMATIC_RESUME=true
+    fi
   elif [ -n "$(branch_head "${BRANCH}")" ]; then
     local head message
     head="$(branch_head "${BRANCH}")"
@@ -280,6 +295,7 @@ cmd_state() {
   fi
 
   printf 'state=%s\n' "${STATE}"
+  printf 'automatic_resume=%s\n' "${STATE_AUTOMATIC_RESUME}"
   printf 'reason=%s\n' "${STATE_REASON}"
   printf 'pr_number=%s\n' "${STATE_PR_NUMBER}"
   printf 'pr_url=%s\n' "${STATE_PR_URL}"
