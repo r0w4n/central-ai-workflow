@@ -26,6 +26,10 @@ on:
         description: Poll interval while waiting for concurrent checks
         type: string
         default: '60'
+      quiesce_policy:
+        description: wait (bounded fallback) or reenter (caller guarantees a wakeup for every check-producing workflow and uses queue max)
+        type: string
+        default: wait
       pr_number:
         description: Existing AI pull request for manual recovery (workflow_dispatch only)
         type: string
@@ -79,6 +83,7 @@ jobs:
           REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
           QUIESCE_TIMEOUT_SECONDS: ${{ inputs.quiesce_timeout_seconds }}
           QUIESCE_POLL_SECONDS: ${{ inputs.quiesce_poll_seconds }}
+          QUIESCE_POLICY: ${{ inputs.quiesce_policy }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
           bash automation/scripts/ci-remediation/router.sh
