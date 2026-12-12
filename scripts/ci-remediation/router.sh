@@ -100,11 +100,13 @@ quiesce_checks() {
     pending="$(awk -F'\t' '$1 != "completed"' <<<"${rows}" | wc -l | tr -d '[:space:]')"
     [ "${pending}" -eq 0 ] && return 0
     failed="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required")' <<<"${rows}" | wc -l | tr -d '[:space:]')"
-    if [ "${failed}" -eq 0 ]; then
-      # Nothing to remediate yet. Every monitored workflow completion wakes
-      # this router again, so waiting on a runner adds no information: the
-      # final completion evaluates the green handover with no pending checks.
-      echo "::notice::Pending checks remain but nothing has failed; a later completion will re-evaluate. No runner time is spent waiting."
+    if [ "${failed}" -eq 0 ] && [ "${QUIESCE_POLICY:-wait}" = reenter ]; then
+      # Re-enter mode: the caller guarantees that every workflow producing a
+      # check run on this head is a monitored workflow_run trigger and that
+      # its concurrency queue preserves pending runs (queue: max). The final
+      # completion therefore wakes this router again, and waiting on a runner
+      # adds no information.
+      echo "::notice::Pending checks remain but nothing has failed; re-entering on the next monitored completion. No runner time is spent waiting."
       exit 0
     fi
     [ "${elapsed}" -lt "${QUIESCE_TIMEOUT_SECONDS}" ] || {
@@ -210,6 +212,21 @@ if [ "${DRY_RUN:-}" = true ]; then
   echo "::notice::Dry run: would evaluate episode closure for PR #${PR_NUMBER}."
   exit 0
 fi
+
+# A deferred early implementation draft has skipped application checks; its
+# eligibility gate is not validation evidence. Never queue an episode-closure
+# handover for it: Central's gate would reject the handover anyway, at the cost
+# of a needless run.
+PR_DRAFT="$(jq -r '.draft // false' <<<"${PR_JSON}")"
+PR_BODY_HAS_MARKER=false
+if grep -Fq '<!-- central-ai-implementation-pending -->' <<<"$(jq -r '.body // ""' <<<"${PR_JSON}")"; then
+  PR_BODY_HAS_MARKER=true
+fi
+if [ "${PR_DRAFT}" = true ] && [ "${PR_BODY_HAS_MARKER}" = true ]; then
+  echo "::notice::Early implementation draft has no completed validation evidence; not queueing episode closure."
+  exit 0
+fi
+
 echo "::notice::All checks green on ${HEAD_SHA:0:12}; evaluating episode closure for PR #${PR_NUMBER}."
 echo "green_pr=${PR_NUMBER}" >>"${GITHUB_OUTPUT}"
 

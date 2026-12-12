@@ -92,7 +92,10 @@ def validate_artifact(root, required_files, required_globs, forbidden_paths=()):
 
 
 def git(*args, cwd, token):
-    askpass = Path(cwd) / ".askpass.sh"
+    # The helper lives outside the cloned worktree: `git add -A` must never
+    # stage publication plumbing as part of a PR's preview directory.
+    scratch = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    askpass = scratch / f"preview-askpass-{os.getpid()}.sh"
     askpass.write_text("#!/bin/sh\ncase \"$1\" in Username*) echo x-access-token ;; "
                        "*) echo \"${PREVIEW_TOKEN}\" ;; esac\n")
     askpass.chmod(0o700)
@@ -159,12 +162,28 @@ def target():
     return repository, branch, f"{prefix}{number}"
 
 
-def clone(repository, branch, directory, token):
-    url = f"https://github.com/{repository}.git"
-    result = subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, url, directory],
+def branch_exists(url, branch):
+    """True/False for the remote branch; refusal on an unreadable remote."""
+    result = subprocess.run(["git", "ls-remote", "--heads", url, branch],
                             text=True, capture_output=True,
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    if result.returncode == 0:
+    if result.returncode:
+        raise Refused(f"could not read {url} ({result.stderr.strip() or 'no detail'}); "
+                      "cleanup did not run")
+    return bool(result.stdout.strip())
+
+
+def clone(repository, branch, directory, token):
+    """Clone the Pages branch, or initialise it only when it provably exists not."""
+    url = f"https://github.com/{repository}.git"
+    exists = branch_exists(url, branch)
+    if exists:
+        result = subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
+                                 url, directory], text=True, capture_output=True,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if result.returncode:
+            raise Refused(f"could not clone {repository}#{branch} "
+                          f"({result.stderr.strip() or 'no detail'}); cleanup did not run")
         return True
     Path(directory).mkdir(parents=True, exist_ok=True)
     git("init", "-q", "-b", branch, cwd=directory, token=token)
@@ -205,10 +224,15 @@ def publish():
         # The PR may have moved or closed while the artifact was being prepared.
         live_head(number, head)
         changed = commit_and_push(directory, f"Publish PR #{number} preview at {head}", token)
-    upsert_comment(
-        f"**Preview URL:** {env('PREVIEW_BASE_URL')}/{path}/\n\n"
-        f"Built from commit `{head}`. Updated automatically for every new commit and "
-        "removed when this PR is closed or merged. Production is never affected by previews.")
+    try:
+        upsert_comment(
+            f"**Preview URL:** {env('PREVIEW_BASE_URL')}/{path}/\n\n"
+            f"Built from commit `{head}`. Updated automatically for every new commit and "
+            "removed when this PR is closed or merged. Production is never affected by previews.")
+    except Refused as exc:
+        # The preview is already live; a comment failure must not turn a
+        # successful publication into a reported deployment failure.
+        print(f"::warning::Preview published for {head}, but the PR comment failed: {exc}")
     print(f"Preview {'published' if changed else 'unchanged'} for PR #{number} at {head} ({count} entries validated).")
 
 
@@ -216,6 +240,7 @@ def cleanup():
     repository, branch, path = target()
     number = env("PR_NUMBER")
     token = env("GH_TOKEN")
+    removed = False
     with tempfile.TemporaryDirectory() as tmp:
         directory = str(Path(tmp) / "pages")
         if token and clone(repository, branch, directory, token):
@@ -223,18 +248,33 @@ def cleanup():
             if destination.exists():
                 shutil.rmtree(destination)
                 commit_and_push(directory, f"Remove PR #{number} preview", token)
+                removed = True
             else:
                 print(f"No preview directory {path} to remove.")
         elif token:
             print("Preview branch does not exist; nothing to clean up.")
         else:
             print("No preview token provided; directory cleanup skipped.")
-    upsert_comment(f"This PR was closed or merged; its preview at "
-                   f"`{env('PREVIEW_BASE_URL')}/{path}/` has been removed.")
+    if removed:
+        try:
+            upsert_comment(f"This PR was closed or merged; its preview at "
+                           f"`{env('PREVIEW_BASE_URL')}/{path}/` has been removed.")
+        except Refused as exc:
+            print(f"::warning::Preview removed, but the PR comment failed: {exc}")
+    else:
+        # Never claim a removal that did not happen or retire another run's marker.
+        print("No preview was removed; the sticky comment is left unchanged.")
     print(f"Preview cleanup checked for PR #{number}.")
 
 
 def failure():
+    """Report a publication failure only for the live head of an open PR."""
+    number, head = env("PR_NUMBER"), env("HEAD_SHA")
+    try:
+        live_head(number, head)
+    except (Refused, KeyError, ValueError) as exc:
+        print(f"Preview status left unchanged: {exc}")
+        return
     upsert_comment("⚠️ **Preview deployment failed.** Inspect the workflow logs for the "
                    f"actionable error: {env('RUN_URL')}\n\nProduction is unaffected; this "
                    "only skips the preview for this commit. Push a fix or rerun the workflow to retry.")
