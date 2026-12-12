@@ -82,6 +82,39 @@ class MergePolicy(unittest.TestCase):
         self.assertIn("merge", report.latest_per_stage(pruned))
 
 
+    def test_same_run_waiting_or_reconciled_success_cannot_clear_blocker(self):
+        blocker = record(status="blocked", reason="recovery denied")
+        for source, status in (("explicit", "waiting"), ("explicit", "skipped"),
+                               ("reconcile", "succeeded"), ("explicit", "failed")):
+            with self.subTest(source=source, status=status):
+                rows = report.merge_record([blocker], record(
+                    source=source, status=status, sequence=2))
+                self.assertEqual(report.unresolved_blockers(rows), [blocker])
+        rows = report.merge_record([blocker], record(status="succeeded", sequence=3))
+        self.assertEqual(report.unresolved_blockers(rows), [])
+
+    def test_resolution_anchor_survives_pruning_during_subsequent_activity(self):
+        rows = [record(run_id=1, status="blocked"),
+                record(run_id=2, status="succeeded")]
+        rows.extend(record(run_id=i, status="waiting") for i in range(3, 400))
+        pruned = report.prune(rows)
+        self.assertEqual(report.explicit_outcomes(pruned)["implementation"]["run_id"], 2)
+        self.assertEqual(report.unresolved_blockers(pruned), [])
+
+    def test_old_unresolved_blocker_survives_pruning_and_state_round_trip(self):
+        blocker = record(run_id=1, status="blocked", reason="recovery denied")
+        rows = [blocker] + [record(run_id=i, status="waiting") for i in range(2, 400)]
+        bounded = report.bounded_state(state(*rows))
+        decoded = report.parse_state(report.render(bounded), 120)
+        self.assertEqual(report.unresolved_blockers(decoded["records"]), [blocker])
+
+    def test_current_job_records_are_scoped_to_stage_and_run(self):
+        rows = [record(stage="implementation", run_id=100, status="succeeded"),
+                record(stage="implementation", run_id=90, job="old test", status="failed"),
+                record(stage="branch-sync", run_id=90, status="waiting")]
+        self.assertFalse(any(row["job"] == "old test" for row in report.current_records(rows)))
+
+
 class StateFormat(unittest.TestCase):
     def test_round_trip_and_wrong_pr_rejected(self):
         body = report.render(state(record(status="succeeded")))
@@ -109,6 +142,52 @@ class StateFormat(unittest.TestCase):
         encoded = report.encode_state(state(*report.prune(records)))
         self.assertLess(len(encoded), 60_000)
         self.assertEqual(report.parse_state(report.marker(120) + "\n<!-- central-ai-delivery-state v=1 " + encoded + " -->", 120)["pr"], 120)
+
+    def test_unresolved_blocker_takes_priority_over_later_branch_sync(self):
+        value = state(
+            record(status="blocked", reason="automatic continuation rejected",
+                   next="inspect authorisation"),
+            record(stage="branch-sync", run_id=101, status="waiting"))
+        body = report.render(value)
+        self.assertIn("**Current:** implementation · blocked", body)
+        self.assertIn("**Latest activity:** branch-sync · waiting", body)
+        self.assertIn("automatic continuation rejected", body)
+        self.assertIn("inspect authorisation", body)
+        self.assertIn("actions/runs/100", body)
+
+    def test_retry_and_generic_success_do_not_resolve_explicit_blocker(self):
+        blocker = record(status="blocked", reason="recovery denied")
+        retry = record(run_id=101, status="started")
+        observed_success = record(run_id=102, status="succeeded", source="reconcile")
+        body = report.render(state(blocker, retry, observed_success))
+        self.assertIn("**Current:** implementation · blocked", body)
+        self.assertIn("**Latest activity:** implementation · succeeded", body)
+        self.assertIn("recovery denied", body)
+
+    def test_explicit_success_resolves_blocker_and_restores_latest_activity(self):
+        body = report.render(state(
+            record(status="blocked", reason="old recovery denial"),
+            record(run_id=101, status="succeeded"),
+            record(stage="branch-sync", run_id=102, status="waiting")))
+        self.assertIn("**Current:** branch-sync · waiting", body)
+        self.assertNotIn("**Failures, retries and blockers**", body)
+        self.assertNotIn("remains unresolved", body)
+
+    def test_failed_stage_is_not_hidden_by_unrelated_waiting(self):
+        body = report.render(state(
+            record(status="failed", source="reconcile"),
+            record(stage="branch-sync", run_id=101, status="waiting")))
+        self.assertIn("**Current:** implementation · failed", body)
+        self.assertIn("**Latest activity:** branch-sync · waiting", body)
+
+    def test_independent_blockers_are_resolved_independently(self):
+        body = report.render(state(
+            record(status="blocked", reason="implementation blocker"),
+            record(stage="branch-sync", run_id=101, status="blocked", reason="conflict"),
+            record(run_id=102, status="succeeded")))
+        self.assertIn("**Current:** branch-sync · blocked", body)
+        self.assertNotIn("`implementation` blocked (unresolved)", body)
+        self.assertIn("`branch-sync` blocked (unresolved): conflict", body)
 
     def test_render_exposes_required_fields(self):
         value = state(
