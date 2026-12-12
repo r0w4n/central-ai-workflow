@@ -88,6 +88,26 @@ Routine reconciliation scans, rejected requests, duplicate no-ops and
 (independent review findings, acceptance assessments, revision/remediation
 lifecycle markers and claim provenance) remain separate and unchanged.
 
+## Current-snapshot lifecycle view
+
+The sticky comment now separates **current-snapshot gates** from historical
+Central execution records. Publication and meaningful branch sync initialise a
+pending view, and subsequent writes invalidate evidence when HEAD or the PR
+base changes. The existing native-status reconciliation job (for consumers
+opting into native statuses) reads configured required check runs for the exact
+HEAD and reuses its engineering-review and AI merge-eligibility decisions.
+Missing, skipped, cancelled and ambiguous duplicate checks are not passes.
+Explicit Central blockers remain visible; owner holds and recorded remediation
+are distinguished from ordinary CI waiting.
+
+The view is observational and does not introduce a workflow, polling loop or
+model call. It refreshes on existing CI completion, base push, scheduled and
+manual reconciliation events, not every check transition. The evidence timestamp
+describes when the displayed evidence was first observed; unchanged evidence
+does not cause comment churn. Native GitHub merge requirements remain separate.
+The existing reconciliation status job requires checks read and pull-request
+write permissions (already granted to the reusable workflow by Rudiment).
+
 ## Failure handling
 
 - A reporting API or state failure is logged as a warning and does not fail the

@@ -313,6 +313,159 @@ def current_records(records):
     return [record for record in records if (record["stage"], run_key(record)) in keys]
 
 
+
+# Current snapshot evidence is advisory, not a new merge gate.
+SNAPSHOT_SHA = re.compile(r"[0-9a-f]{40}")
+CHECK_STATES = ("failed", "action_required", "cancelled", "skipped", "unknown",
+                "running", "queued", "passed", "missing")
+
+
+def identity(p):
+    return {"head": p["head"]["sha"], "base": p["base"]["sha"],
+            "base_ref": p["base"]["ref"]}
+
+
+def valid_snapshot(value):
+    return (isinstance(value, dict)
+            and all(isinstance(value.get(k), str) and SNAPSHOT_SHA.fullmatch(value[k])
+                    for k in ("head", "base"))
+            and isinstance(value.get("base_ref"), str)
+            and isinstance(value.get("checks"), list) and len(value["checks"]) <= 50
+            and all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                    and row.get("status") in CHECK_STATES
+                    and isinstance(row.get("url"), str) for row in value["checks"])
+            and all(isinstance(value.get(k), str) for k in
+                    ("ci", "review", "review_reason", "eligibility",
+                     "eligibility_reason", "hold", "recovery", "observed_at"))
+            and isinstance(value.get("implementation_pending"), bool))
+
+
+def same_identity(snapshot, p):
+    return valid_snapshot(snapshot) and all(
+        snapshot[k] == v for k, v in identity(p).items())
+
+
+def initial_snapshot(p):
+    return {**identity(p), "checks": [], "ci": "unknown",
+            "review": "unknown", "review_reason": "Awaiting reconciliation",
+            "eligibility": "unknown", "eligibility_reason": "Awaiting reconciliation",
+            "hold": "", "recovery": "", "observed_at": "",
+            "implementation_pending": "<!-- central-ai-implementation-pending -->" in (p.get("body") or "")}
+
+
+def required_check_rows(required, rows, sha, repo):
+    """Match the same exact names/head and all-green rule as review.py."""
+    require(isinstance(required, list) and 0 < len(required) <= 50
+            and all(isinstance(n, str) and n.strip() for n in required)
+            and len(set(required)) == len(required), "Invalid required check configuration")
+    result = []
+    url_pattern = re.compile(r"https://github\.com/" + re.escape(repo)
+                             + r"/(?:actions/runs/[0-9]+(?:/job/[0-9]+)?|runs/[0-9]+)")
+    for name in required:
+        matched = [r for r in rows if r.get("head_sha") == sha and r.get("name") == name]
+        states = []
+        for row in matched:
+            if row.get("status") == "in_progress":
+                states.append("running")
+            elif row.get("status") in ("queued", "requested", "waiting", "pending"):
+                states.append("queued")
+            elif row.get("status") == "completed":
+                states.append({"success": "passed", "failure": "failed", "timed_out": "failed",
+                               "cancelled": "cancelled", "skipped": "skipped",
+                               "action_required": "action_required"}.get(row.get("conclusion"), "unknown"))
+            else:
+                states.append("unknown")
+        # Duplicate check names must all be successful to report a pass.
+        state = next((s for s in CHECK_STATES if s in states), "missing")
+        url = next((r["details_url"] for r in matched
+                    if isinstance(r.get("details_url"), str)
+                    and url_pattern.fullmatch(r["details_url"])), "")
+        result.append({"name": clean(name, 120), "status": state, "url": url})
+    return result
+
+
+def ci_summary(checks):
+    states = {r["status"] for r in checks}
+    if not states:
+        return "unknown"
+    if states == {"passed"}:
+        return "passed"
+    if states & {"failed", "cancelled", "action_required"}:
+        return "not-passed"
+    if "running" in states:
+        return "running"
+    if "queued" in states:
+        return "queued"
+    return "waiting"
+
+
+def build_snapshot(p, required, rows, repo, engineering, delivery, hold="", recovery=""):
+    checks = required_check_rows(required, rows, p["head"]["sha"], repo)
+    return {**initial_snapshot(p), "checks": checks, "ci": ci_summary(checks),
+            "review": engineering[0], "review_reason": clean(engineering[1], MAX_REASON),
+            "eligibility": delivery[0], "eligibility_reason": clean(delivery[1], MAX_REASON),
+            "hold": clean(hold, MAX_REASON), "recovery": clean(recovery, MAX_REASON),
+            "observed_at": now_iso()}
+
+
+def snapshot_text(value):
+    # Metadata is text, not trusted Markdown.
+    return (safe_text(value, MAX_REASON).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("|", "&#124;").replace("[", "&#91;")
+            .replace("]", "&#93;").replace(chr(96), "&#96;").replace("*", "&#42;"))
+
+
+def lifecycle_lines(snapshot, blockers):
+    if not valid_snapshot(snapshot):
+        return []
+    ci, engineering, eligibility = (snapshot[k] for k in ("ci", "review", "eligibility"))
+    if snapshot["hold"]:
+        state, nxt = "Held", snapshot["hold"]
+    elif blockers:
+        state, nxt = "Blocked (last recorded Central blocker)", "Inspect the unresolved blocker below."
+    elif snapshot["recovery"]:
+        state, nxt = "Recovery recorded", snapshot["recovery"]
+    elif snapshot["implementation_pending"]:
+        state, nxt = "Waiting for implementation", "Await publication before consumer CI and review."
+    elif ci == "not-passed":
+        state, nxt = "CI has not passed", "Await recovery or escalation; inspect non-passing checks."
+    elif ci in ("running", "queued"):
+        state, nxt = ("Running" if ci == "running" else "Queued"), "Await required consumer CI."
+    elif ci != "passed":
+        state, nxt = "Waiting for CI evidence", "Await the next reconciliation of this snapshot."
+    elif engineering != "success":
+        state, nxt = "Waiting for independent review", snapshot["review_reason"]
+        if engineering in ("failure", "error"):
+            state = "Review has not passed"
+    elif eligibility != "success":
+        state, nxt = "Waiting for merge eligibility", snapshot["eligibility_reason"]
+        if eligibility in ("failure", "error"):
+            state = "Merge policy has not passed"
+    else:
+        state, nxt = "AI gates passed", "Await native GitHub merge requirements and delivery."
+    lines = [f"**Lifecycle:** {state}", f"**Next:** {snapshot_text(nxt)}",
+             f"**Snapshot:** HEAD {snapshot['head'][:12]} · base {snapshot['base'][:12]}",
+             "**CI / review evidence observed:** " + (snapshot["observed_at"] or "not yet reconciled"),
+             "", "| Current-snapshot gate | Status | Evidence |", "| --- | --- | --- |"]
+    for row in snapshot["checks"]:
+        lines.append(f"| {snapshot_text(row['name'])} | {row['status']} | "
+                     + (link("check", row["url"]) or "—") + " |")
+    if not snapshot["checks"]:
+        lines.append("| Required consumer CI | awaiting evidence | — |")
+    for label, value, reason in (("Independent review", engineering, snapshot["review_reason"]),
+                                 ("AI merge eligibility", eligibility, snapshot["eligibility_reason"])):
+        display = "waiting for CI" if label == "Independent review" and value == "pending" and ci != "passed" else value
+        lines.append(f"| {label} | {snapshot_text(display)} | {snapshot_text(reason)} |")
+    lines += ["", "Native GitHub merge requirements are separate. Central execution history follows.", ""]
+    return lines
+
+
+def refresh_lifecycle(p, required, rows, repo, engineering, delivery, hold="", recovery=""):
+    snapshot = build_snapshot(p, required, rows, repo, engineering, delivery, hold, recovery)
+    args = argparse.Namespace(repo=repo, pr=p["number"], workflow_url="")
+    return commit_records(args, [], snapshot=snapshot)
+
+
 def render(state, workflow_url=""):
     records = state.get("records", [])
     latest = latest_per_stage(records)
@@ -324,8 +477,12 @@ def render(state, workflow_url=""):
     active_source = current_records(records)
     updated = max((r.get("updated_at") or "" for r in records), default="")
     lines = [marker(state["pr"]), "### Central AI delivery status", ""]
+    snapshot = state.get("snapshot")
+    has_snapshot = valid_snapshot(snapshot)
+    lines.extend(lifecycle_lines(snapshot, blockers))
+    current_label = "Last reported Central stage" if has_snapshot else "Current"
     if current:
-        bits = [f"**Current:** {current['stage']} · {current.get('status')}"]
+        bits = [f"**{current_label}:** {current['stage']} · {current.get('status')}"]
         if int(current.get("attempt") or 0) > 1:
             bits.append(f"· attempt {current['attempt']}")
         if current.get("round") and current["round"] not in ("", "0"):
@@ -347,7 +504,7 @@ def render(state, workflow_url=""):
         if blockers:
             lines.append("An explicit blocker remains unresolved until the affected stage reports success.")
     else:
-        lines.append("**Current:** no reported execution yet")
+        lines.append(f"**{current_label}:** no reported execution yet")
     active = [r for r in active_source if r.get("job") and r.get("status") in ("started", "queued", "waiting")]
     active = sorted(active, key=record_priority, reverse=True)[:6]
     if active:
@@ -524,7 +681,7 @@ def verify_pr(repo, pr, for_start):
     return data
 
 
-def commit_records(args, incoming):
+def commit_records(args, incoming, snapshot=None):
     """Merge records into the sticky comment with bounded concurrent retries."""
     repo = args.repo
     for _ in range(3):
@@ -536,6 +693,27 @@ def commit_records(args, incoming):
                 print("::warning::Existing delivery-status state is unreadable; rebuilding it.",
                       file=sys.stderr)
         state = state or empty_state(args.pr)
+        previous = state.get("snapshot")
+        # Publication/sync initialize a pending snapshot even before CI has
+        # registered. Every subsequent write invalidates stale HEAD/base evidence.
+        initialize = any(r.get("stage") in ("publication", "branch-sync")
+                         and r.get("status") == "succeeded" for r in incoming)
+        if snapshot is not None or valid_snapshot(previous) or initialize:
+            live = verify_pr(repo, args.pr, for_start=False)
+            if live.get("state") == "open" and not live.get("merged"):
+                if snapshot is not None and not same_identity(snapshot, live):
+                    return 0  # Late reconciliation; never publish stale evidence.
+                if not same_identity(previous, live):
+                    state["snapshot"] = initial_snapshot(live)
+                if snapshot is not None:
+                    old = state["snapshot"]
+                    # Identical evidence does not churn the sticky comment.
+                    if ({k: v for k, v in snapshot.items() if k != "observed_at"} !=
+                            {k: v for k, v in old.items() if k != "observed_at"}):
+                        if not old.get("observed_at") or snapshot["observed_at"] >= old["observed_at"]:
+                            state["snapshot"] = snapshot
+            elif valid_snapshot(previous):
+                state.pop("snapshot", None)
         records = state["records"]
         for record in incoming:
             if not is_stale(records, record):
@@ -549,9 +727,9 @@ def commit_records(args, incoming):
         # and the write. Verify our bounded records survived; retry if not.
         latest = load_comment(repo, args.pr)
         final = parse_state(latest.get("body"), args.pr) if latest else None
-        if final is not None and all(
+        if (final is not None and final.get("snapshot") == state.get("snapshot") and all(
                 any(record_key(row) == record_key(want) for row in final["records"])
-                for want in incoming):
+                for want in incoming)):
             return 0
     print("::warning::Delivery-status update could not be confirmed after concurrent retries.",
           file=sys.stderr)

@@ -80,6 +80,18 @@ class NativeStatusTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "issue-closing references"):
                         status.engineering(invalid_pr, [])
 
+    def test_lifecycle_reporting_reuses_native_status_decisions(self):
+        p = self.early_draft()
+        with patch.dict(os.environ, {"REPORT_DELIVERY_LIFECYCLE": "true"}), \
+             patch.object(status.review, "pr", return_value=p), \
+             patch.object(status, "comments_for", return_value=[]), \
+             patch.object(status, "engineering", return_value=("pending", "CI pending", None)), \
+             patch.object(status, "delivery", return_value=("pending", "Review pending")), \
+             patch.object(status, "publish"), \
+             patch.object(status, "report_lifecycle") as report:
+            status.one(p)
+            report.assert_called_once_with(p, ("pending", "CI pending"), ("pending", "Review pending"))
+
     def test_early_draft_does_not_bypass_authorisation(self):
         p = self.early_draft()
         with patch.object(status.review, "check_pr", side_effect=ValueError("Unapproved base")), \
@@ -224,7 +236,12 @@ class NativeStatusTests(unittest.TestCase):
             self.assertIn("statuses: write", block)
             self.assertNotIn("MERGE_TOKEN:", block)
             self.assertNotIn("Mint merge-policy App identity", block)
-            self.assertNotIn("checks: read", block)
+            if name == "reconcile-review.yml":
+                self.assertIn("checks: read", block)
+                self.assertIn("pull-requests: write", block)
+                self.assertIn("REPORT_DELIVERY_LIFECYCLE:", block)
+            else:
+                self.assertNotIn("checks: read", block)
 
 
 if __name__ == "__main__":
