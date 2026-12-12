@@ -615,8 +615,157 @@ assert_not_in "$workflow" "no automatic merge" "gh pr merge"
 assert_not_in "$workflow" "no marking PR ready for review" "gh pr ready"
 assert_not_in "$workflow" "no admin bypass flags" --admin
 assert_not_in "$workflow" "no unconstrained force pushes" "git push[^|]*--force([^ -]|[[:space:]])"
-assert_not_in "$here/publish-pr.sh" "revision push never force-pushes" \
-  'force-with-lease|git push[^|]*--force'
+# Only the isolated checkpoint's create-only lease is permitted. An empty
+# expected object means the ref must not exist, not that it may be overwritten.
+# Keep the prohibition on all other force options, including PR branch pushes.
+force_options="$(grep -E -- 'force-with-lease|git push[^|]*--force|--force([=[:space:]]|$)' "$here/publish-pr.sh" || true)"
+if [ "$force_options" = '        --force-with-lease="$ref:" publish-origin "HEAD:$ref" ||' ]; then
+  ok "only the isolated checkpoint create-only lease is permitted"
+else
+  ko "unexpected force-push option in publisher"
+fi
+assert_in "$here/publish-pr.sh" "checkpoint lease targets the isolated run-specific namespace" \
+  '^    isolated="ai/checkpoint/pr-\$\{PR_NUMBER\}/\$\{TASK_MODE\}/\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}"
+assert_in "$here/publish-pr.sh" "conflict publication retains both parents" \
+  'commit-tree.*resolved_tree'
+assert_in "$here/publish-pr.sh" "revision publication preserves ancestry" \
+  'merge-base --is-ancestor'
+assert_in "$here/publish-pr.sh" "revision mode updates without creating another PR" \
+  'Revisions stop here: update the existing PR, never create another'
+assert_in "$workflow" "revision mode requires App credentials" \
+  'Revision mode requires GitHub App credentials'
+assert_in "$workflow" "revision completion is recorded on the existing PR" \
+  'Record completed revision on the pull request'
+assert_in "$here/publish-pr.sh" "pull requests are drafts by default" "DRAFT_FLAG=\(--draft\)"
+assert_in "$here/publish-pr.sh" "ready-for-review requires trusted handover" 'agent PRs must be drafts until trusted handover'
+assert_in "$workflow" "draft input defaults to draft" "default: true"
+assert_in "$workflow" "optional GitHub App publication token" "create-github-app-token"
+assert_not_in "$workflow" "no pushes to the default branch" \
+  'git push[^|]*"[[:space:]]*"?\$\{DEFAULT_BRANCH\}'
+assert_in "$here/validate-changes.sh" \
+  "validation refuses a task branch not matching the issue" \
+  "does not match ai/issue"
+assert_not_in "$workflow" "no deploy actions" "deploy-pages"
+
+
+# Execute the actual recovery rejection block with a mocked reporter. This
+# exercises the production shell rather than a separately modelled predicate.
+(
+  set -euo pipefail
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/automation/scripts/delivery-report"
+  sed -n '/# An authorised checkpoint obligation is not an unsolicited event\./,/# Lifecycle: the agent is implementing this issue\./p' "$workflow" | sed '$d' >"$tmp/rejection.sh"
+  grep -q 'Automatic implementation continuation rejected' "$tmp/rejection.sh" || exit 1
+  cat >"$tmp/automation/scripts/delivery-report/delivery-status.sh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s|%s|%s|%s\n' "$*" "$PR_NUMBER" "$DELIVERY_REASON" "$DELIVERY_NEXT" >>"$REPORT_LOG"
+exit "${MOCK_REPORT_EXIT:-0}"
+MOCK
+  cd "$tmp"
+  export GITHUB_STEP_SUMMARY="$tmp/summary" REPORT_LOG="$tmp/report"
+  export ISSUE_NUMBER=305 IMPL_PR_NUMBER=323 REASON='issue status requires owner attention' RUN_URL=https://example.invalid/run/123
+  export TRUSTED_RESUME=true GATE_SENDER='github-actions[bot]' DRY_RUN=false PROCEED=false
+  rc=0
+  bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
+  test "$rc" -eq 1 || exit 1
+  grep -Fq '::error::Automatic implementation continuation rejected: issue status requires owner attention' "$tmp/log" || exit 1
+  grep -Fq 'https://example.invalid/run/123' "$GITHUB_STEP_SUMMARY" || exit 1
+  grep -Fq 'stage implementation blocked|323|Automatic continuation rejected:' "$REPORT_LOG" || exit 1
+  # Reporting errors must never turn the rejected continuation green.
+  rc=0
+  MOCK_REPORT_EXIT=1 bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
+  test "$rc" -eq 1 || exit 1
+  : >"$REPORT_LOG"
+  TRUSTED_RESUME=false bash "$tmp/rejection.sh" || exit 1
+  GATE_SENDER=r0w4n bash "$tmp/rejection.sh" || exit 1
+  DRY_RUN=true bash "$tmp/rejection.sh" || exit 1
+  PROCEED=true bash "$tmp/rejection.sh" || exit 1
+  test ! -s "$REPORT_LOG" || exit 1
+) && ok "trusted denied continuation fails and reports; normal no-ops remain unchanged" ||
+  ko "trusted denied continuation fails and reports; normal no-ops remain unchanged"
+
+# --- Gate scripts executable ---------------------------------------------------
+for s in authorise.sh authorise-revision.sh dedup-check.sh revision-gate.sh revision-status.sh checkpoint-on-failure.sh consumer-setup-actions.sh export-changes.sh validate-changes.sh apply-validated.sh redact.sh select-model.sh verify-trusted-checkout.sh implementation-lifecycle.sh; do
+  if [ -x "$here/$s" ]; then ok "gate script executable: $s"; else ko "gate script executable: $s"; fi
+done
+
+echo
+echo "Results: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+
+
+assert_in "$here/publish-pr.sh" "checkpoint lease and destination use the same isolated ref" \
+  '^    ref="refs/heads/\$\{isolated\}"
+assert_in "$here/publish-pr.sh" "conflict publication retains both parents" \
+  'commit-tree.*resolved_tree'
+assert_in "$here/publish-pr.sh" "revision publication preserves ancestry" \
+  'merge-base --is-ancestor'
+assert_in "$here/publish-pr.sh" "revision mode updates without creating another PR" \
+  'Revisions stop here: update the existing PR, never create another'
+assert_in "$workflow" "revision mode requires App credentials" \
+  'Revision mode requires GitHub App credentials'
+assert_in "$workflow" "revision completion is recorded on the existing PR" \
+  'Record completed revision on the pull request'
+assert_in "$here/publish-pr.sh" "pull requests are drafts by default" "DRAFT_FLAG=\(--draft\)"
+assert_in "$here/publish-pr.sh" "ready-for-review requires trusted handover" 'agent PRs must be drafts until trusted handover'
+assert_in "$workflow" "draft input defaults to draft" "default: true"
+assert_in "$workflow" "optional GitHub App publication token" "create-github-app-token"
+assert_not_in "$workflow" "no pushes to the default branch" \
+  'git push[^|]*"[[:space:]]*"?\$\{DEFAULT_BRANCH\}'
+assert_in "$here/validate-changes.sh" \
+  "validation refuses a task branch not matching the issue" \
+  "does not match ai/issue"
+assert_not_in "$workflow" "no deploy actions" "deploy-pages"
+
+
+# Execute the actual recovery rejection block with a mocked reporter. This
+# exercises the production shell rather than a separately modelled predicate.
+(
+  set -euo pipefail
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/automation/scripts/delivery-report"
+  sed -n '/# An authorised checkpoint obligation is not an unsolicited event\./,/# Lifecycle: the agent is implementing this issue\./p' "$workflow" | sed '$d' >"$tmp/rejection.sh"
+  grep -q 'Automatic implementation continuation rejected' "$tmp/rejection.sh" || exit 1
+  cat >"$tmp/automation/scripts/delivery-report/delivery-status.sh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s|%s|%s|%s\n' "$*" "$PR_NUMBER" "$DELIVERY_REASON" "$DELIVERY_NEXT" >>"$REPORT_LOG"
+exit "${MOCK_REPORT_EXIT:-0}"
+MOCK
+  cd "$tmp"
+  export GITHUB_STEP_SUMMARY="$tmp/summary" REPORT_LOG="$tmp/report"
+  export ISSUE_NUMBER=305 IMPL_PR_NUMBER=323 REASON='issue status requires owner attention' RUN_URL=https://example.invalid/run/123
+  export TRUSTED_RESUME=true GATE_SENDER='github-actions[bot]' DRY_RUN=false PROCEED=false
+  rc=0
+  bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
+  test "$rc" -eq 1 || exit 1
+  grep -Fq '::error::Automatic implementation continuation rejected: issue status requires owner attention' "$tmp/log" || exit 1
+  grep -Fq 'https://example.invalid/run/123' "$GITHUB_STEP_SUMMARY" || exit 1
+  grep -Fq 'stage implementation blocked|323|Automatic continuation rejected:' "$REPORT_LOG" || exit 1
+  # Reporting errors must never turn the rejected continuation green.
+  rc=0
+  MOCK_REPORT_EXIT=1 bash "$tmp/rejection.sh" >"$tmp/log" 2>&1 || rc=$?
+  test "$rc" -eq 1 || exit 1
+  : >"$REPORT_LOG"
+  TRUSTED_RESUME=false bash "$tmp/rejection.sh" || exit 1
+  GATE_SENDER=r0w4n bash "$tmp/rejection.sh" || exit 1
+  DRY_RUN=true bash "$tmp/rejection.sh" || exit 1
+  PROCEED=true bash "$tmp/rejection.sh" || exit 1
+  test ! -s "$REPORT_LOG" || exit 1
+) && ok "trusted denied continuation fails and reports; normal no-ops remain unchanged" ||
+  ko "trusted denied continuation fails and reports; normal no-ops remain unchanged"
+
+# --- Gate scripts executable ---------------------------------------------------
+for s in authorise.sh authorise-revision.sh dedup-check.sh revision-gate.sh revision-status.sh checkpoint-on-failure.sh consumer-setup-actions.sh export-changes.sh validate-changes.sh apply-validated.sh redact.sh select-model.sh verify-trusted-checkout.sh implementation-lifecycle.sh; do
+  if [ -x "$here/$s" ]; then ok "gate script executable: $s"; else ko "gate script executable: $s"; fi
+done
+
+echo
+echo "Results: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+
+
 assert_in "$here/publish-pr.sh" "conflict publication retains both parents" \
   'commit-tree.*resolved_tree'
 assert_in "$here/publish-pr.sh" "revision publication preserves ancestry" \
