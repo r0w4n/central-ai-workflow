@@ -1,6 +1,8 @@
 """Regression coverage for trusted automatic remediation scope."""
 import importlib.util
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -47,7 +49,9 @@ class RemediationScopeTests(unittest.TestCase):
 
     def test_malformed_declarations_fail_closed(self):
         for value in ('["../escape"]', '["tests/*"]', '["/absolute"]', '["a\\\\b"]',
-                      'not json', '["a", 4]', '["a"]\nRemediation allowed paths: ["b"]'):
+                      'not json', '["a", 4]', '["a"]\nRemediation allowed paths: ["b"]',
+                      '["a"]\nRemediation allowed paths: not json',
+                      'not json\nRemediation allowed paths: ["a"]'):
             with self.subTest(value=value), self.assertRaises(scope.ScopeViolation):
                 scope.declared_scope({"body": "Remediation allowed paths: " + value})
 
@@ -56,13 +60,91 @@ class RemediationScopeTests(unittest.TestCase):
         with self.assertRaises(scope.ScopeViolation):
             scope.enforce_scope(contract, {DOC, TEST}, {DOC, TEST})
 
+    def test_documentation_only_alternative_wordings(self):
+        for wording in ("Only change documentation.", "Update only documentation.",
+                        "Documentation-only change.", "Only documentation.",
+                        "1. **Edit the documentation only.**"):
+            with self.subTest(wording=wording), self.assertRaises(scope.ScopeViolation):
+                scope.enforce_scope({"body": wording}, {DOC, TEST}, {DOC, TEST})
+
     def test_claim_used_instead_of_mutable_issue_body(self):
-        pr = {"body": "<!-- central-ai-issue-claim id=123 sha256=" + "a" * 64 + " -->"}
-        with patch.object(scope.issue_contract, "load", return_value=(CONTRACT, "a" * 64)) as load, \
+        repo, issue = "r0w4n/example", 298
+        digest = "a" * 64
+        pr = {"body": "<!-- central-ai-issue-claim id=123 sha256=" + digest + " -->"}
+        comment = {"id": 123, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{repo}/issues/{issue}",
+                   "body": "<!-- central-ai-issue-claim v=1 issue=298 sha256=" + digest + " -->"}
+        with patch.object(scope, "comments", return_value=[comment]), \
+             patch.object(scope.issue_contract, "decode", return_value=(CONTRACT, digest)) as decode, \
              patch.object(scope.issue_contract, "api") as api:
-            self.assertEqual(scope.load_contract("r0w4n/example", 298, pr), CONTRACT)
-            load.assert_called_once_with("r0w4n/example", 298, 123, "a" * 64)
+            self.assertEqual(scope.load_contract(repo, issue, pr), CONTRACT)
+            decode.assert_called_once_with(comment, repo, issue, digest)
+            with self.assertRaises(scope.ScopeViolation):
+                scope.load_contract(repo, issue, {"body": "Marker removed"})
+            with self.assertRaises(scope.ScopeViolation):
+                scope.load_contract(repo, issue, {"body": pr["body"].replace("id=123", "id=456")})
             api.assert_not_called()
+
+    def test_no_frozen_claim_does_not_use_live_issue(self):
+        with patch.object(scope, "comments", return_value=[]), \
+             patch.object(scope.issue_contract, "api") as api:
+            with self.assertRaises(scope.ScopeViolation):
+                scope.load_contract("r0w4n/example", 298, {"body": "Legacy PR"})
+            api.assert_not_called()
+
+    def test_actual_git_history_keeps_original_scope_after_pollution(self):
+        repo, issue, pr = "r0w4n/example", 298, 299
+        with tempfile.TemporaryDirectory() as root:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+            def write(path, value):
+                file = Path(root) / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(value)
+
+            def commit(message):
+                git("add", ".")
+                git("commit", "-m", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "test")
+            write("README.md", "base")
+            base = commit("base")
+            git("checkout", "-b", "ai/issue-298")
+            git("commit", "--allow-empty", "-m", "chore: start AI implementation for issue #298")
+            write("src/app.py", "original implementation")
+            completed = commit("completed implementation")
+            write(TEST, "unrelated remediation")
+            polluted = commit("unrelated remediation")
+            git("checkout", "main")
+            write("src/base.py", "new upstream work")
+            live_base = commit("advance main")
+            git("checkout", "ai/issue-298")
+            git("merge", "--no-edit", "main")
+            current = git("rev-parse", "HEAD")
+            comment = {"id": 100, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                       "issue_url": f"https://api.github.com/repos/{repo}/issues/{pr}",
+                       "body": f"<!-- central-ai-implementation issue=298 phase=completed attempt=1 max=3 head={completed} checkpoint=none run=42 -->"}
+            contract = {"body": "Repair application behaviour"}
+            with patch.object(scope, "comments", return_value=[comment]):
+                allowed = scope.original_paths(root, repo, pr, issue, current, live_base, contract)
+                self.assertEqual(allowed, {"src/app.py"})
+                with self.assertRaises(scope.ScopeViolation):
+                    scope.enforce_scope(contract, allowed, scope.changed(root, live_base, current))
+                self.assertNotEqual(polluted, completed)
+                self.assertNotEqual(base, live_base)
+
+    def test_missing_baseline_never_uses_current_pr_diff(self):
+        with patch.object(scope, "comments", return_value=[]):
+            with self.assertRaises(scope.ScopeViolation):
+                scope.original_paths("/checkout", "r0w4n/example", 299, 298, "a" * 40,
+                                     "b" * 40, {"body": "Repair application behaviour"})
+            explicit = {"body": 'Remediation allowed paths: ["src/app.py"]'}
+            self.assertEqual(scope.original_paths("/checkout", "r0w4n/example", 299, 298,
+                                                 "a" * 40, "b" * 40, explicit), set())
 
     def test_candidate_tree_checked_against_original_pr_diff(self):
         original, base, candidate = "a" * 40, "b" * 40, "c" * 40
@@ -71,13 +153,14 @@ class RemediationScopeTests(unittest.TestCase):
               "base": {"sha": base, "repo": {"full_name": "r0w4n/example"}}}
         with patch.object(scope.issue_contract, "api", return_value=pr), \
              patch.object(scope, "load_contract", return_value=CONTRACT), \
+             patch.object(scope, "original_paths", return_value={DOC}) as baseline, \
              patch.object(scope, "merge_base", side_effect=[base, original]), \
              patch.object(scope, "git", return_value=candidate.encode()), \
-             patch.object(scope, "changed", side_effect=[{DOC}, {DOC, TEST}]) as paths:
+             patch.object(scope, "changed", return_value={DOC, TEST}) as paths:
             with self.assertRaises(scope.ScopeViolation):
                 scope.check("/checkout", "r0w4n/example", 299, 298, original, "")
-            self.assertEqual(paths.call_args_list[0].args, ("/checkout", base, original))
-            self.assertEqual(paths.call_args_list[1].args, ("/checkout", base, candidate))
+            baseline.assert_called_once_with("/checkout", "r0w4n/example", 299, 298, original, base, CONTRACT)
+            paths.assert_called_once_with("/checkout", base, candidate)
 
     def test_stale_pr_snapshot_fails_closed(self):
         with patch.object(scope.issue_contract, "api", return_value={"state": "closed"}), \
