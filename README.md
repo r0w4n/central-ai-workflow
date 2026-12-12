@@ -202,38 +202,18 @@ from the pinned base checkout.
 See [SECURITY.md](SECURITY.md) for the full threat model and
 [TESTING.md](TESTING.md) for the regression matrix.
 
-## Selecting an AI model with issue labels
+## AI model policy
 
-Consumers may use `ai-task` as their **implementation trigger**. Add zero or
-one model label **before** applying `ai-task` to the issue:
+All central AI implementations, revisions, remediation and adversarial reviews
+use `opencode-go/subq-savant-1.4-free#high` exclusively. The `ai-task` label remains
+the implementation trigger. Recognised historical `ai-model:` labels are ignored
+with a warning; unknown model labels and legacy `model:` metadata fail closed.
+No issue, comment or caller can select another model. If Savant is unavailable,
+the task fails rather than falling back to a different model or paid allowance.
 
-| Optional issue label | OpenCode model | Reasoning |
-| --- | --- | --- |
-| *(none)* | `opencode-go/subq-savant-1.4-free` | `high` |
-| `ai-model:free` | `opencode/deepseek-v4.1-flash-free` | `high` |
-| `ai-model:glm-5.3-flash` | `opencode-go/glm-5.3-flash` | `high` |
-| `ai-model:glm-5.3` | `opencode-go/glm-5.3` | `high` |
-| `ai-model:codex` | `openai/gpt-5.3-codex` | `high` |
-
-Changing a model label alone never triggers implementation. Invalid or multiple
-`ai-model:` labels fail closed before any model call. All task complexities
-default to SubQ Savant 1.4 Free on OpenCode Go; use `ai-model:glm-5.3-flash`
-to select the previous default or `ai-model:free` to select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
-for implementations, revisions and CI remediation; PR comments cannot select
-or override a model. New agent runs read current issue labels, so changing
-the issue label before a subsequent revision/remediation changes its model.
-
-Each agent invocation uses OpenCode's explicit `#high` model variant and
-fails if that variant is unsupported; it must not silently downgrade.
-
-GLM labels use the existing `OPENCODE_GO_API_KEY` secret. Codex requires an
-**OpenAI API credential**, wired separately as `OPENAI_API_KEY` in the caller
-and reusable workflow. A ChatGPT subscription is not an OpenAI API key.
-Never put keys into issues, labels, comments or PR text.
-
-Provision the four `ai-model:` labels in each consumer repository using
-**Issues → Labels**. Then optionally choose one label before adding `ai-task`.
-No label is required to use the SubQ Savant 1.4 Free default.
+Only the `OPENCODE_GO_API_KEY` credential is used for AI execution. The optional
+`OPENAI_API_KEY` workflow interface remains for compatibility with existing callers.
+Never put credentials into issues, labels, comments or PR text.
 
 ## Onboard a repository
 
@@ -511,28 +491,19 @@ complexity: medium
 ```
 
 `complexity` is `simple`, `medium`, or `complex`. If the block or field is
-absent, the documented default is `medium`. Model selection is controlled by
-approved issue labels only; legacy `model:` metadata is rejected. Duplicate
-blocks, unknown fields, unsupported complexity values and malformed content
-fail closed.
+absent, the documented default is `medium`. Legacy `model:` metadata is rejected.
+Duplicate blocks, unknown fields, unsupported complexity values and malformed
+content fail closed.
 
-Mappings live in [`config/models.conf`](config/models.conf). All task
-complexities use `opencode-go/subq-savant-1.4-free` unless an approved model label
-selects an alternative. The default must be identical across complexities and
-present in the approved allowlist. Ordinary issues require no additional metadata.
+All complexity mappings in [`config/models.conf`](config/models.conf) must select
+`opencode-go/subq-savant-1.4-free`, the sole allowed model. The explicit high variant
+is mandatory. Ordinary issues require no additional metadata.
 
 SubQ Savant 1.4 Free is a temporary offer documented in the
-[OpenCode Go catalogue](https://opencode.ai/docs/console/go/). The provider
-retains requests for abuse monitoring; they are not used for model training.
-Verify the offer and provider suitability before use.
-The existing API credential is retained; verify access from the pinned CLI
-and GitHub runner before rolling out to consumer repositories. If the free
-model is unavailable or rate limited, the task fails rather than automatically
-consuming paid allowance. There is no automatic model fallback.
-Maintainers may roll back the default by setting all three complexity mappings
-back to `opencode-go/glm-5.3-flash` (already approved), or change them together
-after validating a model and adding it to `allowed_model`. The reviewer must
-also permit any newly approved model. Runner sizing remains independent of model selection.
+[OpenCode Go catalogue](https://opencode.ai/docs/console/go/). Verify access from
+the pinned CLI and GitHub runner. If unavailable or rate limited, the task fails;
+there is no automatic model fallback. Changing this policy requires a reviewed
+central code change. Runner sizing remains independent of model selection.
 The draft PR records complexity, model, and central automation SHA.
 
 ## Issue lifecycle and manual testing

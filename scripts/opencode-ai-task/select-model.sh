@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Safely select an approved model from an issue's machine-readable metadata.
+# Resolve complexity and enforce the sole centrally approved model.
 # No issue content is sourced, evaluated, or interpolated into a shell command.
 
 set -euo pipefail
@@ -42,8 +42,8 @@ for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; 
   [ -n "${configured_model}" ] || fail "every complexity must have a model mapping"
 done
 
-# Optional issue metadata describes complexity only. Model choice is solely
-# controlled by approved issue labels, not editable Markdown or PR comments.
+# Optional issue metadata describes complexity only. Model choice is fixed
+# by central policy, not issue labels, Markdown or PR comments.
 # <!-- ai-task-config
 # complexity: medium
 # -->
@@ -82,34 +82,22 @@ case "${complexity}" in
   *) fail "unsupported complexity '${complexity}'" ;;
 esac
 
-# Unlabelled tasks use the same centrally configured default regardless of complexity.
-# Reject obsolete model metadata rather than silently overriding the label policy.
-[ -z "${explicit_model}" ] || fail "model: issue metadata is no longer supported; choose an ai-model: issue label"
+# Legacy model metadata is rejected; recognised historical labels no longer override policy.
+[ -z "${explicit_model}" ] || fail "model: issue metadata is no longer supported"
+readonly sole_model='opencode-go/subq-savant-1.4-free'
 for configured_model in "${simple_model}" "${medium_model}" "${complex_model}"; do
-  [ "${configured_model}" = "${medium_model}" ] ||
-    fail "complexity mappings must default to the same model; use ai-model: labels for overrides"
-  grep -Fxq -- "${configured_model}" <<<"${allowed_models}" ||
-    fail "configured default model '${configured_model}' is not in the approved allowlist"
+  [ "${configured_model}" = "${sole_model}" ] || fail "complexity mappings must default to Savant"
 done
-
-selected_model="${medium_model}"
-label_count=0
+[ "${allowed_models}" = "${sole_model}"$'\n' ] || fail "Savant must be the sole approved allowlist entry"
+selected_model="${sole_model}"
 while IFS= read -r model_label; do
   [ -n "${model_label}" ] || continue
-  label_count=$((label_count + 1))
-  [ "${label_count}" -le 1 ] || fail "multiple ai-model: labels are not permitted"
   case "${model_label}" in
-    ai-model:free) selected_model='opencode/deepseek-v4.1-flash-free' ;;
-    ai-model:glm-5.3-flash) selected_model='opencode-go/glm-5.3-flash' ;;
-    ai-model:glm-5.3) selected_model='opencode-go/glm-5.3' ;;
-    ai-model:codex) selected_model='openai/gpt-5.3-codex' ;;
+    ai-model:free|ai-model:glm-5.3-flash|ai-model:glm-5.3|ai-model:codex)
+      echo "::warning::Legacy model label ignored; using Savant" >&2 ;;
     *) fail "unapproved model selection label '${model_label}'" ;;
   esac
 done < <(jq -r '.labels[] | .name | strings | select(startswith("ai-model:"))' "${ISSUE_LABELS_FILE}")
-
-if ! grep -Fxq -- "${selected_model}" <<<"${allowed_models}"; then
-  fail "selected model '${selected_model}' is not in the approved allowlist"
-fi
 
 # Fail closed if a model lacks the explicit high variant. OpenCode must not
 # silently downgrade to medium/default reasoning.

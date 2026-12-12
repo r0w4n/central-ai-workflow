@@ -119,7 +119,7 @@ on:
         description: OpenCode Go API credential
         required: true
       OPENAI_API_KEY:
-        description: Optional OpenAI API credential, required only for the Codex model label
+        description: Deprecated compatibility input; not used for AI execution
         required: false
       APP_ID:
         description: Optional GitHub App client ID; required for revision and remediation modes
@@ -540,7 +540,7 @@ jobs:
           model="$(sed -n 's/^model=//p' <<<"${selection}")"
           variant="$(sed -n 's/^variant=//p' <<<"${selection}")"
           complexity="$(sed -n 's/^complexity=//p' <<<"${selection}")"
-          [ -n "${model}" ] && [ "${variant}" = high ] && [ -n "${complexity}" ] || {
+          [ "${model}" = 'opencode-go/subq-savant-1.4-free' ] && [ "${variant}" = high ] && [ -n "${complexity}" ] || {
             echo "::error::Model selection failed closed"; exit 1
           }
           {
@@ -995,7 +995,7 @@ jobs:
             COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
             MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"
           fi
-          [ "${MODEL_VARIANT}" = high ] || { echo "::error::High reasoning variant is required"; exit 1; }
+          [ "${MODEL}" = 'opencode-go/subq-savant-1.4-free' ] && [ "${MODEL_VARIANT}" = high ] || { echo "::error::Savant at high reasoning is required"; exit 1; }
           {
             echo "MODEL=${MODEL}"
             echo "MODEL_VARIANT=${MODEL_VARIANT}"
@@ -1071,7 +1071,6 @@ jobs:
         env:
           CENTRAL_GRAPHIFY_ENABLED: ${{ steps.task_context.outputs.graphify_enabled }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}"
@@ -1173,19 +1172,10 @@ jobs:
 
           The central shell guard caps ordinary commands (including temporary diagnostics) at 60 seconds. For a legitimate focused project-owned check that needs longer, prefix the shell command with a separate first line "# ai-project-check: <specific reason>" (maximum five minutes, not for exploratory reproductions or blocked locators). During the validation reserve after minute 20, prefix each required focused command with "# ai-validation: <specific check>" (60-second cap) or the existing longer project-check marker. Identify those commands before coding. The guard blocks further exploratory shell commands in that reserve; prioritize a minimal, validated change. After two unsuccessful attempts at the same command with unchanged tracked evidence, the guard refuses further executions; investigate the input path, make a specific fix, or report the blocker instead of varying the command to evade the limit. In the last five minutes write the summary with the file editing tool; Git writes are never permitted. Run focused checks in the foreground with their actual exit status (do not background long commands or hide failures behind pipelines). If a focused check passes, do not run broader suites merely to confirm that CI will select it; inspect the CI configuration instead. Report deferred CI checks as not run, never as passed. Any unresolved guard blocker means validation is unverified; a successful focused check cannot erase an unrelated current-source failure. Keep scratch files and generated diagnostic artifacts outside the target checkout in RUNNER_TEMP. Preserve real regression tests and do not hide failures from PR CI.
           EOF
-          # Give OpenCode only the credential required by the selected provider.
-          # A missing Codex API key is a hard error, never a fallback to free.
-          case "${MODEL}" in
-            openai/*)
-              [ -n "${OPENAI_API_KEY:-}" ] || { echo "::error::Set the OPENAI_API_KEY repository secret to use ai-model:codex"; exit 1; }
-              unset OPENCODE_API_KEY
-              ;;
-            opencode/*|opencode-go/*)
-              [ -n "${OPENCODE_API_KEY:-}" ] || { echo "::error::Missing OPENCODE_GO_API_KEY"; exit 1; }
-              unset OPENAI_API_KEY
-              ;;
-            *) echo "::error::Unapproved model provider"; exit 1 ;;
-          esac
+          # Fail closed at the execution boundary; never fall back to another model.
+          [ "${MODEL}#${MODEL_VARIANT}" = 'opencode-go/subq-savant-1.4-free#high' ] || { echo "::error::Unapproved model"; exit 1; }
+          [ -n "${OPENCODE_API_KEY:-}" ] || { echo "::error::Missing OPENCODE_GO_API_KEY"; exit 1; }
+          unset OPENAI_API_KEY
           source "${TRUSTED_SCRIPTS}/diagnostic-session.sh"
           prepare_diagnostic_guard
           # Reuse the authorised checkout and original issue specification on

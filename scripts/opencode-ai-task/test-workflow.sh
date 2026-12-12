@@ -380,7 +380,7 @@ else
   ok "OpenCode step receives no GitHub token"
 fi
 if [ "$(grep -Ec "^[[:space:]]+OPENCODE_API_KEY: " "$workflow")" -eq 3 ] &&
-   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 3 ]; then
+   [ "$(grep -Ec "^[[:space:]]+OPENAI_API_KEY: " "$workflow")" -eq 2 ]; then
   ok "provider API keys appear only in agent, diagnosis-redaction and failure-diagnostics environments"
 else
   ko "provider API keys appear only in agent, diagnosis-redaction and failure-diagnostics environments"
@@ -562,9 +562,9 @@ assert_in "$workflow" "model selection runs from trusted scripts" \
   'TRUSTED_SCRIPTS\}/select-model.sh'
 assert_in "$workflow" "selected model is always run at high effort" \
   '--model "\$\{MODEL\}#\$\{MODEL_VARIANT\}"'
-assert_in "$workflow" "claimed issue labels are used for model selection" \
+assert_in "$workflow" "claimed issue labels are validated against central model policy" \
   'ISSUE_LABELS_FILE="\$\{ISSUE_DATA_FILE\}"'
-assert_in "$workflow" "Codex is explicitly provisioned as an optional secret" \
+assert_in "$workflow" "deprecated optional secret remains caller compatible" \
   'OPENAI_API_KEY:'
 assert_in "$workflow" "model mapping is centrally owned" \
   'automation/config/models.conf'

@@ -42,23 +42,22 @@ for complexity in simple medium complex; do
   fi
 done
 
-for entry in 'free opencode/deepseek-v4.1-flash-free' 'glm-5.3-flash opencode-go/glm-5.3-flash' 'glm-5.3 opencode-go/glm-5.3' 'codex openai/gpt-5.3-codex'; do
-  read -r label model <<<"$entry"
+for label in free glm-5.3-flash glm-5.3 codex; do
   make_labels "$tmp/$label.json" ai-task "ai-model:$label"
   if run_selection "$tmp/default.md" "$tmp/$label.json" &&
-     grep -qx "model=$model" "$tmp/out" &&
+     grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out" &&
      grep -qx 'variant=high' "$tmp/out"; then
-    ok "ai-model:$label selects $model at high"
+    ok "legacy ai-model:$label cannot override Savant"
   else
-    ko "ai-model:$label selects $model at high"
+    ko "legacy ai-model:$label cannot override Savant"
   fi
 done
 
 make_labels "$tmp/multiple.json" ai-task ai-model:glm-5.3 ai-model:codex
-if ! run_selection "$tmp/default.md" "$tmp/multiple.json" && grep -q 'multiple ai-model:' "$tmp/err"; then
-  ok 'conflicting model labels fail closed'
+if run_selection "$tmp/default.md" "$tmp/multiple.json" && grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out"; then
+  ok 'multiple legacy model labels cannot override Savant'
 else
-  ko 'conflicting model labels fail closed'
+  ko 'multiple legacy model labels cannot override Savant'
 fi
 
 make_labels "$tmp/unknown.json" ai-task ai-model:untrusted
@@ -96,10 +95,10 @@ medium=opencode-go/glm-5.3-flash
 complex=opencode-go/glm-5.3-flash
 allowed_model=opencode-go/glm-5.3-flash
 EOF
-if ! run_selection "$tmp/default.md" "$tmp/codex.json" "$tmp/bad.conf" && grep -q 'not in the approved allowlist' "$tmp/err"; then
-  ok 'missing allowlist entry rejects paid label'
+if ! run_selection "$tmp/default.md" "$tmp/codex.json" "$tmp/bad.conf" && grep -q 'complexity mappings must default' "$tmp/err"; then
+  ok 'alternative configured default is rejected'
 else
-  ko 'missing allowlist entry rejects paid label'
+  ko 'alternative configured default is rejected'
 fi
 
 sed 's|complex=opencode-go/subq-savant-1.4-free|complex=opencode/deepseek-v4.1-flash-free|' "$config" >"$tmp/free-default.conf"
@@ -110,10 +109,18 @@ else
 fi
 
 sed '/^allowed_model=opencode-go\/subq-savant-1\.4-free$/d' "$config" >"$tmp/missing-default.conf"
-if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/missing-default.conf" && grep -q 'not in the approved allowlist' "$tmp/err"; then
+if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/missing-default.conf" && grep -q 'sole approved allowlist entry' "$tmp/err"; then
   ok 'unapproved configured default fails closed'
 else
   ko 'unapproved configured default fails closed'
+fi
+
+cp "$config" "$tmp/extra-model.conf"
+printf 'allowed_model=openai/gpt-5.3-codex\n' >>"$tmp/extra-model.conf"
+if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/extra-model.conf" && grep -q 'sole approved allowlist entry' "$tmp/err"; then
+  ok 'additional allowlist entry is rejected'
+else
+  ko 'additional allowlist entry is rejected'
 fi
 
 printf '[]\n' >"$tmp/bad-labels.json"

@@ -348,13 +348,14 @@ class ReviewTests(unittest.TestCase):
                  patch.object(review, "reviewed_file_fingerprints", return_value={"a.py": "e" * 40}), \
                  patch.object(review, "commit_tree", return_value="f" * 40), \
                  patch.object(review.subprocess, "check_output",
-                              return_value="model=opencode-go/glm-5.3-flash\nvariant=high\n"):
+                              return_value="model=opencode-go/subq-savant-1.4-free\nvariant=high\n"):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
                              {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json", "review-impact.json", "model.txt"})
             self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
             self.assertIn("original requirement", (input_dir / "context.txt").read_text())
+            self.assertEqual((input_dir / "model.txt").read_text(), "opencode-go/subq-savant-1.4-free#high")
             self.assertEqual(json.loads((input_dir / "ci-evidence.json").read_text())["head_sha"], self.sha)
             self.assertIn(f"sha={self.sha}", Path(root, "outputs").read_text())
 
