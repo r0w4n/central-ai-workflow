@@ -437,6 +437,16 @@ class MergeGateTests(unittest.TestCase):
                 self.assertNotIn("          issues: write", block)
                 if job != "recover_issue_closures":
                     self.assertIn("MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}", block)
+                    merge_step = re.search(
+                        r"(?ms)^        id: merge-token\n(.*?)(?=^      - |\Z)", block
+                    ).group(1)
+                    self.assertIn("repositories: ${{ github.event.repository.name }}", merge_step)
+                    self.assertEqual(
+                        re.findall(r"(?m)^          (permission-[\w-]+: .*?)$", merge_step),
+                        ["permission-contents: write", "permission-pull-requests: write",
+                         "permission-issues: write"],
+                    )
+                    self.assertIn("NATIVE_CLOSURE_GRACE: 'true'", block)
                 else:
                     self.assertNotIn("MERGE_TOKEN:", block)
 

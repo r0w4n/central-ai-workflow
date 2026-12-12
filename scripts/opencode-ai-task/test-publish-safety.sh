@@ -406,12 +406,78 @@ check "incomplete checkpoint is preserved on the checkpoint branch" \
 check "incomplete checkpoint does not edit the pull request" "[ ! -f '$tmp/early-pr-body.md' ]"
 check "incomplete checkpoint creates no second pull request" "! grep -q 'pr create' '$tmp/early-gh.log'"
 
+# Model a new hosted run which verifies the checkpoint successfully but
+# deliberately makes no additional edits. Exercise real capture/export,
+# validation, revalidation and publication from the exact checkpoint SHA.
+EARLY_CHECKPOINT="$(git --git-dir="$EARLY_BARE" rev-parse refs/heads/ai/checkpoint/issue-5)"
+git clone -q --branch ai/checkpoint/issue-5 "$EARLY_BARE" "$tmp/resumed"
+git clone -q --branch ai/checkpoint/issue-5 "$EARLY_BARE" "$tmp/resumed-trusted"
+(
+  cd "$tmp/resumed"
+  git checkout -q --detach "$EARLY_CHECKPOINT"
+  export BASE_SHA="$EARLY_CHECKPOINT" BRANCH=ai/issue-5 ISSUE_NUMBER=5 PR_NUMBER=5 PR_HEAD="$EARLY_BASE" RUNNER_TEMP="$tmp"
+  bash "$here/prepare-implementation-workspace.sh"
+  if RESUME_CHECKPOINT_SHA= bash "$here/capture-implementation.sh" >/dev/null 2>&1; then
+    echo "FAIL: unauthorised no-change implementation accepted" >&2
+    exit 1
+  fi
+  if RESUME_CHECKPOINT_SHA="$EARLY_BASE" bash "$here/capture-implementation.sh" >/dev/null 2>&1; then
+    echo "FAIL: mismatched checkpoint accepted" >&2
+    exit 1
+  fi
+  if RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT" PR_HEAD="$EARLY_CHECKPOINT" bash "$here/capture-implementation.sh" >/dev/null 2>&1; then
+    echo "FAIL: empty draft accepted as checkpoint" >&2
+    exit 1
+  fi
+  if PR_SUMMARY_FILE="$tmp/failed-resume.md" bash "$here/checkpoint-on-failure.sh" >/dev/null 2>&1; then
+    echo "FAIL: failed no-change checkpoint advanced" >&2
+    exit 1
+  fi
+  export RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT"
+  bash "$here/capture-implementation.sh"
+  [ "$(git rev-parse HEAD)" = "$EARLY_CHECKPOINT" ]
+  printf 'Checkpoint validation completed without further edits.\n' >"$tmp/resumed-summary.md"
+  ARTIFACT_DIR="$tmp/resumed-art" PR_SUMMARY_FILE="$tmp/resumed-summary.md" \
+    ISSUE_TITLE_FILE="$tmp/early-art/issue-title.txt" bash "$here/export-changes.sh"
+)
+# GitHub artifact upload omits empty directories.
+rmdir "$tmp/resumed-art/patches"
+check "resumed success exports zero incremental commits" \
+  "[ \"\$(jq -r .commit_count '$tmp/resumed-art/meta.json')\" = 0 ]"
+(
+  export ARTIFACT_DIR="$tmp/resumed-art" TRUSTED_REPO="$tmp/resumed-trusted"
+  export BASE_SHA="$EARLY_CHECKPOINT" BRANCH=ai/issue-5 ISSUE_NUMBER=5 PR_NUMBER=5 PR_HEAD="$EARLY_BASE"
+  export WORK_DIR="$tmp/resumed-validation" VALIDATED_OUT="$tmp/resumed-validated"
+  if RESUME_CHECKPOINT_SHA= bash "$here/validate-changes.sh" >/dev/null 2>&1; then
+    echo "FAIL: untrusted zero-patch artifact accepted" >&2
+    exit 1
+  fi
+  export RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT"
+  mkdir "$tmp/resumed-art/patches"
+  touch "$tmp/resumed-art/patches/unexpected.patch"
+  if bash "$here/validate-changes.sh" >/dev/null 2>&1; then
+    echo "FAIL: zero-patch artifact with a patch accepted" >&2
+    exit 1
+  fi
+  rm -rf "$tmp/resumed-art/patches"
+  bash "$here/validate-changes.sh"
+  [ "$(git -C "$WORK_DIR" rev-parse HEAD)" = "$EARLY_CHECKPOINT" ]
+)
+rmdir "$tmp/resumed-validated/patches"
+ARTIFACT_DIR="$tmp/resumed-validated" TRUSTED_REPO="$tmp/resumed-trusted" \
+  BASE_SHA="$EARLY_CHECKPOINT" BRANCH=ai/issue-5 ISSUE_NUMBER=5 PR_NUMBER=5 \
+  PR_HEAD="$EARLY_BASE" RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT" \
+  WORK_DIR="$tmp/resumed-publish-work" bash "$here/apply-validated.sh" >"$tmp/resumed-apply.out"
+EARLY_WORK="$(sed -n 's/^WORK=//p' "$tmp/resumed-apply.out")"
 PATH="$tmp/early-bin:$PATH" GH_TOKEN="$DUMMY_TOKEN" \
-  PUBLISH_WORK="$EARLY_WORK" ARTIFACT_DIR="$tmp/early-art" \
-  BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$EARLY_BASE" DEFAULT_BRANCH=main \
+  PUBLISH_WORK="$EARLY_WORK" ARTIFACT_DIR="$tmp/resumed-validated" \
+  BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$EARLY_CHECKPOINT" DEFAULT_BRANCH=main \
   REPOSITORY=r0w4n/example REMOTE_URL="$EARLY_BARE" PR_NUMBER=5 PR_HEAD="$EARLY_BASE" \
+  RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT" \
   PR_CHECKPOINT=false PR_DRAFT=true PR_BODY_FILE="$tmp/early-new-body.md" \
   bash "$here/publish-pr.sh" >"$tmp/early-complete.out" 2>"$tmp/early-complete.err" && ECRC2=0 || ECRC2=$?
+check "completed unchanged checkpoint preserves the exact checkpoint SHA" \
+  "[ \"\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)\" = '$EARLY_CHECKPOINT' ]"
 check "completed implementation publication succeeds" "[ '$ECRC2' -eq 0 ]"
 check "completed implementation advances the existing pull-request branch" \
   "[ \"\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)\" = \"\$(git -C '$EARLY_WORK' rev-parse HEAD)\" ]"
