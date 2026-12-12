@@ -26,7 +26,8 @@ lifecycle (`opencode-ai-task.yml`, `adversarial-review.yml`,
 3. Configure a `main` ruleset requiring the checks declared by the installed
    callers (`Integration tests` for this fixture) and the review/merge settings
    you want to exercise.
-4. Set the `AI_REQUIRED_CHECKS` repository variable to `["Integration tests"]`.
+4. The fixture passes `required_checks` explicitly, so no repository variable is
+   needed; a real consumer may instead rely on `AI_REQUIRED_CHECKS`.
 
 Steps 1-4 are external prerequisites; the programme does not create
 repositories, install Apps or change repository permissions on its own.

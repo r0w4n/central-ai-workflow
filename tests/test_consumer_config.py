@@ -47,8 +47,8 @@ class ConsumerConfigTests(unittest.TestCase):
         path.write_text(text)
         return path
 
-    def run_check(self, files, ruleset=None, default_branch="main"):
-        return consumer_config.check([str(f) for f in files], default_branch, ruleset)
+    def run_check(self, files, ruleset=None, default_branch="main", effective=None):
+        return consumer_config.check([str(f) for f in files], default_branch, ruleset, effective)
 
     def test_consistent_callers_and_matching_ruleset(self):
         first = self.write("a.yml", caller())
@@ -83,15 +83,56 @@ class ConsumerConfigTests(unittest.TestCase):
         _, problems = self.run_check([path])
         self.assertTrue(any("empty automation_pr_author" in p for p in problems), problems)
 
-    def test_variable_fallback_and_variable_only(self):
+    def test_variable_fallback_and_effective_value(self):
         fallback = self.write("a.yml", caller(
             checks="${{ vars.AI_REQUIRED_CHECKS || '" + CHECKS + "' }}"))
         observed, problems = self.run_check([fallback], RULESET)
+        self.assertTrue(any("cannot establish the effective value" in p for p in problems), problems)
+        # The live value is authoritative and is what gets compared.
+        observed, problems = self.run_check([fallback], RULESET, effective=CHECKS)
         self.assertEqual(problems, [])
         self.assertEqual(observed["required_checks"][0][3], "AI_REQUIRED_CHECKS")
-        only = self.write("b.yml", caller(checks="${{ vars.AI_REQUIRED_CHECKS }}"))
-        _, problems = self.run_check([fallback, only])
-        self.assertTrue(any("conflicting required_checks" in p for p in problems), problems)
+        _, problems = self.run_check([fallback], RULESET, effective='["Code quality"]')
+        self.assertTrue(any("missing=" in p for p in problems), problems)
+        _, problems = self.run_check([fallback], RULESET, effective="not-json")
+        self.assertTrue(any("malformed effective" in p for p in problems), problems)
+        # Provably unset: the documented fallback applies.
+        _, problems = self.run_check([fallback], RULESET, effective="")
+        self.assertEqual(problems, [])
+
+    def test_base_keys_are_one_semantic_value(self):
+        first = self.write("a.yml", caller())
+        second = self.write("b.yml", caller(base="other"))
+        second = self.write("c.yml", caller(
+            extra="\n  other:\n    uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main\n"
+                  "    with:\n      approved_base_branch: other\n"))
+        _, problems = self.run_check([first, second])
+        self.assertTrue(any("conflicting approved_base" in p for p in problems), problems)
+
+    def test_every_applicable_ruleset_and_protection_is_aggregated(self):
+        main_only = {"enforcement": "active", "target": "branch",
+                     "conditions": {"ref_name": {"include": ["refs/heads/main"]}},
+                     "rules": [{"type": "required_status_checks", "parameters": {
+                         "required_status_checks": [{"context": "Code quality"}]}}]}
+        elsewhere = {"enforcement": "active", "target": "branch",
+                     "conditions": {"ref_name": {"include": ["refs/heads/release"]}},
+                     "rules": [{"type": "required_status_checks", "parameters": {
+                         "required_status_checks": [{"context": "release-only"}]}}]}
+        disabled = {"enforcement": "disabled", "target": "branch",
+                    "conditions": {"ref_name": {"include": ["~ALL"]}},
+                    "rules": [{"type": "required_status_checks", "parameters": {
+                        "required_status_checks": [{"context": "disabled-check"}]}}]}
+        second = {"enforcement": "active", "target": "branch",
+                  "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"]}},
+                  "rules": [{"type": "required_status_checks", "parameters": {
+                      "required_status_checks": [{"context": "fast"}]}}]}
+        self.assertTrue(consumer_config.applicable(main_only, "main", "main"))
+        self.assertTrue(consumer_config.applicable(second, "main", "main"))
+        self.assertFalse(consumer_config.applicable(elsewhere, "main", "main"))
+        self.assertFalse(consumer_config.applicable(disabled, "main", "main"))
+        applied = [r for r in (main_only, elsewhere, disabled, second)
+                   if consumer_config.applicable(r, "main", "main")]
+        self.assertEqual(consumer_config.ruleset_required_checks(applied), ("Code quality", "fast"))
 
     def test_ruleset_divergence_is_reported_both_ways(self):
         missing = self.write("a.yml", caller(checks='["Code quality", "fast"]'))
