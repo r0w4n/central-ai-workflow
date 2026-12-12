@@ -52,7 +52,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
-          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks || vars.AI_REQUIRED_CHECKS }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
           python3 automation/scripts/validation-eligibility/decide.py
