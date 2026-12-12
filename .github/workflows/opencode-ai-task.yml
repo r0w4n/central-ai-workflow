@@ -341,6 +341,20 @@ jobs:
                 *) echo "::error::${IMPL_REASON}"; exit 1 ;;
               esac
             fi
+            # An authorised checkpoint obligation is not an unsolicited event.
+            # A denied live-issue gate must fail the continuation visibly, while
+            # duplicate/stale/untrusted events remain ordinary no-ops.
+            if [ "${TRUSTED_RESUME}" = true ] && [ "${GATE_SENDER}" = 'github-actions[bot]' ] &&
+               [ "${DRY_RUN}" != true ] && [ "${PROCEED}" != true ]; then
+              echo "::error::Automatic implementation continuation rejected: ${REASON}"
+              echo "### Automatic implementation continuation rejected" >>"${GITHUB_STEP_SUMMARY}"
+              printf 'Issue #%s, PR #%s. Reason: %s\n\nRun: %s\n' "${ISSUE_NUMBER}" "${IMPL_PR_NUMBER}" "${REASON}" "${RUN_URL}" >>"${GITHUB_STEP_SUMMARY}"
+              PR_NUMBER="${IMPL_PR_NUMBER}" DELIVERY_REASON="Automatic continuation rejected: ${REASON}" \
+                DELIVERY_NEXT="Inspect the authorisation failure and resume the preserved checkpoint with an authorised owner dispatch if appropriate." \
+                bash automation/scripts/delivery-report/delivery-status.sh stage implementation blocked ||
+                echo "::warning::Could not publish the recovery rejection to the PR."
+              exit 1
+            fi
             # Lifecycle: the agent is implementing this issue. GitHub moves a
             # linked issue to In review when the AI pull request is published
             # and to Done when it merges. A status change by the workflow
