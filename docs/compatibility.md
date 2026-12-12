@@ -48,8 +48,10 @@ python3 scripts/consumer-config/check.py --default-branch main \
 ```
 
 It fails closed for conflicting, malformed, empty or duplicate values, and for
-divergence between the declared required checks and the native ruleset contexts
-(missing or extra). When the ruleset cannot be read it says so explicitly rather
+divergence between the required checks and the native policy contexts (missing
+or extra). `--repository` reads the live `AI_REQUIRED_CHECKS` value and every
+applicable ruleset plus classic protection; the checker refuses to guess when
+the effective variable or the complete native policy cannot be read. When the ruleset cannot be read it says so explicitly rather
 than assuming native protection matches; pass `--ruleset` with an exported
 ruleset JSON where `administration: read` is unavailable. Missing values never
 silently drop a mandatory check: the Central review gate validates the
