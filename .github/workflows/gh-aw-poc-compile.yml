@@ -1,0 +1,80 @@
+name: gh-aw PoC staged native Codex compile only
+on:
+  push:
+    branches: ['poc/gh-aw-opencode-go']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  staged-codex:
+    # Owner approved only the Go credential binding; this source revision solely reduces reporting and telemetry privileges.
+    # Previous unapproved diagnostic matrix is preserved in Git history and is no longer the active path.
+    # This job has no inference credentials and never registers or runs its output.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/poc/gh-aw-opencode-go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: github/gh-aw/actions/setup-cli@79cfc942b7f16ca851047a70edb151279523d6c6
+        with:
+          version: v1.4.6
+      - name: Verify approved source and independent release age
+        run: |
+          set -euo pipefail
+          test "$(git hash-object experiments/gh-aw-poc/codex-go-smoke.md)" = "8b5239ccf28e92d38ac10589dfa7e767f4e37738"
+          published="$(npm view @openai/codex time --json --registry=https://registry.npmjs.org | jq -er '."0.172.0"')"
+          test "$published" = "2026-11-24T00:09:39.503Z"
+          age="$(( $(date -u +%s) - $(date -u -d "$published" +%s) ))"
+          test "$age" -ge 259200
+          echo "Codex 0.172.0 published $published; age $age seconds"
+      - name: Generate staged lock for security review only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp experiments/gh-aw-poc/codex-go-smoke.md .github/workflows/gh-aw-codex-go-smoke.md
+          # --approve is incompatible with --dry-run; retain strict validation and staging.
+          # Approval is recorded in PR #55 and scoped to this source blob.
+          gh aw compile gh-aw-codex-go-smoke --approve --strict --staged --validate --shellcheck --models
+          test -s .github/workflows/gh-aw-codex-go-smoke.lock.yml
+      - name: Reject generated repository write permissions
+        run: |
+          set -euo pipefail
+          lock=.github/workflows/gh-aw-codex-go-smoke.lock.yml
+          # OIDC is separate from GitHub repository scopes and still requires review.
+          if grep -nE '^ +[a-z-]+: write([[:space:]]|$)' "$lock" | grep -vE '^[0-9]+: +id-token:'; then
+            echo "::error::Generated lock contains a write permission; do not register it"
+            exit 1
+          fi
+      - name: Preflight optional credentials without reading values
+        env:
+          HAS_AW_PAT: ${{ secrets.GH_AW_GITHUB_TOKEN != '' }}
+          HAS_MCP_PAT: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN != '' }}
+          HAS_COPILOT_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          echo "Optional token presence: AW=$HAS_AW_PAT MCP=$HAS_MCP_PAT Copilot=$HAS_COPILOT_TOKEN"
+          test "$HAS_AW_PAT" = false
+          test "$HAS_MCP_PAT" = false
+          test "$HAS_COPILOT_TOKEN" = false
+      - name: Export exact reviewed static lock for registration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The previously reviewed artifact contains only generated source and secret references, no credentials.
+          gh api repos/r0w4n/central-ai-workflow/actions/artifacts/16009950704/zip > "$RUNNER_TEMP/reviewed-lock.zip"
+          echo "2adf9958cf461343bf860a119e1703e8e8cf946a400a1b772dd4effbfc08401c  $RUNNER_TEMP/reviewed-lock.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/reviewed-lock.zip" gh-aw-codex-go-smoke.lock.yml > "$RUNNER_TEMP/reviewed-lock.yml"
+          echo "fb8b0e932178d857c0bc88a5414c662285b3d8492b7ea8433862054eebe03617  $RUNNER_TEMP/reviewed-lock.yml" | sha256sum -c -
+          base64 -w 1024 "$RUNNER_TEMP/reviewed-lock.yml" | awk '{printf "REVIEWED_LOCK_%04d %s\\n", NR, $0}'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: gh-aw-poc-codex-staged-lock-review-only
+          path: .github/workflows/gh-aw-codex-go-smoke.lock.yml
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: warn
