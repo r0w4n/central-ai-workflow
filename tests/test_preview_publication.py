@@ -2,8 +2,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -140,14 +142,68 @@ class TargetAndSnapshotTests(unittest.TestCase):
                     patch.object(preview, "upsert_comment") as comment:
                 preview.cleanup()  # directory absent
             push.assert_not_called()
-            comment.assert_called_once()
+            comment.assert_not_called()  # never claim a removal that did not happen
             (pages / "pr-42").mkdir()
             with patch.dict(os.environ, BASE_ENV, clear=True), \
                     patch.object(preview, "clone", side_effect=lambda r, b, d, t: pages.rename(d) or True), \
                     patch.object(preview, "commit_and_push") as push, \
-                    patch.object(preview, "upsert_comment"):
+                    patch.object(preview, "upsert_comment") as comment:
                 preview.cleanup()
             push.assert_called_once()
+            comment.assert_called_once()
+
+    def test_clone_distinguishes_missing_branch_from_remote_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = str(Path(tmp) / "pages")
+            with patch.object(preview, "branch_exists", side_effect=preview.Refused("remote down")), \
+                    self.assertRaises(preview.Refused):
+                preview.clone("o/r", "gh-pages", directory, "token")
+            with patch.object(preview, "branch_exists", return_value=False), \
+                    patch.object(preview, "git") as git:
+                self.assertFalse(preview.clone("o/r", "gh-pages", directory, "token"))
+            git.assert_any_call("init", "-q", "-b", "gh-pages", cwd=directory, token="token")
+            failed = unittest.mock.Mock(returncode=1, stderr="authentication failed")
+            with patch.object(preview, "branch_exists", return_value=True), \
+                    patch.object(preview.subprocess, "run", return_value=failed), \
+                    self.assertRaises(preview.Refused):
+                preview.clone("o/r", "gh-pages", directory, "token")
+
+    def test_askpass_helper_stays_outside_the_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree, scratch = Path(tmp) / "pages", Path(tmp) / "scratch"
+            worktree.mkdir(); scratch.mkdir()
+            subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+            with patch.dict(os.environ, {"RUNNER_TEMP": str(scratch)}, clear=True):
+                preview.git("status", cwd=str(worktree), token="token")
+            self.assertFalse((worktree / ".askpass.sh").exists())
+            self.assertEqual(sorted(p.name for p in worktree.iterdir()), [".git"])
+            self.assertTrue(list(scratch.glob("preview-askpass-*.sh")))
+
+    def test_publish_keeps_publication_success_when_commenting_fails(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {**BASE_ENV, "ARTIFACT_DIR": tmp}, clear=True), \
+                patch.object(preview, "live_head"), \
+                patch.object(preview, "validate_artifact", return_value=1), \
+                patch.object(preview, "clone", return_value=True), \
+                patch.object(preview, "commit_and_push", return_value=True) as push, \
+                patch.object(preview, "upsert_comment", side_effect=preview.Refused("HTTP 502")):
+            (Path(tmp) / "index.html").write_text("ok")
+            preview.publish()  # must not raise after a successful push
+        push.assert_called_once()
+
+    def test_failure_never_overwrites_a_newer_or_closed_preview(self):
+        for pull in ({"state": "closed", "head": {"sha": HEAD}},
+                     {"state": "open", "head": {"sha": "b" * 40}}):
+            with patch.dict(os.environ, BASE_ENV, clear=True), \
+                    patch.object(preview, "api", return_value=pull), \
+                    patch.object(preview, "upsert_comment") as comment:
+                preview.failure()
+            comment.assert_not_called()
+        with patch.dict(os.environ, BASE_ENV, clear=True), \
+                patch.object(preview, "api", return_value={"state": "open", "head": {"sha": HEAD}}), \
+                patch.object(preview, "upsert_comment") as comment:
+            preview.failure()
+        comment.assert_called_once()
 
     def test_workflow_wiring(self):
         text = (ROOT / ".github/workflows/pr-preview.yml").read_text()
@@ -161,7 +217,7 @@ class TargetAndSnapshotTests(unittest.TestCase):
         self.assertIn("repositories: ${{ inputs.preview_repository_name }}", text)
         self.assertEqual(text.count("group: pr-preview-pages-"), 2)
         self.assertIn("if: inputs.enabled && github.event.action != 'closed'", text)
-        self.assertIn("if: github.event.action == 'closed'", text)
+        self.assertIn("if: inputs.enabled && github.event.action == 'closed'", text)
         self.assertIn("scripts/preview-publication/publish.py publish", text)
         self.assertIn("scripts/preview-publication/publish.py cleanup", text)
         for forbidden in ("npm run", "trunk build", "cargo", "OPENCODE"):
