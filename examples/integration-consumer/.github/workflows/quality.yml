@@ -1,0 +1,53 @@
+name: Quality assurance
+
+# Minimal consumer validation. It is fast enough to run the full lifecycle in a
+# hosted trial without waiting for a real application toolchain.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+  schedule:
+    - cron: '41 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  validation-eligibility:
+    permissions:
+      contents: read
+      checks: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["Integration tests"]'
+
+  test:
+    name: Integration tests
+    needs: validation-eligibility
+    # A skipped required job is not validation: always run and fail closed.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse an undecided eligibility gate
+        if: needs.validation-eligibility.result != 'success' || needs.validation-eligibility.outputs.run_validation == ''
+        run: |
+          echo '::error::The shared validation-eligibility gate did not produce a decision. A skipped required job is not validation.'
+          exit 1
+      - name: Refuse unproven promotion
+        if: needs.validation-eligibility.outputs.run_validation == 'blocked'
+        run: |
+          echo "::error::${{ needs.validation-eligibility.outputs.reason }}"
+          exit 1
+      - name: Reuse exact-head validation
+        if: needs.validation-eligibility.outputs.run_validation == 'false'
+        run: echo "::notice::${{ needs.validation-eligibility.outputs.reason }}"
+      - uses: actions/checkout@v7
+        if: needs.validation-eligibility.outputs.run_validation == 'true'
+      - uses: actions/setup-python@v6
+        if: needs.validation-eligibility.outputs.run_validation == 'true'
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
+        if: needs.validation-eligibility.outputs.run_validation == 'true'

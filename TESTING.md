@@ -23,8 +23,16 @@ actionlint \
   -ignore 'invalid activity type "status_changed" for "issues" Webhook event' \
   -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/*.yml examples/*.yml
-python3 scripts/check-caller-compatibility.py examples/*.yml
+python3 scripts/check-caller-compatibility.py examples/*.yml examples/integration-consumer/.github/workflows/*.yml
 git diff --check
+```
+
+The integration consumer fixture is actionlint-checked separately:
+
+```sh
+actionlint \
+  -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
+  examples/integration-consumer/.github/workflows/*.yml
 ```
 
 These narrow actionlint exceptions exist because actionlint 1.7.12 does not yet
