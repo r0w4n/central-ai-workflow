@@ -944,7 +944,7 @@ def publish():
         return
     obj = None
     stage = "PR authorisation"
-    failure = "Unknown validation failure"
+    failure = None
     try:
         issue = check_pr(p)
         stage = "review request authorisation"
@@ -973,7 +973,7 @@ def publish():
     if not same_snapshot(pr(), sha, base):
         finish(cid, claim_id, stale)
         return
-    if obj is None:
+    if failure is not None:
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
                f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.")
         raise ReviewPolicyError("Review validation failed")
