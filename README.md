@@ -415,9 +415,13 @@ state and execution:
    head that is not a descendant of the episode's last commit starts a fresh
    episode; exhausting the limit escalates with actionable diagnostics and
    stops the loop.
-6. Manual revisions and automatic remediation share one per-PR concurrency
-   queue, so competing agents are impossible. Nothing is ever auto-approved or
-   merged, and human-created PRs are never touched.
+6. One agent loop owns a PR at a time. An in-progress independent review or
+   accepted revision defers remediation; an in-progress remediation episode
+   defers the bounded review. The per-PR concurrency queue serialises all
+   branch writers. Only the bounded review handover promotes a PR to ready:
+   a green remediation episode reports the CI outcome and never declares human
+   readiness. Nothing is ever auto-approved or merged, and human-created PRs
+   are never touched.
 
 Consumers need `actions: write` in the calling workflow's permissions. The
 reusable workflow's notify job statically requests `actions: write` to

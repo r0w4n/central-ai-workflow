@@ -69,7 +69,7 @@ checks_list() {
       echo
       echo "Corrective changes were pushed to this PR in commit [\`${HEAD_SHA:0:12}\`](https://github.com/${REPOSITORY}/commit/${HEAD_SHA}) (attempt ${ATTEMPT} of ${MAX_ATTEMPTS})."
       echo
-      echo "CI validation is running again on the updated head. When all required checks pass, this thread is updated with a ready-for-review notification. Merge approval stays manual."
+      echo "CI validation is running again on the updated head. When all required checks pass, this thread is updated with the CI outcome. The bounded independent review remains the only readiness handover. Merge approval stays manual."
       if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
         echo
         echo "#### Summary of corrective changes"
@@ -139,9 +139,9 @@ checks_list() {
       echo "- The underlying issue requirements remain unchanged."
       ;;
     ready-for-review)
-      echo "### Automatic remediation successful — ready for human review"
+      echo "### CI repaired and branch current"
       echo
-      echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). The pull request is ready for your functional review and merge approval; nothing is merged automatically."
+      echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). This closes the CI-remediation episode only: the bounded independent review decides whether the pull request is ready for human review. Nothing is merged automatically."
       if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
         echo; head -c 6000 "$SUMMARY_FILE"; echo
       fi

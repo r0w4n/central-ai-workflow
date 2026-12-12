@@ -8,3 +8,11 @@ The diagnostic guard still fails the local agent step if validation is incomplet
 - Existing permissions, diagnostic caps, sandbox, protected paths, exact-head publication lease and review/revision limits are unchanged. Neither a checkpoint nor a CI retry authorises an automatic merge. The Actions run may remain visibly failed due to the original local guard; the PR status provides the accurate publication outcome.
 
 Consumer integration must be verified against a live PR. Rerun API permission and workflow-run event delivery are not established by unit tests.
+
+## One authoritative agent loop per pull request
+
+- An independent review claim that is in progress owns the PR; CI remediation waits for its verdict.
+- An accepted revision owns the branch; remediation waits for its result.
+- An in-progress remediation episode owns the branch; the bounded review defers until it completes.
+- Only the bounded review final handover promotes the PR to ready. A green remediation episode closes the CI episode and reports the CI outcome; it never declares human readiness.
+- All branch writers still serialise through the existing per-PR concurrency queue. No second controller or polling infrastructure was added.

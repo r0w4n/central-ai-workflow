@@ -48,6 +48,7 @@ export GATE_PR_MERGEABLE=''
 export GATE_PR_MERGEABLE_STATE=''
 export GATE_SYNC_CONFLICT_CONFIRMED=false
 export GATE_REVISION_STATUS=''
+export GATE_REVIEW_ACTIVE=false
 export GATE_EPISODE_RUN_ID=''
 export GATE_CURRENT_RUN_ID=''
 export GATE_EPISODE_UPDATED_AT=0
@@ -56,6 +57,14 @@ OUT="$(run_gate)"
 check "first failure starts an episode" "grep -q '^proceed=true' <<<\"$OUT\""
 check "first attempt is one" "grep -q '^attempt=1$' <<<\"$OUT\""
 check "limit is echoed for the status comment" "grep -q '^max_attempts=3$' <<<\"$OUT\""
+
+GATE_REVIEW_ACTIVE=true OUT="$(run_gate)"
+check "an in-progress independent review defers remediation" \
+  "grep -q 'remediation waits for its verdict' <<<\"\$OUT\" && grep -q 'proceed=false' <<<\"\$OUT\""
+GATE_REVISION_STATUS=accepted OUT="$(run_gate)"
+check "an accepted revision defers remediation" \
+  "grep -q 'remediation waits for its result' <<<\"\$OUT\" && grep -q 'proceed=false' <<<\"\$OUT\""
+GATE_REVIEW_ACTIVE=false GATE_REVISION_STATUS=''
 
 GATE_TRIGGER_ACTOR=r0w4n OUT="$(run_gate)"
 check "the repository owner may trigger remediation" "grep -q '^proceed=true' <<<\"$OUT\""
@@ -113,6 +122,10 @@ check "a dirty mergeable_state blocks readiness even when mergeable is true" \
 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=unstable GATE_REVISION_STATUS=accepted OUT="$(run_gate)"
 check "an in-flight revision run blocks a ready-for-review close" \
   "grep -q 'a revision run is still in progress' <<<\"\$OUT\""
+GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_REVISION_STATUS='' GATE_REVIEW_ACTIVE=true OUT="$(run_gate)"
+check "an in-flight independent review blocks a ready-for-review close" \
+  "grep -q 'an independent review is still in progress' <<<\"\$OUT\""
+GATE_REVIEW_ACTIVE=false
 GATE_REVISION_STATUS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 \
   GATE_EPISODE_RUN_ID=901 GATE_CURRENT_RUN_ID=902 GATE_EPISODE_UPDATED_AT=999000 GATE_NOW=1000000 OUT="$(run_gate)"
 check "a fresh in-progress remediation run blocks a ready-for-review close" \
@@ -254,6 +267,34 @@ check "gate pins the current head" "grep -q '^base_sha=1111111111111111111111111
 check "gate lists only failing checks" "grep -q '^failed_checks=CodeQL .rust.|Quality assurance / code-and-unit$' <<<\"\$OUT\""
 check "gate returns the state comment id" "grep -q '^status_comment_id=555$' <<<\"\$OUT\""
 check "gate repeats the failure episode" "grep -q '^proceed=true' <<<\"\$OUT\""
+
+# The gate also surfaces an in-progress independent review claim so that a
+# remediation cannot edit the branch underneath the reviewer.
+REVIEW_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+cat >"$tmp/bin/gh" <<FAKEGH
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+  [ "\${prev}" = "--jq" ] && jq_expr="\${arg}"
+  prev="\${arg}"
+done
+case "\$*" in
+  *"pulls/42"*) jq -r "\${jq_expr:-.}" "$fixtures/pull-request.json" ;;
+  *"issues/17"*) jq -r "\${jq_expr:-.}" "$fixtures/issue.json" ;;
+  *"issues/42/comments"*) printf '%s\t%s\t%s\t%s\t%s\n' 900 "${REVIEW_TS}" '<!-- central-ai-advisory-review comment=899 -->' 'github-actions[bot]' '### Independent AI review: in progress' ;;
+  *"check-runs"*) printf '%s\n' '${CHECK_RUNS_PAGE}' | jq -r "\${jq_expr:-.}" ;;
+  *"compare/"*) echo '{"status":"identical"}' ;;
+  *) echo "unexpected gh call: \$*" >&2; exit 1 ;;
+esac
+FAKEGH
+chmod +x "$tmp/bin/gh"
+OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 GATE_NOW=999999999999 \
+  bash "${here}/remediation-gate.sh")"
+check "gate exposes an in-progress independent review" \
+  "grep -q 'an independent review is in progress' <<<\"\$OUT\""
 
 # A check-run listing API failure is an explicit diagnostic, never a silent
 # "no failing checks".
@@ -519,7 +560,7 @@ check "early escalation retains the agent diagnosis" \
 STATUS_DRY_RUN=1 STATUS=ready-for-review REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
   RUN_ID=900 COMMENT_FILE="$tmp/ready.md" bash "${here}/remediation-status.sh" >/dev/null
-check "ready-for-review keeps merging manual" "grep -q 'ready for your functional review and merge approval' '$tmp/ready.md'"
+check "ready-for-review closes CI only and keeps merging manual" "grep -q 'bounded independent review decides' '$tmp/ready.md' && grep -q 'Nothing is merged automatically' '$tmp/ready.md'"
 
 echo
 

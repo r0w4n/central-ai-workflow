@@ -93,13 +93,16 @@ STATE_MAX=""
 STATE_RUN_ID=""
 STATE_UPDATED_AT=0
 STATE_COMMENT_ID=""
-COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0]), .user.login] | @tsv')" || {
+COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0]), .user.login, ((.body // "") | split("\n")[1] // "")] | @tsv')" || {
   echo "::error::Could not list PR #${PR_NUMBER} comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
   exit 1
 }
 SYNC_CONFLICT_CONFIRMED=false
 SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=$(jq -r '.base.sha // ""' <<<"${PR_DATA}") -->"
-while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR; do
+REVIEW_COMMENT_ID=0
+REVIEW_STATUS=""
+REVIEW_UPDATED_AT=0
+while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR COMMENT_SECOND; do
   if [ "${COMMENT_AUTHOR}" = "${EXPECTED_PR_AUTHOR}" ] &&
      [ "${COMMENT_BODY}" = "${SYNC_CONFLICT_MARKER}" ]; then
     SYNC_CONFLICT_CONFIRMED=true
@@ -112,6 +115,16 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR; 
       # run is still in flight (status=accepted): an outstanding revision must
       # block a ready-for-review declaration.
       REVISION_STATUS="$(sed -n 's/.*central-ai-revision .*status=\([a-z-]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+      continue
+      ;;
+    "<!-- central-ai-advisory-review comment="*)
+      # The latest claim is authoritative: an in-progress review owns the PR
+      # and a remediation must not edit the branch underneath it.
+      if [ "${COMMENT_ID}" -ge "${REVIEW_COMMENT_ID}" ]; then
+        REVIEW_COMMENT_ID="${COMMENT_ID}"
+        REVIEW_STATUS="$(sed -n 's/^### Independent AI review: \(in progress\).*/\1/p' <<<"${COMMENT_SECOND}")"
+        REVIEW_UPDATED_AT="$(jq -rn --arg t "${COMMENT_UPDATED}" '$t | fromdateiso8601')"
+      fi
       continue
       ;;
     *) continue ;;
@@ -130,6 +143,11 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR; 
 done <<<"${COMMENTS}"
 [ -z "${STATE_COMMENT_ID}" ] && STATE_STATUS=none
 [ -n "${REVISION_STATUS:-}" ] || REVISION_STATUS=""
+REVIEW_ACTIVE=false
+if [ "${REVIEW_STATUS:-}" = "in progress" ] &&
+   [ "$(( $(date +%s) - REVIEW_UPDATED_AT ))" -lt 5400 ]; then
+  REVIEW_ACTIVE=true
+fi
 
 # --- Check runs of the current head -------------------------------------------
 # An API failure must be distinguishable from a verified empty or green
@@ -241,6 +259,7 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_PR_MERGEABLE_STATE="${MERGEABLE_STATE}" \
   GATE_SYNC_CONFLICT_CONFIRMED="${SYNC_CONFLICT_CONFIRMED}" \
   GATE_REVISION_STATUS="${REVISION_STATUS}" \
+  GATE_REVIEW_ACTIVE="${REVIEW_ACTIVE}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \
   bash "$(dirname "$0")/remediation-authorise.sh")"
