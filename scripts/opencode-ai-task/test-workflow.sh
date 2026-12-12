@@ -269,7 +269,11 @@ assert_in "$workflow" "implementation state is resolved before the trigger gate"
 assert_in "$workflow" "the early draft PR is prepared before implementation" \
   'implementation-lifecycle\.sh prepare'
 assert_in "$workflow" "a bot dispatch is authorised only for a verified resume" \
-  'TRUSTED_RESUME="\$\{TRUSTED_RESUME\}" AUTOMATION_ACTOR='
+  'TRUSTED_RESUME="\$\{TRUSTED_RESUME\}" AUTOMATION_ACTOR="github-actions\[bot\]"'
+assert_in "$workflow" "bot recovery uses trusted checkpoint eligibility" \
+  'automatic_resume=true'
+assert_in "$workflow" "bot recovery requires the approved caller branch" \
+  'refs/heads/\$\{APPROVED_BASE_BRANCH\}'
 assert_in "$here/authorise.sh" "trusted resume is limited to dispatch" \
   '\[ "\$\{trigger\}" != dispatch \]'
 assert_in "$workflow" "incomplete implementation dispatches a bounded continuation" \
