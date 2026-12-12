@@ -39,15 +39,27 @@ require_numeric "${PR_NUMBER}" || fail "pr_number must be numeric"
 
 STATE_MARKER="<!-- central-ai-remediation pr=${PR_NUMBER} "
 
+# For explicit conflict handoffs the authoritative branch ref, not the PR
+# projection, supplies the base pin. Re-read it at both decision boundaries.
+verify_conflict_base() {
+  local pr="$1" live_base
+  [ "$(jq -r '.base.ref // ""' <<<"$pr")" = "$APPROVED_BASE_BRANCH" ] &&
+    [ "$(jq -r '.base.repo.full_name // ""' <<<"$pr")" = "$REPOSITORY" ] ||
+    fail "confirmed conflict target repository or branch changed"
+  live_base="$(gh api "repos/${REPOSITORY}/git/ref/heads/${APPROVED_BASE_BRANCH}" --jq '.object.sha')" ||
+    fail "could not verify authoritative conflict base"
+  [ "$live_base" = "$EXPECTED_CONFLICT_BASE" ] || fail "confirmed conflict base changed"
+}
+
 PR_DATA="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")" ||
   fail "could not read pull request #${PR_NUMBER}"
 HEAD_SHA="$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
 if [ -n "${EXPECTED_CONFLICT_HEAD:-}${EXPECTED_CONFLICT_BASE:-}" ]; then
   [[ "${EXPECTED_CONFLICT_HEAD:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_CONFLICT_BASE:-}" =~ ^[0-9a-f]{40}$ ]] ||
     fail "invalid exact conflict snapshot"
-  [ "${HEAD_SHA}" = "${EXPECTED_CONFLICT_HEAD}" ] &&
-    [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA}")" = "${EXPECTED_CONFLICT_BASE}" ] ||
-    fail "confirmed conflict snapshot changed before remediation"
+  [ "${HEAD_SHA}" = "${EXPECTED_CONFLICT_HEAD}" ] ||
+    fail "confirmed conflict head changed before remediation"
+  verify_conflict_base "$PR_DATA"
 fi
 BRANCH="$(jq -r '.head.ref // ""' <<<"${PR_DATA}")"
 if [[ "${BRANCH}" =~ ^ai/issue-([0-9]+)$ ]]; then
@@ -98,7 +110,8 @@ COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments"
   exit 1
 }
 SYNC_CONFLICT_CONFIRMED=false
-SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=$(jq -r '.base.sha // ""' <<<"${PR_DATA}") -->"
+CONFLICT_MARKER_BASE="${EXPECTED_CONFLICT_BASE:-$(jq -r '.base.sha // ""' <<<"${PR_DATA}")}"
+SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=${CONFLICT_MARKER_BASE} -->"
 REVIEW_COMMENT_ID=0
 REVIEW_STATUS=""
 REVIEW_UPDATED_AT=0
@@ -198,15 +211,16 @@ HEAD_SHA_NOW="$(jq -r '.head.sha // ""' <<<"${PR_DATA_NOW}")"
 if [ "${HEAD_SHA_NOW}" != "${HEAD_SHA}" ]; then
   fail "pull request #${PR_NUMBER} head changed while check runs were being evaluated (${HEAD_SHA:0:12} -> ${HEAD_SHA_NOW:0:12}); the evaluation is stale and must be retried"
 fi
-if [ -n "${EXPECTED_CONFLICT_BASE:-}" ] &&
-   [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA_NOW}")" != "${EXPECTED_CONFLICT_BASE}" ]; then
-  fail "confirmed conflict base changed during remediation gate"
+if [ -n "${EXPECTED_CONFLICT_BASE:-}" ]; then
+  verify_conflict_base "$PR_DATA_NOW"
+  [ "$SYNC_CONFLICT_CONFIRMED" = true ] || fail "trusted exact conflict marker missing"
 fi
 # mergeable is null while GitHub is still computing; treat that as pending
 # verification, never as a green result.
 MERGEABLE="$(jq -r 'if .mergeable == null then "" else (.mergeable | tostring) end' <<<"${PR_DATA_NOW}")"
 MERGEABLE_STATE="$(jq -r '.mergeable_state // ""' <<<"${PR_DATA_NOW}")"
-if [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA_NOW}")" != "$(jq -r '.base.sha // ""' <<<"${PR_DATA}")" ]; then
+if [ -z "${EXPECTED_CONFLICT_BASE:-}" ] &&
+   [ "$(jq -r '.base.sha // ""' <<<"${PR_DATA_NOW}")" != "$(jq -r '.base.sha // ""' <<<"${PR_DATA}")" ]; then
   SYNC_CONFLICT_CONFIRMED=false
 fi
 

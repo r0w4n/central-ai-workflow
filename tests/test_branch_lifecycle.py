@@ -85,7 +85,7 @@ class Lifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "gh"
             calls = Path(tmp) / "calls"
-            stub.write_text('#!/bin/sh\nif [ "$1" = api ]; then cat "$PR_FIXTURE"; else echo "$GH_TOKEN $*" >> "$CALLS"; fi\n')
+            stub.write_text('#!/bin/sh\ncase "$2" in */git/ref/heads/*) printf "%s\\n" "$LIVE_BASE";; *) if [ "$1" = api ]; then cat "$PR_FIXTURE"; else echo "$GH_TOKEN $*" >> "$CALLS"; fi;; esac\n')
             stub.chmod(0o755)
             fixture = Path(tmp) / "pr.json"
             env = {**os.environ, **ENV, "EXPECTED_PR_AUTHOR": ENV["AUTOMATION_PR_AUTHOR"],
@@ -107,6 +107,12 @@ class Lifecycle(unittest.TestCase):
                                                env={**env, "EXPECTED_BASE_SHA": NEW},
                                                capture_output=True).returncode, 0)
             self.assertEqual(calls.read_text(), "")
+            # Stale PR base metadata is harmless when the authoritative ref
+            # matches the exact confirmed conflict base.
+            subprocess.run(["bash", str(script)],
+                           env={**env, "EXPECTED_BASE_SHA": NEW, "LIVE_BASE": NEW},
+                           check=True)
+            self.assertIn("app-token pr ready 42 --undo", calls.read_text())
 
     def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
@@ -250,8 +256,8 @@ class Lifecycle(unittest.TestCase):
         terminal = {"id": 2, "issue_url": url, "user": {"login": "github-actions[bot]", "type": "Bot"},
                     "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} -->\nRemediation paused."}
         with patch.dict(os.environ, ENV), patch.object(sync.review, "gh") as gh:
-            self.assertFalse(sync.reserve_conflict(PR, [c]))
-            self.assertFalse(sync.reserve_conflict(PR, [terminal]))
+            self.assertFalse(sync.reserve_conflict(PR, [c], BASE))
+            self.assertFalse(sync.reserve_conflict(PR, [terminal], BASE))
             gh.assert_not_called()
 
     def test_clean_merge_uses_exact_head_and_verifies_parents(self):
@@ -277,6 +283,79 @@ class Lifecycle(unittest.TestCase):
                 sync.run()
                 self.assertNotIn("update-branch", str(gh.call_args))
                 self.assertIn("conflict=true", (Path(tmp) / "out").read_text())
+
+    def test_stale_dirty_base_after_native_rejection_uses_exact_probe(self):
+        dirty = {**PR, "draft": True, "mergeable": False, "mergeable_state": "dirty"}
+        self.tip.return_value = NEW
+        rejected = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 422")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(sync, "current", return_value=dirty), \
+                    patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
+                    patch.object(sync.review, "pages", return_value=[[]]), \
+                    patch.object(sync, "probe_conflict", return_value=True) as probe, \
+                    patch.object(sync.review, "gh", side_effect=[rejected, b"", b""]) as gh:
+                sync.run()
+            probe.assert_called_once_with(HEAD, NEW)
+            self.assertIn("conflict=true", output.read_text())
+            self.assertIn("base=" + NEW, output.read_text())
+            self.assertEqual(sum("update-branch" in str(call) for call in gh.call_args_list), 1)
+            self.assertIn("base=" + NEW, str(gh.call_args_list[-1]))
+
+    def test_stale_dirty_but_clean_exact_merge_never_dispatches(self):
+        dirty = {**PR, "mergeable": False, "mergeable_state": "dirty"}
+        self.tip.return_value = NEW
+        with patch.dict(os.environ, ENV), patch.object(sync, "current", return_value=dirty), \
+                patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
+                patch.object(sync, "probe_conflict", return_value=False), \
+                patch.object(sync, "report_conflict") as report, \
+                patch.object(sync.review, "gh", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+            with self.assertRaisesRegex(ValueError, "exact snapshot merges cleanly"):
+                sync.run()
+            report.assert_not_called()
+
+    def test_changed_head_during_exact_probe_never_dispatches_stale_pair(self):
+        dirty = {**PR, "mergeable": False, "mergeable_state": "dirty"}
+        moved = copy.deepcopy(dirty)
+        moved["head"]["sha"] = "d" * 40
+        self.tip.return_value = NEW
+        with patch.dict(os.environ, ENV), \
+                patch.object(sync, "current", side_effect=[dirty, dirty, dirty, moved, moved]), \
+                patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}, {"status": "ahead"}]), \
+                patch.object(sync, "probe_conflict", return_value=True), \
+                patch.object(sync, "report_conflict") as report, \
+                patch.object(sync.review, "gh", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+            sync.run()
+            report.assert_not_called()
+
+    def test_real_git_exact_conflict_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], env=env).decode().strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (root / "source").write_text("original\n")
+            git("add", ".")
+            git("commit", "-qm", "original")
+            original = git("rev-parse", "HEAD")
+            git("switch", "-qc", "feature")
+            (root / "source").write_text("feature\n")
+            git("commit", "-qam", "feature")
+            head = git("rev-parse", "HEAD")
+            git("switch", "-q", "main")
+            (root / "source").write_text("upstream\n")
+            git("commit", "-qam", "upstream")
+            base = git("rev-parse", "HEAD")
+            self.assertTrue(sync.pinned_merge_conflict(root, head, base, env))
+            self.assertFalse(sync.pinned_merge_conflict(root, head, original, env))
+            self.assertEqual(git("rev-parse", "HEAD"), base)
+            self.assertEqual(git("status", "--porcelain"), "")
+            with self.assertRaises(ValueError):
+                sync.pinned_merge_conflict(root, "f" * 40, base, env)
 
     def test_unknown_mergeability_does_not_invoke_ai(self):
         unknown = {**PR, "mergeable": None, "mergeable_state": "unknown"}

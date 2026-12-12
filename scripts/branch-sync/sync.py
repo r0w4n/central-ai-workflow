@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Trusted native merge-commit synchronization for idle AI PRs."""
+import base64
 import json
 import os
 import re
 import sys
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -111,11 +114,11 @@ def app_comment(c, p):
             and c.get("issue_url") == f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{p['number']}")
 
 
-def reserve_conflict(p, comments):
+def reserve_conflict(p, comments, base):
     # Reserve before dispatch to survive an ambiguous or lost API response.
     # The remediation workflow owns the coding attempt budget; this separate
     # budget bounds delivery retries when no worker takes the reservation.
-    n, head, base = p["number"], p["head"]["sha"], p["base"]["sha"]
+    n, head = p["number"], p["head"]["sha"]
     records = [(c, REMEDIATION.fullmatch((c.get("body") or "").split("\n", 1)[0]))
                for c in comments if trusted(c, p)]
     states = [(c, m) for c, m in records if m and m[1] == str(n)]
@@ -145,23 +148,79 @@ def reserve_conflict(p, comments):
     return True
 
 
-def report_conflict(p):
-    n, head, base = p["number"], p["head"]["sha"], p["base"]["sha"]
+def report_conflict(p, base):
+    n, head = p["number"], p["head"]["sha"]
     marker = f"<!-- central-ai-sync-conflict pr={n} head={head} base={base} -->"
     comments = [c for page in review.pages(f"{review.repo()}/issues/{n}/comments?per_page=100") for c in page]
-    if not any((c.get("user") or {}).get("login") in
-               ("github-actions[bot]", os.environ["AUTOMATION_PR_AUTHOR"]) and
-               (c.get("user") or {}).get("type") == "Bot" and
-               c.get("issue_url") == f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{n}" and
-               (c.get("body") or "").startswith(marker) for c in comments):
+    if not any(app_comment(c, p) and
+               (c.get("body") or "").split("\n", 1)[0] == marker for c in comments):
         review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
                   "body=" + marker + "\n### Automatic branch synchronization found a merge conflict\n\n"
                   "The PR remains unchanged. The conflict handoff can retry this exact head/base; "
                   "a maintainer can resolve it manually if needed.")
-    if not reserve_conflict(p, comments):
+    if not reserve_conflict(p, comments, base):
         return
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"conflict=true\nhead={head}\nbase={base}\n")
+
+
+def git_probe(root, args, env):
+    # Never print command output: merge diagnostics may contain untrusted
+    # filenames, and transport errors may contain authentication details.
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=90).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        raise review.ReviewPolicyError("Exact-snapshot Git conflict probe unavailable") from None
+
+
+def pinned_merge_conflict(root, head, base, env):
+    review.require(SHA.fullmatch(head) and SHA.fullmatch(base),
+                   "Invalid exact conflict snapshot")
+    review.require(git_probe(root, ["merge-base", base, head], env) == 0,
+                   "Exact-snapshot conflict probe has no verified common history")
+    rc = git_probe(root, ["merge-tree", "--write-tree", base, head], env)
+    review.require(rc in (0, 1), "Exact-snapshot merge-tree failed; conflict not verified")
+    return rc == 1
+
+
+def probe_conflict(head, base):
+    # Fallback only after a rejected native update and stale dirty metadata.
+    # Fetch exactly the pinned objects into a fresh bare repository using
+    # the caller token with Contents read scope. No checkout, hooks, consumer
+    # configuration, custom merge drivers, or App publication credential.
+    repository = os.environ["GITHUB_REPOSITORY"]
+    review.require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+                   and SHA.fullmatch(head) and SHA.fullmatch(base),
+                   "Invalid conflict probe repository or snapshot")
+    with tempfile.TemporaryDirectory(prefix="central-conflict-") as root:
+        env = {"PATH": os.environ["PATH"], "HOME": root, "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_TERMINAL_PROMPT": "0"}
+        review.require(git_probe(root, ["init", "--bare", "--template="], env) == 0,
+                       "Could not initialise isolated conflict probe")
+        auth = base64.b64encode(
+            ("x-access-token:" + os.environ["ACTIONS_READ_TOKEN"]).encode()).decode()
+        fetch_env = {**env, "GIT_CONFIG_COUNT": "1",
+                     "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                     "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth}
+        review.require(git_probe(root, ["fetch", "--no-tags", "--no-recurse-submodules",
+                                       "--no-auto-gc", f"https://github.com/{repository}.git",
+                                       f"{base}:refs/heads/base", f"{head}:refs/heads/head"],
+                                 fetch_env) == 0,
+                       "Could not fetch exact conflict snapshot read-only")
+        return pinned_merge_conflict(root, head, base, env)
+
+
+def update_error_status(exc):
+    # Preserve a bounded, safe diagnostic without exposing arbitrary remote
+    # error strings or credentials as GitHub workflow commands.
+    stderr = getattr(exc, "stderr", b"") or b""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    match = re.search(r"\bHTTP ([1-5][0-9]{2})\b", stderr)
+    return "HTTP " + match[1] if match else type(exc).__name__
 
 
 def run():
@@ -199,7 +258,7 @@ def run():
             # Mergeability belongs to the PR snapshot, not necessarily the current ref.
             if p.get("mergeable") is False and p.get("mergeable_state") == "dirty" and p["base"]["sha"] == base:
                 outcome(n, "conflicted", f"head {head} against {base}")
-                report_conflict(p)
+                report_conflict(p, base)
                 return
             if p.get("mergeable") is True or p["base"]["sha"] != base:
                 # Native update-branch resolves the live base server-side and
@@ -215,14 +274,31 @@ def run():
         try:
             review.gh(f"{review.repo()}/pulls/{n}/update-branch", "-X", "PUT",
                       "-f", f"expected_head_sha={head}")
-        except Exception:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"PR #{n}: native update rejected ({update_error_status(exc)}); rechecking pinned snapshot")
             latest = current(n)
             if latest["head"]["sha"] != head or base_tip() != base:
                 continue
-            if latest["base"]["sha"] == base and latest.get("mergeable") is False and latest.get("mergeable_state") == "dirty":
-                outcome(n, "conflicted", f"head {head} against {base}")
-                report_conflict(latest)
-                return
+            if latest.get("mergeable") is False and latest.get("mergeable_state") == "dirty":
+                if latest["base"]["sha"] == base:
+                    outcome(n, "conflicted", f"head {head} against {base}")
+                    report_conflict(latest, base)
+                    return
+                # REST PR base.sha may remain stale even though the native
+                # update sees the live branch. Do not trust dirty on its own.
+                # Independently compute mergeability of the exact pinned pair.
+                confirmed = probe_conflict(head, base)
+                latest = current(n)
+                if latest["head"]["sha"] != head or base_tip() != base:
+                    continue
+                if confirmed:
+                    outcome(n, "conflicted", f"head {head} against {base}; exact Git merge-tree confirmed")
+                    report_conflict(latest, base)
+                    return
+                # A stale dirty status with a clean exact merge must not
+                # start an AI recovery. Surface the native update rejection.
+                raise review.ReviewPolicyError(
+                    f"Native update rejected ({update_error_status(exc)}); exact snapshot merges cleanly") from exc
             if advance < 2:
                 time.sleep(2 ** advance)
                 continue

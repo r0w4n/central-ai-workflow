@@ -101,7 +101,12 @@ published as a two-parent merge retaining the original PR head and target.
 `test_branch_lifecycle.py` checks draft transition after a pinned request,
 exact-snapshot handover and owner discussion freshness,
 draft and ready PR discovery, native update preconditions and confirmed-conflict
-handoff, and verifies that trusted draft transitions use the scoped App token
+handoff, stale REST base metadata after a native update rejection, a real
+Git merge-tree clean/conflicting pair, and refusal when the head changes during
+probing. The remediation gate fixture verifies the live target and trusted
+exact conflict marker, including rejection of changed refs and untrusted
+markers. Hosted verification still requires a real conflicting consumer PR.
+The suite verifies that trusted draft transitions use the scoped App token
 after reading the PR with the Actions token. Static checks cover event routing,
 per-PR concurrency, App publication, protected paths, failure status, the absence of
 consumer build logic, and that the revision task spec receives the complete
