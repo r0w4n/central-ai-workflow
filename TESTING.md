@@ -1,5 +1,9 @@
 # Testing
 
+The check inventory, merge-gating status, per-suite disposition and
+cross-repository ownership are recorded in
+[docs/testing-strategy.md](docs/testing-strategy.md).
+
 Run the complete local suite from the repository root:
 
 ```sh

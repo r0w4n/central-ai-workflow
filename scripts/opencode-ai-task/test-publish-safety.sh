@@ -172,7 +172,7 @@ $GATE_OUT
 GATEOUT"
 
 # dedup with stubbed gh (no branch yet)
-PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/Rudiment \
+PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/example \
   bash "$here/dedup-check.sh" 5 && DEDUP_RC=0 || DEDUP_RC=$?
 check "dedup allows a fresh issue" "[ '$DEDUP_RC' -eq 0 ]"
 
@@ -206,7 +206,7 @@ export GH_TOKEN="$DUMMY_TOKEN"
 : >"$tmp/gh-calls.log"
 PUBLISH_WORK="$PUBLISH_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" RUN_URL="https://stub.invalid/run/1" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE3" RUN_URL="https://stub.invalid/run/1" \
   PR_BODY_FILE="$tmp/e2e-pr-body.md" \
   bash "$here/publish-pr.sh" >"$tmp/publish.out" 2>"$tmp/publish.err" && PRC=0 || PRC=$?
 check "publication succeeds for a valid artifact" "[ '$PRC' -eq 0 ]"
@@ -248,7 +248,7 @@ ARTIFACT_DIR="$tmp/e2e-validated" TRUSTED_REPO="$TRUSTED" BASE_SHA="$BASE_SHA" \
 : >"$tmp/gh-calls.log"
 PUBLISH_WORK="$READY_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE4" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE4" \
   PR_DRAFT=false USING_APP_TOKEN=true \
   PR_BODY_FILE="$tmp/ready-pr-body.md" \
   bash "$here/publish-pr.sh" >"$tmp/ready.out" 2>"$tmp/ready.err" && RRC=0 || RRC=$?
@@ -264,7 +264,7 @@ mv "$tmp/e2e-validated/meta.json" "$tmp/meta.backup"
 : >"$tmp/gh-calls.log"
 PUBLISH_WORK="$tmp/badmeta-work" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE3" \
   bash "$here/publish-pr.sh" >/dev/null 2>"$tmp/badmeta.err" && BMRC=0 || BMRC=$?
 check "missing meta.json fails the publication" "[ '$BMRC' -ne 0 ]"
 check "missing meta.json fails before any push" \
@@ -279,7 +279,7 @@ printf '{"issue_number": "5", "branch": "ai/issue-9", "base_sha": "%s", "commit_
 : >"$tmp/gh-calls.log"
 PUBLISH_WORK="$tmp/badmeta-work" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE3" \
   bash "$here/publish-pr.sh" >/dev/null 2>"$tmp/badbranch.err" && MMRC=0 || MMRC=$?
 check "malformed metadata fails the publication" "[ '$MMRC' -ne 0 ]"
 check "malformed metadata fails before any push" \
@@ -302,7 +302,7 @@ chmod +x "$tmp/fake-bin/gh"
 : >"$tmp/gh-calls2.log"
 PUBLISH_WORK="$PUBLISH_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE3" \
   bash "$here/publish-pr.sh" >"$tmp/prfail.out" 2>"$tmp/prfail.err" && PFRC=0 || PFRC=$?
 check "PR creation failure fails the publication" "[ '$PFRC' -ne 0 ]"
 check "failed PR creation preserves the branch for publication recovery" \
@@ -314,13 +314,13 @@ cat >"$tmp/fake-bin/gh" <<'FAKEGH'
 #!/bin/sh
 case "$1 $2" in
   "pr create") exit 1 ;;
-  "pr list"|"pr view") echo 'https://github.com/r0w4n/Rudiment/pull/42' ;;
+  "pr list"|"pr view") echo 'https://github.com/r0w4n/example/pull/42' ;;
   *) exit 1 ;;
 esac
 FAKEGH
 PUBLISH_WORK="$PUBLISH_WORK" ARTIFACT_DIR="$tmp/e2e-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$BASE_SHA" DEFAULT_BRANCH=main \
-  REPOSITORY=r0w4n/Rudiment REMOTE_URL="$BARE3" \
+  REPOSITORY=r0w4n/example REMOTE_URL="$BARE3" \
   bash "$here/publish-pr.sh" >"$tmp/prrecover.out" 2>"$tmp/prrecover.err" && PFRC=0 || PFRC=$?
 check "lost PR-create response recovers the existing PR" "[ '$PFRC' -eq 0 ]"
 check "recovered PR retains its branch" "git -C '$BARE3' show-ref --verify -q refs/heads/ai/issue-5"
@@ -336,12 +336,12 @@ case "\$1 \$2" in
 esac
 FAKEGH
 chmod +x "$tmp/fake-bin/gh"
-FAKE_BRANCH=1 FAKE_PRS=1 PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/Rudiment \
+FAKE_BRANCH=1 FAKE_PRS=1 PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/example \
   bash "$here/dedup-check.sh" 5 >/dev/null 2>&1 && DEDUP2_RC=0 || DEDUP2_RC=$?
 check "duplicate request is skipped (dedup exit 3)" "[ '$DEDUP2_RC' -eq 3 ]"
 
 # Stale branch (exists without an open PR) must surface an error (exit 2).
-FAKE_BRANCH=1 FAKE_PRS=0 PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/Rudiment \
+FAKE_BRANCH=1 FAKE_PRS=0 PATH="$tmp/fake-bin:$PATH" GITHUB_REPOSITORY=r0w4n/example \
   bash "$here/dedup-check.sh" 5 >/dev/null 2>&1 && DEDUP3_RC=0 || DEDUP3_RC=$?
 check "stale branch surfaces an error (dedup exit 2)" "[ '$DEDUP3_RC' -eq 2 ]"
 
