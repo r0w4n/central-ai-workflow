@@ -24,6 +24,44 @@ Optional inputs and their defaults are declared in each workflow's
 `on.workflow_call` block; a consumer must not assume an input that is not
 declared there.
 
+## Consumer configuration ownership
+
+One value has one authoritative owner. Central interprets and validates generic
+inputs; the consumer declares project-specific choices in its caller workflows
+or native repository settings.
+
+| Value | Owner | Mechanism | Validation |
+| --- | --- | --- | --- |
+| Automation PR author | Consumer | Literal `automation_pr_author` in every Central caller | Must be identical everywhere; a mismatch fails the configuration check |
+| Approved base branch | Consumer (native) | `github.event.repository.default_branch` | Literal-base drift is a configuration-check failure |
+| Required check names | Consumer | Repository variable `AI_REQUIRED_CHECKS` with a documented literal fallback while the variable is unset | Every caller must agree; the check compares them with the native ruleset contexts |
+| Remediation attempt budget | Consumer | `remediation_max_attempts` (Central default `3`) | Must be one value across callers that declare it |
+| Review / merge opt-ins | Consumer | Explicit booleans (`sync_before_review`, `auto_merge`, `handover_recovery`, `publish_native_statuses`, `dependabot_revision_enabled`) | Central validates the consequences; never inferred |
+| Caller permissions | Consumer | Per-job `permissions:` | Static caller/interface check |
+
+`scripts/consumer-config/check.py` validates a consumer checkout:
+
+```sh
+python3 scripts/consumer-config/check.py --default-branch main \
+  --repository owner/repo .github/workflows/*.yml
+```
+
+It fails closed for conflicting, malformed, empty or duplicate values, and for
+divergence between the required checks and the native policy contexts (missing
+or extra). `--repository` reads the live `AI_REQUIRED_CHECKS` value and every
+applicable ruleset plus classic protection; the checker refuses to guess when
+the effective variable or the complete native policy cannot be read. When the ruleset cannot be read it says so explicitly rather
+than assuming native protection matches; pass `--ruleset` with an exported
+ruleset JSON where `administration: read` is unavailable. Missing values never
+silently drop a mandatory check: the Central review gate validates the
+`required_checks` input itself and refuses to proceed on an empty or malformed
+list.
+
+Minimal onboarding for a new consumer is therefore: default branch configured,
+one automation App identity, one repository variable (or explicit input) for the
+required checks, explicit review/merge opt-ins, and caller permissions that
+match the interface table above. No new configuration format is introduced.
+
 ## Release model
 
 - **Default: follow protected central `main`.** This is the owner's preferred
