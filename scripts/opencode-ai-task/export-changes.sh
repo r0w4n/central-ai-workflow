@@ -77,7 +77,9 @@ if ! git merge-base --is-ancestor "${BASE_SHA}" "${BRANCH}"; then
 fi
 
 COMMIT_COUNT="$(git rev-list --count "${PATCH_BASE}..${BRANCH}")"
-[ "${COMMIT_COUNT}" -ge 1 ] || fail "no commits were made on ${BRANCH}"
+if [ "${COMMIT_COUNT}" -eq 0 ]; then
+  require_unchanged_checkpoint || fail "no commits were made on ${BRANCH}"
+fi
 
 # Merge commits cannot be represented by format-patch; require linear history.
 MERGES="$(git rev-list --merges "${PATCH_BASE}..${BRANCH}" | wc -l | tr -d ' ')"
