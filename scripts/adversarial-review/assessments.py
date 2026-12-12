@@ -6,6 +6,10 @@ import re
 MARKER = re.compile(r"<!-- central-ai-assessments v=1 claim=([1-9][0-9]*) head=([0-9a-f]{40}) base=([0-9a-f]{40}) context=([0-9a-f]{64}) policy=([0-9a-f]{40}) -->")
 
 
+class AcceptancePolicyError(ValueError):
+    """Static trusted acceptance-history rejection, safe for diagnostics."""
+
+
 def criterion_id(row):
     source = row["source"].strip().casefold()
     requirement = " ".join(row["requirement"].split()).casefold()
@@ -31,7 +35,7 @@ def record(obj, claim, head, base, context, policy, tree, fingerprints,
                      "evidence": row["evidence"], "correction": row["correction"],
                      "files": cited, "head_bound": not bool(cited)})
     if len({r["id"] for r in rows}) != len(rows):
-        raise ValueError("Duplicate acceptance criterion ID")
+        raise AcceptancePolicyError("Duplicate acceptance criterion ID")
     marker = f"<!-- central-ai-assessments v=1 claim={claim} head={head} base={base} context={context} policy={policy} -->"
     telemetry = {"review_mode": mode, "assessment_counts": counts,
                  "verdict_change_reasons": [r["evidence"][:1000] for r in rows
@@ -109,22 +113,22 @@ def transition(previous, current, context, policy, fingerprints=None, head=None)
     old = {r["id"]: r for r in previous["criteria"]}
     new = {criterion_id(r): r for r in current["requirements"]}
     if len(new) != len(current["requirements"]):
-        raise ValueError("Duplicate acceptance criterion ID")
+        raise AcceptancePolicyError("Duplicate acceptance criterion ID")
     if previous["context"] != context or previous["policy"] != policy:
         # A changed issue, owner feedback or policy invalidates every prior
         # assessment. The reviewer must enumerate requirements again.
         return {"retained": 0, "reassessed": len(new), "invalidated": len(old)}
     if not old.keys() <= new.keys():
-        raise ValueError("Previous acceptance criterion omitted or reclassified")
+        raise AcceptancePolicyError("Previous acceptance criterion omitted or reclassified")
     current_findings = {finding_id(f) for f in current["findings"]}
     narrative = "\n".join([r["evidence"] for r in current["requirements"]] + current["limitations"])
     for ident in previous["finding_ids"]:
         if ident not in current_findings and f"Finding resolved: {ident}" not in narrative:
-            raise ValueError("Prior finding omitted without explicit resolution evidence")
+            raise AcceptancePolicyError("Prior finding omitted without explicit resolution evidence")
     changed = [key for key in old if old[key]["status"] != new[key]["status"]]
     for key in changed:
         if "Assessment changed:" not in new[key]["evidence"]:
-            raise ValueError("Changed acceptance status needs an explicit evidence-based reason")
+            raise AcceptancePolicyError("Changed acceptance status needs an explicit evidence-based reason")
     stale = set()
     if fingerprints is not None and head is not None:
         stale = {key for key, row in old.items()
