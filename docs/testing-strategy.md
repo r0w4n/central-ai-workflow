@@ -37,6 +37,7 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_review_event_recovery.py` | Real controller loop under fault injection (lost POST, failed worker, duplicates, base/head changes) | Retain |
 | `test_validation_eligibility.py` | Shared validation-eligibility metadata truth table, completed-push safety and YAML wiring boundary | Retain |
 | `test_consumer_config.py` | Consumer configuration ownership: agreement across callers, variable fallbacks, malformed values and native ruleset divergence | Retain |
+| `test_preview_publication.py` | Preview artifact validation (symlinks, Git metadata, bounds, required/forbidden paths), target allowlisting, exact-head/closed refusal, comment ownership, idempotent cleanup and workflow wiring | Retain |
 | `test_workflow_queues.py` | Concurrency queue enum and cancellation constraints | Retain |
 
 ## Shell suites (34 files)
