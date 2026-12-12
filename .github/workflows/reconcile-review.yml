@@ -152,6 +152,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
+          permission-issues: write
       - name: Check issue closure capability backoff
         id: closure-gate
         env:
