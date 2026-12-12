@@ -79,6 +79,19 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py prepare
+      - name: Report independent review start
+        if: steps.prepare.outputs.comment_id != ''
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_VARIANT: high
+          AUTO_REVIEW_ROUND: 1
+          DELIVERY_NEXT: the independent reviewer evaluates the exact pinned snapshot
+        with:
+          mode: reconcile
+          stage: independent-review
+          pr-number: ${{ inputs.pr_number }}
   draft1:
     name: Return PR to draft after review is required
     needs: prepare1
@@ -350,6 +363,43 @@ jobs:
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
           EXPECTED_AUTO_MERGE: ${{ steps.final.outputs.auto_merge }}
         run: python3 automation/scripts/adversarial-review/handover.py
+      - name: Report independent review outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_REVIEW_ROUND: ${{ steps.final.outputs.round || 1 }}
+          DELIVERY_REASON: ${{ steps.final.outcome != 'success' && 'final review evidence could not be revalidated' || steps.final.outputs.handover == 'true' && 'independent review passed and handover was authorised' || 'independent review completed without automatic handover' }}
+          DELIVERY_NEXT: ${{ steps.final.outputs.handover == 'true' && 'human review and approval' || 'inspect the review status, findings and recovery evidence' }}
+        with:
+          mode: stage
+          stage: independent-review
+          status: ${{ steps.final.outcome == 'success' && (steps.final.outputs.handover == 'true' && 'succeeded' || 'waiting') || steps.final.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+      - name: Report handover outcome
+        if: steps.final.outputs.handover == 'true'
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_REVIEW_ROUND: ${{ steps.final.outputs.round || 1 }}
+          DELIVERY_REASON: verified pull request marked ready for human review
+          DELIVERY_NEXT: human approval under the consumer's branch protection
+        with:
+          mode: stage
+          stage: handover
+          status: succeeded
+      - name: Reconcile bounded review execution
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_REVIEW_ROUND: ${{ steps.final.outputs.round || 1 }}
+        with:
+          mode: reconcile
+          stage: independent-review
+          pr-number: ${{ inputs.pr_number }}
 
   merge:
     name: Trusted automatic squash merge
@@ -407,6 +457,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-issues: write
       - name: Recheck review, CI, protection and exact head before native merge
+        id: merge
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
@@ -427,6 +478,18 @@ jobs:
           REQUEST2: ${{ needs.prepare2.outputs.comment_id }}
           REQUEST3: ${{ needs.prepare3.outputs.comment_id }}
         run: python3 automation/scripts/adversarial-review/merge.py
+      - name: Report merge outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'trusted native merge completed' || 'trusted merge did not complete; inspect the job evidence' }}
+          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'issue closure and cleanup reconciliation' || 'inspect branch protection, review and exact-head evidence' }}
+        with:
+          mode: stage
+          stage: merge
+          status: ${{ steps.merge.outcome == 'success' && 'succeeded' || steps.merge.outcome == 'skipped' && 'skipped' || steps.merge.outcome == 'cancelled' && 'cancelled' || 'failed' }}
   publish_status:
     name: Publish native review and delivery statuses
     needs: final

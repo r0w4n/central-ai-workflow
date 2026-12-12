@@ -424,6 +424,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -454,3 +455,15 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py publish
+      - name: Reconcile independent review worker execution
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_VARIANT: high
+          AUTO_REVIEW_ROUND: ${{ inputs.auto_round }}
+        with:
+          mode: reconcile
+          stage: independent-review
+          pr-number: ${{ inputs.pr_number }}

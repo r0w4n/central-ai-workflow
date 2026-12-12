@@ -307,6 +307,48 @@ else
   ok "the implementation job still has no write permissions"
 fi
 
+# --- Deterministic delivery reporting ------------------------------------------
+report_action="$root/.github/actions/delivery-status/action.yml"
+if [ -f "$report_action" ] && grep -q 'using: composite' "$report_action"; then
+  ok "the reusable delivery reporter is a composite action"
+else
+  ko "the reusable delivery reporter is a composite action"
+fi
+assert_not_in "$report_action" "reporting never receives a model credential" \
+  'OPENCODE_API_KEY|OPENAI_API_KEY'
+assert_in "$workflow" "early implementation start is reported" \
+  'stage: implementation'
+assert_in "$workflow" "artifact validation is reported" \
+  'stage: artifact-validation'
+assert_in "$workflow" "publication is reported" \
+  'stage: publication'
+assert_in "$workflow" "a final trusted job reconciles reporting" \
+  'Reconcile final task execution evidence'
+assert_in "$workflow" "reporting runs in a dedicated trusted job" \
+  '^  report:'
+tb="$(job_block implement)"
+if sed -n "${tb%% *},${tb##* }p" "$workflow" | grep -q 'delivery-status'; then
+  ko "the untrusted implementation job never writes delivery status"
+else
+  ok "the untrusted implementation job never writes delivery status"
+fi
+assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports review and handover" \
+  'stage: independent-review'
+assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports merge" \
+  'stage: merge'
+assert_in "$root/.github/workflows/adversarial-review.yml" "the review worker reconciles its execution" \
+  'Reconcile independent review worker execution'
+assert_in "$root/.github/workflows/sync-ready-prs.yml" "branch synchronisation reports meaningful outcomes" \
+  'Report branch synchronisation outcome'
+assert_in "$root/.github/workflows/reconcile-review.yml" "recovery reports reconciliation and merge" \
+  'stage: reconciliation'
+assert_in "$here/../branch-sync/sync.py" "branch synchronisation exposes its outcome" \
+  'out.write\(f"action='
+assert_in "$here/../delivery-report/delivery-status.sh" "reporting without a PR is a no-op" \
+  'issue-level reporting remains authoritative'
+assert_not_in "$here/../delivery-report/report.py" "reporting never merges or dispatches work" \
+  'gh pr merge|workflow.*dispatch'
+
 # --- Agent working directory ----------------------------------------------------
 assert_in "$workflow" "target checkout is the runner workspace root" \
   'path: \.$'

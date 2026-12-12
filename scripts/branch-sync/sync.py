@@ -61,6 +61,10 @@ def base_tip():
 
 def outcome(n, state, detail):
     print(f"PR #{n}: {state}: {detail}")
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a") as out:
+            out.write(f"action={state}\ndetail={detail}\n")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             out.write(f"PR #{n}: **{state}** — {detail}\n")

@@ -19,6 +19,12 @@ write token must never be available to the model process.
 - Only trusted jobs receive the publication App token for draft transitions.
   They verify the exact PR snapshot with the Actions token before using the
   App token for the state change. The agent runner never receives that token.
+- Operational delivery reporting runs only in trusted jobs that already hold
+  a pull-request write token. The shared reporter writes one marker-owned
+  status comment from native Actions evidence. It receives no model
+  credential, cannot edit authoritative review/revision/remediation records,
+  and has no merge or dispatch capability. The agent runner never invokes it,
+  including in steps after the agent.
 - Authorisation completes before any model or model secret is used. The
   `r0w4n` author/trigger policy is centrally owned. Implementations start only
   on an explicit Backlog -> Todo move, an authorised `ai-task` label event, or
@@ -121,8 +127,9 @@ write token must never be available to the model process.
 - Validation uses a fresh pinned target checkout and trusted central script.
   It disables hooks and credential helpers before applying patches, performs
   text and resulting-tree checks, and regenerates the validated artifact.
-- `.github/`, `.githooks/`, `.gitmodules`, Git-internal paths, and the legacy
-  `scripts/opencode-ai-task/` path are protected. Symlinks, submodules, path
+- `.github/`, `.githooks/`, `.gitmodules`, Git-internal paths, the legacy
+  `scripts/opencode-ai-task/` path and the shared `scripts/delivery-report/`
+  path are protected. Symlinks, submodules, path
   traversal, malformed patches, unexpected merge commits in the patch series,
   and metadata mismatches fail closed. A separate trusted publication step
   creates the validated conflict-resolution merge commit.

@@ -1,0 +1,44 @@
+name: Central AI delivery status
+description: >-
+  Publish one idempotent operational delivery-status record to the sticky pull
+  request comment. Observational only; never authorises or changes delivery.
+inputs:
+  mode:
+    description: start, stage or reconcile
+    required: true
+  stage:
+    description: Delivery stage name (for example implementation or merge)
+    required: true
+  status:
+    description: Explicit status for stage mode
+    required: false
+    default: ''
+  pr-number:
+    description: Pull request number; defaults to the PR_NUMBER environment
+    required: false
+    default: ''
+  reason:
+    description: Concise known failure or blocking reason
+    required: false
+    default: ''
+  next:
+    description: Known expected next action
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Publish operational delivery status
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        STAGE_NAME: ${{ inputs.stage }}
+        STATUS_VALUE: ${{ inputs.status }}
+        INPUT_PR: ${{ inputs.pr-number }}
+        DELIVERY_REASON: ${{ inputs.reason }}
+        DELIVERY_NEXT: ${{ inputs.next }}
+      run: |
+        set -euo pipefail
+        if [ -n "${INPUT_PR}" ]; then export PR_NUMBER="${INPUT_PR}"; fi
+        bash "${GITHUB_ACTION_PATH}/../../../scripts/delivery-report/delivery-status.sh" \
+          "${MODE}" "${STAGE_NAME}" "${STATUS_VALUE}"

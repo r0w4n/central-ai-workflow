@@ -367,6 +367,17 @@ the same `workflow_dispatch` inputs as a normal implementation run. Passing CI
 on an incomplete checkpoint is never treated as evidence that the acceptance
 criteria are satisfied.
 
+## Operational delivery reporting
+
+Trusted stages maintain one sticky operational status comment per pull request
+through a shared composite action and `scripts/delivery-report/`. It reports the
+current stage, active and recent jobs, failures, waiting/blocked work and direct
+workflow/job links from native GitHub execution evidence. It never invokes a
+model, dispatches work or changes merge eligibility, and it runs only in
+trusted jobs that already hold a pull-request write token. See
+[deterministic delivery reporting](docs/delivery-reporting.md) for the state
+model, stage coverage, security constraints and known validation gaps.
+
 ## Review feedback and repeated revisions
 
 Consumers forward `issue_comment: created` events to the reusable workflow. On
