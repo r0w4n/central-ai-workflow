@@ -599,6 +599,7 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
+      actions: read
     outputs:
       pr_number: ${{ steps.lifecycle.outputs.pr_number }}
       pr_url: ${{ steps.lifecycle.outputs.pr_url }}
@@ -661,6 +662,20 @@ jobs:
         run: |
           set -euo pipefail
           bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh prepare | tee -a "${GITHUB_OUTPUT}"
+      - name: Report early draft pull request and implementation start
+        if: steps.lifecycle.outputs.pr_number != '' && steps.lifecycle.outputs.pr_number != '0'
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          AUTO_REVIEW_ROUND: 0
+          DELIVERY_NEXT: the implementation agent starts from the pinned head
+        with:
+          mode: reconcile
+          stage: implementation
+          pr-number: ${{ steps.lifecycle.outputs.pr_number }}
 
   implement:
     name: C. Implement with OpenCode
@@ -1399,6 +1414,7 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
+      actions: read
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
@@ -1518,6 +1534,57 @@ jobs:
           else
             bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh completed
           fi
+      - name: Report implementation outcome
+        if: always() && needs.authorise.outputs.task_mode == 'implementation' && steps.publish_result.outputs.implementation_outcome != ''
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          DELIVERY_REASON: ${{ steps.publish_result.outputs.implementation_outcome == 'completed' && 'implementation complete and validated' || 'incomplete checkpoint preserved for automatic continuation' }}
+          DELIVERY_NEXT: ${{ steps.publish_result.outputs.implementation_outcome == 'completed' && 'consumer CI and independent review' || 'bounded implementation continuation from the checkpoint' }}
+        with:
+          mode: stage
+          stage: implementation
+          status: ${{ steps.publish_result.outputs.implementation_outcome == 'completed' && 'succeeded' || 'waiting' }}
+      - name: Report artifact validation outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+          DELIVERY_REASON: ${{ needs.validate.result == 'success' && 'validated artifact accepted' || 'artifact validation did not succeed' }}
+        with:
+          mode: stage
+          stage: artifact-validation
+          status: ${{ needs.validate.result == 'success' && 'succeeded' || needs.validate.result == 'cancelled' && 'cancelled' || 'failed' }}
+      - name: Report publication outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+          DELIVERY_REASON: ${{ steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'incomplete checkpoint preserved off the pull-request branch' || steps.publish_result.outputs.implementation_completed == 'true' && 'completed implementation published to the early draft pull request' || 'trusted publication did not complete; inspect the workflow run' }}
+          DELIVERY_NEXT: ${{ steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'automatic bounded implementation continuation' || 'consumer CI and independent review' }}
+        with:
+          mode: stage
+          stage: publication
+          status: ${{ steps.publish_result.outcome == 'success' && 'succeeded' || steps.publish_result.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+      - name: Reconcile task delivery report
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+        with:
+          mode: reconcile
+          stage: ${{ needs.authorise.outputs.task_mode == 'remediation' && 'ci-remediation' || needs.authorise.outputs.task_mode }}
       - name: Record completed revision on the pull request
         id: revision_complete
         if: needs.authorise.outputs.task_mode == 'revision' && (needs.implement.result == 'success' || needs.implement.outputs.checkpoint_ready == 'true')
@@ -1834,15 +1901,33 @@ jobs:
             payload="$(jq -n --arg ref "${DEFAULT_BRANCH}" --arg issue "${ISSUE_NUMBER}" \
               '{ref:$ref,inputs:{task_mode:"implementation",issue_number:$issue,dry_run:"false"}}')"
             if gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input - <<<"${payload}"; then
+              echo "resume_dispatched=true" >>"${GITHUB_OUTPUT}"
               echo "::notice::Dispatched automatic implementation continuation for issue #${ISSUE_NUMBER} (attempt ${ATTEMPT} of ${MAX_ATTEMPTS})."
               exit 0
             fi
             blocked_reason="the automatic continuation dispatch failed; the checkpoint and draft pull request were preserved"
           fi
+          echo "blocked=true" >>"${GITHUB_OUTPUT}"
+          echo "blocked_reason=${blocked_reason}" >>"${GITHUB_OUTPUT}"
           REASON="${blocked_reason}" WORK_HEAD="${CHECKPOINT_HEAD:-${PR_HEAD}}" \
             bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh blocked ||
             echo "::warning::Could not record the implementation blocker on the pull request."
           echo "::notice::Implementation continuation stopped: ${blocked_reason}"
+
+      - name: Report implementation continuation state
+        if: steps.reconcile_implementation.outputs.resume_dispatched == 'true' || steps.reconcile_implementation.outputs.blocked == 'true'
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          DELIVERY_REASON: ${{ steps.reconcile_implementation.outputs.resume_dispatched == 'true' && 'automatic bounded implementation continuation dispatched' || steps.reconcile_implementation.outputs.blocked_reason }}
+          DELIVERY_NEXT: ${{ steps.reconcile_implementation.outputs.resume_dispatched == 'true' && 'the continuation run reports its own progress' || 'inspect the workflow run and resume with an owner dispatch if appropriate' }}
+        with:
+          mode: stage
+          stage: implementation
+          status: ${{ steps.reconcile_implementation.outputs.resume_dispatched == 'true' && 'waiting' || 'blocked' }}
 
       - name: Comment on the source issue
         if: needs.authorise.outputs.task_mode == 'implementation' && steps.reconcile_implementation.outputs.completed != 'true'
@@ -1858,3 +1943,42 @@ jobs:
           DIAGNOSTIC_INCOMPLETE: ${{ needs.implement.outputs.diagnostic_incomplete }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/notify-failure.sh
+
+  report:
+    name: F. Reconcile delivery reporting
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    needs: [authorise, prepare, implement, validate, publish, notify]
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: read
+    steps:
+      - name: Check out trusted central automation
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify trusted automation revision
+        env:
+          AUTOMATION_REPO: ${{ github.workspace }}/automation
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Reconcile final task execution evidence
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+        with:
+          mode: reconcile
+          stage: ${{ needs.authorise.outputs.task_mode == 'remediation' && 'ci-remediation' || needs.authorise.outputs.task_mode }}
+          pr-number: ${{ needs.prepare.outputs.pr_number || needs.authorise.outputs.pr_number }}

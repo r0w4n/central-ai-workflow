@@ -10,7 +10,7 @@ reliability programme.
 | Check | Workflow | Merge-gating | What it proves | Disposition |
 | --- | --- | --- | --- | --- |
 | `review-policy` | `adversarial-review-tests.yml` | **Required** by the central ruleset | 182 Python contract/regression tests plus the feedback-classifier smoke checks | Retain |
-| `OpenCode AI task security regression tests` | `opencode-ai-task-tests.yml` | **Required** by the central ruleset | Pinned actionlint with documented exclusions, queue-policy validation, shell syntax and 33 shell regression suites on Ubuntu | Retain |
+| `OpenCode AI task security regression tests` | `opencode-ai-task-tests.yml` | **Required** by the central ruleset | Pinned actionlint with documented exclusions, queue-policy validation, shell syntax and 35 shell regression suites on Ubuntu | Retain |
 
 Both required checks are consumer-neutral: they run only central code and
 fixtures. No browser, Playwright, preview or application build runs in Central.
@@ -53,6 +53,10 @@ They cover the same trusted boundaries at the process level:
 - **Model, setup and Graphify:** `test-model-selection`, `test-consumer-setup-actions`,
   `test-repository-independence`, `test-workflow`, `test-ci-retry`,
   `test-graphify-context`.
+- **Delivery reporting:** `tests/test_delivery_report.py` and
+  `test-delivery-status` cover the sticky status state machine, stale and
+  concurrent merges, authoritative run reconciliation, API failure isolation
+  and the stable shell interface.
 
 Disposition: retain. The real-world Rudiment PR #44 comment remains an explicit
 historical regression fixture in `test-feedback-classify` and `test-revision`.

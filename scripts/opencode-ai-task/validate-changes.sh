@@ -168,7 +168,7 @@ if [ "$PATCH_BASE" != "$BASE_SHA" ]; then
 fi
 
 PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${PATCH_BASE}..${BRANCH}" -- \
-  .github/ .githooks/ scripts/opencode-ai-task/ || true)"
+  .github/ .githooks/ scripts/opencode-ai-task/ scripts/delivery-report/ || true)"
 if [ -n "${PROTECTED}" ]; then
   echo "::error::The implementation modifies protected CI, hook or automation security paths:" >&2
   echo "${PROTECTED}" >&2

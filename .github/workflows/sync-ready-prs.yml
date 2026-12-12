@@ -92,6 +92,19 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
           python3 automation/scripts/branch-sync/sync.py run
+      - name: Report branch synchronisation outcome
+        if: always() && (steps.sync.outcome == 'failure' || (steps.sync.outputs.action != '' && steps.sync.outputs.action != 'current' && steps.sync.outputs.action != 'skipped'))
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_REASON: ${{ steps.sync.outcome == 'failure' && 'branch synchronisation did not complete; inspect the job log' || steps.sync.outputs.detail }}
+          DELIVERY_NEXT: ${{ steps.sync.outputs.action == 'updated' && 'consumer CI and review run against the new merge commit' || steps.sync.outputs.action == 'conflicted' && 'bounded conflict remediation was requested' || steps.sync.outputs.action == 'deferred' && 'wait for the owning AI work to finish' || 'inspect the synchronisation job evidence' }}
+        with:
+          mode: stage
+          stage: branch-sync
+          status: ${{ steps.sync.outcome == 'failure' && 'failed' || steps.sync.outputs.action == 'updated' && 'succeeded' || steps.sync.outputs.action == 'conflicted' && 'blocked' || 'waiting' }}
+          pr-number: ${{ matrix.pr }}
       - name: Dispatch bounded AI conflict remediation
         if: steps.sync.outputs.conflict == 'true'
         env:

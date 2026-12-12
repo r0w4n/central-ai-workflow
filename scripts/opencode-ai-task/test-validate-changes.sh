@@ -142,6 +142,14 @@ make_artifact "$tmp/art3" "$TRUSTED"
 run_validate "$tmp/art3" "$TRUSTED"
 check_reject "change under .githooks/ is rejected" "protected paths"
 
+# --- attack 3b: changes to shared delivery reporting must be rejected ---------
+TRUSTED="$tmp/trusted3b"
+BASE_SHA="$(make_trusted_repo "$TRUSTED")"
+agent_commit "$TRUSTED" "scripts/delivery-report/report.py" '# tampered'
+make_artifact "$tmp/art3b" "$TRUSTED"
+run_validate "$tmp/art3b" "$TRUSTED"
+check_reject "change under delivery reporting is rejected" "protected paths"
+
 # --- attack 4: patch planting a symlink must be rejected ----------------------
 TRUSTED="$tmp/trusted4"
 BASE_SHA="$(make_trusted_repo "$TRUSTED")"

@@ -1,0 +1,302 @@
+"""Behavioural tests for the deterministic delivery reporter."""
+import importlib.util
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("delivery_report", ROOT / "scripts/delivery-report/report.py")
+report = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(report)
+
+REPO = "r0w4n/central-ai-workflow"
+
+
+def args(**values):
+    base = dict(repo=REPO, pr=120, stage="implementation", run_id="100",
+                attempt="1", workflow="OpenCode AI task", job="implement",
+                run_url="https://github.com/r0w4n/central-ai-workflow/actions/runs/100",
+                job_url="", workflow_url="", model="opencode-go/subq-savant-1.4-free",
+                effort="high", round="1", reason="", next="", now="2026-12-12T10:00:00Z")
+    base.update(values)
+    return type("Args", (), base)()
+
+
+def record(stage="implementation", run_id=100, attempt=1, status="started",
+           job="", source="explicit", sequence=1, updated="2026-12-12T10:00:00Z",
+           reason="", next="", model="", duration=None):
+    return {"stage": stage, "status": status, "run_id": run_id, "attempt": attempt,
+            "workflow": "OpenCode AI task", "job": job, "source": source,
+            "started_at": updated, "completed_at": updated if status in
+            ("succeeded", "failed", "cancelled", "skipped") else None,
+            "duration": duration, "run_url": f"https://github.com/{REPO}/actions/runs/{run_id}",
+            "job_url": f"https://github.com/{REPO}/actions/runs/{run_id}/job/7" if job else "",
+            "model": model, "effort": "high" if model else "", "round": "",
+            "reason": reason, "next": next, "updated_at": updated, "sequence": sequence}
+
+
+def state(*records):
+    return {"v": 1, "pr": 120, "records": list(records)}
+
+
+class MergePolicy(unittest.TestCase):
+    def test_same_identity_keeps_higher_status_rank(self):
+        rows = report.merge_record([record(status="started", sequence=1)],
+                                   record(status="succeeded", sequence=1))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "succeeded")
+
+    def test_newer_sequence_wins_for_terminal_states(self):
+        rows = report.merge_record([record(status="succeeded", sequence=1)],
+                                   record(status="blocked", sequence=2, reason="budget"))
+        self.assertEqual(rows[0]["status"], "blocked")
+        self.assertEqual(rows[0]["reason"], "budget")
+
+    def test_explicit_blocker_survives_a_later_successful_run_reconcile(self):
+        rows = report.merge_record(
+            [record(status="blocked", source="explicit", sequence=1, reason="budget")],
+            record(status="succeeded", source="reconcile", sequence=2))
+        self.assertEqual(rows[0]["status"], "blocked")
+        self.assertEqual(rows[0]["reason"], "budget")
+
+    def test_older_execution_is_stale(self):
+        existing = [record(run_id=200, status="succeeded")]
+        self.assertTrue(report.is_stale(existing, record(run_id=100, status="failed")))
+        self.assertFalse(report.is_stale(existing, record(run_id=200, status="blocked", sequence=2)))
+        self.assertFalse(report.is_stale(existing, record(run_id=201, status="started")))
+
+    def test_job_records_do_not_replace_stage_summary(self):
+        rows = [record(status="succeeded"),
+                record(job="round 1 review", status="failed", run_id=100)]
+        latest = report.latest_per_stage(rows)
+        self.assertEqual(latest["implementation"]["status"], "succeeded")
+
+    def test_prune_is_bounded_and_retains_stage_summaries(self):
+        rows = [record(run_id=i, sequence=i) for i in range(1, 500)]
+        rows.append(record(run_id=1, status="blocked", stage="merge", sequence=999))
+        pruned = report.prune(rows)
+        self.assertLessEqual(len(pruned), report.MAX_RECORDS)
+        self.assertIn("merge", report.latest_per_stage(pruned))
+
+
+class StateFormat(unittest.TestCase):
+    def test_round_trip_and_wrong_pr_rejected(self):
+        body = report.render(state(record(status="succeeded")))
+        parsed = report.parse_state(body, 120)
+        self.assertEqual(parsed["pr"], 120)
+        self.assertEqual(parsed["records"][0]["status"], "succeeded")
+        self.assertIsNone(report.parse_state(body, 121))
+
+    def test_malformed_state_is_rejected_not_trusted(self):
+        body = "<!-- central-ai-delivery-status pr=120 -->\n<!-- central-ai-delivery-state v=1 !!! -->"
+        self.assertIsNone(report.parse_state(body, 120))
+        bad = report.marker(120) + "\n<!-- central-ai-delivery-state v=1 " + \
+            report.encode_state({"v": 1, "pr": 120, "records": [{"stage": "x", "status": "nonsense"}]}) + " -->"
+        self.assertEqual(report.parse_state(bad, 120)["records"], [])
+
+    def test_render_is_deterministic_for_identical_state(self):
+        value = state(record(status="failed", reason="tests failed", next="inspect the job"),
+                      record(stage="merge", run_id=101, status="waiting"))
+        self.assertEqual(report.render(value), report.render(value))
+
+    def test_encoded_state_fits_a_github_comment(self):
+        records = [record(run_id=i, sequence=i, status="succeeded",
+                          job=f"job {i}", duration=125,
+                          reason="a bounded failure reason") for i in range(1, 161)]
+        encoded = report.encode_state(state(*report.prune(records)))
+        self.assertLess(len(encoded), 60_000)
+        self.assertEqual(report.parse_state(report.marker(120) + "\n<!-- central-ai-delivery-state v=1 " + encoded + " -->", 120)["pr"], 120)
+
+    def test_render_exposes_required_fields(self):
+        value = state(
+            record(status="failed", reason="focused validation failed",
+                   next="inspect the job", model="opencode-go/subq-savant-1.4-free",
+                   duration=125),
+            record(stage="merge", run_id=101, status="waiting", reason="awaiting approval"))
+        body = report.render(value)
+        self.assertIn("https://github.com/r0w4n/central-ai-workflow/actions/runs/100", body)
+        self.assertIn("opencode-go/subq-savant-1.4-free#high", body)
+        self.assertIn("2m 5s", body)
+        self.assertIn("focused validation failed", body)
+        self.assertIn("inspect the job", body)
+        self.assertIn("awaiting approval", body)
+        self.assertIn("<!-- central-ai-delivery-state v=1 ", body)
+
+    def test_partial_execution_failure_is_visible(self):
+        value = state(record(status="started", job="", source="reconcile"),
+                      record(status="failed", job="round 1 review", source="reconcile",
+                             reason="review worker failed"))
+        body = report.render(value)
+        self.assertIn("round 1 review", body)
+        self.assertIn("review worker failed", body)
+
+    def test_explicit_record_is_a_stage_summary(self):
+        out = io.StringIO()
+        with patch.object(report, "verify_pr", return_value={}), redirect_stdout(out):
+            rc = report.main(["start", "--repo", REPO, "--pr", "120",
+                              "--stage", "implementation", "--run-id", "100",
+                              "--job", "prepare", "--dry-run"])
+        self.assertEqual(rc, 0)
+        row = json.loads(out.getvalue())
+        self.assertEqual(row["job"], "")
+        self.assertEqual(row["stage"], "implementation")
+
+
+class CommentPublication(unittest.TestCase):
+    def test_duplicate_event_is_a_no_op(self):
+        existing = {"id": 9, "body": report.render(state(record(sequence=1)))}
+        with patch.object(report, "load_comment", return_value=existing), \
+                patch.object(report, "write_comment") as write:
+            rc = report.commit_records(args(), [record(sequence=1)])
+        self.assertEqual(rc, 0)
+        write.assert_not_called()
+
+    def test_older_execution_cannot_overwrite_newer_comment(self):
+        newer = {"id": 9, "body": report.render(state(record(run_id=200, status="succeeded")))}
+        with patch.object(report, "load_comment", side_effect=[newer, newer]), \
+                patch.object(report, "write_comment") as write:
+            rc = report.commit_records(args(), [record(run_id=100, status="failed")])
+        self.assertEqual(rc, 0)
+        write.assert_not_called()
+
+    def test_concurrent_update_is_merged_before_write(self):
+        first = {"id": 9, "body": report.render(state(record(stage="implementation", run_id=100)))}
+        concurrent = {"id": 9, "body": report.render(state(
+            record(stage="implementation", run_id=100),
+            record(stage="merge", run_id=101, status="started")))}
+        converged = {"id": 9, "body": report.render(state(
+            record(stage="implementation", run_id=100),
+            record(stage="merge", run_id=101, status="started"),
+            record(stage="independent-review", run_id=102, status="started")))}
+        with patch.object(report, "load_comment",
+                          side_effect=[first, concurrent, concurrent, converged]), \
+                patch.object(report, "write_comment", return_value=9) as write:
+            rc = report.commit_records(
+                args(), [record(stage="independent-review", run_id=102, status="started")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(write.call_count, 2)
+        body = write.call_args.args[3]
+        self.assertIn("merge", body)
+        self.assertIn("independent-review", body)
+
+    def test_duplicate_bot_comments_update_only_the_newest(self):
+        rows = [{"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "body": report.marker(120)},
+                {"id": 2, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "body": report.marker(120)}]
+        with patch.object(report, "api_pages", return_value=rows), redirect_stderr(io.StringIO()):
+            self.assertEqual(report.load_comment(REPO, 120)["id"], 2)
+
+    def test_untrusted_comment_with_marker_is_ignored(self):
+        rows = [{"id": 1, "user": {"login": "someone", "type": "User"},
+                 "body": report.marker(120)},
+                {"id": 2, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "body": report.marker(120)}]
+        with patch.object(report, "api_pages", return_value=rows):
+            self.assertEqual(report.load_comment(REPO, 120)["id"], 2)
+
+
+class AuthoritativeReconciliation(unittest.TestCase):
+    def test_job_conclusions_map_to_reportable_states(self):
+        options = args()
+        run = {"name": "OpenCode AI task"}
+        cases = {
+            ("completed", "success"): "succeeded",
+            ("completed", "failure"): "failed",
+            ("completed", "timed_out"): "failed",
+            ("completed", "cancelled"): "cancelled",
+            ("completed", "skipped"): "skipped",
+            ("completed", "action_required"): "waiting",
+            ("in_progress", ""): "started",
+            ("queued", ""): "queued",
+        }
+        for (job_status, conclusion), expected in cases.items():
+            row = report.job_record(options, {"name": "job", "status": job_status,
+                                              "conclusion": conclusion,
+                                              "started_at": "2026-12-12T10:00:00Z",
+                                              "completed_at": "2026-12-12T10:02:05Z",
+                                              "html_url": "https://github.com/x/y/actions/runs/1/job/2"},
+                                    run)
+            self.assertEqual(row["status"], expected, (job_status, conclusion))
+            if expected in ("succeeded", "failed", "cancelled", "skipped"):
+                self.assertEqual(row["duration"], 125)
+            self.assertEqual(row["job_url"], "https://github.com/x/y/actions/runs/1/job/2")
+
+    def test_reconcile_reads_the_pinned_run_and_jobs(self):
+        run = {"id": 100, "name": "OpenCode AI task", "status": "completed",
+               "conclusion": "failure", "run_started_at": "2026-12-12T10:00:00Z",
+               "updated_at": "2026-12-12T10:05:00Z"}
+        jobs = [{"run_id": 100, "name": "A. Authorise", "status": "completed",
+                 "conclusion": "success", "started_at": "2026-12-12T10:00:00Z",
+                 "completed_at": "2026-12-12T10:01:00Z", "html_url": "https://github.com/x/y/actions/runs/100/job/1"},
+                {"run_id": 100, "name": "B. Implement", "status": "completed",
+                 "conclusion": "failure", "started_at": "2026-12-12T10:01:00Z",
+                 "completed_at": "2026-12-12T10:05:00Z", "html_url": "https://github.com/x/y/actions/runs/100/job/2"},
+                {"run_id": 999, "name": "other run", "status": "completed",
+                 "conclusion": "success"}]
+        captured = {}
+
+        def commit(options, records):
+            captured["records"] = records
+            return 0
+
+        with patch.object(report, "verify_pr", return_value={}), \
+                patch.object(report, "api_json", return_value=run), \
+                patch.object(report, "api_pages", return_value=jobs), \
+                patch.object(report, "commit_records", side_effect=commit):
+            self.assertEqual(report.reconcile(args(run_id="100")), 0)
+        rows = captured["records"]
+        self.assertTrue(any(r["job"] == "A. Authorise" and r["status"] == "succeeded" for r in rows))
+        self.assertTrue(any(r["job"] == "B. Implement" and r["status"] == "failed" for r in rows))
+        self.assertFalse(any(r["job"] == "other run" for r in rows))
+        self.assertTrue(any(r["job"] == "" and r["status"] == "failed" for r in rows))
+
+    def test_reconcile_requires_a_numeric_run(self):
+        with patch.object(report, "verify_pr", return_value={}):
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(report.main(["reconcile", "--repo", REPO, "--pr", "120",
+                                              "--stage", "implementation", "--run-id", "0"]), 0)
+
+
+class FailureIsolation(unittest.TestCase):
+    def test_api_failure_is_logged_and_does_not_fail(self):
+        stderr = io.StringIO()
+        with patch.object(report, "verify_pr", return_value={}), \
+                patch.object(report, "load_comment", side_effect=RuntimeError("HTTP 503")), \
+                redirect_stderr(stderr):
+            rc = report.main(["stage", "--repo", REPO, "--pr", "120",
+                              "--stage", "implementation", "--status", "failed",
+                              "--run-id", "100", "--now", "2026-12-12T10:00:00Z"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Delivery reporting skipped", stderr.getvalue())
+
+    def test_invalid_status_is_rejected_without_writing(self):
+        stderr = io.StringIO()
+        with patch.object(report, "verify_pr", return_value={}), \
+                patch.object(report, "load_comment") as load, redirect_stderr(stderr):
+            rc = report.main(["stage", "--repo", REPO, "--pr", "120",
+                              "--stage", "implementation", "--status", "invented",
+                              "--run-id", "100"])
+        self.assertEqual(rc, 0)
+        load.assert_not_called()
+
+    def test_unrelated_pull_request_is_refused(self):
+        unrelated = {"number": 999, "state": "open", "merged": False,
+                     "head": {"ref": "ai/issue-120", "repo": {"full_name": REPO}}}
+        with patch.object(report, "api_json", return_value=unrelated):
+            with self.assertRaises(ValueError):
+                report.verify_pr(REPO, 120, for_start=True)
+
+    def test_foreign_branch_is_refused(self):
+        wrong = {"number": 120, "state": "open", "merged": False,
+                 "head": {"ref": "feature/other", "repo": {"full_name": REPO}}}
+        with patch.object(report, "api_json", return_value=wrong):
+            with self.assertRaises(ValueError):
+                report.verify_pr(REPO, 120, for_start=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -43,7 +43,7 @@ if [ "$conflict" = true ]; then
   count=0
   while IFS= read -r -d '' path; do
     count=$((count + 1))
-    case "$path" in .github/*|.githooks/*|scripts/opencode-ai-task/*) exit 1 ;; esac
+    case "$path" in .github/*|.githooks/*|scripts/opencode-ai-task/*|scripts/delivery-report/*) exit 1 ;; esac
     [ -f "$path" ] && [ ! -L "$path" ]
     # Require all three regular-file stages (no add/delete, rename or mode conflicts).
     stages="$(git --literal-pathspecs ls-files -u -- "$path" | awk '{print $1 ":" $3}')"

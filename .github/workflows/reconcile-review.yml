@@ -173,6 +173,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-issues: write
       - name: Resume opted-in native merge after handover
+        id: merge
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
@@ -189,6 +190,32 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/merge.py
+      - name: Report reconciliation outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_REASON: merge recovery from a trusted handover record
+          DELIVERY_NEXT: inspect the merge evidence when recovery did not complete
+        with:
+          mode: stage
+          stage: reconciliation
+          status: ${{ steps.merge.outcome == 'success' && 'succeeded' || steps.merge.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+          pr-number: ${{ matrix.pr }}
+      - name: Report merge outcome
+        if: always()
+        continue-on-error: true
+        uses: ./automation/.github/actions/delivery-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'reconciled native merge completed' || 'reconciled merge did not complete' }}
+          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'issue closure and cleanup reconciliation' || 'inspect branch protection, review and exact-head evidence' }}
+        with:
+          mode: stage
+          stage: merge
+          status: ${{ steps.merge.outcome == 'success' && 'succeeded' || steps.merge.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+          pr-number: ${{ matrix.pr }}
   discover_status:
     if: >-
       github.event_name == 'schedule' ||
