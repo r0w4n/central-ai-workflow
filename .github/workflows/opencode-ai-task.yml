@@ -1253,6 +1253,8 @@ jobs:
       - name: Capture successful coding-agent changes
         id: capture
         if: steps.agent.outcome == 'success'
+        env:
+          RESUME_CHECKPOINT_SHA: ${{ needs.prepare.outputs.checkpoint_head }}
         run: bash "${TRUSTED_SCRIPTS}/capture-implementation.sh"
 
       - name: Checkpoint interrupted agent work
@@ -1312,6 +1314,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           AUTOMATION_SHA: ${{ job.workflow_sha }}
+          RESUME_CHECKPOINT_SHA: ${{ steps.capture.outcome == 'success' && needs.prepare.outputs.checkpoint_head || '' }}
         run: bash "${TRUSTED_SCRIPTS}/export-changes.sh"
 
       - name: Upload implementation artifact
@@ -1370,6 +1373,8 @@ jobs:
       COMMENT_ID: ${{ needs.authorise.outputs.comment_id }}
       BRANCH: ${{ needs.authorise.outputs.branch }}
       BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
+      PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
+      RESUME_CHECKPOINT_SHA: ${{ needs.implement.result == 'success' && needs.prepare.outputs.checkpoint_head || '' }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
@@ -1464,6 +1469,7 @@ jobs:
       IMPLEMENTATION_STATUS_COMMENT_ID: ${{ needs.prepare.outputs.status_comment_id }}
       PR_DRAFT: 'true'
       PR_CHECKPOINT: ${{ needs.implement.result != 'success' && 'true' || 'false' }}
+      RESUME_CHECKPOINT_SHA: ${{ needs.implement.result == 'success' && needs.prepare.outputs.checkpoint_head || '' }}
     steps:
       - name: Check out target repository at pinned base
         uses: actions/checkout@v7
