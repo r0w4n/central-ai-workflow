@@ -138,9 +138,8 @@ def report_lifecycle(p, engineering_result, delivery_result):
         report.refresh_lifecycle(p, json.loads(os.environ["REQUIRED_CHECKS"]), rows,
                                  os.environ["GITHUB_REPOSITORY"], engineering_result,
                                  delivery_result, hold, recovery)
-    except (ValueError, KeyError, TypeError, RuntimeError, OSError,
-            subprocess.SubprocessError, ImportError) as exc:
-        # Reporting must not change the existing native status decisions.
+    except Exception:
+        # The observational adapter is isolated from native status decisions.
         print("::warning::Lifecycle comment reconciliation failed", file=sys.stderr)
 
 

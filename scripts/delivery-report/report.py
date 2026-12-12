@@ -325,11 +325,16 @@ def identity(p):
             "base_ref": p["base"]["ref"]}
 
 
+def pr_state(p):
+    return "merged" if p.get("merged") else "open" if p.get("state") == "open" else "closed"
+
+
 def valid_snapshot(value):
     return (isinstance(value, dict)
             and all(isinstance(value.get(k), str) and SNAPSHOT_SHA.fullmatch(value[k])
                     for k in ("head", "base"))
             and isinstance(value.get("base_ref"), str)
+            and value.get("pr_state") in ("open", "closed", "merged")
             and isinstance(value.get("checks"), list) and len(value["checks"]) <= 50
             and all(isinstance(row, dict) and isinstance(row.get("name"), str)
                     and row.get("status") in CHECK_STATES
@@ -346,7 +351,7 @@ def same_identity(snapshot, p):
 
 
 def initial_snapshot(p):
-    return {**identity(p), "checks": [], "ci": "unknown",
+    return {**identity(p), "pr_state": pr_state(p), "checks": [], "ci": "unknown",
             "review": "unknown", "review_reason": "Awaiting reconciliation",
             "eligibility": "unknown", "eligibility_reason": "Awaiting reconciliation",
             "hold": "", "recovery": "", "observed_at": "",
@@ -419,7 +424,11 @@ def lifecycle_lines(snapshot, blockers):
     if not valid_snapshot(snapshot):
         return []
     ci, engineering, eligibility = (snapshot[k] for k in ("ci", "review", "eligibility"))
-    if snapshot["hold"]:
+    if snapshot["pr_state"] == "merged":
+        state, nxt = "Merged", "Delivery complete."
+    elif snapshot["pr_state"] == "closed":
+        state, nxt = "Closed", "No automatic delivery while the pull request is closed."
+    elif snapshot["hold"]:
         state, nxt = "Held", snapshot["hold"]
     elif blockers:
         state, nxt = "Blocked (last recorded Central blocker)", "Inspect the unresolved blocker below."
@@ -510,7 +519,7 @@ def render(state, workflow_url=""):
     if active:
         lines.append("**Active:** " + ", ".join(
             f"`{r.get('job')}` ({r.get('status')})" for r in active))
-    lines.append(f"**Updated:** {updated or now_iso()}")
+    lines.append(f"**Updated:** {updated or (snapshot.get('observed_at') or 'not yet observed' if has_snapshot else now_iso())}")
     lines.append("")
     lines.append("| Stage | Status | Latest | Duration | Model | Evidence |")
     lines.append("| --- | --- | --- | --- | --- | --- |")
@@ -700,20 +709,23 @@ def commit_records(args, incoming, snapshot=None):
                          and r.get("status") == "succeeded" for r in incoming)
         if snapshot is not None or valid_snapshot(previous) or initialize:
             live = verify_pr(repo, args.pr, for_start=False)
-            if live.get("state") == "open" and not live.get("merged"):
-                if snapshot is not None and not same_identity(snapshot, live):
-                    return 0  # Late reconciliation; never publish stale evidence.
-                if not same_identity(previous, live):
-                    state["snapshot"] = initial_snapshot(live)
-                if snapshot is not None:
-                    old = state["snapshot"]
-                    # Identical evidence does not churn the sticky comment.
-                    if ({k: v for k, v in snapshot.items() if k != "observed_at"} !=
-                            {k: v for k, v in old.items() if k != "observed_at"}):
-                        if not old.get("observed_at") or snapshot["observed_at"] >= old["observed_at"]:
-                            state["snapshot"] = snapshot
-            elif valid_snapshot(previous):
-                state.pop("snapshot", None)
+            pending = initial_snapshot(live)
+            if not same_identity(previous, live):
+                state["snapshot"] = pending
+            elif (previous["implementation_pending"] != pending["implementation_pending"]
+                  and pending["pr_state"] == "open"):
+                state["snapshot"] = pending
+            else:
+                state["snapshot"] = {**previous, "pr_state": pending["pr_state"]}
+            if (snapshot is not None and same_identity(snapshot, live)
+                    and pending["pr_state"] == "open"
+                    and snapshot["implementation_pending"] == pending["implementation_pending"]):
+                old = state["snapshot"]
+                # Identical evidence does not churn the sticky comment.
+                if ({k: v for k, v in snapshot.items() if k != "observed_at"} !=
+                        {k: v for k, v in old.items() if k != "observed_at"}):
+                    if not old.get("observed_at") or snapshot["observed_at"] >= old["observed_at"]:
+                        state["snapshot"] = snapshot
         records = state["records"]
         for record in incoming:
             if not is_stale(records, record):
@@ -722,11 +734,21 @@ def commit_records(args, incoming, snapshot=None):
         body = render(state, args.workflow_url)
         if existing is not None and (existing.get("body") or "") == body:
             return 0
+        if valid_snapshot(state.get("snapshot")):
+            live = verify_pr(repo, args.pr, for_start=False)
+            if (not same_identity(state["snapshot"], live)
+                    or state["snapshot"]["pr_state"] != pr_state(live)):
+                continue
         write_comment(repo, args.pr, existing, body)
         # A concurrent writer may have replaced the comment between the read
         # and the write. Verify our bounded records survived; retry if not.
         latest = load_comment(repo, args.pr)
         final = parse_state(latest.get("body"), args.pr) if latest else None
+        if valid_snapshot(state.get("snapshot")):
+            live = verify_pr(repo, args.pr, for_start=False)
+            if (not same_identity(state["snapshot"], live)
+                    or state["snapshot"]["pr_state"] != pr_state(live)):
+                continue
         if (final is not None and final.get("snapshot") == state.get("snapshot") and all(
                 any(record_key(row) == record_key(want) for row in final["records"])
                 for want in incoming)):

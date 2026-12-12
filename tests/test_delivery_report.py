@@ -414,6 +414,12 @@ class CurrentSnapshotTests(unittest.TestCase):
             report.commit_records(args(), [], snapshot={**snapshot, "observed_at": "2026-12-13T01:00:00Z"})
             write.assert_not_called()
 
+    def test_merged_snapshot_is_terminal_not_a_historical_blocker(self):
+        p = {**self.pr(), "state": "closed", "merged": True}
+        body = report.render({**state(record(status="blocked")), "snapshot": self.snapshot(p)})
+        self.assertIn("**Lifecycle:** Merged", body)
+        self.assertIn("Delivery complete", body)
+
     def test_failed_cancelled_and_skipped_are_not_passes(self):
         p = self.pr()
         for conclusion in ("failure", "cancelled", "skipped", "action_required", "neutral"):

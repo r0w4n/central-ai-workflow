@@ -98,7 +98,9 @@ opting into native statuses) reads configured required check runs for the exact
 HEAD and reuses its engineering-review and AI merge-eligibility decisions.
 Missing, skipped, cancelled and ambiguous duplicate checks are not passes.
 Explicit Central blockers remain visible; owner holds and recorded remediation
-are distinguished from ordinary CI waiting.
+are distinguished from ordinary CI waiting. A verified merged/closed PR takes
+precedence over historical blockers. Snapshot writes recheck live PR identity
+before and after publication; the existing bounded retry handles observed races.
 
 The view is observational and does not introduce a workflow, polling loop or
 model call. It refreshes on existing CI completion, base push, scheduled and
