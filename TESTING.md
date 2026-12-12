@@ -7,7 +7,7 @@ cross-repository ownership are recorded in
 Run the complete local suite from the repository root:
 
 ```sh
-for test_file in scripts/opencode-ai-task/test-*.sh; do
+for test_file in scripts/opencode-ai-task/test-*.sh scripts/delivery-report/test-*.sh; do
   bash "$test_file"
 done
 ```
@@ -16,6 +16,7 @@ Also run:
 
 ```sh
 bash -n scripts/opencode-ai-task/*.sh
+bash -n scripts/delivery-report/*.sh
 python3 scripts/check-workflow-queues.py .github/workflows/*.yml
 actionlint \
   -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
@@ -52,6 +53,13 @@ head. `test-workflow.sh` checks the 35-minute agent cap, recovery-step ordering,
 the prepare-before-implement ordering, checkpoint-branch isolation, bounded
 continuation dispatch, artifact gating, fresh validation, and forced draft
 status for recovery PRs.
+`tests/test_delivery_report.py` exercises the shared deterministic delivery
+reporter: state round trips, idempotent rendering, duplicate events, stale and
+concurrent updates, bounded pruning, PR association, workflow/job links,
+cancellation and timeout mapping, partial execution failure, API failure
+isolation and the authoritative run reconciliation.
+`scripts/delivery-report/test-delivery-status.sh` verifies the stable shell
+interface, the no-PR no-op and that a reporting failure cannot fail delivery.
 Consumer CI remains responsible for the full application test suite; the agent
 runs only focused checks while implementing.
 
