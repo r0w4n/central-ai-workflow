@@ -52,6 +52,13 @@ duration, links, model/effort, round, reason and next action.
 - **Stale protection.** A record from an older run cannot replace the current
   execution of a stage. Explicit terminal or blocked outcomes outrank a later
   generic run reconciliation.
+- **Blocker visibility.** An explicit blocked stage takes precedence over later
+  unrelated activity. The latest activity is displayed separately. Starting a
+  retry or observing a generic successful workflow does not resolve the blocker;
+  a newer explicit success for that stage does. Retain the relevant outcome
+  during state pruning. This is a reporting rule only, not merge eligibility.
+  Existing comments without a recorded blocker are not reconstructed by this
+  rule, and a stage must emit explicit success to clear its blocker.
 - **Concurrent protection.** The state is re-read and merged immediately before
   writing. A bounded record cap keeps the comment small.
 - **Correct association.** Publishing verifies the repository, PR number, head

@@ -125,7 +125,18 @@ def merge_record(records, incoming):
         if record_key(existing) != key:
             kept.append(existing)
             continue
-        if record_priority(incoming) >= record_priority(existing):
+        # A same-run observation cannot erase an explicit blocker. Only a
+        # newer explicit outcome can resolve or replace that decision.
+        if (not existing.get("job") and existing.get("source") == "explicit"
+                and existing.get("status") == "blocked"
+                and not (incoming.get("source") == "explicit"
+                         and incoming.get("status") in ("blocked", "succeeded"))):
+            kept.append(existing)
+        elif (not existing.get("job") and existing.get("source") == "explicit"
+                and existing.get("status") == "succeeded"
+                and incoming.get("status") in ("queued", "waiting", "started", "skipped")):
+            kept.append(existing)
+        elif record_priority(incoming) >= record_priority(existing):
             kept.append(incoming)
         else:
             kept.append(existing)
@@ -148,6 +159,29 @@ def latest_per_stage(records):
     return latest
 
 
+def explicit_outcomes(records):
+    """Keep the last explicit blocking decision or success for each stage.
+
+    A retry starting or a workflow merely concluding successfully is not
+    evidence that a previous explicit blocker has been resolved.
+    """
+    outcomes = {}
+    for row in records:
+        if row.get("job") or row.get("source") != "explicit":
+            continue
+        if row.get("status") not in ("blocked", "succeeded"):
+            continue
+        previous = outcomes.get(row["stage"])
+        if previous is None or record_priority(row) > record_priority(previous):
+            outcomes[row["stage"]] = row
+    return outcomes
+
+
+def unresolved_blockers(records):
+    return [row for row in explicit_outcomes(records).values()
+            if row["status"] == "blocked"]
+
+
 def is_stale(records, incoming):
     """True when this execution is older than the stage's current execution."""
     latest = latest_per_stage(records).get(incoming["stage"])
@@ -164,7 +198,10 @@ def prune(records):
     summaries = sorted(latest_per_stage(records).values(), key=record_priority, reverse=True)
     keep = []
     keys = set()
-    for record in summaries + ordered:
+    # Preserve explicit resolutions as well as blockers, so pruning cannot
+    # resurrect a resolved historical blocker.
+    anchors = list(explicit_outcomes(records).values())
+    for record in summaries + anchors + ordered:
         if len(keep) >= MAX_RECORDS:
             break
         key = record_key(record)
@@ -181,6 +218,7 @@ def bounded_state(state, limit=50_000):
     state = {**state, "records": records}
     while len(encode_state(state)) > limit and len(records) > 12:
         summaries = {record_key(r) for r in latest_per_stage(records).values()}
+        summaries.update(record_key(r) for r in explicit_outcomes(records).values())
         droppable = [r for r in records if record_key(r) not in summaries]
         if not droppable:
             break
@@ -271,15 +309,18 @@ def link(label, url):
 def current_records(records):
     """Records belonging to the latest execution of each stage."""
     latest = latest_per_stage(records)
-    keys = {run_key(record) for record in latest.values()}
-    return [record for record in records if run_key(record) in keys]
+    keys = {(record["stage"], run_key(record)) for record in latest.values()}
+    return [record for record in records if (record["stage"], run_key(record)) in keys]
 
 
 def render(state, workflow_url=""):
     records = state.get("records", [])
     latest = latest_per_stage(records)
     summaries = sorted(latest.values(), key=lambda r: record_priority(r), reverse=True)
-    current = summaries[0] if summaries else None
+    blockers = sorted(unresolved_blockers(records), key=record_priority, reverse=True)
+    failures = [row for row in summaries if row["status"] in ("blocked", "failed", "cancelled")]
+    latest_activity = summaries[0] if summaries else None
+    current = (blockers or failures or summaries or [None])[0]
     active_source = current_records(records)
     updated = max((r.get("updated_at") or "" for r in records), default="")
     lines = [marker(state["pr"]), "### Central AI delivery status", ""]
@@ -298,6 +339,13 @@ def render(state, workflow_url=""):
         if job:
             bits.append("· " + job)
         lines.append(" ".join(bits))
+        if latest_activity is not None and record_key(latest_activity) != record_key(current):
+            activity = (f"**Latest activity:** {latest_activity['stage']} · "
+                        f"{latest_activity['status']}")
+            evidence = link("run", latest_activity.get("run_url"))
+            lines.append(activity + (f" · {evidence}" if evidence else ""))
+        if blockers:
+            lines.append("An explicit blocker remains unresolved until the affected stage reports success.")
     else:
         lines.append("**Current:** no reported execution yet")
     active = [r for r in active_source if r.get("job") and r.get("status") in ("started", "queued", "waiting")]
@@ -328,18 +376,35 @@ def render(state, workflow_url=""):
         lines.append(f"| {label} | {ICONS.get(record.get('status'), '')} "
                      f"{record.get('status')} | {stamp} | "
                      f"{duration_text(duration) or '—'} | {model} | {evidence} |")
-    failures = [r for r in active_source if r.get("status") in ("failed", "blocked", "cancelled")]
-    failures = sorted(failures, key=record_priority, reverse=True)[:MAX_FAILURES]
+    # Show unresolved explicit blockers first, including those from an older
+    # attempt of a stage currently retrying. Keep other failures as detail.
+    failure_rows = sorted(
+        [r for r in active_source if r.get("status") in ("failed", "blocked", "cancelled")],
+        key=record_priority, reverse=True)
+    failures = []
+    seen = set()
+    for row in blockers + failure_rows:
+        key = record_key(row)
+        if key not in seen:
+            failures.append(row)
+            seen.add(key)
+    failures = failures[:MAX_FAILURES]
     if failures:
         lines += ["", "**Failures, retries and blockers**"]
         for record in failures:
             reason = safe_text(record.get("reason"), MAX_REASON)
             nxt = safe_text(record.get("next"), MAX_NEXT)
             detail = f"- `{record['stage']}` {record.get('status')}"
+            if record in blockers:
+                detail += " (unresolved)"
             if reason:
                 detail += f": {reason}"
             if nxt:
                 detail += f" Next: {nxt}"
+            evidence = link("run", record.get("run_url"))
+            job_evidence = link("job", record.get("job_url"))
+            if evidence or job_evidence:
+                detail += " · " + " ".join(x for x in (evidence, job_evidence) if x)
             lines.append(detail)
     waiting = [r for r in active_source if r.get("status") in ("waiting", "queued")]
     waiting = sorted(waiting, key=record_priority, reverse=True)[:MAX_FAILURES]
