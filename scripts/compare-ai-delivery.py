@@ -145,7 +145,7 @@ def delivery_events(comments):
             deferrals.append(reason[1] if reason else "unavailable")
         if "checkpoint" in line or "checkpoint" in body[:160]:
             checkpoints.append({"at": c.get("created_at"), "reason": "checkpoint"})
-        if line.startswith("<!-- central-ai-assessments v=1 ") and c.get("created_at") == c.get("updated_at"):
+        if re.match(r"<!-- central-ai-assessments v=[12] ", line) and c.get("created_at") == c.get("updated_at"):
             try:
                 record = json.loads(rest)
                 telemetry = record["telemetry"]

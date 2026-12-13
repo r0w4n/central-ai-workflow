@@ -237,7 +237,11 @@ that unknown-key diagnostic, after the dedicated validation has passed.
 `test_assessments.py` covers stable acceptance IDs, identical evidence,
 correction of an erroneous prior assessment, requirement and source
 invalidation, actionable unverified revision, manual acceptance, no-progress
-escalation and malformed history. `test_reconcile_status.py` covers active and
+escalation and malformed history. It also covers stable identity across faithful
+rewording (explicit `prior_id`), retained findings despite line and impact
+changes, explicit finding resolution, precise omitted-ID diagnostics, v1 record
+compatibility, base synchronisation, and the isolated repair-pass preview of the
+acceptance-history transition. `test_reconcile_status.py` covers active and
 completed worker observation, stale terminal status repair, and idempotence.
 The PR #281 scenario is represented by generic repeated-boundary and
 nonadjacent/early-event criteria; no consumer language, test command or file

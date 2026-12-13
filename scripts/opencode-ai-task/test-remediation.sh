@@ -77,6 +77,10 @@ check "checks-passed without an episode is skipped" "grep -q 'action=skip' <<<\"
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 GATE_HEAD_RELATION=identical GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean OUT="$(run_gate)"
 check "checks-passed closes a verified green episode" "grep -q 'action=close-episode' <<<\"$OUT\""
 check "closing an episode is announced publicly" "grep -q 'acknowledge=public' <<<\"$OUT\""
+GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PENDING_CHECKS=0 GATE_CHECK_TOTAL=3 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_EPISODE_STATUS=escalated GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 GATE_HEAD_RELATION=identical OUT="$(run_gate)"
+check "verified green CI closes an obsolete escalated episode without an agent" \
+  "grep -q 'action=close-episode' <<<\"$OUT\" && grep -q 'acknowledge=public' <<<\"$OUT\""
+GATE_EPISODE_STATUS=none GATE_EPISODE_ATTEMPT=0 GATE_HEAD_RELATION=none GATE_PR_MERGEABLE='' GATE_PR_MERGEABLE_STATE=''
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=0 OUT="$(run_gate)"
 check "checks-passed without verified completed checks does not close the episode" "grep -q 'readiness cannot be verified' <<<\"$OUT\""
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_PENDING_CHECKS=2 OUT="$(run_gate)"

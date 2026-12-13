@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/local-test-support.sh"
+require_bwrap "snapshot agent"
+
 # Use runner temp (not /tmp, which the sandbox gives a private mount).
 tmp="$(mktemp -d "${RUNNER_TEMP:-$HOME}/snapshot-test.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT

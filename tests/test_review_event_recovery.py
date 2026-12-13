@@ -136,15 +136,17 @@ class EventRecovery(unittest.TestCase):
                "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_run",
                "REQUIRED_CHECKS": '["CI"]', "REVIEW_ROUTER": "adversarial-review.yml",
                "CENTRAL_SHA": "c" * 40}
+        output = io.StringIO()
         with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh), \
                 patch.object(reconcile.subprocess, "run", return_value=None), \
                 patch.object(reconcile.time, "monotonic", side_effect=lambda: hub.clock), \
                 patch.object(reconcile.time, "sleep", side_effect=hub.sleep), \
-                patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(io.StringIO()):
+                patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(output):
             dates.now.side_effect = lambda _: hub.now
             reconcile.watch()
+        return output.getvalue()
 
     def test_behind_branch_does_not_reserve_review_until_synchronized(self):
         hub = GitHub()
@@ -190,6 +192,25 @@ class EventRecovery(unittest.TestCase):
         statuses = [call.args[1] for call in reported.call_args_list]
         self.assertEqual(statuses.count("blocked"), 1)
         self.assertNotIn("started", statuses)
+
+    def test_terminal_remediation_is_not_reported_as_a_dispatch(self):
+        hub = GitHub()
+        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 "
+                    f"status=escalated run=21 head={HEAD} -->")
+        hub.green = False
+        output = self.run_controller(hub)
+        self.assertEqual(hub.dispatches, [])
+        self.assertNotIn("PR #42: dispatch", output)
+        self.assertIn("remediation escalated", output)
+        # A terminal episode is not something to keep polling in this window.
+        self.assertEqual(hub.sleeps, 0)
+
+    def test_green_checks_after_remediation_escalation_allow_review(self):
+        hub = GitHub()
+        hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 "
+                    f"status=escalated run=21 head={HEAD} -->")
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
 
     def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):
