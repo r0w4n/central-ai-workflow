@@ -1,5 +1,8 @@
 """Consumer-independent acceptance-history and safe revalidation regressions."""
+import json
+import re
 import sys
+import tempfile
 import unittest
 import os
 from pathlib import Path
@@ -35,6 +38,35 @@ def prior(*rows, ctx=CTX, policy=POLICY, tree=TREE, head=HEAD):
     parsed = assessments.parse(comment, ISSUE_URL)
     assert parsed
     return parsed, comment
+
+
+def finding(severity="medium", impact="A boundary case can regress", line=12):
+    return {"severity": severity, "path": FILE, "line": line,
+            "evidence": "missing case", "impact": impact, "correction": "Add the case"}
+
+
+def prior_with_findings(*findings, rows=()):
+    obj = {**result(*(rows or (criterion("Advance"),))), "findings": list(findings)}
+    body = assessments.record(obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+    comment = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}
+    parsed = assessments.parse(comment, ISSUE_URL)
+    assert parsed
+    return parsed
+
+
+def v1_record(rows, findings=()):
+    stored = [{"id": assessments.criterion_id(row), "requirement": row["requirement"],
+               "source": row["source"], "status": row["status"], "evidence": row["evidence"],
+               "correction": row["correction"], "files": {}, "head_bound": True}
+              for row in rows]
+    payload = {"criteria": stored, "tree": TREE, "verdict": "pass", "coverage": [FILE],
+               "findings": list(findings),
+               "finding_ids": [assessments.finding_id(f) for f in findings],
+               "limitations": [], "changed_files": FINGERPRINTS, "chain_ready": True,
+               "impact": None, "telemetry": {"review_mode": "full"}}
+    return (f"<!-- central-ai-assessments v=1 claim=7 head={HEAD} base={BASE} "
+            f"context={CTX} policy={POLICY} -->\n" + json.dumps(payload, separators=(",", ":")))
 
 
 class Assessments(unittest.TestCase):
@@ -277,6 +309,129 @@ class Assessments(unittest.TestCase):
                 review.publish_revalidated(p, "5", "7", next_head, BASE)
             write.assert_not_called()
             finish.assert_not_called()
+
+
+    def test_reworded_criterion_keeps_stable_identity(self):
+        old, _ = prior(criterion("Repeated attempts score every note"))
+        stable = old["criteria"][0]["id"]
+        reworded = {**criterion("Each repeated attempt must score all notes",
+                                evidence="Criterion updated: same requirement, clearer wording."),
+                    "prior_id": stable}
+        counts = assessments.transition(old, result(reworded), CTX, POLICY)
+        self.assertEqual(counts["reassessed"], 1)
+        self.assertEqual(counts["retained"], 0)
+        body = assessments.record(result(reworded), "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        comment = {"id": 9, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}
+        parsed = assessments.parse(comment, ISSUE_URL)
+        self.assertEqual(parsed["criteria"][0]["id"], stable)
+        self.assertNotEqual(parsed["criteria"][0]["derived_id"], stable)
+
+    def test_unexplained_criterion_rewrite_is_rejected_with_its_id(self):
+        old, _ = prior(criterion("Repeated attempts score every note"))
+        stable = old["criteria"][0]["id"]
+        with self.assertRaisesRegex(ValueError, re.escape(stable)):
+            assessments.transition(old, result({**criterion("A different requirement"),
+                                                "prior_id": stable}), CTX, POLICY)
+
+    def test_omitted_criterion_diagnostic_names_the_id(self):
+        old, _ = prior(criterion("Repeat"), criterion("Advance"))
+        omitted = old["criteria"][1]["id"]
+        with self.assertRaisesRegex(ValueError, "omitted or reclassified: .*" + omitted):
+            assessments.transition(old, result(criterion("Repeat")), CTX, POLICY)
+
+    def test_prior_id_must_be_unique_and_refer_to_history(self):
+        old, _ = prior(criterion("Advance"))
+        stable = old["criteria"][0]["id"]
+        with self.assertRaisesRegex(ValueError, "does not match a prior acceptance criterion"):
+            assessments.transition(old, result({**criterion("Other"),
+                                                "prior_id": "AC-" + "0" * 12}), CTX, POLICY)
+        with self.assertRaisesRegex(ValueError, "Duplicate acceptance criterion identity"):
+            assessments.transition(old, result(
+                criterion("Advance"),
+                {**criterion("Other"), "prior_id": stable}), CTX, POLICY)
+
+    def test_finding_retained_despite_line_and_impact_change(self):
+        old = prior_with_findings(finding())
+        stable = old["finding_ids"][0]
+        changed = {**finding(line=99, impact="The same boundary case still regresses"),
+                   "prior_id": stable}
+        counts = assessments.transition(old, {**result(criterion("Advance")),
+                                              "findings": [changed]}, CTX, POLICY)
+        self.assertEqual(counts["retained"], 1)
+        body = assessments.record({**result(criterion("Advance")), "findings": [changed]},
+                                  "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        comment = {"id": 9, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}
+        self.assertEqual(assessments.parse(comment, ISSUE_URL)["finding_ids"], [stable])
+
+    def test_resolved_finding_requires_explicit_evidence_with_id(self):
+        old = prior_with_findings(finding())
+        stable = old["finding_ids"][0]
+        with self.assertRaisesRegex(ValueError, "Prior finding omitted .*" + stable):
+            assessments.transition(old, result(criterion("Advance")), CTX, POLICY)
+        resolved = criterion("Advance", evidence=f"Finding resolved: {stable}. The boundary case is now covered.")
+        self.assertEqual(assessments.transition(old, result(resolved), CTX, POLICY)["retained"], 1)
+
+    def test_finding_severity_change_needs_explicit_reason(self):
+        old = prior_with_findings(finding("high"))
+        stable = old["finding_ids"][0]
+        downgraded = {**finding("low"), "prior_id": stable, "evidence": "the case is narrow"}
+        with self.assertRaisesRegex(ValueError, "severity changed .*" + stable):
+            assessments.transition(old, {**result(criterion("Advance")),
+                                         "findings": [downgraded]}, CTX, POLICY)
+        explained = {**downgraded, "evidence": "Assessment changed: the original severity overstated the impact."}
+        assessments.transition(old, {**result(criterion("Advance")),
+                                     "findings": [explained]}, CTX, POLICY)
+
+    def test_v1_history_remains_readable_and_normalised(self):
+        row, old_finding = criterion("Advance"), finding()
+        body = v1_record([row], [old_finding])
+        comment = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}
+        parsed = assessments.parse(comment, ISSUE_URL)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["criteria"][0]["derived_id"], parsed["criteria"][0]["id"])
+        self.assertEqual(parsed["findings"][0]["id"], assessments.finding_id(old_finding))
+        resolved = criterion("Advance", evidence=f"Finding resolved: {assessments.finding_id(old_finding)}. Covered now.")
+        self.assertEqual(assessments.transition(parsed, result(resolved), CTX, POLICY)["retained"], 1)
+
+    def test_base_synchronisation_retains_stable_ids(self):
+        old, _ = prior(criterion("Advance"))
+        counts = assessments.transition(old, result(criterion("Advance")), CTX, POLICY,
+                                        FINGERPRINTS, "9" * 40)
+        self.assertEqual(counts["retained"], 1)
+        head_bound = prior({**criterion("Advance"), "evidence": "inspected manually"})[0]
+        self.assertEqual(assessments.transition(head_bound, result(criterion("Advance")), CTX,
+                                                POLICY, FINGERPRINTS, "9" * 40)["invalidated"], 1)
+
+    def test_local_validation_previews_prior_history_for_repair(self):
+        old, _ = prior(criterion("Repeated attempts score every note"))
+        stable = old["criteria"][0]["id"]
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root, "manifest.json")
+            manifest.write_text(json.dumps({"changed_paths": [FILE], "head": HEAD}))
+            candidate = Path(root, "result.json")
+            prior_file = Path(root, "prior.json")
+            prior_file.write_text(json.dumps(old))
+            env = {"PRIOR_ASSESSMENTS": str(prior_file), "REVIEW_CONTEXT_DIGEST": CTX,
+                   "CENTRAL_SHA": POLICY}
+            candidate.write_text(json.dumps(result(criterion("Something else"))))
+            argv = ["review.py", "validate-local", str(manifest), str(candidate)]
+            with patch.object(sys, "argv", argv), patch.dict(os.environ, env):
+                with self.assertRaisesRegex(ValueError, "omitted or reclassified"):
+                    review.validate_local()
+            rejected = Path(root, "rejected.json")
+            rejected.write_text(candidate.read_text())
+            repaired = result({**criterion("Something else",
+                                           evidence="Criterion updated: this is the same requirement, clarified."),
+                               "prior_id": stable})
+            candidate.write_text(json.dumps(repaired))
+            argv_repair = ["review.py", "validate-local", str(manifest), str(candidate), str(rejected)]
+            with patch.object(sys, "argv", argv_repair), patch.dict(os.environ, env):
+                review.validate_local()
+
+
 
 
 if __name__ == "__main__":
