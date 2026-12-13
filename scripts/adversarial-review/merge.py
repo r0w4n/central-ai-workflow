@@ -499,7 +499,7 @@ def main():
             if record is None:
                 print("Review snapshot changed; no merge recovery needed")
                 return 0
-            if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+            if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
                 raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
             marker = (f"<!-- central-ai-merge-attempt head={record['head']} "
                       f"base={record['base']} claim={record['claim']} -->")

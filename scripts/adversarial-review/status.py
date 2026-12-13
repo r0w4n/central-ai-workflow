@@ -10,7 +10,7 @@ import assessments
 import issue_reference
 import merge
 import review
-from recovery_policy import pending_handover, remediation_active, review_claim_active
+from recovery_policy import assessment_state, pending_handover, remediation_active, review_claim_active
 
 ENGINEERING = "central-ai/engineering-review"
 DELIVERY = "central-ai/merge-eligibility"
@@ -62,7 +62,15 @@ def engineering(p, comments):
     os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
     latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
     state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"])
-    if state == "stale-policy":
+    if state == "stale-policy" or assessment_state(
+            p, comments, record, os.environ["CENTRAL_SHA"], historical=True) == "stale-policy":
+        if (latest and latest.get("claim") != record["claim"]
+                and latest.get("head") == record["head"] and latest.get("base") == record["base"]
+                and latest.get("policy") == os.environ["CENTRAL_SHA"]):
+            if any(row.get("status") == review.CLARIFICATION_STATUS for row in latest.get("criteria", [])):
+                return "failure", "Owner clarification required for acceptance criteria", None
+            if latest.get("verdict") == "changes_required":
+                return "failure", "Independent review found blockers", None
         return "pending", "Central review policy changed; fresh independent review required", None
     review.require(state == "current", "Trusted current acceptance record is missing")
     merge.verify_context(p, issue, int(record["round"]), record["head"], record["base"],

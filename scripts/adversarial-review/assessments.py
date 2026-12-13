@@ -155,13 +155,14 @@ def parse(comment, issue_url):
             "base": match[3], "context": match[4], "policy": match[5], **obj}
 
 
-def latest(comments, issue_url):
+def latest(comments, issue_url, claim=None):
     claims = {str(c.get("id")) for c in comments
               if ((c.get("user") or {}).get("login") == "github-actions[bot]"
                   and c.get("issue_url") == issue_url
                   and "\n### Independent AI review: " in (c.get("body") or "")
                   and (c.get("body") or "").startswith("<!-- central-ai-advisory-review comment="))}
-    records = [r for c in comments if (r := parse(c, issue_url)) and r["claim"] in claims]
+    records = [r for c in comments if (r := parse(c, issue_url)) and r["claim"] in claims
+               and (claim is None or r["claim"] == claim)]
     return max(records, key=lambda r: r["id"], default=None)
 
 

@@ -16,6 +16,7 @@ spec.loader.exec_module(sync)
 spec = importlib.util.spec_from_file_location("trusted_handover", ROOT / "scripts/adversarial-review/handover.py")
 handover = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(handover)
+import assessments
 HEAD, BASE, NEW = "a" * 40, "b" * 40, "c" * 40
 REPO = "owner/example"
 PR = {"number": 42, "state": "open", "merged": False, "draft": False,
@@ -507,7 +508,7 @@ class Lifecycle(unittest.TestCase):
                "EXPECTED_REQUEST_ID": "7", "EXPECTED_CLAIM_ID": "8",
                "EXPECTED_ROUND": "1", "EXPECTED_CONTEXT_DIGEST": "d" * 64,
                "EXPECTED_AUTO_MERGE": "0",
-               "REQUIRED_CHECKS": '["CI"]', "HANDOVER_TOKEN": "app-token"}
+               "REQUIRED_CHECKS": '["CI"]', "HANDOVER_TOKEN": "app-token", "CENTRAL_SHA": "f" * 40}
         issue_url = f"https://api.github.com/repos/{REPO}/issues/42"
         request = {"id": 7, "issue_url": issue_url, "created_at": "2026-12-06T09:00:00Z",
                    "updated_at": "2026-12-06T09:00:00Z",
@@ -520,7 +521,13 @@ class Lifecycle(unittest.TestCase):
                   "updated_at": "2026-12-06T09:05:00Z",
                   "user": {"login": "github-actions[bot]", "type": "Bot"},
                   "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
-        rows = [request, claim, status]
+        obj = {"requirements": [{"requirement": "Preserve behaviour", "source": "issue #3",
+                                  "status": "met", "evidence": "a.py", "correction": ""}],
+               "findings": [], "verdict": "pass", "coverage": ["a.py"], "limitations": []}
+        assessment = {**status, "id": 11, "body": assessments.record(
+            obj, "8", HEAD, BASE, "d" * 64, env["CENTRAL_SHA"], "1" * 40,
+            {"a.py": "2" * 40}, chain_ready=True)}
+        rows = [request, claim, status, assessment]
         def api(endpoint):
             return {f"repos/{REPO}/issues/comments/7": request,
                     f"repos/{REPO}/issues/comments/8": claim}[endpoint]
@@ -556,6 +563,29 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "discussion changed"):
                 handover.handover()
             ready.assert_not_called()
+        with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40}), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover.review, "api", side_effect=api), \
+                patch.object(handover.review, "review_context", return_value={}), \
+                patch.object(handover.review, "context_digest", return_value="d" * 64), \
+                patch.object(handover.subprocess, "check_call") as ready:
+            with self.assertRaisesRegex(ValueError, "acceptance record is missing or stale"):
+                handover.handover()
+            ready.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(handover.review, "pages", side_effect=[[[draft]], [rows]]):
+                handover.candidates()
+            self.assertEqual(output.read_text(), "prs=[]\nmerge_prs=[]\n")
+        with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40}), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "pages", return_value=[rows]), \
+                patch.object(handover, "handover") as retry:
+            handover.recover()
+            retry.assert_not_called()
         owner_command = {"id": 10, "created_at": "2026-12-06T09:03:00Z",
                          "user": {"login": "r0w4n", "type": "User"}, "body": "/ai review"}
         with patch.dict(os.environ, env), patch.object(handover.review, "pr", return_value=draft), \

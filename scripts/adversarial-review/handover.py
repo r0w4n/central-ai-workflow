@@ -26,9 +26,10 @@ def candidates():
     for p in rows:
         if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, author):
             continue
-        rows = comments_for(p)
-        metadata = pending_handover(p, rows)
-        if metadata and assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+        comments = comments_for(p)
+        metadata = pending_handover(p, comments)
+        if metadata and assessment_state(
+                p, comments, metadata, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
             continue  # The review reconciler owns the fresh-review obligation.
         if metadata and (p.get("draft") or metadata["merge"] == "1"):
             found.append(p["number"])
@@ -75,7 +76,7 @@ def recover():
                   f"{p['head']['sha']}; nothing to recover")
             return
         review.require(False, "No trusted pending handover for current snapshot")
-    if assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+    if assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
         print("Central review policy changed; fresh independent review required")
         return
     os.environ.update({

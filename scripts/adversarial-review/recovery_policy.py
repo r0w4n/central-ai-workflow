@@ -210,9 +210,12 @@ def pending_handover(p, comments):
     return max(records, key=lambda row: row[0])[1] if records else None
 
 
-def assessment_state(p, comments, record, current_policy):
+def assessment_state(p, comments, record, current_policy, *, historical=False):
+    """Historical lookup is only for detecting stale obligations, never delivery."""
     endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
-    return assessments.passing_state(assessments.latest(comments, endpoint), record, current_policy)
+    latest = (assessments.latest(comments, endpoint, claim=record["claim"]) if historical
+              else assessments.latest(comments, endpoint))
+    return assessments.passing_state(latest, record, current_policy)
 
 
 def verify_origin(p, event, env, reservation):
@@ -278,7 +281,7 @@ def terminal_evidence(comments, p, current_policy=None):
     # Only a matching parsed assessment proves this specific invalidation.
     record = pending_handover(p, rows) if current_policy else None
     stale_claim = (int(record["claim"]) if record and
-                   assessment_state(p, rows, record, current_policy) == "stale-policy" else 0)
+                   assessment_state(p, rows, record, current_policy, historical=True) == "stale-policy" else 0)
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
     # snapshot; they cannot suppress review after subsequent commits.

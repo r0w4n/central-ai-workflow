@@ -147,7 +147,9 @@ When a trusted, parsed passing assessment is bound to the exact pending
 handover and consumer snapshot but its Central SHA differs, reconciliation
 classifies it as stale policy, not a permanent terminal verdict. The existing
 bounded recovery reservation and episode budget allow a new independent review;
-handover discovery skips the stale record. An unknown or unparseable assessment
+handover discovery skips the stale record. A later incomplete review does not
+hide the historical stale assessment; only the latest current assessment can
+authorise delivery. An unknown or unparseable assessment
 does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
