@@ -219,6 +219,8 @@ jobs:
       attempt: ${{ steps.decision.outputs.attempt }}
       max_attempts: ${{ steps.decision.outputs.max_attempts }}
       episode_sha: ${{ steps.decision.outputs.episode_sha }}
+      episode_kind: ${{ steps.decision.outputs.episode_kind }}
+      conflict_identity: ${{ steps.decision.outputs.conflict_identity }}
       failed_checks: ${{ steps.decision.outputs.failed_checks }}
       model: ${{ steps.model.outputs.model }}
       model_variant: ${{ steps.model.outputs.variant }}
@@ -1691,6 +1693,8 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SUMMARY_FILE: ${{ runner.temp }}/opencode-validated/pr-summary.md
           RESULT_FILE: ${{ runner.temp }}/opencode-publication-result
+          KIND: ${{ needs.authorise.outputs.episode_kind }}
+          IDENTITY: ${{ needs.authorise.outputs.conflict_identity }}
         run: |
           set -euo pipefail
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
@@ -1732,6 +1736,10 @@ jobs:
       REMEDIATION_MAX_ATTEMPTS: ${{ needs.authorise.outputs.max_attempts }}
       ATTEMPT: ${{ needs.authorise.outputs.attempt }}
       EPISODE_SHA: ${{ needs.authorise.outputs.episode_sha }}
+      # The sticky remediation record is kind-scoped: a conflict episode must
+      # never overwrite the CI record (or the reverse).
+      KIND: ${{ needs.authorise.outputs.episode_kind }}
+      IDENTITY: ${{ needs.authorise.outputs.conflict_identity }}
       FAILED_CHECKS: ${{ needs.authorise.outputs.failed_checks }}
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
       REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
@@ -1856,7 +1864,7 @@ jobs:
               SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/remediation-status.sh
             exit 0
           fi
-          if [ "${REMEDIATION_EVENT}" = checks-failed ] &&
+          if [ "${REMEDIATION_EVENT}" = checks-failed ] && [ "${KIND:-ci}" = ci ] &&
              SUMMARY_FILE="${SUMMARY_FILE}" bash automation/scripts/opencode-ai-task/retry-failed-ci.sh; then
             exit 0
           fi

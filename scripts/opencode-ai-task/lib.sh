@@ -12,6 +12,15 @@ sha256_of() {
   fi
 }
 
+# sha256_text TEXT -> prints the hex digest without a temporary file
+sha256_text() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
 # write_checksums DIR -> writes SHA256SUMS over every regular file in DIR
 # except SHA256SUMS itself.
 write_checksums() {

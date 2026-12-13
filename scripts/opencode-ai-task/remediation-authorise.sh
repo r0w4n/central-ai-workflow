@@ -20,6 +20,9 @@
 #   GATE_PR_MERGEABLE_STATE  dirty|blocked|clean|unstable|unknown|draft|""
 #   GATE_EPISODE_STATUS      none|in_progress|completed|failed|escalated|ready-for-review
 #   GATE_EPISODE_SHA         episode's first failing head commit
+#   GATE_EPISODE_KIND        ci|conflict (the lifecycle the selected record belongs to)
+#   GATE_EPISODE_IDENTITY    conflict content identity stored on the episode (conflict kind)
+#   GATE_CONFLICT_IDENTITY   exact conflict content identity of this handoff
 #   GATE_EPISODE_LAST_HEAD   latest head commit known to the episode
 #   GATE_EPISODE_ATTEMPT     attempts already started for the episode
 #   GATE_EPISODE_MAX         attempt limit recorded on the episode
@@ -165,6 +168,65 @@ elif [ "${GATE_EPISODE_LAST_HEAD:-}" = "${HEAD_SHA}" ]; then
   SAME_HEAD=true
 elif [ "${RELATION}" = none ] && [ "${GATE_EPISODE_SHA:-}" = "${HEAD_SHA}" ]; then
   SAME_HEAD=true
+fi
+
+EPISODE_KIND="${GATE_EPISODE_KIND:-ci}"
+EPISODE_IDENTITY="${GATE_EPISODE_IDENTITY:-}"
+CONFLICT_IDENTITY="${GATE_CONFLICT_IDENTITY:-}"
+
+# --- Conflict recovery is its own bounded lifecycle ---------------------------
+# A conflict episode is identified by the content identity of the exact
+# conflicted snapshot, not by the CI failure chain. The gate selects only
+# conflict records here, so a CI escalation can neither suppress nor reset it.
+# An escalation or failed attempt for the same conflict keeps its stop; a
+# materially changed conflict starts a new bounded episode.
+if [ "${EPISODE_KIND}" = conflict ] && [ -n "${CONFLICT_IDENTITY}" ] &&
+   [ "${GATE_REMEDIATION_EVENT}" = checks-failed ]; then
+  case "${STATUS}" in
+    none)
+      new_episode
+      allow "first remediation attempt for this conflict" silent
+      ;;
+    escalated)
+      if [ "${EPISODE_IDENTITY}" = "${CONFLICT_IDENTITY}" ]; then
+        deny "conflict remediation was escalated for this exact conflict; human intervention is required" public
+      fi
+      new_episode
+      allow "materially changed conflict starts a new bounded episode" silent
+      ;;
+    in_progress)
+      if [ -n "${CURRENT_RUN}" ] && [ "${CURRENT_RUN}" = "${EPISODE_RUN}" ]; then
+        allow "remediation run recheck for the same run" silent
+      fi
+      if [ "$((NOW - UPDATED_AT))" -lt "${STALE_SECONDS}" ]; then
+        deny "conflict remediation is already in progress" silent
+      fi
+      if ! advance_attempt; then
+        deny "conflict remediation in-progress state is stale and the attempt limit is reached" public escalate
+      fi
+      allow "taking over a stale conflict remediation state" silent
+      ;;
+    ready-for-review)
+      if [ "${EPISODE_IDENTITY}" = "${CONFLICT_IDENTITY}" ]; then
+        deny "conflict remediation episode is already closed; waiting for CI" silent
+      fi
+      new_episode
+      allow "new conflict identity after a closed episode" silent
+      ;;
+    completed | failed | ci-retry)
+      if [ "${EPISODE_IDENTITY}" = "${CONFLICT_IDENTITY}" ]; then
+        if ! advance_attempt; then
+          deny "conflict remediation attempts exhausted for this conflict" public escalate
+        fi
+        allow "repeated conflict: remediation attempt ${EPISODE_ATTEMPT} of ${MAX_ATTEMPTS}" silent
+      fi
+      new_episode
+      allow "new conflict identity starts a fresh episode" silent
+      ;;
+    *)
+      deny "stored conflict remediation state is invalid (status=${STATUS})"
+      ;;
+  esac
 fi
 
 # A reserved retry is tied to a single original CI run and head. Do not

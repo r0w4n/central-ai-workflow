@@ -55,6 +55,8 @@ ACTION="$(sed -n 's/.*action=\([a-z-]*\).*/\1/p' <<<"${GATE_OUT}" | head -n 1)"
 ATTEMPT="$(first_value attempt <<<"${GATE_OUT}")"
 MAX_ATTEMPTS="$(first_value max_attempts <<<"${GATE_OUT}")"
 EPISODE_SHA="$(first_value episode_sha <<<"${GATE_OUT}")"
+EPISODE_KIND="$(first_value episode_kind <<<"${GATE_OUT}")"
+CONFLICT_IDENTITY="$(first_value conflict_identity <<<"${GATE_OUT}")"
 FAILED_CHECKS="$(sed -n 's/^failed_checks=//p' <<<"${GATE_OUT}" | head -n 1)"
 STATUS_COMMENT_ID="$(first_value status_comment_id <<<"${GATE_OUT}")"
 ISSUE_NUMBER="$(first_value issue_number <<<"${GATE_OUT}")"
@@ -66,10 +68,12 @@ BASE_SHA="$(first_value base_sha <<<"${GATE_OUT}")"
 [ -n "${ATTEMPT}" ] || ATTEMPT=0
 [ -n "${MAX_ATTEMPTS}" ] || MAX_ATTEMPTS=3
 [ -n "${EPISODE_SHA}" ] || EPISODE_SHA="${BASE_SHA}"
+[ -n "${EPISODE_KIND}" ] || EPISODE_KIND=ci
 
 update_status() { # $1 = status
   STATUS_OUT="$(STATUS="$1" EPISODE_SHA="${EPISODE_SHA}" ATTEMPT="${ATTEMPT}" \
     MAX_ATTEMPTS="${MAX_ATTEMPTS}" FAILED_CHECKS="${FAILED_CHECKS}" \
+    KIND="${EPISODE_KIND}" IDENTITY="${CONFLICT_IDENTITY}" \
     HEAD_SHA="${BASE_SHA}" \
     STATUS_COMMENT_ID="${STATUS_COMMENT_ID}" RUN_ID="${RUN_ID}" RUN_URL="${RUN_URL}" \
     REASON="${REASON}" \
@@ -99,6 +103,32 @@ if [ "${ACTION}" = escalate ]; then
   PROCEED=false
 fi
 
+# A public skip is an owner-facing stop: the stored episode (for example an
+# escalated conflict) refused this trigger. Record the exact reason and owner
+# action once per snapshot so the PR never shows a generic wait forever.
+if [ "${ACTION}" = skip ] && [ "${ACK}" = public ]; then
+  reason_key="$(sha256_text "${REASON}")"
+  marker="<!-- central-ai-remediation-paused pr=${PR_NUMBER} kind=${EPISODE_KIND} identity=${CONFLICT_IDENTITY:-none} head=${BASE_SHA} reason=${reason_key:0:16} -->"
+  if [ "${DRY_RUN}" = true ]; then
+    echo "::notice::Dry run: would record the pause reason on the pull request."
+  else
+    existing="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | ((.body // "") | split("\n")[0])' || true)"
+    if ! grep -Fxq "${marker}" <<<"${existing}"; then
+      if [ "${EPISODE_KIND}" = conflict ]; then
+        owner_action="Resolve the conflict manually or change the source. A materially different conflict reopens a bounded episode automatically."
+      else
+        owner_action="Review the escalation comment, correct the failure and post /ai review, or change the source."
+      fi
+      gh api -X POST "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${marker}
+### Automatic recovery is paused
+
+${REASON}
+
+Owner action: ${owner_action}" >/dev/null || true
+    fi
+  fi
+fi
+
 if [ "${PROCEED}" = true ]; then
   if [ "${DRY_RUN}" = true ]; then
     echo "::notice::Remediation authorised (dry run; no status comment or agent run). ${REASON}"
@@ -123,5 +153,7 @@ fi
   echo "attempt=${ATTEMPT}"
   echo "max_attempts=${MAX_ATTEMPTS}"
   echo "episode_sha=${EPISODE_SHA}"
+  echo "episode_kind=${EPISODE_KIND}"
+  echo "conflict_identity=${CONFLICT_IDENTITY}"
   echo "failed_checks=${FAILED_CHECKS}"
 } | tee -a "${GITHUB_OUTPUT:-/dev/null}"

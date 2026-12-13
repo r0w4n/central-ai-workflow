@@ -20,6 +20,8 @@ set -euo pipefail
 REPOSITORY="${REPOSITORY:?REPOSITORY is required}"
 PR_NUMBER="${PR_NUMBER:?PR_NUMBER is required}"
 STATUS="${STATUS:?STATUS is required}"
+KIND="${KIND:-ci}"
+IDENTITY="${IDENTITY:-}"
 EPISODE_SHA="${EPISODE_SHA:-}"
 ATTEMPT="${ATTEMPT:-0}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
@@ -38,6 +40,13 @@ require_numeric "$ATTEMPT" || { echo "invalid attempt" >&2; exit 1; }
 require_numeric "$MAX_ATTEMPTS" || { echo "invalid max attempts" >&2; exit 1; }
 require_numeric "$RUN_ID" || RUN_ID=0
 [ -n "${EPISODE_SHA}" ] || { echo "EPISODE_SHA is required" >&2; exit 1; }
+case "$KIND" in ci | conflict) ;; *) echo "invalid remediation kind" >&2; exit 1 ;; esac
+if [ "$KIND" = conflict ]; then
+  [[ "$IDENTITY" =~ ^[0-9a-f]{64}$ ]] || { echo "conflict identity is required" >&2; exit 1; }
+  IDENTITY_SUFFIX=" kind=conflict identity=${IDENTITY}"
+else
+  IDENTITY_SUFFIX=""
+fi
 case "$STATUS" in in_progress | completed | failed | escalated | ready-for-review | ci-retry) ;;
   *) echo "invalid remediation status" >&2; exit 1 ;;
 esac
@@ -53,19 +62,31 @@ checks_list() {
 }
 
 {
-  echo "<!-- central-ai-remediation pr=${PR_NUMBER} episode=${EPISODE_SHA} attempt=${ATTEMPT} max=${MAX_ATTEMPTS} status=${STATUS} run=${RUN_ID} head=${HEAD_SHA} -->"
+  echo "<!-- central-ai-remediation pr=${PR_NUMBER} episode=${EPISODE_SHA} attempt=${ATTEMPT} max=${MAX_ATTEMPTS} status=${STATUS} run=${RUN_ID} head=${HEAD_SHA}${IDENTITY_SUFFIX} -->"
   case "$STATUS" in
     in_progress)
-      echo "### Automatic remediation in progress"
-      echo
-      echo "OpenCode is automatically reviewing a recovered implementation or remediating failed CI checks: **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**."
-      echo
-      echo "#### Failing checks"
-      echo
-      checks_list
+      if [ "$KIND" = conflict ]; then
+        echo "### Automatic conflict remediation in progress"
+        echo
+        echo "OpenCode is automatically resolving the merge conflict against the target branch: **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**."
+        echo
+        echo "The pull request stays in draft until resolution is published, CI passes and an independent review decides readiness."
+      else
+        echo "### Automatic remediation in progress"
+        echo
+        echo "OpenCode is automatically reviewing a recovered implementation or remediating failed CI checks: **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**."
+        echo
+        echo "#### Failing checks"
+        echo
+        checks_list
+      fi
       ;;
     completed)
-      echo "### Automatic remediation pushed"
+      if [ "$KIND" = conflict ]; then
+        echo "### Conflict resolution pushed"
+      else
+        echo "### Automatic remediation pushed"
+      fi
       echo
       echo "Corrective changes were pushed to this PR in commit [\`${HEAD_SHA:0:12}\`](https://github.com/${REPOSITORY}/commit/${HEAD_SHA}) (attempt ${ATTEMPT} of ${MAX_ATTEMPTS})."
       echo
@@ -105,7 +126,13 @@ checks_list() {
       fi
       ;;
     escalated)
-      if [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; then
+      if [ "$KIND" = conflict ]; then
+        echo "### Automatic conflict remediation paused — human intervention required"
+        echo
+        echo "Automatic conflict resolution stopped after **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**. The exact conflict snapshot has identity \`${IDENTITY:0:12}\`."
+        echo
+        echo "A materially different conflict reopens a bounded episode. Otherwise resolve the conflict manually or change the source; repeated identical scans do not retry."
+      elif [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; then
         echo "### Automatic remediation paused — human intervention required"
         echo
         echo "The agent produced no safe patch after **attempt ${ATTEMPT} of ${MAX_ATTEMPTS}**. Further automatic retries are stopped pending human review."
@@ -139,9 +166,15 @@ checks_list() {
       echo "- The underlying issue requirements remain unchanged."
       ;;
     ready-for-review)
-      echo "### CI repaired and branch current"
-      echo
-      echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). This closes the CI-remediation episode only: the bounded independent review decides whether the pull request is ready for human review. Nothing is merged automatically."
+      if [ "$KIND" = conflict ]; then
+        echo "### Conflict resolved and branch current"
+        echo
+        echo "The merge conflict is resolved and the pull request merges cleanly (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). This closes the conflict-remediation episode only: mandatory CI and the bounded independent review decide whether the pull request is ready for human review. Nothing is merged automatically."
+      else
+        echo "### CI repaired and branch current"
+        echo
+        echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). This closes the CI-remediation episode only: the bounded independent review decides whether the pull request is ready for human review. Nothing is merged automatically."
+      fi
       if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
         echo; head -c 6000 "$SUMMARY_FILE"; echo
       fi
@@ -159,11 +192,21 @@ if [ "$STATUS_DRY_RUN" = 1 ]; then
 fi
 
 if [ -z "$STATUS_COMMENT_ID" ]; then
-  if ! STATUS_IDS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\" and .user.type == \"Bot\" and (.body | startswith(\"<!-- central-ai-remediation pr=${PR_NUMBER} \"))) | .id")"; then
+  if ! STATUS_ROWS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\" and .user.type == \"Bot\" and (.body | startswith(\"<!-- central-ai-remediation pr=${PR_NUMBER} \"))) | [.id, ((.body // \"\") | split(\"\\n\")[0])] | @tsv")"; then
     echo "::error::Could not list PR #${PR_NUMBER} timeline comments (GET /issues/${PR_NUMBER}/comments); this trusted job needs pull-requests: read." >&2
     exit 1
   fi
-  STATUS_COMMENT_ID="$(tail -n 1 <<<"${STATUS_IDS}")"
+  # One record per lifecycle kind: a CI status and a conflict status must not
+  # overwrite each other's escalation or attempt state.
+  STATUS_COMMENT_ID=""
+  while IFS=$'\t' read -r status_id status_line; do
+    [ -n "${status_id}" ] || continue
+    if [ "$KIND" = conflict ]; then
+      [[ "$status_line" == *" kind=conflict "* ]] && STATUS_COMMENT_ID="$status_id"
+    else
+      [[ "$status_line" != *" kind="* ]] && STATUS_COMMENT_ID="$status_id"
+    fi
+  done <<<"${STATUS_ROWS}"
 fi
 
 if [ -n "$STATUS_COMMENT_ID" ]; then
