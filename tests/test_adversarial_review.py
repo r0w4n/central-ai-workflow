@@ -242,6 +242,16 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot resolve unknown"):
             review.validate_repair(json.dumps(unknown_status), json.dumps(self.valid), ["a.py"])
 
+    def test_every_enabled_reviewer_model_is_permitted_by_the_workflow(self):
+        root = Path(__file__).resolve().parents[1]
+        models = set()
+        for line in (root / "config/review-models.conf").read_text().splitlines():
+            if line.startswith(("default=", "reviewer:", "allowed_reviewer=")):
+                models.add(line.split("=", 1)[1])
+        workflow = (root / ".github/workflows/adversarial-review.yml").read_text()
+        for model in sorted(models):
+            self.assertIn(model + "#high", workflow, model)
+
     def test_discussion_and_context_digest(self):
         owner = {"login": "r0w4n", "type": "User"}
         bot = {"login": "github-actions[bot]", "type": "Bot"}
