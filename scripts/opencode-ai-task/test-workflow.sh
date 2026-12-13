@@ -588,6 +588,10 @@ assert_in "$workflow" "model labels are fetched through the trusted live-issue h
   'live-issue-labels.sh'
 assert_in "$workflow" "the frozen issue contract still supplies the requirements" \
   'ISSUE_SPEC_FILE'
+assert_in "$here/../adversarial-review/review.py" "reviewer selection is separate from implementation" \
+  'select-review-model\.sh'
+assert_in "$here/../adversarial-review/review.py" "reviewer policy is centrally configured" \
+  'config/review-models\.conf'
 assert_in "$workflow" "Codex is explicitly provisioned as an optional secret" \
   'OPENAI_API_KEY:'
 assert_in "$workflow" "model mapping is centrally owned" \
