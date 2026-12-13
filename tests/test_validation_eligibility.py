@@ -271,6 +271,20 @@ class EligibilityDecisionTests(unittest.TestCase):
         # The checked-out policy must match the immutable workflow revision.
         self.assertIn('test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"', text)
 
+    def test_workflow_marker_name_is_parsed_by_the_policy(self):
+        # The workflow renders the marker; the policy parses it. Keep the two in
+        # contract so a template edit cannot silently disable every reuse.
+        text = (ROOT / ".github/workflows/validation-eligibility.yml").read_text()
+        template = next(line.strip() for line in text.splitlines()
+                        if line.strip().startswith("name: eligibility evidence v1"))
+        rendered = (template.removeprefix("name: ")
+                    .replace("${{ github.event.pull_request.number }}", "42")
+                    .replace("${{ github.event.pull_request.base.sha }}", BASE)
+                    .replace("${{ github.event.action }}", "synchronize"))
+        match = eligibility.MARKER.search("Consumer validation eligibility / " + rendered)
+        self.assertIsNotNone(match, rendered)
+        self.assertEqual(match.groups(), ("42", BASE, "synchronize"))
+
     def test_integration_consumer_wiring_exercises_the_documented_contract(self):
         fixture = (ROOT / "examples/integration-consumer/.github/workflows/quality.yml").read_text()
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", fixture)

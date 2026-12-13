@@ -81,7 +81,12 @@ eligibility policy (see [docs/validation-eligibility.md](docs/validation-eligibi
 only a verified empty same-repository automation draft on an `ai/issue-<n>`
 branch is deferred, every other event or missing metadata runs validation, a
 completed push is validated even with the pending marker still present, and the
-workflow stays a metadata-only wrapper around the tested policy.
+workflow stays a metadata-only wrapper around the tested policy. Promotion
+coverage pins exact head/base reuse through primary `synchronize` markers,
+same-run/suite association, concurrent promotion siblings, and conservative
+fallback for changed snapshots, failed/cancelled/skipped/missing checks,
+ambiguous or foreign markers and unmarked same-named rows; a contract test binds
+the workflow's marker name to the parser.
 Consumer CI remains responsible for the full application test suite; the agent
 runs only focused checks while implementing.
 

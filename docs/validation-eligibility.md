@@ -153,9 +153,16 @@ success.
 Roll out Central first, then coordinate consumer caller changes. Existing checks
 without the snapshot marker require a real validation run; use a fresh
 synchronize event in a controlled consumer for the hosted acceptance test.
-The new eligibility check name is not itself a required check. Rollback to
-the previous Central revision and caller configuration is conservative: full
-validation resumes.
+The new eligibility check name is not itself a required check: remove any
+required-protection entry for the previous fixed eligibility check name,
+because a dynamic name containing the PR, base and event will never satisfy it.
+Each caller's own required job name must also appear in `required_checks`; the
+consumer-config checker compares that list with native protection when a
+ruleset or live value is available. The marker is a protected-workflow naming
+convention, not a cryptographic attestation: it is trusted only because
+workflow-file changes pass protected-path validation. Rollback to the previous
+Central revision and caller configuration is conservative: full validation
+resumes.
 
 Hosted evidence is a pre-release gate, not a unit-test substitute. Use the
 [isolated integration consumer](../examples/integration-consumer/README.md)
