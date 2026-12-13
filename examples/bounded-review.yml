@@ -1,4 +1,4 @@
-name: AI review routing
+name: Adversarial AI review routing
 run-name: 'AI review PR #${{ github.event.issue.number || github.event.inputs.pr_number }}'
 on:
   issue_comment:

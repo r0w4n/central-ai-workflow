@@ -237,6 +237,11 @@ No label is required to use the SubQ Savant 1.4 Free default.
 
 ## Onboard a repository
 
+For the complete, reproducible single-PR walkthrough (App, secrets, permissions,
+labels, ruleset sequencing, preflight, smoke test and troubleshooting), see
+**[docs/onboarding.md](docs/onboarding.md)**. The notes below summarise the
+runtime contract.
+
 Copy the generic caller from
 [`examples/generic-opencode-ai-task.yml`](examples/generic-opencode-ai-task.yml)
 to `.github/workflows/opencode-ai-task.yml` in the target repository, follow

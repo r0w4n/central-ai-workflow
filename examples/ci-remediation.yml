@@ -5,7 +5,11 @@ name: AI CI remediation
 # The consumer owns this native trigger list, its permissions and its checks.
 on:
   workflow_run:
-    workflows: [Application QA]
+    # The workflow DISPLAY names that produce your required check contexts.
+    # Replace CI with every consumer workflow whose completion should wake
+    # remediation (for example [Quality assurance, Secondary quality assurance]).
+    # These are not the check context names used by branch protection.
+    workflows: [CI]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -42,9 +46,56 @@ jobs:
       pr_number: ${{ inputs.pr_number }}
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
 
-  # Consumer-owned handover after a green episode; the Central remediation
-  # gate still owns episode reconciliation and the ready-for-review decision.
-  # close_green_episode:
-  #   needs: route
-  #   if: needs.route.outputs.green_pr != ''
-  #   ...
+  # Required handover: a green episode must wake the bounded review. The gate
+  # still owns episode reconciliation and the ready-for-review decision.
+  close_green_episode:
+    needs: route
+    if: needs.route.outputs.green_pr != ''
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      checks: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: remediation
+      pr_number: ${{ needs.route.outputs.green_pr }}
+      remediation_event: checks-passed
+      remediation_run_id: ${{ format('{0}', github.event.workflow_run.id) }}
+      caller_workflow: opencode-ai-task.yml
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base_branch: ${{ github.event.repository.default_branch }}
+      setup: false
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  reconcile_after_remediation:
+    # GitHub does not emit workflow_run for the bot-dispatched close run.
+    # Depend on the close job directly and let reconciliation read live state.
+    # Call the Central reusable workflow directly here so this example is
+    # self-contained; a consumer may instead call its installed
+    # ai-review-reconciliation.yml local caller if that caller exposes
+    # workflow_call.
+    needs: close_green_episode
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: ${{ github.event.repository.default_branch }}
+      required_checks: '["CI"]'
+      review_router: adversarial-review.yml
+      handover_recovery: true
+      publish_native_statuses: true
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

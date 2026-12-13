@@ -92,8 +92,9 @@ jobs:
       # Used to dispatch bounded automatic retries after a failed attempt.
       caller_workflow: opencode-ai-task.yml
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-      # Set this to the App bot login when initial PRs use App publication.
-      # automation_pr_author: your-app-slug[bot]
+      # Required: the GitHub App bot login that authors AI pull requests.
+      # It must match the App installed on this repository.
+      automation_pr_author: central-ai-publisher[bot]
       # If this repository needs project-specific preparation, add a local
       # .github/actions/setup-ai-task/action.yml and opt in here.
       # setup: true
