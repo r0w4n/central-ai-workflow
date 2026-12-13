@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 import review
-from recovery_policy import REVIEW_READY, pending_handover, trusted
+from recovery_policy import REVIEW_READY, assessment_state, pending_handover, trusted
 
 
 def comments_for(p):
@@ -24,8 +24,12 @@ def candidates():
     found = []
     merge = []
     for p in rows:
-        metadata = pending_handover(p, comments_for(p)) if eligible(
-            p, os.environ["GITHUB_REPOSITORY"], base, author) else None
+        if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, author):
+            continue
+        rows = comments_for(p)
+        metadata = pending_handover(p, rows)
+        if metadata and assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+            continue  # The review reconciler owns the fresh-review obligation.
         if metadata and (p.get("draft") or metadata["merge"] == "1"):
             found.append(p["number"])
             if metadata["merge"] == "1":
@@ -71,6 +75,9 @@ def recover():
                   f"{p['head']['sha']}; nothing to recover")
             return
         review.require(False, "No trusted pending handover for current snapshot")
+    if assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+        print("Central review policy changed; fresh independent review required")
+        return
     os.environ.update({
         "EXPECTED_HEAD": metadata["head"], "EXPECTED_BASE": metadata["base"],
         "EXPECTED_REQUEST_ID": metadata["request"], "EXPECTED_CLAIM_ID": metadata["claim"],
@@ -130,6 +137,9 @@ def handover():
                    "A newer independent review superseded this handover")
     review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
                    "Owner requirements or PR discussion changed after independent review")
+    record = {"claim": claim_id, "head": sha, "base": base, "digest": digest}
+    review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA")) == "current",
+                   "Trusted current acceptance record is missing or stale")
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
                    "Required checks changed after final review")
     review.require(review.same_snapshot(review.pr(), sha, base), "PR changed before handover")

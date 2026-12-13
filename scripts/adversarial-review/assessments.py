@@ -165,6 +165,27 @@ def latest(comments, issue_url):
     return max(records, key=lambda r: r["id"], default=None)
 
 
+def passing_state(latest, record, current_policy):
+    """Classify parsed, immutable acceptance evidence bound to a passing claim.
+
+    A Central SHA is deliberately the conservative compatibility identity.
+    Unknown or mismatched evidence never authorises delivery.
+    """
+    if (not latest or not record
+            or not isinstance(current_policy, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", current_policy)
+            or not isinstance(latest.get("policy"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", latest["policy"])
+            or latest.get("claim") != record.get("claim")
+            or latest.get("head") != record.get("head")
+            or latest.get("base") != record.get("base")
+            or latest.get("context") != record.get("digest")
+            or latest.get("chain_ready") is not True
+            or latest.get("verdict") != "pass"):
+        return "invalid"
+    return "current" if latest["policy"] == current_policy else "stale-policy"
+
+
 def _changed_text(old, new):
     return (" ".join(old["requirement"].split()).casefold() != " ".join(new["requirement"].split()).casefold()
             or old["source"].strip().casefold() != new["source"].strip().casefold())

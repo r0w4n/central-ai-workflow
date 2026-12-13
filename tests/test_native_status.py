@@ -138,8 +138,10 @@ class NativeStatusTests(unittest.TestCase):
              patch.object(status, "pending_handover", return_value=RECORD), \
              patch.object(status.merge, "verify_context"), \
              patch.object(status.assessments, "latest", return_value={**ASSESSMENT, "policy": "0" * 40}):
-            with self.assertRaisesRegex(ValueError, "acceptance record"):
-                status.engineering(PR, [])
+            state, description, record = status.engineering(PR, [])
+            self.assertEqual(state, "pending")
+            self.assertIn("Central review policy changed", description)
+            self.assertIsNone(record)
 
     def test_owner_clarification_blocks_engineering(self):
         ambiguous = {**ASSESSMENT, "verdict": "incomplete",

@@ -362,6 +362,7 @@ jobs:
           EXPECTED_CONTEXT_DIGEST: ${{ steps.final.outputs.context_digest }}
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
           EXPECTED_AUTO_MERGE: ${{ steps.final.outputs.auto_merge }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
         run: python3 automation/scripts/adversarial-review/handover.py
       - name: Report independent review outcome
         if: always()
@@ -478,6 +479,7 @@ jobs:
           REQUEST1: ${{ needs.prepare1.outputs.comment_id }}
           REQUEST2: ${{ needs.prepare2.outputs.comment_id }}
           REQUEST3: ${{ needs.prepare3.outputs.comment_id }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
         run: python3 automation/scripts/adversarial-review/merge.py
       - name: Report merge outcome
         if: always()

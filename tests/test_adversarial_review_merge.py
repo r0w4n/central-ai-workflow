@@ -28,6 +28,7 @@ SKIPPED = {"result": "skipped", "outputs": {}}
 PASS = {"result": "success", "outputs": {"decision": "ready", "reviewed_head": HEAD,
         "reviewed_base": BASE, "reviewed_context_digest": DIGEST, "review_claim_id": "51"}}
 ENV = {"GITHUB_REPOSITORY": "r0w4n/example", "PR_NUMBER": "42", "APPROVED_BASE": "main",
+       "CENTRAL_SHA": "e" * 40,
        "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "AUTO_MERGE_ENABLED": "true",
        "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "FINAL_HEAD": HEAD,
        "FINAL_BASE": BASE, "REQUIRED_CHECKS": '["CI"]', "REVIEW1": json.dumps(PASS),
@@ -201,7 +202,8 @@ class MergeGateTests(unittest.TestCase):
             with patch.object(review, "api", side_effect=[req, verdict]), \
                  patch.object(review, "review_context", return_value={}), \
                  patch.object(review, "context_digest", return_value=digest), \
-                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]):
+                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]), \
+                 patch.object(merge, "assessment_state", return_value="current"):
                 merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         verify(request, claim, DIGEST)
         recovery_claim = {**claim, "body": claim["body"] +
@@ -217,6 +219,13 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(req, verdict, digest)
 
+        with patch.object(review, "api", side_effect=[request, claim]), \
+             patch.object(review, "review_context", return_value={}), \
+             patch.object(review, "context_digest", return_value=DIGEST), \
+             patch.object(review, "pages", return_value=[[{**claim, "id": 51}]]), \
+             patch.object(merge, "assessment_state", return_value="stale-policy"):
+            with self.assertRaisesRegex(merge.MergeDeclined, "Central review policy changed"):
+                merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         for newer in (
             {"id": 52, "user": {"login": "r0w4n", "type": "User"},
              "body": "/ai review", "issue_url": bot["issue_url"]},

@@ -269,7 +269,8 @@ def scan(wait_for_checks=False, cache=None):
                 continue
             work = work_identity(issue, comments, endpoint, p, sha, cache)
             action, attempt = ("active", 0) if active_workers else decide(
-                p, comments, runs, datetime.now(timezone.utc), observed, work)
+                p, comments, runs, datetime.now(timezone.utc), observed, work,
+                os.environ["CENTRAL_SHA"])
             if action in ("active", "grace"):
                 print(f"PR #{n}: {action}")
                 pending = True

@@ -13,7 +13,7 @@ from urllib.parse import quote
 import review as policy
 import issue_reference
 import issue_contract
-from recovery_policy import pending_handover, trusted
+from recovery_policy import assessment_state, pending_handover, trusted
 
 require = policy.require
 
@@ -245,6 +245,11 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
                            "<!-- central-ai-advisory-review comment="))
         if owner_command or newer_claim:
             raise MergeDeclined("stale", "A newer independent review superseded this verdict")
+    record = {"claim": claim, "head": sha, "base": base, "digest": digest}
+    state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"))
+    if state == "stale-policy":
+        raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
+    require(state == "current", "Trusted current acceptance record is missing")
 
 
 def human_veto(p):
@@ -494,6 +499,8 @@ def main():
             if record is None:
                 print("Review snapshot changed; no merge recovery needed")
                 return 0
+            if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA")) == "stale-policy":
+                raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
             marker = (f"<!-- central-ai-merge-attempt head={record['head']} "
                       f"base={record['base']} claim={record['claim']} -->")
             if any(trusted(c, p) and first_line(c) == marker for c in comments):
