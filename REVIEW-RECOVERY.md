@@ -84,7 +84,7 @@ stateDiagram-v2
 | `adversarial-review.yml` consumer router | Retain automatic reservation-authorised dispatch and optional owner commands. Pin to the same immutable central release as the controller. |
 | `bounded-review.yml` | Retain per-PR serialisation, exact-SHA CI wait, independent review and bounded revision DAG. |
 | Central read-only reviewer and secure publisher | Retain credential isolation, artifact validation, fresh source/requirements verification and protected paths. OpenCode Go and provider selection are unchanged. |
-| Comment reservations and verdicts | Retain durable GitHub state keyed by a base-independent work signature. A restart, base advance or empty revision cannot reset attempts. Incomplete worker output permits bounded retry; it cannot approve code. |
+| Comment reservations and verdicts | Retain durable GitHub state keyed by a base-independent work signature. An accepted verdict closes its review episode; a restart, base advance or empty revision cannot otherwise reset attempts, and a scope-wide safety cap bounds repeated episodes. Incomplete worker output permits bounded retry; it cannot approve code. |
 
 The controller treats `workflow_run` as a wake-up signal only. It scans live PRs
 and Checks API metadata; it never downloads upstream artifacts, restores their
@@ -107,18 +107,29 @@ obligation: losing a separate registration event cannot erase that work.
   read-only worker follows the same budget.
 - The reservation records a base-independent work signature (PR source/diff +
   owner requirements + review policy) and its scope (requirements + policy).
-  Budget is durable across automatically restarted chains: a base advance, an
-  empty/no-op revision or a duplicate event cannot reset it. Deterministic
-  schema/contract failures allow two attempts; transient execution failures
-  (timeout, rate limit, temporary API interruption) allow three; stale or
-  unclassified failures allow three or two respectively. One scope is capped
-  at six automatic attempts across all source revisions, so cosmetic revisions
-  cannot restart the loop indefinitely.
-- Exhaustion publishes one terminal escalation naming the stage, failure class,
-  attempts, evidence link and smallest next step. It is keyed by the work
+  Attempts are counted per review episode. An accepted independent verdict
+  closes the episode that preceded it even when handover or merge is later
+  deferred, so a subsequent base/head synchronisation starts the appropriate
+  fresh review lifecycle at attempt one instead of inheriting the closed
+  episode. Deterministic schema/contract failures allow two attempts per
+  episode; transient execution failures (timeout, rate limit, temporary API
+  interruption) allow three; stale or unclassified failures allow three or two
+  respectively. A base advance, an empty/no-op revision or a duplicate event
+  does not reset attempts while the episode is open.
+- A separate global safety limit caps one scope (requirements + policy) at six
+  automatic attempts across every episode and source revision. It is not reset
+  by an accepted verdict, a base advance, an empty/no-op revision or a
+  duplicate event, so cosmetic revisions and base churn cannot restart the
+  loop indefinitely.
+- Exhaustion of either limit publishes one terminal escalation naming the
+  stage, failure class, episode attempts, scope attempts, evidence link, the
+  limit that stopped it and the smallest next step. It is keyed by the work
   signature (or scope, for the circuit breaker), so later automatic events are
-  no-ops until the source, requirements or policy actually change. An owner
-  `/ai review` remains an explicit, auditable retry path.
+  no-ops until the source, requirements or policy actually change. A cached
+  work-state escalation is revalidated against the live budget: an accepted
+  verdict that closed the episode also clears the stop, while the scope safety
+  stop remains terminal. An owner `/ai review` remains an explicit, auditable
+  retry path.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation
