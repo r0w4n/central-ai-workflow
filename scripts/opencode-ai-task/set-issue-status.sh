@@ -14,8 +14,8 @@
 #
 # The lifecycle status is a UX signal, not a safety control: a failure here is
 # reported as a workflow warning and never fails authorisation. Setting a
-# status never re-triggers implementation because the central policy only
-# accepts Backlog -> planned transitions by the authorised human.
+# status never triggers or resumes implementation; the explicit ai-task label
+# or a verified checkpoint dispatch does.
 
 set -euo pipefail
 
