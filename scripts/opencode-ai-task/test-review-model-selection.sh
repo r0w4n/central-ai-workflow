@@ -19,7 +19,7 @@ run() { ISSUE_LABELS_FILE="$tmp/labels.json" REVIEW_MODEL_CONFIG="${1:-$config}"
 
 labels ai-task
 OUT="$(run)"
-grep -qx 'model=opencode-go/subq-savant-1.4-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
+grep -qx 'model=opencode-go/muse-ember-1.1-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
   && grep -qx 'reviewer_label=none' <<<"$OUT" \
   && ok "no reviewer label selects the central default" \
   || ko "no reviewer label selects the central default [$OUT]"
@@ -57,7 +57,8 @@ grep -qx 'model=opencode-go/muse-ember-1.1-free' <<<"$OUT" && grep -qx 'variant=
 
 labels ai-task ai-model:codex
 OUT="$(run)"
-grep -qx 'model=opencode-go/subq-savant-1.4-free' <<<"$OUT" \
+default_model="$(sed -n 's/^default=//p' "$config")"
+grep -qx "model=${default_model}" <<<"$OUT" \
   && ok "implementation model labels do not affect reviewer selection" \
   || ko "implementation model labels do not affect reviewer selection [$OUT]"
 
