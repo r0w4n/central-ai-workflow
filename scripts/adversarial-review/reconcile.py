@@ -154,6 +154,23 @@ def work_identity(issue, comments, endpoint, p, sha, cache):
         return None
 
 
+def latest_remediation_status(comments, p):
+    """Newest trusted CI or conflict remediation state, if any.
+
+    A terminal escalation is a stop for this work state, not a reason to keep
+    reserving review attempts or dispatching no-op workflows. The gate remains
+    authoritative: this is only a read of its durable sticky records.
+    """
+    rows = []
+    for c in comments:
+        if not trusted(c, p) or type(c.get("id")) is not int:
+            continue
+        m = REMEDIATION.fullmatch(first(c))
+        if m and int(m[1]) == p["number"]:
+            rows.append((c["id"], {"status": m[5], "kind": m[8] or "ci", "head": m[7]}))
+    return max(rows, key=lambda row: row[0])[1] if rows else None
+
+
 def scan(wait_for_checks=False, cache=None):
     cache = {} if cache is None else cache
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -234,11 +251,12 @@ def scan(wait_for_checks=False, cache=None):
             work = work_identity(issue, comments, endpoint, p, sha, cache)
             action, attempt = ("active", 0) if active_workers else decide(
                 p, comments, runs, datetime.now(timezone.utc), observed, work)
-            print(f"PR #{n}: {action}")
             if action in ("active", "grace"):
+                print(f"PR #{n}: {action}")
                 pending = True
                 continue
             if action in ("abandoned-handoff", "exhausted"):
+                print(f"PR #{n}: {action}")
                 state = policy.budget(comments, p, work)
                 reason = ("handoff" if action == "abandoned-handoff"
                           else policy.exhaustion_reason(state))
@@ -250,12 +268,22 @@ def scan(wait_for_checks=False, cache=None):
             # CI completion wakes the controller. Missing/red checks never
             # spend review attempts; another completion will wake it again.
             if action != "dispatch":
+                print(f"PR #{n}: {action}")
                 continue
             if not review.required_checks_green(sha, required):
+                # Never announce a dispatch that the green-check precondition
+                # prevents. A terminal remediation escalation is owner-facing:
+                # do not keep observing it or reserving review attempts.
+                state = latest_remediation_status(comments, p)
+                if state and state["status"] == "escalated":
+                    print(f"PR #{n}: remediation escalated; owner action required before review")
+                    continue
                 # workflow_run may precede Checks API visibility. Give reads a
                 # bounded settling window without reserving a model attempt.
+                print(f"PR #{n}: waiting for required checks")
                 pending = pending or wait_for_checks
                 continue
+            print(f"PR #{n}: dispatch")
             if not review.same_snapshot(review.pr(), sha, base_sha):
                 continue
             pending = True
