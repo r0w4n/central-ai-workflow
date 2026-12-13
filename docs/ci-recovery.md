@@ -117,6 +117,12 @@ remediation: suppressing a legitimate repair is worse than a redundant bounded
 run.
 
 The signature is an optional `signature=` field on the existing remediation
-record. Older records remain valid and are simply not correlated. Tests live in
+record, with a bounded per-test `signatures=` set. Correlation compares the
+per-test sets, so a PR with one shared and one unique failure defers only on the
+shared part and keeps its unique failure actionable. Failures whose test file is
+in the current PR's changed paths are excluded from correlation: they may be
+PR-introduced regressions and must not be suppressed by a shared match. Missing
+changed-file or log evidence skips correlation rather than guessing. Older
+records remain valid and are simply not correlated. Tests live in
 `tests/test_failure_signature.py`, `tests/test_remediation_correlation.py` and
 `scripts/opencode-ai-task/test-remediation.sh`.

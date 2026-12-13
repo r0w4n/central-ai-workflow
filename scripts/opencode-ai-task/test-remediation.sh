@@ -555,6 +555,22 @@ STATUS_DRY_RUN=1 STATUS=in_progress REPOSITORY=r0w4n/example PR_NUMBER=42 \
 check "the CI status records the structured failure signature" \
   "grep -q 'signature=${CI_SIGNATURE}' '$tmp/status-signature.md'"
 
+CI_SIGNATURE_SET="${CI_SIGNATURE},$(printf 'b%.0s' {1..64})"
+STATUS_DRY_RUN=1 STATUS=in_progress REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
+  HEAD_SHA=2222222222222222222222222222222222222222 SIGNATURES="$CI_SIGNATURE_SET" \
+  RUN_ID=900 COMMENT_FILE="$tmp/status-signature-set.md" bash "${here}/remediation-status.sh" >/dev/null
+check "the CI status records the correlated signature set" \
+  "grep -q 'signatures=${CI_SIGNATURE_SET}' '$tmp/status-signature-set.md'"
+if STATUS_DRY_RUN=1 STATUS=in_progress REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  SIGNATURES='not-a-signature' COMMENT_FILE="$tmp/bad-signature.md" \
+  bash "${here}/remediation-status.sh" >/dev/null 2>&1; then
+  ko "invalid signature sets are refused"
+else
+  ok "invalid signature sets are refused"
+fi
+
 CONFLICT_ID="$(printf 'd%.0s' {1..64})"
 STATUS_DRY_RUN=1 STATUS=in_progress KIND=conflict IDENTITY="$CONFLICT_ID" SIGNATURE="$CI_SIGNATURE" \
   REPOSITORY=r0w4n/example PR_NUMBER=42 \

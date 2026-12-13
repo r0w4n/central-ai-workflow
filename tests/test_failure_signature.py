@@ -77,6 +77,18 @@ class FailureSignature(unittest.TestCase):
         self.assertEqual(result["tests"], signature.MAX_TESTS)
         self.assertEqual(result["coverage"], "partial")
 
+    def test_changed_test_file_is_excluded_from_correlation(self):
+        ctx = context(
+            "  ✘  1 [chromium] › tests/e2e/performance-correctness.spec.ts:12:3 › clock (5s)",
+            "  ✘  2 [chromium] › tests/e2e/other.spec.ts:1:1 › other (1s)")
+        full = signature.extract(ctx)
+        excluded = signature.extract(ctx, ["tests/e2e/performance-correctness.spec.ts"])
+        self.assertEqual((full["tests"], excluded["tests"], excluded["excluded"]), (2, 1, 1))
+        self.assertNotEqual(full["signatures"], excluded["signatures"])
+        prefixed = signature.extract(ctx, ["tests/e2e"])
+        self.assertEqual(prefixed["tests"], 0)
+        self.assertEqual(prefixed["signatures"], "")
+
     def test_ansi_and_raw_text_are_not_returned(self):
         result = signature.extract(context("\x1b[31m✘\x1b[0m 1 [chromium] › tests/e2e/a.spec.ts:1:1 › secret-ish name (1s)"))
         self.assertRegex(result["signature"], r"^[0-9a-f]{64}$")
