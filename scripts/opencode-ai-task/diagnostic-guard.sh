@@ -19,7 +19,12 @@ elif [[ "$command" == '# ai-validation: '?*$'\n'* ]]; then
   identity="${command#*$'\n'}"
   validation_check=1
 fi
-key="$(printf '%s\0%s\0%s' "$PWD" "$shell" "$identity" | sha256sum | cut -d' ' -f1)"
+key="$(printf '%s\0%s\0%s' "$PWD" "$shell" "$identity" | {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256
+  else echo 'sha256 tool missing' >&2; exit 1
+  fi
+} | cut -d' ' -f1)"
 # Use current changed source rather than HEAD, including untracked source.
 # A checkpoint commit of identical files must not reset the allowance.
 evidence="$(python3 "$(dirname "$0")/diagnostic-evidence.py" "$GITHUB_WORKSPACE" "$BASE_SHA")"
@@ -35,10 +40,20 @@ validation_blocked() {
     record_pending "$1"
   fi
 }
-exec 9>"$state/$key.lock"
-if ! flock -n 9; then
+duplicate() {
   echo 'Diagnostic already running; wait for its result instead of starting a duplicate.' >&2
   exit 75
+}
+# Cooperative duplicate protection, not a security boundary. GNU flock is
+# available on the Ubuntu runner; a directory lock keeps local macOS runs
+# honest instead of failing every guarded command.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$state/$key.lock"
+  flock -n 9 || duplicate
+else
+  lock="$state/$key.lock.d"
+  mkdir "$lock" 2>/dev/null || duplicate
+  trap 'rmdir "$lock" 2>/dev/null || true' EXIT
 fi
 elapsed=$(( $(date +%s) - AI_GUARD_ATTEMPT_START ))
 remaining=$(( 1800 - elapsed ))

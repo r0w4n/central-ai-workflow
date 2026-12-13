@@ -3,6 +3,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/local-test-support.sh"
 tmp="$(mktemp -d /tmp/checkpoint-tests.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -118,6 +119,8 @@ run_retry_case diagnostic_stalled 42 2 1
 
 # Integration: real GNU timeout, real git checkpoint, and a deterministic
 # stand-in for OpenCode. Shorten only the test deadline, not production.
+ensure_timeout "$tmp/host-bin"
+PATH="$tmp/host-bin:$PATH"
 real_timeout="$(command -v timeout)"
 mkdir -p "$tmp/real-bin"
 cat >"$tmp/real-bin/timeout" <<'MOCK'
