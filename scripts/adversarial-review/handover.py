@@ -35,10 +35,42 @@ def candidates():
         output.write("merge_prs=" + json.dumps(merge, separators=(",", ":")) + "\n")
 
 
+HANDOVER_HEAD = re.compile(r"<!-- central-ai-handover-pending head=([0-9a-f]{40}) base=([0-9a-f]{40}) ")
+REVIEW_READY_HEAD = re.compile(r"<!-- central-ai-review-ready head=([0-9a-f]{40}) base=([0-9a-f]{40}) ")
+
+
+def stale_pending(rows, p):
+    """Every trusted handover marker belongs to a different snapshot.
+
+    Discovery is advisory: a push, remediation or newer review can move the PR
+    before the matrix job runs. An untrusted lookalike, or a trusted marker for
+    the current snapshot that no longer parses as a valid handover, is not stale
+    and must fail closed.
+    """
+    current = (p["head"]["sha"], p["base"]["sha"])
+    markers = []
+    for c in rows:
+        body = c.get("body") or ""
+        for pattern in (HANDOVER_HEAD, REVIEW_READY_HEAD):
+            match = pattern.search(body)
+            if not match:
+                continue
+            if not trusted(c, p):
+                return False
+            markers.append((match[1], match[2]))
+    return bool(markers) and all(marker != current for marker in markers)
+
+
 def recover():
     p = review.pr()
-    metadata = pending_handover(p, comments_for(p))
-    review.require(metadata is not None, "No trusted pending handover for current snapshot")
+    rows = comments_for(p)
+    metadata = pending_handover(p, rows)
+    if metadata is None:
+        if stale_pending(rows, p):
+            print(f"Pending handover no longer matches PR #{p['number']} at "
+                  f"{p['head']['sha']}; nothing to recover")
+            return
+        review.require(False, "No trusted pending handover for current snapshot")
     os.environ.update({
         "EXPECTED_HEAD": metadata["head"], "EXPECTED_BASE": metadata["base"],
         "EXPECTED_REQUEST_ID": metadata["request"], "EXPECTED_CLAIM_ID": metadata["claim"],
