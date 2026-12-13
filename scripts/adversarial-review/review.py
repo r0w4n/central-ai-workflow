@@ -765,9 +765,9 @@ def authorise():
         (out / "review-impact.json").write_text(json.dumps(impact, indent=2), encoding="utf-8")
         (out / "issue.json").write_text(json.dumps(issue))
         (out / "issue.md").write_text(issue["body"])
-        selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
-            env={**os.environ, "SPEC_FILE": str(out / "issue.md"), "ISSUE_LABELS_FILE": str(out / "issue.json"),
-                 "MODEL_CONFIG": str(ROOT / "config/models.conf")}, text=True)
+        selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-review-model.sh")],
+            env={**os.environ, "ISSUE_LABELS_FILE": str(out / "issue.json"),
+                 "REVIEW_MODEL_CONFIG": str(ROOT / "config/review-models.conf")}, text=True)
         selected = dict(line.split("=", 1) for line in selection.splitlines())
         require(selected["variant"] == "high", "Missing high reasoning variant")
         (out / "model.txt").write_text(selected["model"] + "#high")
