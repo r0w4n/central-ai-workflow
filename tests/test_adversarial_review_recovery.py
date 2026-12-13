@@ -98,6 +98,19 @@ class Recovery(unittest.TestCase):
         newer["base"]["sha"] = "d" * 40
         self.assertEqual(policy.decide(newer, [handoff, completed], [], NOW), ("dispatch", 1))
 
+    def test_resolved_conflict_head_gets_a_fresh_review(self):
+        # A conflict resolution publishes a new head. The old verdict belongs
+        # to the old snapshot and the closed conflict record is not active, so
+        # the mandatory CI + independent review chain starts fresh.
+        resolved = copy.deepcopy(PR)
+        resolved["head"]["sha"] = "c" * 40
+        old = comment(f"<!-- central-ai-advisory-review comment=5 -->\n### Independent AI review: pass\n"
+                      f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n```")
+        closed = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+                         f"status=completed run=21 head={'c'*40} kind=conflict identity={'d'*64} -->")
+        self.assertFalse(policy.remediation_active([closed], resolved, NOW))
+        self.assertEqual(policy.decide(resolved, [old, closed], [], NOW), ("dispatch", 1))
+
     def test_durable_budget_survives_base_and_empty_revision(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         self.assertIsNotNone(work)
@@ -256,9 +269,12 @@ class Recovery(unittest.TestCase):
     def test_agent_loop_ownership_markers(self):
         active = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
                          f"status=in_progress run=10 head={HEAD} -->")
+        conflict_active = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+                                  f"status=in_progress run=10 head={HEAD} kind=conflict identity={'d'*64} -->")
         done = comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
                        f"status=ready-for-review run=10 head={HEAD} -->", id=6)
         self.assertTrue(policy.remediation_active([active], PR, NOW))
+        self.assertTrue(policy.remediation_active([conflict_active], PR, NOW))
         self.assertFalse(policy.remediation_active([done], PR, NOW))
         self.assertFalse(policy.remediation_active([comment(
             active["body"], age=8000)], PR, NOW))

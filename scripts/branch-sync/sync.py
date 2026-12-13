@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Trusted native merge-commit synchronization for idle AI PRs."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,23 @@ import review
 from recovery_policy import eligible, active_for, REMEDIATION, trusted, checkpoint_recovered
 
 SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+CONFLICT_MARKER = re.compile(
+    r"<!-- central-ai-sync-conflict pr=([1-9][0-9]*) head=([0-9a-f]{40}) "
+    r"base=([0-9a-f]{40})(?: identity=([0-9a-f]{64}))? -->")
+DISPATCH_MARKER = re.compile(
+    r"<!-- central-ai-sync-dispatch pr=([1-9][0-9]*) head=([0-9a-f]{40}) "
+    r"base=([0-9a-f]{40})(?: identity=([0-9a-f]{64}))? attempt=([1-9][0-9]*) -->")
+# A reservation that no worker consumed is retried after this window. The
+# per-conflict and per-head caps below are the delivery safety budget, not the
+# coding attempt budget owned by the remediation workflow.
+DISPATCH_GRACE_SECONDS = 900
+MAX_DISPATCHES_PER_CONFLICT = 3
+MAX_DISPATCHES_PER_HEAD = 6
+CONFLICT_STALE_SECONDS = 7200
+# Conflict markers embed the commit ids as labels, so the same conflict looks
+# different after unrelated base churn. Only the marker token is identity.
+MARKER_LABEL = re.compile(rb"^(?:<{7}|={7}|\|{7}|>{7})(?: .*)?$", re.M)
 
 
 def valid(p):
@@ -114,54 +132,93 @@ def app_comment(c, p):
             and c.get("issue_url") == f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{p['number']}")
 
 
-def reserve_conflict(p, comments, base):
-    # Reserve before dispatch to survive an ambiguous or lost API response.
-    # The remediation workflow owns the coding attempt budget; this separate
-    # budget bounds delivery retries when no worker takes the reservation.
+def comments_for(n):
+    return [c for page in review.pages(f"{review.repo()}/issues/{n}/comments?per_page=100") for c in page]
+
+
+def recorded_identity(p, comments, head, base):
+    """Reuse the trusted conflict identity already published for this snapshot."""
+    for c in comments:
+        match = CONFLICT_MARKER.fullmatch((c.get("body") or "").split("\n", 1)[0])
+        if (match and app_comment(c, p) and match[1] == str(p["number"])
+                and match[2] == head and match[3] == base and match[4]):
+            return match[4]
+    return None
+
+
+def conflict_identity(p, comments, head, base):
+    """Content identity of this exact conflict, reusing or recomputing it."""
+    return recorded_identity(p, comments, head, base) or probe_conflict(head, base)
+
+
+def reserve_conflict(p, comments, base, identity):
+    """Reserve one bounded conflict dispatch; return (dispatched, reason, next).
+
+    Only conflict-kind remediation state may pause conflict recovery: a CI
+    escalation or CI retry describes a different lifecycle and never suppresses
+    this handoff. Identical conflict content is deduplicated across base churn
+    by the content identity, and the per-head cap bounds all identities.
+    """
     n, head = p["number"], p["head"]["sha"]
-    records = [(c, REMEDIATION.fullmatch((c.get("body") or "").split("\n", 1)[0]))
-               for c in comments if trusted(c, p)]
-    states = [(c, m) for c, m in records if m and m[1] == str(n)]
+    review.require(SHA.fullmatch(head) and SHA.fullmatch(base) and DIGEST.fullmatch(identity),
+                   "Invalid conflict dispatch identity")
+    states = [(c, m) for c in comments if trusted(c, p)
+              and (m := REMEDIATION.fullmatch((c.get("body") or "").split("\n", 1)[0]))
+              and m[1] == str(n) and m[8] == "conflict"]
     if states:
-        _, latest = max(states, key=lambda row: row[0]["id"])
-        if latest[7] == head and latest[5] in ("escalated", "ci-retry"):
-            print(f"PR #{n}: remediation already paused for this head")
-            return False
-    prefix = f"<!-- central-ai-sync-dispatch pr={n} head={head} base={base} attempt="
-    reservations = [(c, re.fullmatch(re.escape(prefix) + r"([1-3]) -->", (c.get("body") or "").split("\n", 1)[0]))
-                    for c in comments if app_comment(c, p)]
-    reservations = [(c, m) for c, m in reservations if m]
-    attempt = max((int(m[1]) for _, m in reservations), default=0)
-    if reservations:
-        stamp = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c, _ in reservations)
-        if (datetime.now(timezone.utc) - stamp).total_seconds() < 900:
-            print(f"PR #{n}: conflict dispatch already reserved; waiting for delivery")
-            return False
-    if attempt >= 3:
-        marker = f"<!-- central-ai-sync-dispatch-exhausted pr={n} head={head} base={base} -->"
+        c, latest = max(states, key=lambda row: row[0]["id"])
+        if latest[9] == identity:
+            if latest[5] == "escalated":
+                return (False, "conflict remediation was escalated for this exact conflict",
+                        "owner action: review the escalation comment; resolve the conflict manually or change the source")
+            updated = datetime.fromisoformat(c["updated_at"].replace("Z", "+00:00"))
+            if (latest[5] == "in_progress"
+                    and (datetime.now(timezone.utc) - updated).total_seconds() < CONFLICT_STALE_SECONDS):
+                return (False, "conflict remediation is already running for this conflict",
+                        "no owner action until the running remediation publishes or fails")
+    reservations = [(c, m) for c in comments if app_comment(c, p)
+                    and (m := DISPATCH_MARKER.fullmatch((c.get("body") or "").split("\n", 1)[0]))
+                    and m[1] == str(n)]
+    # Legacy reservations without identity bound the same exact snapshot.
+    current = [(c, m) for c, m in reservations
+               if m[2] == head and m[3] == base and m[4] in (None, identity)]
+    if current:
+        stamp = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c, _ in current)
+        if (datetime.now(timezone.utc) - stamp).total_seconds() < DISPATCH_GRACE_SECONDS:
+            return (False, "conflict remediation was already requested recently",
+                    "no owner action; the queued conflict remediation run delivers the request")
+    attempt = max((int(m[5]) for _, m in current), default=0)
+    if attempt >= MAX_DISPATCHES_PER_CONFLICT or len(reservations) >= MAX_DISPATCHES_PER_HEAD:
+        marker = (f"<!-- central-ai-sync-dispatch-exhausted pr={n} head={head} "
+                  f"base={base} identity={identity} -->")
         if not any(app_comment(c, p) and (c.get("body") or "").startswith(marker) for c in comments):
             review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
                       "body=" + marker + "\nConflict dispatch recovery exhausted; inspect remediation runs before retrying manually.")
-        return False
+        return (False, "conflict dispatch recovery is exhausted for this head",
+                "owner action: inspect the remediation runs; resolve manually or change the source")
     review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
-              "body=" + prefix + f"{attempt + 1} -->\nReserved bounded conflict remediation dispatch.")
-    return True
+              "body=" + f"<!-- central-ai-sync-dispatch pr={n} head={head} base={base} "
+                       f"identity={identity} attempt={attempt + 1} -->\n"
+                       "Reserved bounded conflict remediation dispatch.")
+    return (True, f"bounded conflict remediation requested (attempt {attempt + 1})", "")
 
 
-def report_conflict(p, base):
+def report_conflict(p, base, identity, comments=None):
     n, head = p["number"], p["head"]["sha"]
-    marker = f"<!-- central-ai-sync-conflict pr={n} head={head} base={base} -->"
-    comments = [c for page in review.pages(f"{review.repo()}/issues/{n}/comments?per_page=100") for c in page]
+    comments = comments_for(n) if comments is None else comments
+    marker = f"<!-- central-ai-sync-conflict pr={n} head={head} base={base} identity={identity} -->"
     if not any(app_comment(c, p) and
                (c.get("body") or "").split("\n", 1)[0] == marker for c in comments):
         review.gh(f"{review.repo()}/issues/{n}/comments", "-X", "POST", "-f",
                   "body=" + marker + "\n### Automatic branch synchronization found a merge conflict\n\n"
-                  "The PR remains unchanged. The conflict handoff can retry this exact head/base; "
-                  "a maintainer can resolve it manually if needed.")
-    if not reserve_conflict(p, comments, base):
-        return
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        out.write(f"conflict=true\nhead={head}\nbase={base}\n")
+                  "The pull request remains unchanged. This conflict snapshot can retry a bounded "
+                  "remediation; identical conflict content is not retried on base churn. "
+                  "A maintainer can resolve it manually if needed.")
+    dispatched, reason, next_step = reserve_conflict(p, comments, base, identity)
+    if dispatched:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"conflict=true\nhead={head}\nbase={base}\nidentity={identity}\n")
+    return dispatched, reason, next_step
 
 
 def git_probe(root, args, env):
@@ -175,21 +232,69 @@ def git_probe(root, args, env):
         raise review.ReviewPolicyError("Exact-snapshot Git conflict probe unavailable") from None
 
 
-def pinned_merge_conflict(root, head, base, env):
+def git_capture(root, args, env):
+    """Run a read-only Git command and return it without ever logging output."""
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=90, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise review.ReviewPolicyError("Exact-snapshot Git conflict probe unavailable") from None
+
+
+def conflict_content(blob):
+    """Merged conflict content without the commit labels that base churn changes."""
+    return MARKER_LABEL.sub(lambda m: m[0].split(b" ", 1)[0], blob)
+
+
+def pinned_conflict_identity(root, head, base, env):
+    """Content identity of the exact merge conflict, or None when it merges cleanly.
+
+    Only the conflicted paths' merged content contributes, with conflict-marker
+    commit labels removed. Advancing the base in unrelated files therefore keeps
+    the identity, while a materially changed conflict produces a new one. The
+    tree is read from the pinned objects; nothing is checked out or written.
+    """
     review.require(SHA.fullmatch(head) and SHA.fullmatch(base),
                    "Invalid exact conflict snapshot")
     review.require(git_probe(root, ["merge-base", base, head], env) == 0,
                    "Exact-snapshot conflict probe has no verified common history")
-    rc = git_probe(root, ["merge-tree", "--write-tree", base, head], env)
-    review.require(rc in (0, 1), "Exact-snapshot merge-tree failed; conflict not verified")
-    return rc == 1
+    result = git_capture(root, ["merge-tree", "--write-tree", "-z", base, head], env)
+    review.require(result.returncode in (0, 1),
+                   "Exact-snapshot merge-tree failed; conflict not verified")
+    if result.returncode == 0:
+        return None
+    records = result.stdout.split(b"\0")
+    tree = records[0].decode("ascii", "replace") if records else ""
+    review.require(re.fullmatch(r"[0-9a-f]{40,64}", tree) is not None,
+                   "Exact-snapshot merge-tree returned no tree")
+    conflicted = {}
+    for record in records[1:]:
+        match = re.fullmatch(rb"[0-7]{6} [0-9a-f]+ [1-3]\t(.+)", record, re.S)
+        if match:
+            conflicted.setdefault(match[1], []).append(record)
+    review.require(bool(conflicted), "Exact-snapshot conflict has no conflicted paths")
+    digest = hashlib.sha256()
+    for path in sorted(conflicted):
+        blob = git_capture(root, ["cat-file", "blob", f"{tree}:{os.fsdecode(path)}"], env)
+        content = (conflict_content(blob.stdout) if blob.returncode == 0
+                   else b"\n".join(conflicted[path]))
+        digest.update(path + b"\0" + content + b"\0")
+    return digest.hexdigest()
+
+
+def pinned_merge_conflict(root, head, base, env):
+    return pinned_conflict_identity(root, head, base, env) is not None
 
 
 def probe_conflict(head, base):
-    # Fallback only after a rejected native update and stale dirty metadata.
-    # Fetch exactly the pinned objects into a fresh bare repository using
-    # the caller token with Contents read scope. No checkout, hooks, consumer
-    # configuration, custom merge drivers, or App publication credential.
+    """Exact conflict identity, or None when the pinned pair merges cleanly.
+
+    Fallback only after a rejected native update and stale dirty metadata.
+    Fetch exactly the pinned objects into a fresh bare repository using
+    the caller token with Contents read scope. No checkout, hooks, consumer
+    configuration, custom merge drivers, or App publication credential.
+    """
     repository = os.environ["GITHUB_REPOSITORY"]
     review.require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
                    and SHA.fullmatch(head) and SHA.fullmatch(base),
@@ -210,7 +315,7 @@ def probe_conflict(head, base):
                                        f"{base}:refs/heads/base", f"{head}:refs/heads/head"],
                                  fetch_env) == 0,
                        "Could not fetch exact conflict snapshot read-only")
-        return pinned_merge_conflict(root, head, base, env)
+        return pinned_conflict_identity(root, head, base, env)
 
 
 def update_error_status(exc):
@@ -221,6 +326,15 @@ def update_error_status(exc):
         stderr = stderr.decode(errors="replace")
     match = re.search(r"\bHTTP ([1-5][0-9]{2})\b", stderr)
     return "HTTP " + match[1] if match else type(exc).__name__
+
+
+def dispatch_conflict(p, base, identity, comments):
+    """Report the exact conflict and either dispatch or explain the pause."""
+    dispatched, reason, next_step = report_conflict(p, base, identity, comments)
+    if dispatched:
+        outcome(p["number"], "conflicted", f"head {p['head']['sha']} against {base}")
+    else:
+        outcome(p["number"], "blocked", f"{reason}; next: {next_step}")
 
 
 def run():
@@ -256,10 +370,20 @@ def run():
             if p["head"]["sha"] != head or base_tip() != base:
                 break
             # Mergeability belongs to the PR snapshot, not necessarily the current ref.
-            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty" and p["base"]["sha"] == base:
-                outcome(n, "conflicted", f"head {head} against {base}")
-                report_conflict(p, base)
-                return
+            if p.get("mergeable") is False and p.get("mergeable_state") == "dirty":
+                rows = comments_for(n)
+                identity = conflict_identity(p, rows, head, base)
+                latest = current(n)
+                if latest["head"]["sha"] != head or base_tip() != base:
+                    p = latest
+                    break
+                if identity:
+                    dispatch_conflict(latest, base, identity, rows)
+                    return
+                # Dirty metadata can outlive the actual conflict. Only an
+                # exact clean merge proceeds to the native update below.
+                p = latest
+                break
             if p.get("mergeable") is True or p["base"]["sha"] != base:
                 # Native update-branch resolves the live base server-side and
                 # rejects conflicts; stale mergeability cannot authorize AI.
@@ -280,20 +404,16 @@ def run():
             if latest["head"]["sha"] != head or base_tip() != base:
                 continue
             if latest.get("mergeable") is False and latest.get("mergeable_state") == "dirty":
-                if latest["base"]["sha"] == base:
-                    outcome(n, "conflicted", f"head {head} against {base}")
-                    report_conflict(latest, base)
-                    return
                 # REST PR base.sha may remain stale even though the native
                 # update sees the live branch. Do not trust dirty on its own.
                 # Independently compute mergeability of the exact pinned pair.
-                confirmed = probe_conflict(head, base)
+                rows = comments_for(n)
+                identity = conflict_identity(latest, rows, head, base)
                 latest = current(n)
                 if latest["head"]["sha"] != head or base_tip() != base:
                     continue
-                if confirmed:
-                    outcome(n, "conflicted", f"head {head} against {base}; exact Git merge-tree confirmed")
-                    report_conflict(latest, base)
+                if identity:
+                    dispatch_conflict(latest, base, identity, rows)
                     return
                 # A stale dirty status with a clean exact merge must not
                 # start an AI recovery. Surface the native update rejection.

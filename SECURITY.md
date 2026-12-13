@@ -218,7 +218,16 @@ queue. A trusted pre-merge attempt marker prevents replay after an ambiguous
 merge result.
 Conflict remediation retry dispatches preserve the original authorised
 head/base; a changed snapshot fails its gate before target pinning or agent
-execution. Historical checkpoint markers
+execution. Conflict recovery keeps a bounded episode record separate from CI
+remediation: each lifecycle has its own sticky record, so a CI escalation
+cannot suppress or overwrite a conflict episode and the reverse also holds. A
+conflict episode is identified by a digest of the exact conflicted paths'
+merged content, with conflict-marker commit labels removed: unrelated target
+churn and identical conflict content do not spend another attempt, while a
+materially changed conflict starts a new bounded episode. Dispatch reservations
+are deduplicated by that identity and bounded per conflict and per head. When a
+handoff pauses, the PR delivery status records the specific reason and owner
+action instead of a generic waiting state. Historical checkpoint markers
 do not permanently suppress review after a trusted completion status.
 
 Automatic review discovery runs from the trusted default branch after CI

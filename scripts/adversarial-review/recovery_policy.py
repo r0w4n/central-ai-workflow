@@ -19,7 +19,11 @@ ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA})
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
-REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA}) -->")
+# The optional trailing fields scope an episode by lifecycle kind and, for a
+# conflict, by the content identity of the exact conflict snapshot. Markers
+# without them are CI episodes, including every marker written before the
+# split, so existing state remains valid.
+REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA})(?: kind=([a-z]+) identity=({DIGEST}))? -->")
 HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
 IMPLEMENTATION_STATUS = re.compile(rf"<!-- central-ai-implementation issue=({NUM}) phase=([a-z-]+) attempt=({NUM}) max=({NUM}) head=([^ ]+) checkpoint=([^ ]+) run=({NUM}) -->")
@@ -294,14 +298,19 @@ def age_seconds(comment, now):
 
 
 def remediation_active(comments, p, now=None, stale_seconds=7200):
-    """A CI-remediation worker currently owns the branch for this PR."""
+    """A CI or conflict-remediation worker currently owns the branch for this PR.
+
+    Both lifecycles share the branch queue but keep separate sticky records, so
+    any fresh active record owns it; only the newest record would miss the
+    other lifecycle's still-running worker.
+    """
     rows = [c for c in comments if trusted(c, p)]
-    states = [(c, m) for c in rows
-              if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
-    if not states:
-        return False
-    c, m = max(states, key=lambda row: row[0]["id"])
-    return m[5] in ("in_progress", "ci-retry") and age_seconds(c, now) < stale_seconds
+    for c in rows:
+        m = REMEDIATION.fullmatch(first(c))
+        if (m and int(m[1]) == p["number"] and m[5] in ("in_progress", "ci-retry")
+                and age_seconds(c, now) < stale_seconds):
+            return True
+    return False
 
 
 def review_claim_active(comments, p, now=None, stale_seconds=5400):

@@ -250,15 +250,109 @@ class Lifecycle(unittest.TestCase):
     def test_recent_conflict_reservation_and_escalation_suppress_dispatch(self):
         from datetime import datetime, timezone
         url = f"https://api.github.com/repos/{REPO}/issues/42"
-        c = {"id": 1, "issue_url": url, "created_at": datetime.now(timezone.utc).isoformat(),
+        now = datetime.now(timezone.utc).isoformat()
+        identity = "d" * 64
+        c = {"id": 1, "issue_url": url, "created_at": now, "updated_at": now,
              "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
-             "body": f"<!-- central-ai-sync-dispatch pr=42 head={HEAD} base={BASE} attempt=1 -->\nReserved bounded conflict remediation dispatch."}
-        terminal = {"id": 2, "issue_url": url, "user": {"login": "github-actions[bot]", "type": "Bot"},
-                    "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} -->\nRemediation paused."}
+             "body": f"<!-- central-ai-sync-dispatch pr=42 head={HEAD} base={BASE} identity={identity} attempt=1 -->\nReserved bounded conflict remediation dispatch."}
+        terminal = {"id": 2, "issue_url": url, "created_at": now, "updated_at": now,
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} kind=conflict identity={identity} -->\nRemediation paused."}
         with patch.dict(os.environ, ENV), patch.object(sync.review, "gh") as gh:
-            self.assertFalse(sync.reserve_conflict(PR, [c], BASE))
-            self.assertFalse(sync.reserve_conflict(PR, [terminal], BASE))
+            self.assertFalse(sync.reserve_conflict(PR, [c], BASE, identity)[0])
+            self.assertFalse(sync.reserve_conflict(PR, [terminal], BASE, identity)[0])
             gh.assert_not_called()
+
+    def test_ci_escalation_never_pauses_conflict_recovery(self):
+        from datetime import datetime, timezone
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        now = datetime.now(timezone.utc).isoformat()
+        identity = "d" * 64
+        ci = {"id": 2, "issue_url": url, "created_at": now, "updated_at": now,
+              "user": {"login": "github-actions[bot]", "type": "Bot"},
+              "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} -->\nRemediation paused."}
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "gh", return_value=b"") as gh:
+            dispatched, _, _ = sync.reserve_conflict(PR, [ci], BASE, identity)
+            self.assertTrue(dispatched)
+            self.assertIn(f"identity={identity} attempt=1", gh.call_args.args[-1])
+
+    def test_changed_conflict_identity_reopens_dispatch_but_identical_does_not(self):
+        from datetime import datetime, timezone
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        now = datetime.now(timezone.utc).isoformat()
+        old, new = "d" * 64, "e" * 64
+        terminal = {"id": 2, "issue_url": url, "created_at": now, "updated_at": now,
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} kind=conflict identity={old} -->\nRemediation paused."}
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "gh", return_value=b"") as gh:
+            self.assertFalse(sync.reserve_conflict(PR, [terminal], BASE, old)[0])
+            self.assertTrue(sync.reserve_conflict(PR, [terminal], BASE, new)[0])
+            self.assertEqual(gh.call_count, 1)
+
+    def test_duplicate_conflict_events_reuse_one_reservation(self):
+        from datetime import datetime, timezone
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        now = datetime.now(timezone.utc).isoformat()
+        identity = "d" * 64
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "gh", return_value=b"") as gh:
+            self.assertTrue(sync.reserve_conflict(PR, [], BASE, identity)[0])
+            posted = {"id": 5, "issue_url": url, "created_at": now, "updated_at": now,
+                      "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                      "body": gh.call_args.args[-1].split("body=", 1)[1]}
+            self.assertFalse(sync.reserve_conflict(PR, [posted], BASE, identity)[0])
+        self.assertEqual(gh.call_count, 1)
+
+    def test_conflict_dispatch_budget_is_bounded_per_identity_and_head(self):
+        from datetime import datetime, timezone, timedelta
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        stamp = (datetime.now(timezone.utc) - timedelta(seconds=2000)).isoformat()
+        def row(i, base, identity, attempt):
+            return {"id": i, "issue_url": url, "created_at": stamp, "updated_at": stamp,
+                    "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                    "body": f"<!-- central-ai-sync-dispatch pr=42 head={HEAD} base={base} identity={identity} attempt={attempt} -->\nReserved."}
+        identity = "d" * 64
+        with patch.dict(os.environ, ENV), patch.object(sync.review, "gh", return_value=b"") as gh:
+            self.assertFalse(sync.reserve_conflict(PR, [row(1, BASE, identity, 3)], BASE, identity)[0])
+            exhausted = {"id": 9, "issue_url": url, "created_at": stamp, "updated_at": stamp,
+                         "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                         "body": gh.call_args.args[-1].split("body=", 1)[1]}
+            gh.reset_mock()
+            self.assertFalse(sync.reserve_conflict(PR, [row(1, BASE, identity, 3), exhausted], BASE, identity)[0])
+            gh.assert_not_called()
+            rows = [row(i, f"{i:040x}", f"{i:064x}", 1) for i in range(1, 7)]
+            self.assertFalse(sync.reserve_conflict(PR, rows, BASE, identity)[0])
+
+    def test_conflict_identity_changes_only_with_conflict_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], env=env).decode().strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (root / "f").write_text("a\nb\nc\n")
+            (root / "other").write_text("x\n")
+            git("add", ".")
+            git("commit", "-qm", "original")
+            git("switch", "-qc", "feature")
+            (root / "f").write_text("a\nfeature\nc\n")
+            git("commit", "-qam", "feature")
+            head = git("rev-parse", "HEAD")
+            git("switch", "-q", "main")
+            (root / "f").write_text("a\nupstream\nc\n")
+            git("commit", "-qam", "upstream")
+            first = git("rev-parse", "HEAD")
+            (root / "other").write_text("y\n")
+            git("commit", "-qam", "unrelated")
+            second = git("rev-parse", "HEAD")
+            (root / "f").write_text("a\nupstream changed\nc\n")
+            git("commit", "-qam", "touches conflict")
+            third = git("rev-parse", "HEAD")
+            one = sync.pinned_conflict_identity(tmp, head, first, env)
+            self.assertRegex(one, r"^[0-9a-f]{64}$")
+            self.assertEqual(one, sync.pinned_conflict_identity(tmp, head, second, env))
+            self.assertNotEqual(one, sync.pinned_conflict_identity(tmp, head, third, env))
 
     def test_clean_merge_uses_exact_head_and_verifies_parents(self):
         clean = {**PR, "mergeable": True, "mergeable_state": "clean"}
@@ -276,25 +370,53 @@ class Lifecycle(unittest.TestCase):
         dirty = {**PR, "draft": True, "mergeable": False, "mergeable_state": "dirty"}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(Path(tmp) / "out")}), \
-                    patch.object(sync, "current", side_effect=[dirty, dirty]), \
+                    patch.object(sync, "current", side_effect=[dirty, dirty, dirty]), \
                     patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
                     patch.object(sync.review, "pages", return_value=[[]]), \
+                    patch.object(sync, "probe_conflict", return_value="d" * 64), \
                     patch.object(sync.review, "gh", return_value=b"" ) as gh:
                 sync.run()
                 self.assertNotIn("update-branch", str(gh.call_args))
                 self.assertIn("conflict=true", (Path(tmp) / "out").read_text())
 
-    def test_stale_dirty_base_after_native_rejection_uses_exact_probe(self):
+    def test_conflict_dispatch_is_blocked_with_a_specific_reason(self):
+        from datetime import datetime, timezone
         dirty = {**PR, "draft": True, "mergeable": False, "mergeable_state": "dirty"}
+        identity = "d" * 64
+        url = f"https://api.github.com/repos/{REPO}/issues/42"
+        now = datetime.now(timezone.utc).isoformat()
+        terminal = {"id": 2, "issue_url": url, "created_at": now, "updated_at": now,
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 status=escalated run=9 head={HEAD} kind=conflict identity={identity} -->\nRemediation paused."}
+        marker = {"id": 1, "issue_url": url, "created_at": now, "updated_at": now,
+                  "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                  "body": f"<!-- central-ai-sync-conflict pr=42 head={HEAD} base={BASE} identity={identity} -->\nConflict confirmed."}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(sync, "current", side_effect=[dirty, dirty, dirty]), \
+                    patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
+                    patch.object(sync.review, "pages", return_value=[[marker, terminal]]), \
+                    patch.object(sync.review, "gh", return_value=b""):
+                sync.run()
+            text = output.read_text()
+            self.assertIn("action=blocked", text)
+            self.assertIn("escalated for this exact conflict", text)
+            self.assertIn("owner", text.lower())
+            self.assertNotIn("conflict=true", text)
+
+    def test_stale_dirty_base_after_native_rejection_uses_exact_probe(self):
+        clean = {**PR, "draft": True, "mergeable": True, "mergeable_state": "clean"}
+        dirty = {**clean, "mergeable": False, "mergeable_state": "dirty"}
         self.tip.return_value = NEW
         rejected = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 422")
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
-                    patch.object(sync, "current", return_value=dirty), \
-                    patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
+                    patch.object(sync, "current", side_effect=[clean, clean, dirty, dirty]), \
+                    patch.object(sync.review, "api", side_effect=[clean, {"status": "diverged"}]), \
                     patch.object(sync.review, "pages", return_value=[[]]), \
-                    patch.object(sync, "probe_conflict", return_value=True) as probe, \
+                    patch.object(sync, "probe_conflict", return_value="d" * 64) as probe, \
                     patch.object(sync.review, "gh", side_effect=[rejected, b"", b""]) as gh:
                 sync.run()
             probe.assert_called_once_with(HEAD, NEW)
@@ -308,7 +430,8 @@ class Lifecycle(unittest.TestCase):
         self.tip.return_value = NEW
         with patch.dict(os.environ, ENV), patch.object(sync, "current", return_value=dirty), \
                 patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}]), \
-                patch.object(sync, "probe_conflict", return_value=False), \
+                patch.object(sync.review, "pages", return_value=[[]]), \
+                patch.object(sync, "probe_conflict", return_value=None), \
                 patch.object(sync, "report_conflict") as report, \
                 patch.object(sync.review, "gh", side_effect=subprocess.CalledProcessError(1, ["gh"])):
             with self.assertRaisesRegex(ValueError, "exact snapshot merges cleanly"):
@@ -321,9 +444,10 @@ class Lifecycle(unittest.TestCase):
         moved["head"]["sha"] = "d" * 40
         self.tip.return_value = NEW
         with patch.dict(os.environ, ENV), \
-                patch.object(sync, "current", side_effect=[dirty, dirty, dirty, moved, moved]), \
+                patch.object(sync, "current", side_effect=[dirty, dirty, moved, moved]), \
                 patch.object(sync.review, "api", side_effect=[dirty, {"status": "diverged"}, {"status": "ahead"}]), \
-                patch.object(sync, "probe_conflict", return_value=True), \
+                patch.object(sync.review, "pages", return_value=[[]]), \
+                patch.object(sync, "probe_conflict", return_value="d" * 64), \
                 patch.object(sync, "report_conflict") as report, \
                 patch.object(sync.review, "gh", side_effect=subprocess.CalledProcessError(1, ["gh"])):
             sync.run()
