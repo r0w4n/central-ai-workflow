@@ -47,6 +47,67 @@ observed PR state - a green workflow alone is not evidence:
 - conflict handling: advance `main` under an open AI PR for a clean merge and
   for a text conflict.
 
+## Validation eligibility trial (Central #154)
+
+Use an isolated consumer with the App installed and the approved native
+ruleset. Do not use production `main` or existing in-flight PRs to stage
+this trial. Before starting, pin **all** Central caller references to the
+candidate full commit SHA (including the shared eligibility workflow);
+verify `job.workflow_sha` in each hosted run. No need to merge the Central
+candidate to test it.
+
+For a representative parallel topology, copy `quality.yml` to a second
+workflow, give its workflow and required job distinct names (for example
+`Secondary integration tests`), and retain the eligibility dependency and
+fail-closed steps. Configure both callers and the trusted review/merge
+callers with the same full list
+`["Integration tests", "Secondary integration tests"]` and configure the
+fixture ruleset accordingly. Do not require the dynamic eligibility job
+name itself. Keep auto-merge disabled unless specifically authorised for
+the isolated trial.
+
+1. Create an App-authored pending draft on an approved AI task branch via
+   the existing implementation flow. Capture the empty-draft eligibility
+   decision. Publish a real changed head and observe both synchronize
+   workflows run the actual test commands. Record the reviewed head and
+   base and successful independent review.
+2. Inspect the exact-head native check runs before promotion:
+
+   ```sh
+   gh api --paginate --slurp \
+     'repos/OWNER/REPO/commits/HEAD_SHA/check-runs?per_page=100&filter=all' \
+     --jq '[.[].check_runs[] | {id,name,head_sha,status,conclusion,details_url,app:.app.slug,suite:.check_suite.id}]'
+   ```
+
+   Verify the complete eligibility name (including final
+   `event=synchronize`, PR number and full base SHA) is not truncated;
+   every required job has a successful marker with the same run ID,
+   check-suite ID and head SHA. Capture native job URLs; never infer the
+   historical base from mutable check-run PR associations.
+3. Let the trusted App perform ready handover without changing the head
+   or base. Both workflows must receive the native promotion event. Record
+   each eligibility log/decision, including whether the other workflow's
+   marker was visible while its checks were pending. Confirm both required
+   jobs settle successfully with the real test steps skipped, and that
+   native protection and trusted reconciliation progress on the unchanged
+   snapshot. A green workflow alone is insufficient. If a sibling marker
+   is not visible and full validation runs, record it as a failed efficiency
+   acceptance case, not as successful reuse; repeat with fresh snapshots to
+   investigate visibility races.
+4. On separate fresh scratch PRs, test missing or malformed policy,
+   a failed/cancelled or missing required check, changed head/base, human
+   promotion, and a same-named check from an unmarked run. Confirm real
+   validation executes whenever proof is missing, and empty promotion is
+   blocked. Include a check without a same-run eligibility marker and
+   confirm it cannot establish reuse. Preserve intentional holds and
+   branch protection throughout.
+5. Record candidate SHA, PR and run links, full marker names, check-suite
+   and run IDs, before/after head/base, actual test-step conclusions,
+   native protection result and independent review/merge disposition.
+   Report any metadata-format mismatch, truncation, visibility race or
+   residual rerun. Only successful unchanged-snapshot reuse with intact
+   protections satisfies #154; partial evidence must be labelled as such.
+
 ## Isolation
 
 The fixture has no production data, no deployment and no credentials beyond

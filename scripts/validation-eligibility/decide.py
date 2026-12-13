@@ -22,11 +22,12 @@ A ``ready_for_review`` promotion is never allowed to turn a skipped required
 job into passing evidence:
 
 - an empty head is refused outright (nothing was ever implemented);
-- a non-empty head is reused only when every configured required check
-  already has a completed success on the exact head and no failed, skipped or
-  pending attempt. Otherwise it is refused rather than silently rerunning the
-  expensive suites or accepting stale evidence. Missing configuration or an
-  API failure runs validation instead of suppressing it.
+- a non-empty App promotion reuses only successful synchronize-event
+  checks for the same PR/head/base, associated with a successful native
+  eligibility check whose name binds that event and snapshot. Promotion
+  checks never become primary evidence. Unproven evidence runs real validation.
+  Pending sibling promotion checks may be ignored only when their native
+  eligibility marker identifies the same snapshot; failures are not ignored.
 
 Environment (all values come from the native event payload):
   EVENT_NAME            github.event_name
@@ -36,6 +37,11 @@ Environment (all values come from the native event payload):
   PR_AUTHOR             github.event.pull_request.user.login
   PR_HEAD_REPOSITORY    github.event.pull_request.head.repo.full_name
   PR_HEAD_REF           github.event.pull_request.head.ref
+  PR_HEAD_SHA           github.event.pull_request.head.sha
+  PR_BASE_SHA           github.event.pull_request.base.sha
+  PR_BASE_REF           github.event.pull_request.base.ref
+  PR_NUMBER             github.event.pull_request.number
+  EVENT_SENDER          github.event.sender.login
   PR_CHANGED_FILES      github.event.pull_request.changed_files
   PR_BODY               github.event.pull_request.body
   REPOSITORY            github.repository
@@ -51,11 +57,14 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 PENDING_MARKER = "<!-- central-ai-implementation-pending -->"
 ZERO = re.compile(r"0")
-FAILED = ("failure", "timed_out", "startup_failure", "action_required",
-          "cancelled", "skipped", "neutral", "stale")
+SHA = re.compile(r"[0-9a-f]{40}")
+MARKER = re.compile(
+    r"(?:^| / )eligibility evidence v1 pr=([1-9][0-9]*) "
+    r"base=([0-9a-f]{40}) event=([a-z_]+)$")
 
 
 def check_runs(sha):
@@ -63,7 +72,7 @@ def check_runs(sha):
     repository = os.environ["REPOSITORY"]
     raw = subprocess.check_output(
         ["gh", "api", "--paginate", "--slurp",
-         f"repos/{repository}/commits/{sha}/check-runs?per_page=100"],
+         f"repos/{repository}/commits/{sha}/check-runs?per_page=100&filter=all"],
         text=True, timeout=120)
     return [row for page in json.loads(raw) for row in page.get("check_runs", [])]
 
@@ -83,7 +92,82 @@ def required(env):
     return names
 
 
-def decide(env, fetch=None):
+def live_base(env):
+    repository = env["REPOSITORY"]
+    ref = quote(env["PR_BASE_REF"], safe="/")
+    raw = subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/git/ref/heads/{ref}"],
+        text=True, timeout=30)
+    return json.loads(raw)["object"]["sha"]
+
+
+def check_key(row, env):
+    """Bind native Actions check rows to the repository, head and suite."""
+    if (row.get("head_sha") != env["PR_HEAD_SHA"]
+            or (row.get("app") or {}).get("slug") != "github-actions"):
+        return None
+    repo = re.escape(env["REPOSITORY"])
+    match = re.fullmatch(rf"https://github\.com/{repo}/actions/runs/([0-9]+)/job/[0-9]+",
+                         row.get("details_url") or "")
+    suite = (row.get("check_suite") or {}).get("id")
+    if not match or not isinstance(suite, int) or suite <= 0:
+        return None
+    return match[1], suite
+
+
+def green(row):
+    return row.get("status") == "completed" and row.get("conclusion") == "success"
+
+
+def pending_or_green(row):
+    return green(row) or (row.get("status") in
+        ("queued", "in_progress", "waiting", "pending", "requested")
+        and row.get("conclusion") is None)
+
+
+def promotion_evidence(rows, names, env):
+    """Use only primary synchronize checks, never reuse a reuse.
+
+    Native eligibility check names encode event metadata at run creation,
+    unlike mutable PR associations on the checks API. Unknown rows cannot
+    authorize reuse.
+    """
+    markers = {}
+    for row in rows:
+        match = MARKER.search(row.get("name") or "")
+        key = check_key(row, env)
+        if match and key:
+            markers.setdefault(key, []).append((match.groups(), row))
+    snapshot = (env["PR_NUMBER"], env["PR_BASE_SHA"])
+    proven = set()
+    problems = []
+    for row in rows:
+        name = row.get("name")
+        if name not in names:
+            continue
+        key = check_key(row, env)
+        if key and key[0] == env["RUN_ID"]:
+            continue
+        records = markers.get(key, [])
+        if (not records or any(meta[:2] != snapshot for meta, _ in records)
+                or len({meta[2] for meta, _ in records}) != 1):
+            problems.append(f"{name}: unproven run or snapshot")
+            continue
+        event = records[0][0][2]
+        if event == "ready_for_review":
+            # Pending or successful siblings are not primary evidence.
+            if not pending_or_green(row) or not all(pending_or_green(m) for _, m in records):
+                problems.append(f"{name}: unsuccessful promotion attempt")
+            continue
+        if event == "synchronize" and green(row) and all(green(m) for _, m in records):
+            proven.add(name)
+        else:
+            problems.append(f"{name}: not successful primary validation")
+    problems.extend(f"{name}: no primary evidence" for name in names if name not in proven)
+    return problems
+
+
+def decide(env, fetch=None, fetch_base=None):
     """Return (run_validation, reason), run_validation being true/false/blocked."""
     if env.get("EVENT_NAME") != "pull_request":
         return True, "not a pull request event"
@@ -111,32 +195,38 @@ def decide(env, fetch=None):
         if ZERO.fullmatch(env.get("PR_CHANGED_FILES", "")):
             return "blocked", ("promotion of an empty implementation: no changed files; "
                                "push the completed work before marking it ready")
+        automation = env.get("AUTOMATION_PR_AUTHOR", "")
+        if (not automation or env.get("PR_AUTHOR") != automation
+                or env.get("EVENT_SENDER") != automation
+                or env.get("PR_STATE") != "open" or env.get("PR_DRAFT") != "false"
+                or env.get("PR_HEAD_REPOSITORY") != env.get("REPOSITORY")
+                or not re.fullmatch(r"ai/issue-[1-9][0-9]*", env.get("PR_HEAD_REF", ""))
+                or not re.fullmatch(r"[1-9][0-9]*", env.get("PR_CHANGED_FILES", ""))):
+            return True, "not a verified automation promotion; running validation"
         names = required(env)
         if names is None:
             return True, "required checks are not configured; running validation"
         sha = env.get("PR_HEAD_SHA", "")
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        if not SHA.fullmatch(sha):
             return True, "head SHA is missing; running validation"
-        if fetch is None:
-            fetch = check_runs
+        if (not SHA.fullmatch(env.get("PR_BASE_SHA", ""))
+                or not env.get("PR_BASE_REF")
+                or not re.fullmatch(r"[1-9][0-9]*", env.get("PR_NUMBER", ""))
+                or not re.fullmatch(r"[1-9][0-9]*", env.get("RUN_ID", ""))):
+            return True, "snapshot metadata is missing; running validation"
         try:
-            rows = fetch(sha)
-        except Exception as exc:  # noqa: BLE001 - fail towards running validation
-            return True, f"check runs could not be read ({exc}); running validation"
-        marker = f"/actions/runs/{env.get('RUN_ID', '')}/"
-        rows = [r for r in rows if marker not in (r.get("details_url") or "")]
-        problems = []
-        for name in names:
-            matched = [r for r in rows if r.get("name") == name]
-            if not matched:
-                problems.append(f"{name}: no evidence")
-            elif any(r.get("status") != "completed" or r.get("conclusion") != "success"
-                     for r in matched):
-                problems.append(f"{name}: not a completed success")
+            if (fetch_base or live_base)(env) != env["PR_BASE_SHA"]:
+                return True, "target base changed; running validation"
+            rows = (fetch or check_runs)(sha)
+            problems = promotion_evidence(rows, names, env)
+            if (fetch_base or live_base)(env) != env["PR_BASE_SHA"]:
+                return True, "target base changed during evidence read; running validation"
+        except Exception as exc:  # noqa: BLE001 - fail towards real validation
+            return True, f"validation evidence could not be read ({type(exc).__name__}); running validation"
         if problems:
-            return "blocked", ("promotion without green exact-head evidence: "
-                               + "; ".join(problems))
-        return False, "exact head already validated by every required check"
+            return True, ("promotion without proven exact-head/base evidence: "
+                          + "; ".join(problems) + "; running validation")
+        return False, "exact head and base already validated by every required check"
     return True, f"{action or 'unknown'} events are always validated"
 
 

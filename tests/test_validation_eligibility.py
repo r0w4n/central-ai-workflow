@@ -16,6 +16,7 @@ spec.loader.exec_module(eligibility)
 
 MARKER = "<!-- central-ai-implementation-pending -->"
 HEAD = "a" * 40
+BASE = "b" * 40
 NAMES = ["Code quality", "Browser QA", "fast"]
 REQUIRED = json.dumps(NAMES)
 
@@ -30,6 +31,10 @@ def base(**overrides):
         "PR_HEAD_REPOSITORY": "r0w4n/example",
         "PR_HEAD_REF": "ai/issue-42",
         "PR_HEAD_SHA": HEAD,
+        "PR_BASE_SHA": BASE,
+        "PR_BASE_REF": "main",
+        "PR_NUMBER": "42",
+        "EVENT_SENDER": "central-ai-publisher[bot]",
         "PR_CHANGED_FILES": "0",
         "PR_BODY": f"<!-- central-ai-generated-pr -->\n{MARKER}\n",
         "REPOSITORY": "r0w4n/example",
@@ -41,9 +46,31 @@ def base(**overrides):
     return env
 
 
-def row(name, conclusion="success", status="completed", run="1"):
+def row(name, conclusion="success", status="completed", run="1", head=HEAD):
     return {"name": name, "status": status, "conclusion": conclusion,
+            "head_sha": head, "app": {"slug": "github-actions"},
+            "check_suite": {"id": int(run)},
             "details_url": f"https://github.com/r0w4n/example/actions/runs/{run}/job/1"}
+
+
+def marker(run="1", event="synchronize", base_sha=BASE, pr="42", **kwargs):
+    return row(f"validation-eligibility / eligibility evidence v1 pr={pr} "
+               f"base={base_sha} event={event}", run=run, **kwargs)
+
+
+def valid_rows():
+    return [marker()] + [row(n) for n in NAMES]
+
+
+def promotion(**overrides):
+    env = base(EVENT_ACTION="ready_for_review", PR_DRAFT="false",
+               PR_CHANGED_FILES="4", REQUIRED_CHECKS=REQUIRED)
+    env.update(overrides)
+    return env
+
+
+def decide_promotion(env, rows, fetch_base=lambda env: BASE):
+    return eligibility.decide(env, fetch=lambda sha: rows, fetch_base=fetch_base)
 
 
 class EligibilityDecisionTests(unittest.TestCase):
@@ -100,44 +127,95 @@ class EligibilityDecisionTests(unittest.TestCase):
             self.assertEqual(run, "blocked")
             self.assertIn("empty implementation", reason)
 
-    def test_promotion_reuses_only_proven_exact_head_evidence(self):
-        env = base(EVENT_ACTION="ready_for_review", PR_DRAFT="false",
-                   PR_CHANGED_FILES="4", REQUIRED_CHECKS=REQUIRED)
-        run, reason = eligibility.decide(env, fetch=lambda sha: [row(n) for n in NAMES])
+    def test_promotion_reuses_only_proven_exact_head_base_evidence(self):
+        env = promotion()
+        run, reason = decide_promotion(env, valid_rows())
         self.assertFalse(run)
         self.assertIn("already validated", reason)
         for rows in (
-                [row(n) for n in NAMES[:2]],                       # missing check
-                [row(n) for n in NAMES] + [row("fast", "skipped")],  # skipped attempt
-                [row(n) for n in NAMES] + [row("Browser QA", "failure")],
-                [row(n) for n in NAMES] + [row("fast", status="in_progress", conclusion=None)]):
-            self.assertEqual(eligibility.decide(env, fetch=lambda sha, rows=rows: rows)[0],
-                             "blocked", rows)
+                [marker()] + [row(n) for n in NAMES[:2]],
+                valid_rows() + [row("fast", "skipped")],
+                valid_rows() + [row("Browser QA", "failure")],
+                valid_rows() + [row("fast", status="in_progress", conclusion=None)],
+                [row(n) for n in NAMES],
+                [marker(base_sha="c"*40)] + [row(n) for n in NAMES],
+                [marker(pr="43")] + [row(n) for n in NAMES],
+                [marker(event="opened")] + [row(n) for n in NAMES],
+                [marker(event="ready_for_review")] + [row(n) for n in NAMES],
+                [marker()] + [row(n, head="c"*40) for n in NAMES],
+                [marker()] + [{**row(n), "app": {"slug": "other"}} for n in NAMES],
+                [marker()] + [{**row(n), "check_suite": {"id": 2}} for n in NAMES]):
+            self.assertIs(decide_promotion(env, rows)[0], True, rows)
 
-    def test_promotion_ignores_the_current_run(self):
-        env = base(EVENT_ACTION="ready_for_review", PR_DRAFT="false",
-                   PR_CHANGED_FILES="4", REQUIRED_CHECKS=REQUIRED, RUN_ID="777")
-        rows = [row(n) for n in NAMES] + [row("Code quality", status="in_progress",
-                                              conclusion=None, run="777")]
-        self.assertFalse(eligibility.decide(env, fetch=lambda sha: rows)[0])
+    def test_primary_marker_must_itself_be_successful(self):
+        for conclusion in ("failure", "cancelled", "skipped", "neutral"):
+            rows = [marker(conclusion=conclusion)] + [row(n) for n in NAMES]
+            self.assertIs(decide_promotion(promotion(), rows)[0], True, rows)
+        rows = [marker(status="in_progress", conclusion=None)] + [row(n) for n in NAMES]
+        self.assertIs(decide_promotion(promotion(), rows)[0], True)
+
+    def test_cross_workflow_topology_and_conservative_global_policy(self):
+        # Each workflow has its own native suite and eligibility marker.
+        rows = [marker(run=str(i)) for i in range(1, 4)]
+        rows += [row(name, run=str(i)) for i, name in enumerate(NAMES, 1)]
+        self.assertFalse(decide_promotion(promotion(), rows)[0])
+        # Even a green unmarked duplicate prevents reuse of the snapshot.
+        for extra in (row("fast", run="8"), row("fast", run="8", conclusion="failure")):
+            self.assertIs(decide_promotion(promotion(), rows + [extra])[0], True)
+        # A missing or failed sibling's check causes all callers to run.
+        self.assertIs(decide_promotion(promotion(), rows[:-1])[0], True)
+        self.assertIs(decide_promotion(promotion(), rows[:-1] +
+                                       [row("fast", run="3", conclusion="failure")])[0], True)
+
+    def test_parallel_promotion_reuses_only_primary_evidence(self):
+        env = promotion(RUN_ID="777")
+        siblings = [
+            marker(run="778", event="ready_for_review",
+                   status="in_progress", conclusion=None),
+            row("fast", run="778", status="queued", conclusion=None),
+            marker(run="779", event="ready_for_review"),
+            row("Browser QA", run="779"),
+            row("Code quality", run="777", status="in_progress", conclusion=None),
+        ]
+        self.assertFalse(decide_promotion(env, valid_rows() + siblings)[0])
+        self.assertIs(decide_promotion(env, siblings)[0], True)
+        for bad in (
+                row("fast", run="778", conclusion="failure"),
+                row("fast", run="778", conclusion="cancelled"),
+                row("fast", run="778", conclusion="skipped"),
+                row("fast", run="780", status="in_progress", conclusion=None),
+                marker(run="778", event="ready_for_review", base_sha="c"*40),
+                marker(run="778", event="synchronize")):
+            self.assertIs(decide_promotion(env, valid_rows() + siblings + [bad])[0],
+                          True, bad)
 
     def test_promotion_defaults_to_running_when_evidence_is_unavailable(self):
-        env = base(EVENT_ACTION="ready_for_review", PR_DRAFT="false", PR_CHANGED_FILES="4")
-        self.assertTrue(eligibility.decide(env, fetch=lambda sha: [])[0])  # no config
-        env["REQUIRED_CHECKS"] = "not-json"
-        self.assertTrue(eligibility.decide(env, fetch=lambda sha: [])[0])
-        env["REQUIRED_CHECKS"] = '["a", "a"]'
-        self.assertTrue(eligibility.decide(env, fetch=lambda sha: [])[0])
-        env["REQUIRED_CHECKS"] = REQUIRED
+        for overrides in (
+                {"REQUIRED_CHECKS": ""}, {"REQUIRED_CHECKS": "not-json"},
+                {"REQUIRED_CHECKS": '["a", "a"]'}, {"PR_HEAD_SHA": ""},
+                {"PR_BASE_SHA": ""}, {"PR_BASE_REF": ""}, {"PR_NUMBER": ""},
+                {"PR_AUTHOR": "human"}, {"EVENT_SENDER": "human"},
+                {"PR_HEAD_REPOSITORY": "someone/fork"}, {"PR_DRAFT": "true"},
+                {"PR_STATE": "closed"}, {"PR_STATE": ""},
+                {"PR_HEAD_REF": "feature/plain"}, {"PR_HEAD_REF": "ai/issue-x"},
+                {"PR_HEAD_REF": "ai/checkpoint/issue-42"}, {"PR_HEAD_REF": ""},
+                {"PR_CHANGED_FILES": ""}):
+            self.assertIs(decide_promotion(promotion(**overrides), valid_rows())[0],
+                          True, overrides)
+        self.assertIs(decide_promotion(promotion(), valid_rows(),
+                                      fetch_base=lambda env: "c"*40)[0], True)
+        bases = iter([BASE, "c"*40])
+        self.assertIs(decide_promotion(promotion(), valid_rows(),
+                                      fetch_base=lambda env: next(bases))[0], True)
 
         def broken(sha):
             raise OSError("HTTP 403")
 
-        run, reason = eligibility.decide(env, fetch=broken)
+        run, reason = eligibility.decide(promotion(), fetch=broken,
+                                         fetch_base=lambda env: BASE)
         self.assertTrue(run)
         self.assertIn("could not be read", reason)
-        env["PR_HEAD_SHA"] = ""
-        self.assertTrue(eligibility.decide(env, fetch=lambda sha: [])[0])
+        self.assertTrue(decide_promotion(promotion(), valid_rows(), fetch_base=broken)[0])
 
     def test_reason_is_specific_and_never_empty(self):
         cases = (
@@ -187,10 +265,25 @@ class EligibilityDecisionTests(unittest.TestCase):
         # Every metadata value the policy reads is passed from the event.
         for name in ("EVENT_NAME", "EVENT_ACTION", "PR_STATE", "PR_DRAFT", "PR_AUTHOR",
                      "PR_HEAD_REPOSITORY", "PR_HEAD_REF", "PR_HEAD_SHA", "PR_CHANGED_FILES",
-                     "PR_BODY", "REPOSITORY", "RUN_ID", "AUTOMATION_PR_AUTHOR", "REQUIRED_CHECKS"):
+                     "PR_BODY", "REPOSITORY", "RUN_ID", "AUTOMATION_PR_AUTHOR", "REQUIRED_CHECKS",
+                     "PR_BASE_SHA", "PR_BASE_REF", "PR_NUMBER", "EVENT_SENDER"):
             self.assertIn(f"          {name}:", text, name)
         # The checked-out policy must match the immutable workflow revision.
         self.assertIn('test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"', text)
+
+    def test_workflow_marker_name_is_parsed_by_the_policy(self):
+        # The workflow renders the marker; the policy parses it. Keep the two in
+        # contract so a template edit cannot silently disable every reuse.
+        text = (ROOT / ".github/workflows/validation-eligibility.yml").read_text()
+        template = next(line.strip() for line in text.splitlines()
+                        if line.strip().startswith("name: eligibility evidence v1"))
+        rendered = (template.removeprefix("name: ")
+                    .replace("${{ github.event.pull_request.number }}", "42")
+                    .replace("${{ github.event.pull_request.base.sha }}", BASE)
+                    .replace("${{ github.event.action }}", "synchronize"))
+        match = eligibility.MARKER.search("Consumer validation eligibility / " + rendered)
+        self.assertIsNotNone(match, rendered)
+        self.assertEqual(match.groups(), ("42", BASE, "synchronize"))
 
     def test_integration_consumer_wiring_exercises_the_documented_contract(self):
         fixture = (ROOT / "examples/integration-consumer/.github/workflows/quality.yml").read_text()
