@@ -414,6 +414,45 @@ class CurrentSnapshotTests(unittest.TestCase):
             report.commit_records(args(), [], snapshot={**snapshot, "observed_at": "2026-12-13T01:00:00Z"})
             write.assert_not_called()
 
+    def test_post_merge_stage_publishes_verified_terminal_snapshot(self):
+        for merged, lifecycle in ((True, "Merged"), (False, "Closed")):
+            p = {**self.pr(), "state": "closed", "merged": merged}
+            p["head"]["repo"] = None  # Branch cleanup can precede the hook.
+            for stage_name in ("merge", "reconciliation"):
+                with self.subTest(stage=stage_name, merged=merged):
+                    existing = {"id": 9, "body": report.render(
+                        {**state(record(status="blocked")), "snapshot": self.snapshot()})}
+                    captured = {}
+
+                    def write(repo, pr, previous, body):
+                        captured["body"] = body
+                        return 9
+
+                    def load(repo, pr):
+                        return {"id": 9, "body": captured["body"]} if captured else existing
+
+                    with patch.object(report, "api_json", return_value=p), \
+                            patch.object(report, "load_comment", side_effect=load), \
+                            patch.object(report, "write_comment", side_effect=write):
+                        rc = report.main(["stage", "--repo", REPO, "--pr", "120",
+                                          "--stage", stage_name, "--status", "succeeded",
+                                          "--run-id", "101"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("**Lifecycle:** " + lifecycle, captured["body"])
+                    self.assertEqual(report.parse_state(captured["body"], 120)
+                                     ["snapshot"]["pr_state"], lifecycle.lower())
+
+    def test_successful_merge_job_does_not_imply_merged_pr(self):
+        p = self.pr()
+        with patch.object(report, "api_json", return_value=p), \
+                patch.object(report, "publish", return_value=0) as publish, \
+                patch.object(report, "commit_records") as commit:
+            self.assertEqual(report.main(["stage", "--repo", REPO, "--pr", "120",
+                                         "--stage", "merge", "--status", "succeeded",
+                                         "--run-id", "101"]), 0)
+            publish.assert_called_once()
+            commit.assert_not_called()
+
     def test_merged_snapshot_is_terminal_not_a_historical_blocker(self):
         p = {**self.pr(), "state": "closed", "merged": True}
         body = report.render({**state(record(status="blocked")), "snapshot": self.snapshot(p)})

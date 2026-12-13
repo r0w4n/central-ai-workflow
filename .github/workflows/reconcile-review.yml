@@ -210,8 +210,8 @@ jobs:
         uses: ./automation/.github/actions/delivery-status
         env:
           GH_TOKEN: ${{ github.token }}
-          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'reconciled native merge completed' || 'reconciled merge did not complete' }}
-          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'issue closure and cleanup reconciliation' || 'inspect branch protection, review and exact-head evidence' }}
+          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'reconciled native merge attempt returned successfully' || 'reconciled merge did not complete' }}
+          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'verify GitHub PR state and any remaining delivery requirements' || 'inspect branch protection, review and exact-head evidence' }}
         with:
           mode: stage
           stage: merge

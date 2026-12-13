@@ -104,7 +104,12 @@ before and after publication; the existing bounded retry handles observed races.
 
 The view is observational and does not introduce a workflow, polling loop or
 model call. It refreshes on existing CI completion, base push, scheduled and
-manual reconciliation events, not every check transition. The evidence timestamp
+manual reconciliation events, not every check transition. Existing merge and reconciliation outcome hooks
+can also publish a verified terminal snapshot after GitHub closes the PR.
+A manual closure with no subsequent reporting hook is not guaranteed to refresh
+the comment: native-status discovery scans open PRs only. A successful merge
+job exit alone does not establish that GitHub merged the PR.
+The evidence timestamp
 describes when the displayed evidence was first observed; unchanged evidence
 does not cause comment churn. Native GitHub merge requirements remain separate.
 The existing reconciliation status job requires checks read and pull-request

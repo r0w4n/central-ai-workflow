@@ -872,11 +872,23 @@ def main(argv=None):
     try:
         if args.command == "reconcile":
             return reconcile(args)
-        verify_pr(args.repo, args.pr, for_start=True)
+        # Outcome hooks may execute after GitHub closes the PR. Never infer
+        # terminal state from a job's exit status: deferred merges can succeed.
+        terminal = None
+        if args.command == "stage" and stage(args.stage) in ("merge", "reconciliation"):
+            live = verify_pr(args.repo, args.pr, for_start=False)
+            if pr_state(live) != "open":
+                terminal = initial_snapshot(live)
+            else:
+                verify_pr(args.repo, args.pr, for_start=True)
+        else:
+            verify_pr(args.repo, args.pr, for_start=True)
         record = make_record(args, "explicit", args.status, job="")
         if args.dry_run:
             print(json.dumps(record, indent=2, sort_keys=True))
             return 0
+        if terminal is not None:
+            return commit_records(args, [record], snapshot=terminal)
         return publish(args, record)
     except (ValueError, KeyError, TypeError, RuntimeError, OSError,
             subprocess.SubprocessError, json.JSONDecodeError) as exc:
