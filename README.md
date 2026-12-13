@@ -216,7 +216,13 @@ one model label **before** applying `ai-task` to the issue:
 | `ai-model:codex` | `openai/gpt-5.3-codex` | `high` |
 
 Changing a model label alone never triggers implementation. Invalid or multiple
-`ai-model:` labels fail closed before any model call. All task complexities
+`ai-model:` labels fail closed before any model call. Model choice is operational
+policy, not a frozen requirement: every newly authorised agent invocation
+(implementation, revision, remediation or review) re-reads the linked issue's
+current labels, while the claim's frozen title, body and owner comments remain
+authoritative for the task contract. A label change cannot alter an invocation
+that is already running; the next one resolves the live labels. Historical
+labels in a claim remain audit evidence only. All task complexities
 default to SubQ Savant 1.4 Free on OpenCode Go; use `ai-model:glm-5.3-flash`
 to select the previous default or `ai-model:free` to select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
@@ -230,6 +236,28 @@ GLM labels use the existing `OPENCODE_GO_API_KEY` secret. Codex requires an
 **OpenAI API credential**, wired separately as `OPENAI_API_KEY` in the caller
 and reusable workflow. A ChatGPT subscription is not an OpenAI API key.
 Never put keys into issues, labels, comments or PR text.
+
+### Independent reviewer model
+
+Review model choice is a separate namespace: zero or one `reviewer:<alias>`
+label on the linked issue, resolved at the start of each review invocation from
+[`config/review-models.conf`](config/review-models.conf). `ai-model:` labels
+never affect reviews, and `reviewer:` labels never affect implementation,
+revision or remediation. Unknown, disabled or multiple reviewer labels fail
+closed with an actionable diagnostic.
+
+| Reviewer label | Model |
+| --- | --- |
+| *(none)* | `opencode-go/subq-savant-1.4-free` (central reviewer default) |
+| `reviewer:savant` | `opencode-go/subq-savant-1.4-free` |
+| `reviewer:glm` | `opencode-go/glm-5.3` |
+| `reviewer:free` | `opencode/deepseek-v4.1-flash-free` |
+| `reviewer:ember` | `opencode-go/muse-ember-1.1-free` |
+
+`reviewer:beam` and `reviewer:iceman` are reserved and refused because their
+data policies permit training on prompts. The default moves to Muse Ember 1.1
+High only after a hosted smoke test of the structured review schema is recorded;
+there is no silent model fallback.
 
 Provision the four `ai-model:` labels in each consumer repository using
 **Issues → Labels**. Then optionally choose one label before adding `ai-task`.

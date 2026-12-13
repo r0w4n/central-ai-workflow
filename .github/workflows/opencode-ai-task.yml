@@ -544,7 +544,12 @@ jobs:
           python3 automation/scripts/adversarial-review/issue_contract.py read \
             "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256}" >"${issue_file}"
           jq -r '"# " + .title + "\n\n" + (.body // "")' "${issue_file}" >"${spec_file}"
-          selection="$(SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${issue_file}" \
+          # Model choice is live operational policy; the frozen contract above
+          # still supplies the immutable requirements.
+          live_labels="${RUNNER_TEMP}/implementation-live-labels.json"
+          REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+            OUTPUT_FILE="${live_labels}" bash automation/scripts/opencode-ai-task/live-issue-labels.sh
+          selection="$(SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
             MODEL_CONFIG=automation/config/models.conf \
             bash automation/scripts/opencode-ai-task/select-model.sh)"
           model="$(sed -n 's/^model=//p' <<<"${selection}")"
@@ -1007,6 +1012,12 @@ jobs:
             cp "${ISSUE_CONTEXT_FILE}" "${SPEC_FILE}"
           fi
           # Resolve once from original issue metadata, not PR comments or agent output.
+          # Model selection uses the issue's CURRENT labels (mutable operational
+          # policy); Graphify policy keeps its documented claim-snapshot rule.
+          ISSUE_LIVE_LABELS_FILE="${RUNNER_TEMP}/issue-live-labels.json"
+          REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
+            OUTPUT_FILE="${ISSUE_LIVE_LABELS_FILE}" \
+            bash "${TRUSTED_SCRIPTS}/live-issue-labels.sh"
           GRAPHIFY_POLICY="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" resolve "${{ inputs.graphify }}" "${ISSUE_DATA_FILE}")"
           GRAPHIFY_ENABLED="$(sed -n 's/^enabled=//p' <<<"${GRAPHIFY_POLICY}")"
           GRAPHIFY_REASON="$(sed -n 's/^reason=//p' <<<"${GRAPHIFY_POLICY}")"
@@ -1024,7 +1035,7 @@ jobs:
               echo "::error::The authorised implementation model is missing"; exit 1;
             }
           else
-            SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_DATA_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+            SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
             MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
             COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
             MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"

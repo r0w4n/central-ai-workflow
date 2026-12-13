@@ -54,6 +54,13 @@ for entry in 'free opencode/deepseek-v4.1-flash-free' 'glm-5.3-flash opencode-go
   fi
 done
 
+make_labels "$tmp/reviewer.json" ai-task reviewer:glm reviewer:ember
+if run_selection "$tmp/default.md" "$tmp/reviewer.json" && grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out"; then
+  ok 'reviewer labels do not affect implementation model selection'
+else
+  ko 'reviewer labels do not affect implementation model selection'
+fi
+
 make_labels "$tmp/multiple.json" ai-task ai-model:glm-5.3 ai-model:codex
 if ! run_selection "$tmp/default.md" "$tmp/multiple.json" && grep -q 'multiple ai-model:' "$tmp/err"; then
   ok 'conflicting model labels fail closed'

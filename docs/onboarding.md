@@ -88,8 +88,11 @@ gh label create "ai-model:codex"         --repo OWNER/REPO --color BFD4F2
 
 Only the repository owner applies `ai-task`; Central revalidates the author,
 sender, live label and issue state. `ai-no-merge` may be applied to the PR or its
-issue. `ai-model:*` must be applied before `ai-task`, at most one. `no-graphify`
-is optional when Graphify is offered.
+issue. `ai-model:*` must be applied before `ai-task`, at most one, and selects
+the implementation model. `reviewer:*` is a separate optional namespace for the
+independent reviewer: at most one, ignored by implementation, with the enabled
+aliases listed in `config/review-models.conf`. `no-graphify` is optional when
+Graphify is offered.
 
 ## 6. One bootstrap pull request
 
