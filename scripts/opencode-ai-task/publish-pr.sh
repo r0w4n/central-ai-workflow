@@ -16,7 +16,9 @@
 #                     pr-summary.md, issue-title.txt)
 #   BRANCH, ISSUE_NUMBER, BASE_SHA, DEFAULT_BRANCH
 #   PR_DRAFT          must be true; trusted bounded review owns handover
-#   PR_CHECKPOINT     true when this is an incomplete implementation checkpoint
+#   PR_CHECKPOINT     true when this is an incomplete task checkpoint
+#   CHECKPOINT_TOKEN  optional workflow token for isolated checkpoint pushes
+#   GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT  unique isolated checkpoint identity
 #   PR_NUMBER, PR_HEAD  the early draft PR and its pinned head (0/empty legacy)
 #   CHECKPOINT_BRANCH separate branch that preserves incomplete work
 #   USING_APP_TOKEN   "true" when GH_TOKEN is a GitHub App installation token;
@@ -274,6 +276,43 @@ if [ "${TASK_MODE}" != implementation ]; then
     comment_data="$(gh api "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}")" || fail "could not re-read revision request"
     jq -e '.created_at != null and .created_at == .updated_at' <<<"$comment_data" >/dev/null || fail "revision request was edited"
     [ "$(jq -j .body <<<"$comment_data" | sha256sum | cut -d ' ' -f 1)" = "$COMMENT_SHA256" ] || fail "revision request content changed"
+  fi
+
+  if [ "${PR_CHECKPOINT}" = true ]; then
+    # A failed worker's structurally valid artifact is not a completed change.
+    # Preserve it on a run-specific ref outside the task branch namespace.
+    # No caller-supplied branch name, force update, PR update or success output.
+    [[ "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]*$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]] ||
+      fail "isolated checkpoint requires a trusted run identity"
+    isolated="ai/checkpoint/pr-${PR_NUMBER}/${TASK_MODE}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    ref="refs/heads/${isolated}"
+    new_head="$(git -C "${PUBLISH_WORK}" rev-parse HEAD)"
+    [[ "$new_head" =~ ^[0-9a-f]{40}$ && "$new_head" != "$BASE_SHA" ]] ||
+      fail "isolated checkpoint does not advance the pinned head"
+    existing="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "$ref")" ||
+      fail "could not inspect isolated checkpoint ref"
+    existing="$(awk 'NR == 1 {print $1}' <<<"$existing")"
+    if [ -z "$existing" ]; then
+      # A create-only lease prevents even a fast-forward overwrite of a
+      # competing checkpoint. Prefer the workflow token to avoid push events.
+      GH_TOKEN="${CHECKPOINT_TOKEN:-${GH_TOKEN}}" git -C "${PUBLISH_WORK}" push --no-verify \
+        --force-with-lease="$ref:" publish-origin "HEAD:$ref" ||
+        fail "isolated checkpoint create rejected"
+    elif [ "$existing" != "$new_head" ]; then
+      fail "isolated checkpoint ref already contains different work"
+    fi
+    confirmed="$(git -C "${PUBLISH_WORK}" ls-remote publish-origin "$ref")" ||
+      fail "could not verify isolated checkpoint ref"
+    [ "$(awk 'NR == 1 {print $1}' <<<"$confirmed")" = "$new_head" ] ||
+      fail "isolated checkpoint push could not be confirmed"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      {
+        echo "isolated_checkpoint_branch=$isolated"
+        echo "isolated_checkpoint_head=$new_head"
+      } >>"${GITHUB_OUTPUT}"
+    fi
+    echo "::notice::Incomplete ${TASK_MODE} preserved at $isolated ($new_head); PR branch was not updated."
+    exit 0
   fi
 
   # Every AI revision is a descendant of the original PR head. A normal
