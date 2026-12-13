@@ -39,6 +39,11 @@ def claim(body, id=70):
             "html_url": "https://github.com/r0w4n/example/pull/42#issuecomment-70"}
 def request():
     return comment(f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={HEAD} base={BASE} -->")
+def passing(head=HEAD, base=BASE, id=80):
+    return claim(f"### Independent AI review: pass\nReviewed commit: `{head}` (base `{base}`).\n\n"
+                 f"```text\nCoverage: 1 file\n```\n"
+                 f"<!-- central-ai-review-ready head={head} base={base} round=1 digest={'d'*64} merge=0 -->",
+                 id=id)
 def decide(comments=(), runs=()):
     return policy.decide(PR, comments, runs, NOW)
 
@@ -120,6 +125,88 @@ class Recovery(unittest.TestCase):
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, rows, [], NOW, work=new_scope), ("dispatch", 1))
 
+    def test_accepted_verdict_closes_the_failed_episode(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
+                       "Review validation failed at acceptance history: Invalid requirement assessment.",
+                       id=70)
+        accepted = passing(id=80)
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11), accepted]
+        # The accepted verdict is the latest outcome: the older failure neither
+        # sets the limit nor keeps the episode attempt count.
+        self.assertIsNone(policy.failure(rows, PR))
+        state = policy.budget(rows, PR, work)
+        self.assertEqual((state["used"], state["total"], state["limit"]), (0, 2, 3))
+        moved = copy.deepcopy(PR)
+        moved["base"]["sha"] = "f" * 40
+        synced = copy.deepcopy(moved)
+        synced["head"]["sha"] = "1" * 40
+        for p in (moved, synced):
+            self.assertEqual(policy.decide(p, rows, [], NOW, work=work), ("dispatch", 1))
+
+    def test_escalation_after_accepted_verdict_is_revalidated(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review result schema: Invalid review schema.", id=70)
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
+        state = policy.budget(rows, PR, work)
+        terminal = comment(policy.escalation(HEAD, BASE, work, state, "signature").split("\n", 1)[0],
+                           id=90)
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work), ("escalated", 0))
+        # The accepted verdict was published before the incorrectly cached stop.
+        accepted = passing(id=80)
+        self.assertEqual(policy.decide(PR, rows + [accepted, terminal], [], NOW, work=work),
+                         ("dispatch", 1))
+        # The global scope safety stop is not an episode and remains terminal.
+        scope_terminal = escalated(work, "scope", id=91)
+        self.assertEqual(policy.decide(PR, rows + [accepted, scope_terminal], [], NOW, work=work),
+                         ("escalated", 0))
+
+    def test_new_episode_after_accepted_verdict_keeps_its_own_limit(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        rows = [signed(1, work, id=10), signed(2, work, id=11),
+                claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                      "review result schema: Invalid review schema.", id=70), passing(id=80)]
+        rows += [signed(1, work, id=90),
+                 claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review result schema: Invalid review schema.", id=100)]
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), ("dispatch", 2))
+        rows.append(signed(2, work, id=110))
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), ("exhausted", 2))
+
+    def test_scope_safety_cap_bounds_repeated_episodes(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        rows, cid = [], 10
+        for _ in range(3):
+            rows += [signed(1, work, id=cid), signed(2, work, id=cid + 1),
+                     claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                           "review result schema: Invalid review schema.", id=cid + 2),
+                     passing(id=cid + 3)]
+            cid += 10
+        state = policy.budget(rows, PR, work)
+        self.assertEqual((state["used"], state["total"]), (0, 6))
+        self.assertEqual(policy.exhaustion_reason(state), "scope")
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), ("exhausted", 0))
+
+    def test_duplicate_wakeups_and_closed_episode_grace(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        duplicate = [signed(1, work, id=10), signed(1, work, id=11)]
+        self.assertEqual(policy.budget(duplicate, PR, work)["used"], 1)
+        self.assertEqual(policy.decide(PR, duplicate, [], NOW, work=work), ("dispatch", 2))
+        # A reservation from a closed episode cannot extend visibility grace.
+        fresh_old = signed(2, work, age=30, id=20)
+        accepted = passing(id=80)
+        self.assertEqual(policy.decide(PR, [fresh_old, accepted], [], NOW, work=work),
+                         ("dispatch", 1))
+        new = signed(1, work, age=30, id=90)
+        self.assertEqual(policy.decide(PR, [fresh_old, accepted, new], [], NOW, work=work),
+                         ("grace", 0))
+        # Attempts for another work state in the same scope do not consume this
+        # episode's per-state limit.
+        other = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
+        mixed = [signed(2, work, id=10), signed(2, other, id=11)]
+        self.assertEqual(policy.budget(mixed, PR, work)["used"], 2)
+
     def test_replay_285_style_repeated_failures_is_terminal(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         failed = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
@@ -148,10 +235,11 @@ class Recovery(unittest.TestCase):
 
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         terminal = escalated(work, "signature")
+        exhausting = [failed, signed(1, work, id=10), signed(2, work, id=11), terminal]
         for p in (PR, {**PR, "base": {**PR["base"], "sha": "f" * 40}}):
-            self.assertEqual(policy.decide(p, [terminal], [], NOW, work=work), ("escalated", 0))
+            self.assertEqual(policy.decide(p, exhausting, [], NOW, work=work), ("escalated", 0))
         changed = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
-        self.assertEqual(policy.decide(PR, [terminal], [], NOW, work=changed), ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, exhausting, [], NOW, work=changed), ("dispatch", 1))
         scope_terminal = escalated(work, "scope", id=91)
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed), ("escalated", 0))
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
@@ -159,11 +247,14 @@ class Recovery(unittest.TestCase):
 
     def test_signature_escalation_is_terminal_until_work_changes(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review result schema: Invalid review schema.", id=70)
         terminal = escalated(work, "signature")
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11), terminal]
         for p in (PR, {**PR, "base": {**PR["base"], "sha": "f" * 40}}):
-            self.assertEqual(policy.decide(p, [terminal], [], NOW, work=work), ("escalated", 0))
+            self.assertEqual(policy.decide(p, rows, [], NOW, work=work), ("escalated", 0))
         changed = policy.work_identity("2" * 40, "e" * 64, "c" * 40)
-        self.assertEqual(policy.decide(PR, [terminal], [], NOW, work=changed), ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=changed), ("dispatch", 1))
         scope_terminal = escalated(work, "scope", id=91)
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed), ("escalated", 0))
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
