@@ -18,7 +18,7 @@ export GH_TOKEN=dummy-token
 BRANCH=ai/issue-17
 
 make_commit_artifact() {
-  local trusted="$1" agent="$2" base="$3" comment_id="$4" text="$5" out="$6"
+  local trusted="$1" agent="$2" base="$3" comment_id="$4" text="$5" out="$6" mode="${7:-revision}"
   git clone -q "$trusted" "$agent"
   git -C "$agent" checkout -q --detach "$base"
   git -C "$agent" checkout -q -b "$BRANCH"
@@ -31,7 +31,7 @@ make_commit_artifact() {
   printf 'Original issue\n' >"$tmp/title-$comment_id.txt"
   (
     cd "$agent"
-    TASK_MODE=revision PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+    TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
       BRANCH="$BRANCH" BASE_SHA="$base" ARTIFACT_DIR="$out" \
       PR_SUMMARY_FILE="$tmp/summary-$comment_id.md" ISSUE_TITLE_FILE="$tmp/title-$comment_id.txt" \
       bash "$here/export-changes.sh" >/dev/null
@@ -39,12 +39,12 @@ make_commit_artifact() {
 }
 
 validate_and_apply() {
-  local trusted="$1" base="$2" comment_id="$3" artifact="$4" prefix="$5"
-  TASK_MODE=revision PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+  local trusted="$1" base="$2" comment_id="$3" artifact="$4" prefix="$5" mode="${6:-revision}"
+  TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
     BRANCH="$BRANCH" BASE_SHA="$base" ARTIFACT_DIR="$artifact" TRUSTED_REPO="$trusted" \
     WORK_DIR="$tmp/${prefix}-validate" VALIDATED_OUT="$tmp/${prefix}-validated" \
     bash "$here/validate-changes.sh" >/dev/null
-  TASK_MODE=revision PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+  TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
     BRANCH="$BRANCH" BASE_SHA="$base" ARTIFACT_DIR="$tmp/${prefix}-validated" TRUSTED_REPO="$trusted" \
     WORK_DIR="$tmp/${prefix}-publish" bash "$here/apply-validated.sh" >"$tmp/${prefix}-apply.out"
 }
@@ -78,6 +78,78 @@ git -C "$tmp/trusted" push -q "$tmp/remote.git" "$BASE1:refs/heads/$BRANCH"
 make_commit_artifact "$tmp/trusted" "$tmp/agent1" "$BASE1" 9001 first "$tmp/artifact1"
 validate_and_apply "$tmp/trusted" "$BASE1" 9001 "$tmp/artifact1" first
 WORK1="$(sed -n 's/^WORK=//p' "$tmp/first-apply.out")"
+# Both incomplete task modes must preserve actual validated changes without
+# advancing the PR head or returning a completed revision/publication result.
+make_commit_artifact "$tmp/trusted" "$tmp/remediation-agent" "$BASE1" 0 remediation "$tmp/remediation-artifact" remediation
+validate_and_apply "$tmp/trusted" "$BASE1" 0 "$tmp/remediation-artifact" remediation remediation
+REMEDIATION_WORK="$(sed -n 's/^WORK=//p' "$tmp/remediation-apply.out")"
+write_fake_gh "$BASE1"
+for mode in revision remediation; do
+  if [ "$mode" = revision ]; then
+    work="$WORK1"; artifact="$tmp/first-validated"; comment_id=9001
+  else
+    work="$REMEDIATION_WORK"; artifact="$tmp/remediation-validated"; comment_id=0
+  fi
+  checkpoint_ref="refs/heads/ai/checkpoint/pr-42/$mode/12345-1"
+  expected="$(git -C "$work" rev-parse HEAD)"
+  : >"$tmp/$mode-checkpoint.out"
+  PATH="$tmp/bin:$PATH" TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+    BRANCH="$BRANCH" BASE_SHA="$BASE1" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+    REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$work" ARTIFACT_DIR="$artifact" \
+    PR_CHECKPOINT=true GITHUB_RUN_ID=12345 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/$mode-checkpoint.out" \
+    PUBLICATION_RESULT_FILE="$tmp/$mode-checkpoint-result" bash "$here/publish-pr.sh" >/dev/null
+  check "$mode checkpoint retains validated tree" "[ \"$(git -C "$tmp/remote.git" rev-parse "$checkpoint_ref")\" = '$expected' ]"
+  check "$mode checkpoint leaves PR unchanged" "[ \"$(git -C "$tmp/remote.git" rev-parse "refs/heads/$BRANCH")\" = '$BASE1' ]"
+  check "$mode checkpoint reports only isolated outputs" "grep -qx 'isolated_checkpoint_head=$expected' '$tmp/$mode-checkpoint.out' && grep -qx 'isolated_checkpoint_branch=ai/checkpoint/pr-42/$mode/12345-1' '$tmp/$mode-checkpoint.out' && ! grep -Eq '^(published_head|revision_head|publication_verified)=' '$tmp/$mode-checkpoint.out' && [ ! -e '$tmp/$mode-checkpoint-result' ]"
+  # The same already confirmed ref is idempotent. A different commit at
+  # that name must never be overwritten, even if an update would fast-forward.
+  PATH="$tmp/bin:$PATH" TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+    BRANCH="$BRANCH" BASE_SHA="$BASE1" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+    REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$work" ARTIFACT_DIR="$artifact" \
+    PR_CHECKPOINT=true GITHUB_RUN_ID=12345 GITHUB_RUN_ATTEMPT=1 \
+    PUBLICATION_RESULT_FILE="$tmp/$mode-checkpoint-repeat-result" bash "$here/publish-pr.sh" >/dev/null
+  check "$mode checkpoint replay is idempotent" "[ \"$(git -C "$tmp/remote.git" rev-parse "$checkpoint_ref")\" = '$expected' ]"
+  git -C "$tmp/remote.git" update-ref "$checkpoint_ref" "$BASE1"
+  if PATH="$tmp/bin:$PATH" TASK_MODE="$mode" PR_NUMBER=42 COMMENT_ID="$comment_id" ISSUE_NUMBER=17 \
+    BRANCH="$BRANCH" BASE_SHA="$BASE1" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+    REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$work" ARTIFACT_DIR="$artifact" \
+    PR_CHECKPOINT=true GITHUB_RUN_ID=12345 GITHUB_RUN_ATTEMPT=1 \
+    PUBLICATION_RESULT_FILE="$tmp/$mode-checkpoint-collision-result" bash "$here/publish-pr.sh" >"$tmp/$mode-collision.log" 2>&1; then
+    ko "$mode checkpoint refuses existing different work"
+  else
+    check "$mode checkpoint refuses existing different work" "grep -q 'isolated checkpoint ref already contains different work' '$tmp/$mode-collision.log' && [ \"$(git -C "$tmp/remote.git" rev-parse "$checkpoint_ref")\" = '$BASE1' ]"
+  fi
+done
+
+# Simulate a competing creation after ls-remote but before the push. Even a
+# fast-forward update would overwrite that checkpoint without the empty lease.
+real_git="$(command -v git)"
+cat >"$tmp/bin/git" <<'RACE_GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--force-with-lease=$RACE_REF:" ]; then
+    "$REAL_GIT" --git-dir="$RACE_REMOTE" update-ref "$RACE_REF" "$RACE_HEAD"
+    break
+  fi
+done
+exec "$REAL_GIT" "$@"
+RACE_GIT
+chmod +x "$tmp/bin/git"
+race_ref="refs/heads/ai/checkpoint/pr-42/revision/12346-1"
+: >"$tmp/race-output"
+if PATH="$tmp/bin:$PATH" REAL_GIT="$real_git" RACE_REMOTE="$tmp/remote.git" RACE_REF="$race_ref" RACE_HEAD="$BASE1" \
+  TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9001 ISSUE_NUMBER=17 \
+  BRANCH="$BRANCH" BASE_SHA="$BASE1" DEFAULT_BRANCH=main REPOSITORY=r0w4n/example \
+  REMOTE_URL="$tmp/remote.git" PUBLISH_WORK="$WORK1" ARTIFACT_DIR="$tmp/first-validated" \
+  PR_CHECKPOINT=true GITHUB_RUN_ID=12346 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/race-output" \
+  PUBLICATION_RESULT_FILE="$tmp/race-result" bash "$here/publish-pr.sh" >"$tmp/race.log" 2>&1; then
+  ko "create-only lease rejects a concurrent checkpoint creation"
+else
+  check "create-only lease rejects a concurrent checkpoint creation" "grep -q 'isolated checkpoint create rejected' '$tmp/race.log' && [ \"$(git -C "$tmp/remote.git" rev-parse "$race_ref")\" = '$BASE1' ] && [ ! -s '$tmp/race-output' ] && [ ! -e '$tmp/race-result' ]"
+fi
+rm "$tmp/bin/git"
+
 write_fake_gh "$BASE1"
 : >"$tmp/gh.log"
 PATH="$tmp/bin:$PATH" TASK_MODE=revision PR_NUMBER=42 COMMENT_ID=9001 ISSUE_NUMBER=17 \

@@ -62,6 +62,9 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|publi
     failed)
       echo "### Central AI revision failed"
       echo
+      if [ -n "${FAILURE_REASON:-}" ]; then
+        printf '%s\n\n' "$FAILURE_REASON"
+      fi
       echo "The revision run did not complete successfully. Review the workflow log and current PR head, then retry with the caller workflow's manual \`revision\` mode using PR \`${PR_NUMBER}\` and comment \`${COMMENT_ID}\`. Publication refuses an unexpected head, so a retry cannot silently overwrite another update."
       ;;
     rejected)

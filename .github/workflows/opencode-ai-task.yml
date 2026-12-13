@@ -1460,6 +1460,8 @@ jobs:
       publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
       revision_head: ${{ steps.revision_complete.outputs.revision_head }}
       revision_recorded: ${{ steps.revision_complete.outputs.recorded }}
+      isolated_checkpoint_branch: ${{ steps.publish_result.outputs.isolated_checkpoint_branch }}
+      isolated_checkpoint_head: ${{ steps.publish_result.outputs.isolated_checkpoint_head }}
       checkpoint_published: ${{ steps.publish_result.outputs.checkpoint_published }}
       checkpoint_head: ${{ steps.publish_result.outputs.checkpoint_head }}
       implementation_completed: ${{ steps.publish_result.outputs.implementation_completed }}
@@ -1570,6 +1572,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           CLAIM_READ_TOKEN: ${{ github.token }}
+          CHECKPOINT_TOKEN: ${{ github.token }}
           USING_APP_TOKEN: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
           REPOSITORY: ${{ github.repository }}
           PUBLISH_WORK: ${{ env.PUBLISH_WORK }}
@@ -1641,12 +1644,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
-          DELIVERY_REASON: ${{ steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'incomplete checkpoint preserved off the pull-request branch' || steps.publish_result.outputs.implementation_completed == 'true' && 'completed implementation published to the early draft pull request' || 'trusted publication did not complete; inspect the workflow run' }}
-          DELIVERY_NEXT: ${{ steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'automatic bounded implementation continuation' || 'consumer CI and independent review' }}
+          DELIVERY_REASON: ${{ steps.publish_result.outputs.isolated_checkpoint_head != '' && 'incomplete revision or remediation preserved on an isolated checkpoint branch; PR head unchanged' || steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'incomplete checkpoint preserved off the pull-request branch' || steps.publish_result.outputs.implementation_completed == 'true' && 'completed implementation published to the early draft pull request' || 'trusted publication did not complete; inspect the workflow run' }}
+          DELIVERY_NEXT: ${{ steps.publish_result.outputs.isolated_checkpoint_head != '' && 'owner inspects the isolated checkpoint before requesting further work' || steps.publish_result.outputs.implementation_outcome == 'checkpoint' && 'automatic bounded implementation continuation' || 'consumer CI and independent review' }}
         with:
           mode: stage
           stage: publication
-          status: ${{ steps.publish_result.outcome == 'success' && 'succeeded' || steps.publish_result.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+          status: ${{ steps.publish_result.outputs.isolated_checkpoint_head != '' && 'blocked' || steps.publish_result.outcome == 'success' && 'succeeded' || steps.publish_result.outcome == 'cancelled' && 'cancelled' || 'failed' }}
       - name: Reconcile task delivery report
         if: always()
         continue-on-error: true
@@ -1661,7 +1664,7 @@ jobs:
           stage: ${{ needs.authorise.outputs.task_mode == 'remediation' && 'ci-remediation' || needs.authorise.outputs.task_mode }}
       - name: Record completed revision on the pull request
         id: revision_complete
-        if: needs.authorise.outputs.task_mode == 'revision' && (needs.implement.result == 'success' || needs.implement.outputs.checkpoint_ready == 'true')
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.implement.result == 'success' && steps.publish_result.outputs.published_head != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -1674,16 +1677,9 @@ jobs:
           COMMIT_SHA="$(sed -n 's/^commit_sha=//p' "${RESULT_FILE}")"
           . automation/scripts/opencode-ai-task/lib.sh
           verify_published_head "$COMMIT_SHA" "$BASE_SHA"
-          if [ "${{ needs.implement.result }}" = success ]; then
-            status=completed
-          else
-            status=checkpoint-pending-ci
-          fi
-          STATUS="$status" COMMIT_SHA="${COMMIT_SHA}" \
+          STATUS=completed COMMIT_SHA="${COMMIT_SHA}" \
             bash automation/scripts/opencode-ai-task/revision-status.sh
-          if [ "$status" = completed ] || [ "${{ needs.implement.outputs.diagnostic_incomplete }}" = true ]; then
-            echo "revision_head=${COMMIT_SHA}" >>"${GITHUB_OUTPUT}"
-          fi
+          echo "revision_head=${COMMIT_SHA}" >>"${GITHUB_OUTPUT}"
           echo "recorded=true" >>"${GITHUB_OUTPUT}"
 
       - name: Record completed remediation on the pull request
@@ -1713,7 +1709,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [authorise, prepare, implement, validate, publish]
-    if: always() && (failure() || needs.implement.outputs.diagnosis_only == 'true') && needs.authorise.outputs.proceed == 'true'
+    if: always() && (failure() || needs.implement.outputs.diagnosis_only == 'true' || needs.publish.outputs.isolated_checkpoint_head != '') && needs.authorise.outputs.proceed == 'true'
     permissions:
       issues: write
       pull-requests: write
@@ -1767,24 +1763,25 @@ jobs:
           PUBLISHED_HEAD: ${{ needs.publish.outputs.published_head }}
           PUBLICATION_VERIFIED: ${{ needs.publish.outputs.publication_verified }}
           IMPLEMENT_RESULT: ${{ needs.implement.result }}
-          DIAGNOSTIC_INCOMPLETE: ${{ needs.implement.outputs.diagnostic_incomplete }}
         run: |
           set -euo pipefail
           . automation/scripts/opencode-ai-task/lib.sh
           [[ "$PUBLISHED_HEAD" =~ ^[0-9a-f]{40}$ ]]
           if [ "$PUBLICATION_VERIFIED" = true ] && verify_published_head "$PUBLISHED_HEAD" "$BASE_SHA"; then
             if [ "$TASK_MODE" = revision ]; then
-              status=checkpoint-pending-ci
-              if [ "$IMPLEMENT_RESULT" = success ]; then status=completed; fi
-              STATUS="$status" COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
-              if [ "$status" = completed ] || [ "$DIAGNOSTIC_INCOMPLETE" = true ]; then
+              if [ "$IMPLEMENT_RESULT" = success ]; then
+                STATUS=completed COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
                 echo "revision_head=$PUBLISHED_HEAD" >> "$GITHUB_OUTPUT"
+              else
+                STATUS=published-pending-reconciliation COMMIT_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/revision-status.sh
+                exit 1
               fi
             elif [ "$TASK_MODE" = remediation ]; then
               if [ "$IMPLEMENT_RESULT" = success ]; then
                 STATUS=completed HEAD_SHA="$PUBLISHED_HEAD" bash automation/scripts/opencode-ai-task/remediation-status.sh
               else
-                echo "::notice::Remediation checkpoint published; await CI on the new head."
+                STATUS=escalated HEAD_SHA="$PUBLISHED_HEAD" REASON="Unexpected incomplete work on the PR branch; owner attention required." bash automation/scripts/opencode-ai-task/remediation-status.sh
+                exit 1
               fi
             fi
             echo "::notice::Recovered publication reporting; no new agent or push."
@@ -1795,6 +1792,28 @@ jobs:
             elif [ "$TASK_MODE" = remediation ]; then
               STATUS=escalated HEAD_SHA="$PUBLISHED_HEAD" REASON="A trusted push succeeded but final verification is unresolved. Inspect the current head and CI rather than rerunning the agent." bash automation/scripts/opencode-ai-task/remediation-status.sh
             fi
+            exit 1
+          fi
+      - name: Report isolated incomplete checkpoint
+        if: needs.publish.outputs.isolated_checkpoint_head != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ISOLATED_CHECKPOINT_BRANCH: ${{ needs.publish.outputs.isolated_checkpoint_branch }}
+          ISOLATED_CHECKPOINT_HEAD: ${{ needs.publish.outputs.isolated_checkpoint_head }}
+        run: |
+          set -euo pipefail
+          [[ "$ISOLATED_CHECKPOINT_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [ "$ISOLATED_CHECKPOINT_BRANCH" = "ai/checkpoint/pr-${PR_NUMBER}/${TASK_MODE}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]
+          reason="Incomplete work preserved on branch \`$ISOLATED_CHECKPOINT_BRANCH\` at [\`${ISOLATED_CHECKPOINT_HEAD:0:12}\`](https://github.com/${REPOSITORY}/commit/${ISOLATED_CHECKPOINT_HEAD}). The PR branch was not updated. Local validation is unverified. Inspect the checkpoint and request a new owner-authorised revision if appropriate; do not merge the checkpoint directly."
+          if [ "$TASK_MODE" = revision ]; then
+            STATUS=failed FAILURE_REASON="$reason" bash automation/scripts/opencode-ai-task/revision-status.sh
+          elif [ "$TASK_MODE" = remediation ]; then
+            STATUS=escalated MAX_ATTEMPTS="$REMEDIATION_MAX_ATTEMPTS" HEAD_SHA="$BASE_SHA" REASON="$reason" \
+              bash automation/scripts/opencode-ai-task/remediation-status.sh
+          else
             exit 1
           fi
       - name: Download no-change remediation diagnosis
@@ -1859,7 +1878,7 @@ jobs:
             REASON="Trusted scope validation rejected the candidate; no patch was published. Inspect the scope gate log and file separate follow-up work if needed." \
             bash automation/scripts/opencode-ai-task/remediation-status.sh
       - name: Record failed remediation and dispatch a bounded retry
-        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.published_head == '' && needs.validate.outputs.scope_blocked != 'true' && needs.publish.outputs.scope_blocked != 'true'
+        if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.isolated_checkpoint_head == '' && needs.publish.outputs.published_head == '' && needs.validate.outputs.scope_blocked != 'true' && needs.publish.outputs.scope_blocked != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1909,7 +1928,7 @@ jobs:
             exit 1
           fi
       - name: Record failed revision on the pull request
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.publish.outputs.isolated_checkpoint_head == '' && needs.publish.outputs.published_head == '' && needs.publish.outputs.revision_recorded != 'true' && (needs.implement.outputs.diagnosis_only != 'true' || needs.implement.result != 'success')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1919,7 +1938,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh
       - name: Dispatch bounded conflict recovery after a revision
-        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && needs.publish.outputs.published_head == '' && inputs.caller_workflow != ''
+        if: needs.authorise.outputs.task_mode == 'revision' && needs.authorise.outputs.pr_kind != 'dependabot' && needs.publish.outputs.target_conflict == 'true' && needs.publish.outputs.isolated_checkpoint_head == '' && needs.publish.outputs.published_head == '' && inputs.caller_workflow != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
