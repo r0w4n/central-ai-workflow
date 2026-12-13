@@ -235,10 +235,12 @@ workflow completion or a base push, with cron as a supplement. Completion
 payloads are wake-up signals: no preceding workflow code, caches, or artifacts
 are executed. Live PR provenance, active owner issue, exact head/base and all
 configured checks are verified before reserving and dispatching. The controller
-has no App/model secrets or contents-write permission. It observes the existing
-three-attempt durable budget; incomplete read-only workers can retry before any
-revision handoff. It never replays an ambiguous revision publication. The default
-public-repository `pull_request_target` event policy remains intact.
+has no App/model secrets or contents-write permission. It observes the durable
+per-episode attempt budget, the scope-wide safety cap and the cached-escalation
+revalidation; incomplete read-only workers can retry before any revision
+handoff, and an accepted verdict closes its episode. It never replays an
+ambiguous revision publication. The default public-repository
+`pull_request_target` event policy remains intact.
 
 A remediation source run ID is diagnostic, never authority to rerun CI. The
 trusted notifier discovers the actual failed first-attempt workflow run on the
