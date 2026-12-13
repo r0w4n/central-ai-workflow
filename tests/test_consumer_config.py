@@ -60,6 +60,22 @@ class ConsumerConfigTests(unittest.TestCase):
                          '["Browser QA", "Code quality", "fast"]')
         self.assertEqual(observed["approved_base"][0][2], "<default-branch>")
 
+    def test_promotion_callers_must_supply_required_checks(self):
+        text = ("on:\n  pull_request:\n    types: [opened, ready_for_review]\njobs:\n"
+                "  eligibility:\n    uses: r0w4n/central-ai-workflow/.github/workflows/"
+                "validation-eligibility.yml@main\n    with:\n"
+                "      automation_pr_author: central-ai-publisher[bot]\n")
+        path = self.write("quality.yml", text)
+        _, problems = self.run_check([path])
+        self.assertTrue(any("promotion eligibility requires explicit required_checks" in p
+                            for p in problems), problems)
+        path.write_text(text + "      required_checks: " + CHECKS + "\n")
+        _, problems = self.run_check([path])
+        self.assertEqual(problems, [])
+        path.write_text(text.replace(", ready_for_review", ""))
+        _, problems = self.run_check([path])
+        self.assertEqual(problems, [])
+
     def test_conflicting_shared_values_fail(self):
         first = self.write("a.yml", caller())
         second = self.write("b.yml", caller(author="someone-else"))

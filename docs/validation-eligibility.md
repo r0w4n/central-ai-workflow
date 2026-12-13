@@ -10,8 +10,8 @@ into those jobs.
 | Item | Value |
 | --- | --- |
 | Input | `automation_pr_author` (required): the App identity that authors AI pull requests |
-| Input | `required_checks` (optional): JSON list of required check names, used to prove exact-head evidence on promotion |
-| Output | `run_validation`: `true` (run), `false` (verified empty draft) or `blocked` (the required check must fail) |
+| Input | `required_checks` (optional): JSON list of required check names; explicit input required for callers listening to ready_for_review, matching the review/merge configuration |
+| Output | `run_validation`: `true` (run), `false` (verified empty draft or proven reuse) or `blocked` (the required check must fail) |
 | Output | `reason`: short explanation, also printed to the job log |
 | Caller job permissions | `contents: read`, `checks: read` (read-only checkout at `job.workflow_sha` plus exact-head check runs) |
 | Secrets | none |
@@ -50,14 +50,23 @@ passing evidence:
 - An **empty** head (zero changed files) is `blocked`: nothing was ever
   implemented, so the required check fails with an actionable message instead
   of reporting success.
-- A **non-empty** head is reused (`false`) only when every name in
-  `required_checks` already has a completed `success` on the exact head, and no
-  attempt of that name failed, was skipped, was cancelled or is still pending.
-  The check-run listing excludes the current run's own in-progress rows.
-- Otherwise it is `blocked` with the offending check names. It never silently
-  reruns the expensive suites, and it never accepts stale evidence.
-- Missing/malformed `required_checks`, a missing head SHA, or an API failure run
-  validation (`true`) rather than suppressing it.
+- Only a same-repository AI App-authored and App-promoted open PR can reuse
+  evidence. Human, manual, scheduled and uncertain cases run validation.
+- Every configured required check must have a successful primary
+  `synchronize` check on the exact head, with a successful eligibility
+  check in the same native GitHub Actions run and check suite. The eligibility
+  check name binds the PR number, event and base SHA. Mutable PR associations
+  returned by GitHub are not used as historical snapshot evidence.
+- The current run is excluded. Parallel promotion checks with matching native
+  eligibility markers may be pending or successful without invalidating
+  primary evidence. They never count as primary evidence themselves.
+- Missing, failed, skipped, cancelled, foreign or otherwise unproven evidence
+  runs full validation rather than manufacturing a passing check. The live
+  target ref must match the event base before and after the evidence read.
+  Historical unmarked runs cannot be reused during rollout. A race where
+  a sibling marker is not yet visible conservatively runs validation.
+- Missing/malformed configuration, missing snapshot metadata or an API failure
+  also run full validation. Empty promotion remains blocked.
 
 Callers must therefore wire the required jobs fail-closed (see the Rudiment
 reference callers):
@@ -101,7 +110,7 @@ over or auto-merged as if it were validated.
 ```
 
 Callers must not duplicate the predicate or interpret lifecycle markers
-locally. Required check names and triggers stay with the consumer.
+locally. Required check names and triggers stay with the consumer. All promotion callers must explicitly pass the same required_checks expression as the trusted review and reconciliation callers. The existing consumer-config checker rejects missing promotion inputs and divergent check lists. A repository variable is preferred; if a consumer uses a fallback, keep the same validated fallback in every caller. Preview-only callers without a ready_for_review trigger need no list.
 
 ## Evidence
 
@@ -111,6 +120,13 @@ head, promotion reuse only with complete exact-head success, exclusion of the
 current run, and API/config failure defaults. The Central merge-gate test pins
 the rejection of skipped check runs, including a skipped row beside an earlier
 success.
+
+Roll out Central first, then coordinate consumer caller changes. Existing checks
+without the snapshot marker require a real validation run; use a fresh
+synchronize event in a controlled consumer for the hosted acceptance test.
+The new eligibility check name is not itself a required check. Rollback to
+the previous Central revision and caller configuration is conservative: full
+validation resumes.
 
 Hosted evidence for the empty-draft → completed-push → ready transition and for
 the gate-failure path requires an eligible AI pull request in a consumer

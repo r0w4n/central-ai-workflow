@@ -213,6 +213,10 @@ def check(files, default_branch, policy=None, effective_checks=None):
         for call in calls(name):
             if not call["uses"] or not CENTRAL_CALL.match(call["uses"]):
                 continue
+            if (CENTRAL_CALL.match(call["uses"])[1] == "validation-eligibility.yml"
+                    and re.search(r"\bready_for_review\b", Path(name).read_text())
+                    and not call["with"].get("required_checks")):
+                problems.append(f"{name}::{call['job']}: promotion eligibility requires explicit required_checks")
             for key in SHARED + ("approved_base_branch",):
                 if key not in call["with"]:
                     continue
