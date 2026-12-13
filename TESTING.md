@@ -24,12 +24,11 @@ actionlint \
   -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/*.yml examples/*.yml
 python3 scripts/check-caller-compatibility.py examples/*.yml examples/integration-consumer/.github/workflows/*.yml
+python3 scripts/check-integration-catalogue.py integration/scenarios.json
 git diff --check
 ```
 
-The integration consumer fixture is actionlint-checked separately:
-
-```sh
+The integration consumer fixture is actionlint-checked separately:```sh
 actionlint \
   -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
   examples/integration-consumer/.github/workflows/*.yml
@@ -39,6 +38,14 @@ These narrow actionlint exceptions exist because actionlint 1.7.12 does not yet
 model GitHub's documented `job.workflow_repository`, `job.workflow_sha`, and
 `job.workflow_ref` properties, the issue status event, or queued concurrency.
 The queue validator checks the latter's enum and cancellation constraint.
+
+The hosted integration scenario catalogue in `integration/scenarios.json` is
+validated by `scripts/check-integration-catalogue.py`: scenario IDs are unique,
+every documented area is represented, statuses come from the fixed set, and a
+passed/partial/failed result requires the exact candidate SHA and GitHub
+evidence links. `tests/test_integration_catalogue.py` mutates the catalogue to
+prove each rejection. [docs/integration-testing.md](docs/integration-testing.md)
+defines the execution, evidence and cleanup contract.
 
 The regression suite covers authorisation, duplicate prevention, restricted
 artifact export, checksum and metadata integrity, protected paths, symlinks,
