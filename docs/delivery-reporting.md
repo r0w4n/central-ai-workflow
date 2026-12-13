@@ -87,6 +87,11 @@ Routine reconciliation scans, rejected requests, duplicate no-ops and
 `scheduled` no-op syncs are not reported. Existing authoritative records
 (independent review findings, acceptance assessments, revision/remediation
 lifecycle markers and claim provenance) remain separate and unchanged.
+The independent-review stage also records meaningful recovery progress:
+a durable reservation appears as `waiting` (never as a started review), the
+review request as `started`, and a recovery escalation as `blocked`. Machine
+records such as reservation, consumption and review-request markers remain the
+authoritative coordination state; the sticky comment is presentation only.
 
 ## Current-snapshot lifecycle view
 
