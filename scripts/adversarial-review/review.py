@@ -544,7 +544,7 @@ def prepare_round():
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        if terminal_evidence(comments, p):
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA")):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":

@@ -10,7 +10,7 @@ import assessments
 import issue_reference
 import merge
 import review
-from recovery_policy import pending_handover, remediation_active, review_claim_active
+from recovery_policy import assessment_state, pending_handover, remediation_active, review_claim_active
 
 ENGINEERING = "central-ai/engineering-review"
 DELIVERY = "central-ai/merge-eligibility"
@@ -60,15 +60,21 @@ def engineering(p, comments):
         return "pending", "Awaiting an independent review of the current snapshot", None
     os.environ["MERGE_RECOVERY"] = "true"
     os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
+    latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
+    state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"])
+    if state == "stale-policy" or assessment_state(
+            p, comments, record, os.environ["CENTRAL_SHA"], historical=True) == "stale-policy":
+        if (latest and latest.get("claim") != record["claim"]
+                and latest.get("head") == record["head"] and latest.get("base") == record["base"]
+                and latest.get("policy") == os.environ["CENTRAL_SHA"]):
+            if any(row.get("status") == review.CLARIFICATION_STATUS for row in latest.get("criteria", [])):
+                return "failure", "Owner clarification required for acceptance criteria", None
+            if latest.get("verdict") == "changes_required":
+                return "failure", "Independent review found blockers", None
+        return "pending", "Central review policy changed; fresh independent review required", None
+    review.require(state == "current", "Trusted current acceptance record is missing")
     merge.verify_context(p, issue, int(record["round"]), record["head"], record["base"],
                          record["digest"], record["claim"], record["request"])
-    latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
-    review.require(latest and latest["claim"] == record["claim"]
-                   and latest["head"] == record["head"] and latest["base"] == record["base"]
-                   and latest["context"] == record["digest"]
-                   and latest["policy"] == os.environ["CENTRAL_SHA"]
-                   and latest["chain_ready"] and latest["verdict"] == "pass",
-                   "Trusted current acceptance record is missing")
     live_base = review.api(f"{review.repo()}/git/ref/heads/{os.environ['APPROVED_BASE']}")
     review.require(live_base["object"]["sha"] == record["base"]
                    and review.same_snapshot(review.pr(), record["head"], record["base"]),
