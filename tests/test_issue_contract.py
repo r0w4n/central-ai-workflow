@@ -101,6 +101,8 @@ class ClaimTests(unittest.TestCase):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             claim_id, checksum, value = issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
             self.live["body"] = "Later request"
+            # Model labels are mutable operational policy, not frozen requirements.
+            self.live["labels"] = [{"name": "ai-task"}, {"name": "ai-model:glm-5.3"}]
             pr = {"number": 8, "state": "open", "merged": False,
                   "body": f"<!-- central-ai-generated-pr -->\n<!-- central-ai-issue-claim id={claim_id} sha256={checksum} -->\n\nCloses #7",
                   "user": {"login": "central-ai-publisher[bot]"},
@@ -115,6 +117,7 @@ class ClaimTests(unittest.TestCase):
                 self.assertEqual(context["issue_comments"], value["comments"])
                 self.assertEqual(merge.delivery_body_digest(pr, self.live), merge.issue_body_digest(value["body"]))
                 self.assertNotIn("Later request", context["issue"])
+                self.assertEqual(frozen["labels"], self.live["labels"])
                 # PR conversation remains live; issue comments are frozen.
                 self.assertEqual(discussion.call_count, 3)
 

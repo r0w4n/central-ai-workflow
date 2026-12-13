@@ -216,7 +216,13 @@ one model label **before** applying `ai-task` to the issue:
 | `ai-model:codex` | `openai/gpt-5.3-codex` | `high` |
 
 Changing a model label alone never triggers implementation. Invalid or multiple
-`ai-model:` labels fail closed before any model call. All task complexities
+`ai-model:` labels fail closed before any model call. Model choice is operational
+policy, not a frozen requirement: every newly authorised agent invocation
+(implementation, revision, remediation or review) re-reads the linked issue's
+current labels, while the claim's frozen title, body and owner comments remain
+authoritative for the task contract. A label change cannot alter an invocation
+that is already running; the next one resolves the live labels. Historical
+labels in a claim remain audit evidence only. All task complexities
 default to SubQ Savant 1.4 Free on OpenCode Go; use `ai-model:glm-5.3-flash`
 to select the previous default or `ai-model:free` to select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
