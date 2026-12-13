@@ -48,6 +48,7 @@ def latest_ci_episode(p, comments):
         rows.append({"id": c["id"], "pr": p["number"], "status": match[5],
                      "head": match[7], "run": match[6],
                      "signature": match[10] or "",
+                     "signatures": [row for row in (match[11] or "").split(",") if row],
                      "updated_at": c.get("updated_at") or c.get("created_at") or ""})
     return max(rows, key=lambda row: row["id"]) if rows else None
 
@@ -62,19 +63,37 @@ def epoch(value):
         return 0
 
 
+def signature_set(value):
+    if isinstance(value, (list, tuple, set)):
+        rows = value
+    else:
+        rows = str(value or "").split(",")
+    return {row for row in rows if row}
+
+
 def correlate(signature, pr_number, episodes, now, stale_seconds=STALE_SECONDS):
-    """Decide whether an identical signature is actively owned elsewhere."""
-    if not signature:
+    """Decide whether any identical test signature is actively owned elsewhere.
+
+    A PR with a mix of shared and unique failures may still defer on the shared
+    part; its unique failures stay on its own record and are not suppressed.
+    """
+    current = signature_set(signature)
+    if not current:
         return "dispatch", "", "no structured failure signature"
-    active = [row for row in episodes
-              if row.get("pr") != pr_number and row.get("signature") == signature
-              and row.get("status") in ACTIVE
-              and now - int(row.get("updated_epoch") or 0) < stale_seconds]
+    active = []
+    for row in episodes:
+        if (row.get("pr") == pr_number or row.get("status") not in ACTIVE
+                or now - int(row.get("updated_epoch") or 0) >= stale_seconds):
+            continue
+        shared = current & signature_set(row.get("signatures") or row.get("signature"))
+        if shared:
+            active.append((len(shared), row))
     if not active:
         return "dispatch", "", "no active identical signature"
-    source = max(active, key=lambda row: (row.get("updated_epoch") or 0, row.get("pr") or 0))
+    shared, source = max(active, key=lambda item: (item[0], item[1].get("updated_epoch") or 0,
+                                                   item[1].get("pr") or 0))
     return ("wait", str(source["pr"]),
-            "an identical failure signature is actively being remediated")
+            f"an identical failure signature is actively being remediated ({shared} shared)")
 
 
 def scan():

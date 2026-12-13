@@ -36,8 +36,9 @@ def comment(body, ident=1, updated="2026-12-13T00:00:00Z"):
             "issue_url": ISSUE, "created_at": updated, "updated_at": updated}
 
 
-def marker(status="in_progress", signature="", number=42):
+def marker(status="in_progress", signature="", number=42, signatures=""):
     suffix = f" signature={signature}" if signature else ""
+    suffix += f" signatures={signatures}" if signatures else ""
     return (f"<!-- central-ai-remediation pr={number} episode={HEAD} attempt=1 max=3 "
             f"status={status} run=9 head={HEAD}{suffix} -->\nstatus")
 
@@ -73,6 +74,16 @@ class Correlation(unittest.TestCase):
         legacy = correlate.latest_ci_episode(pull(), [comment(marker(), 3)])
         self.assertEqual(legacy["signature"], "")
 
+    def test_mixed_shared_and_unique_failures_wait_on_the_shared_part(self):
+        episodes = [{"pr": 43, "signatures": [SIGNATURE], "status": "in_progress",
+                     "updated_epoch": 900}]
+        decision, source, reason = correlate.correlate(
+            f"{SIGNATURE},{OTHER_SIGNATURE}", 42, episodes, 1000)
+        self.assertEqual((decision, source), ("wait", "43"))
+        self.assertIn("1 shared", reason)
+        self.assertEqual(correlate.correlate(OTHER_SIGNATURE, 42, episodes, 1000)[0],
+                         "dispatch")
+
     def test_marker_signature_is_optional_and_backward_compatible(self):
         legacy = correlate.REMEDIATION.fullmatch(
             f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
@@ -80,8 +91,13 @@ class Correlation(unittest.TestCase):
         current = correlate.REMEDIATION.fullmatch(
             f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
             f"status=in_progress run=9 head={HEAD} signature={SIGNATURE} -->")
+        rows = correlate.REMEDIATION.fullmatch(
+            f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=1 max=3 "
+            f"status=in_progress run=9 head={HEAD} signature={SIGNATURE} "
+            f"signatures={SIGNATURE},{OTHER_SIGNATURE} -->")
         self.assertIsNone(legacy[10])
         self.assertEqual(current[10], SIGNATURE)
+        self.assertEqual(rows[11], f"{SIGNATURE},{OTHER_SIGNATURE}")
 
     def test_scan_reads_pages_and_reports_wait(self):
         other = pull(43)

@@ -81,8 +81,22 @@ def test_identity(line):
     return None
 
 
-def extract(context):
-    """Return the bounded signature description for one context document."""
+def entry_digest(row):
+    return hashlib.sha256("\0".join(row).encode()).hexdigest()
+
+
+def implicated(path, changed):
+    return any(path == row or path.startswith(row.rstrip("/") + "/") for row in changed)
+
+
+def extract(context, changed_paths=None):
+    """Return the bounded signature description for one context document.
+
+    ``changed_paths`` excludes failures whose test file the current PR touched:
+    those may be PR-introduced regressions and must not be suppressed by a
+    shared-signature match.
+    """
+    changed = [row.strip() for row in (changed_paths or []) if row.strip()]
     lines = ANSI.sub("", context or "").splitlines()[:MAX_LINES]
     check = ""
     checks = 0
@@ -115,27 +129,36 @@ def extract(context):
                 continue
     bounded = sorted(entries)[:MAX_TESTS]
     if not bounded:
-        return {"signature": "", "tests": 0,
+        return {"signature": "", "signatures": "", "tests": 0, "excluded": 0,
                 "coverage": "partial" if checks else "none",
                 "reason": "no structured test identity in the available excerpts"}
     payload = "\n".join("|".join(row) for row in bounded)
-    return {"signature": hashlib.sha256(payload.encode()).hexdigest(), "tests": len(bounded),
+    correlated = [row for row in bounded if not implicated(row[1], changed)]
+    return {"signature": hashlib.sha256(payload.encode()).hexdigest(),
+            "signatures": ",".join(sorted({entry_digest(row) for row in correlated})),
+            "tests": len(correlated), "excluded": len(bounded) - len(correlated),
             "coverage": "complete" if checks and with_excerpt and len(bounded) < MAX_TESTS else "partial",
             "reason": "test identities and normalised failure modes"}
 
 
 def main(argv):
     path = argv[1] if len(argv) > 1 else ""
+    changed = argv[2] if len(argv) > 2 else ""
     if not path:
         print("::error::remediation context file is required", file=sys.stderr)
         return 2
     try:
         with open(path, encoding="utf-8", errors="replace") as source:
-            result = extract(source.read())
+            text = source.read()
+        changed_paths = []
+        if changed:
+            with open(changed, encoding="utf-8", errors="replace") as source:
+                changed_paths = source.read().splitlines()
+        result = extract(text, changed_paths)
     except OSError:
         print("::error::remediation context could not be read", file=sys.stderr)
         return 1
-    for key in ("signature", "tests", "coverage", "reason"):
+    for key in ("signature", "signatures", "tests", "excluded", "coverage", "reason"):
         print(f"{key}={result[key]}")
     return 0
 

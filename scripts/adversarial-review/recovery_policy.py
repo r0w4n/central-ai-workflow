@@ -24,7 +24,7 @@ CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 # conflict, by the content identity of the exact conflict snapshot. Markers
 # without them are CI episodes, including every marker written before the
 # split, so existing state remains valid.
-REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA})(?: kind=([a-z]+) identity=({DIGEST}))?(?: signature=({DIGEST}))? -->")
+REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA})(?: kind=([a-z]+) identity=({DIGEST}))?(?: signature=({DIGEST}))?(?: signatures=([0-9a-f,]+))? -->")
 HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
 IMPLEMENTATION_STATUS = re.compile(rf"<!-- central-ai-implementation issue=({NUM}) phase=([a-z-]+) attempt=({NUM}) max=({NUM}) head=([^ ]+) checkpoint=([^ ]+) run=({NUM}) -->")
