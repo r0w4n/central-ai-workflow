@@ -55,7 +55,7 @@ esac
 MOCK
 chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH"
-jq -n --arg head "$BASE_SHA" --arg base "$TARGET_SHA" --arg branch "$BRANCH"   '{number:42,state:"open",merged:false,mergeable:true,user:{login:"dependabot[bot]",type:"Bot"},base:{ref:"main",sha:$base,repo:{full_name:"r0w4n/example"}},head:{ref:$branch,sha:$head,repo:{full_name:"r0w4n/example"}}}' >"$tmp/pr.json"
+jq -n --arg head "$BASE_SHA" --arg base "$TARGET_SHA" --arg branch "$BRANCH"   '{number:42,state:"open",merged:false,mergeable:true,mergeable_state:"clean",user:{login:"dependabot[bot]",type:"Bot"},base:{ref:"main",sha:$base,repo:{full_name:"r0w4n/example"}},head:{ref:$branch,sha:$head,repo:{full_name:"r0w4n/example"}}}' >"$tmp/pr.json"
 jq -n '{id:123,created_at:"2026-12-01T12:00:00Z",updated_at:"2026-12-01T12:00:00Z",issue_url:"https://api.github.com/repos/r0w4n/example/issues/42",user:{login:"r0w4n",type:"User"},body:"/ai revise Fix CI"}' >"$tmp/comment.json"
 out="$(bash "$here/revision-router.sh")"
 grep -q '^proceed=true ' <<<"$out"
