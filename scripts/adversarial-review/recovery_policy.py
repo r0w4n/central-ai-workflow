@@ -1,4 +1,5 @@
 """Pure policy for trusted bounded-review recovery; no PR code is executed."""
+import bisect
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -19,13 +20,18 @@ ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA})
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
-REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA}) -->")
+# The optional trailing fields scope an episode by lifecycle kind and, for a
+# conflict, by the content identity of the exact conflict snapshot. Markers
+# without them are CI episodes, including every marker written before the
+# split, so existing state remains valid.
+REMEDIATION = re.compile(rf"<!-- central-ai-remediation pr=({NUM}) episode=({SHA}) attempt=({NUM}) max=({NUM}) status=([a-z_-]+) run=({NUM}|0) head=({SHA})(?: kind=([a-z]+) identity=({DIGEST}))? -->")
 HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) base=({SHA}) request=({NUM}) claim=({NUM}) round=([1-3]) digest=({DIGEST})(?: merge=([01]))? -->")
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
 IMPLEMENTATION_STATUS = re.compile(rf"<!-- central-ai-implementation issue=({NUM}) phase=([a-z-]+) attempt=({NUM}) max=({NUM}) head=([^ ]+) checkpoint=([^ ]+) run=({NUM}) -->")
 CLARIFICATION = re.compile(rf"<!-- central-ai-owner-clarification head=({SHA}) base=({SHA}) -->")
 CLAIM_HEAD = re.compile(rf"^Reviewed commit: `({SHA})`", re.M)
 COMPLETED_REVIEW = re.compile(r"^### Independent AI review: (?:pass|changes_required)$", re.M)
+PASSED_REVIEW = re.compile(r"^### Independent AI review: pass$", re.M)
 TITLE = re.compile(r"^AI review PR #([1-9][0-9]*)(?: |$)")
 
 
@@ -37,6 +43,23 @@ def trusted(c, p):
 
 def first(c):
     return (c.get("body") or "").split("\n", 1)[0]
+
+
+def accepted_ids(rows):
+    """Comment IDs of trusted accepted verdicts, in publication order.
+
+    An accepted verdict closes the review episode that preceded it: a later
+    failure starts a new episode instead of inheriting the exhausted state of
+    the closed one. Comment IDs order publication durably.
+    """
+    return sorted(c["id"] for c in rows
+                  if type(c.get("id")) is int and CLAIM.fullmatch(first(c))
+                  and PASSED_REVIEW.search(c.get("body") or ""))
+
+
+def episode(comment_id, accepted):
+    """Number of accepted verdicts published before this comment."""
+    return bisect.bisect_left(accepted, comment_id)
 
 
 def clean(text):
@@ -73,6 +96,10 @@ def failure(comments, p):
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
         evidence = c.get("html_url") if isinstance(c.get("html_url"), str) else ""
+        if COMPLETED_REVIEW.search(body):
+            # A completed verdict ends the failure episode it belongs to. An
+            # older failed attempt must not describe a later accepted review.
+            return None
         if "\n### Independent AI review: timed out" in body:
             return {"class": "transient", "stage": "review execution",
                     "detail": "timeout", "evidence": evidence}
@@ -294,14 +321,19 @@ def age_seconds(comment, now):
 
 
 def remediation_active(comments, p, now=None, stale_seconds=7200):
-    """A CI-remediation worker currently owns the branch for this PR."""
+    """A CI or conflict-remediation worker currently owns the branch for this PR.
+
+    Both lifecycles share the branch queue but keep separate sticky records, so
+    any fresh active record owns it; only the newest record would miss the
+    other lifecycle's still-running worker.
+    """
     rows = [c for c in comments if trusted(c, p)]
-    states = [(c, m) for c in rows
-              if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
-    if not states:
-        return False
-    c, m = max(states, key=lambda row: row[0]["id"])
-    return m[5] in ("in_progress", "ci-retry") and age_seconds(c, now) < stale_seconds
+    for c in rows:
+        m = REMEDIATION.fullmatch(first(c))
+        if (m and int(m[1]) == p["number"] and m[5] in ("in_progress", "ci-retry")
+                and age_seconds(c, now) < stale_seconds):
+            return True
+    return False
 
 
 def review_claim_active(comments, p, now=None, stale_seconds=5400):
@@ -326,11 +358,18 @@ def handoff_run_ids(comments, p):
 
 
 def budget(comments, p, work):
-    """Durable attempts for this work state and its requirements/policy scope."""
+    """Durable attempts for the current episode and the requirements/policy scope.
+
+    ``used`` counts only reservations made after the latest accepted verdict,
+    so an accepted review closes its failed episode even when handover or merge
+    is deferred. ``total`` keeps counting every episode in the scope: base
+    churn or empty revisions cannot reset the global safety limit.
+    """
     rows = [c for c in comments if trusted(c, p)]
     signature = work.get("signature") if work else ""
     scope = work.get("scope") if work else ""
     head, base = p["head"]["sha"], p["base"]["sha"]
+    accepted = accepted_ids(rows)
     attempts = {}
     for c in rows:
         m = RESERVATION.fullmatch(first(c))
@@ -350,19 +389,20 @@ def budget(comments, p, work):
             if m[3] != head or m[4] != base:
                 continue
             key = "snapshot"
-        attempts[key] = max(attempts.get(key, 0), int(m[2]))
+        group = (episode(c["id"], accepted), key)
+        attempts[group] = max(attempts.get(group, 0), int(m[2]))
     info = failure(rows, p)
-    used = attempts.get(signature if scope else "snapshot", 0)
-    return {"used": used, "total": sum(attempts.values()),
+    current = (len(accepted), signature if scope else "snapshot")
+    return {"used": attempts.get(current, 0), "total": sum(attempts.values()),
             "limit": attempt_limit(info), "failure": info}
 
 
 def exhaustion_reason(state):
-    """Why the durable budget stopped: one work state or the whole scope."""
-    if state["used"] >= state["limit"]:
-        return "signature"
+    """Why the durable budget stopped: the scope safety cap or this episode."""
     if state["total"] >= MAX_SCOPE_ATTEMPTS:
         return "scope"
+    if state["used"] >= state["limit"]:
+        return "signature"
     return "signature"
 
 
@@ -393,16 +433,28 @@ def escalation(head, base, work, state, reason, abandoned=False):
         evidence = info.get("evidence") or ""
         detail = info.get("detail") or "no completed review verdict"
         next_step = NEXT_STEP.get(kind, NEXT_STEP["unknown"])
+    if abandoned:
+        stopped = (f"Automatic recovery stopped on an ambiguous revision handoff; "
+                   f"{state['total']} automatic attempt(s) for this requirements and policy scope.")
+    elif reason == "scope":
+        stopped = (f"Automatic recovery stopped by the requirements and policy scope "
+                   f"safety limit after {state['total']} automatic attempt(s) across all review episodes.")
+    else:
+        stopped = (f"Automatic recovery stopped for this review episode after "
+                   f"{state['used']} of {state['limit']} attempt(s); "
+                   f"{state['total']} automatic attempt(s) for this requirements and policy scope.")
+    limit = ("ambiguous revision handoff" if abandoned else
+             "requirements and policy scope safety cap" if reason == "scope" else
+             "review episode attempt limit")
     lines = [
         marker,
         "### AI review recovery: owner attention required",
         "",
-        f"Automatic recovery stopped for {'this requirements and policy scope' if reason == 'scope' else 'this work state'} "
-        f"after {state['used']} of {state['limit']} attempt(s); "
-        f"{state['total']} automatic attempt(s) for this requirements and policy scope.",
+        stopped,
         f"- Stage: {stage}",
         f"- Failure class: {kind}",
         f"- Last evidence: {detail}",
+        f"- Limit reached: {limit}",
     ]
     if evidence.startswith("https://github.com/"):
         lines.append(f"- Evidence: {evidence}")
@@ -412,7 +464,8 @@ def escalation(head, base, work, state, reason, abandoned=False):
         f"- Smallest next step: {next_step}",
         "",
         f"The PR was not merged. No further automatic review starts for "
-        f"{'this requirements and policy scope' if reason == 'scope' else 'this work state'}. "
+        f"{'this requirements and policy scope' if reason == 'scope' else 'this work state'} "
+        "until it changes or an accepted verdict closes this episode. "
         "Change the source or issue contract, or post `/ai review` to retry explicitly.",
     ]
     return "\n".join(lines)
@@ -425,15 +478,23 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None):
     signature = work.get("signature") if work else ""
     scope = work.get("scope") if work else ""
     rows = [c for c in comments if trusted(c, p)]
+    accepted = accepted_ids(rows)
+    current_episode = len(accepted)
     for c in rows:
         m = ESCALATION.fullmatch(first(c))
         if not m:
             continue
-        if work and m[5] == "scope" and scope and m[4] == scope:
-            return "escalated", 0
-        if work and m[5] != "scope" and signature and m[3] == signature:
-            return "escalated", 0
-        if not m[3] and m.groups()[:2] == (head, base):
+        # The scope safety stop and an ambiguous coding handoff are terminal
+        # regardless of later review activity. A work-state escalation is
+        # revalidated against the live budget below: an accepted verdict closes
+        # its episode, so the cached stop must not outlive the exhausted state.
+        if m[5] == "scope":
+            if work and scope and m[4] == scope:
+                return "escalated", 0
+        elif m[5] == "handoff":
+            if work and signature and m[3] == signature:
+                return "escalated", 0
+        elif not m[3] and m.groups()[:2] == (head, base):
             return "escalated", 0
     terminal = terminal_evidence(rows, p)
     if terminal:
@@ -466,6 +527,10 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None):
         m = RESERVATION.fullmatch(first(c))
         if not m:
             continue
+        # A reservation from a closed episode cannot keep a fresh episode in
+        # its visibility grace period.
+        if episode(c["id"], accepted) != current_episode:
+            continue
         if work:
             if m[5] == signature or (not m[5] and m[3] == head and m[4] == base):
                 current.append(c)
@@ -476,9 +541,12 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None):
         if (now - latest).total_seconds() < GRACE_SECONDS:
             return "grace", 0
     state = budget(rows, p, work)
-    if work:
-        if state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS:
-            return "exhausted", state["used"]
-    elif state["used"] >= MAX_ATTEMPTS:
+    exhausted = ((state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS)
+                 if work else state["used"] >= MAX_ATTEMPTS)
+    if (exhausted and work and signature and exhaustion_reason(state) == "signature"
+            and any((m := ESCALATION.fullmatch(first(c))) and m[5] == "signature"
+                    and m[3] == signature for c in rows)):
+        return "escalated", 0
+    if exhausted:
         return "exhausted", state["used"]
     return "dispatch", state["used"] + 1

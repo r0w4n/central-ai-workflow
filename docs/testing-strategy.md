@@ -26,7 +26,7 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_adversarial_review.py` | Reviewer schema, prompt and read-only boundary, repair, publication, stale evidence | Retain |
 | `test_adversarial_review_chain.py` | Bounded review DAG, revision handoff, manual acceptance, merge separation | Retain |
 | `test_adversarial_review_merge.py` | Trusted merge gate, policy declines, protection, issue closure | Retain |
-| `test_adversarial_review_recovery.py` | Durable recovery budget, failure classes, ownership markers, terminal outcomes | Retain |
+| `test_adversarial_review_recovery.py` | Durable recovery budget, episode closure by an accepted verdict, scope safety cap, failure classes, ownership markers, terminal outcomes | Retain |
 | `test_adversarial_review_stream.py` | Reviewer event-stream parsing and failure handling | Retain |
 | `test_assessments.py` | Acceptance history, frozen requirements, exact/base-only reuse, no-progress | Retain |
 | `test_branch_lifecycle.py` | Branch sync, draft/ready, handover, conflict reservation, token scoping | Retain |

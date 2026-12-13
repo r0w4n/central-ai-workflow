@@ -147,7 +147,7 @@ latest_lifecycle_status() { # $1 = PR number; sets ACTIVE_LIFECYCLE_REASON
       "<!-- central-ai-remediation "*)
         case "${first}" in
           *status=in_progress* | *status=ci-retry*)
-            ACTIVE_LIFECYCLE_REASON="a CI remediation episode owns this pull request"
+            ACTIVE_LIFECYCLE_REASON="a remediation episode owns this pull request"
             return
             ;;
         esac

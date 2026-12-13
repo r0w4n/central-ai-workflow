@@ -96,30 +96,31 @@ if grep -qE '<!-- central-ai-generated-pr -->|Created automatically by OpenCode 
   PR_MARKER=true
 fi
 
-# --- Persistent remediation state: the single sticky remediation comment -----
-STATE_STATUS=none
-STATE_EPISODE_SHA=""
-STATE_LAST_HEAD=""
-STATE_ATTEMPT=0
-STATE_MAX=""
-STATE_RUN_ID=""
-STATE_UPDATED_AT=0
-STATE_COMMENT_ID=""
+# --- Persistent remediation state: one sticky record per lifecycle kind ------
+# CI and conflict recovery are independent lifecycles. A record without the
+# optional kind field is a CI episode (all pre-split records), so an escalation
+# in one lifecycle can never suppress or overwrite the other.
+CI_STATUS=none; CI_EPISODE_SHA=""; CI_LAST_HEAD=""; CI_ATTEMPT=0; CI_MAX=""
+CI_RUN_ID=""; CI_UPDATED_AT=0; CI_COMMENT_ID=""
+CONFLICT_STATUS=none; CONFLICT_EPISODE_SHA=""; CONFLICT_LAST_HEAD=""; CONFLICT_ATTEMPT=0; CONFLICT_MAX=""
+CONFLICT_RUN_ID=""; CONFLICT_UPDATED_AT=0; CONFLICT_COMMENT_ID=""; CONFLICT_STORED_IDENTITY=""
 COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0]), .user.login, ((.body // "") | split("\n")[1] // "")] | @tsv')" || {
   echo "::error::Could not list PR #${PR_NUMBER} comments (GET /issues/${PR_NUMBER}/comments); the authorise job needs pull-requests: read." >&2
   exit 1
 }
 SYNC_CONFLICT_CONFIRMED=false
+CONFLICT_IDENTITY=""
 CONFLICT_MARKER_BASE="${EXPECTED_CONFLICT_BASE:-$(jq -r '.base.sha // ""' <<<"${PR_DATA}")}"
-SYNC_CONFLICT_MARKER="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=${CONFLICT_MARKER_BASE} -->"
+SYNC_CONFLICT_RE="<!-- central-ai-sync-conflict pr=${PR_NUMBER} head=${HEAD_SHA} base=${CONFLICT_MARKER_BASE} identity=([0-9a-f]{64}) -->"
 REVIEW_COMMENT_ID=0
 REVIEW_STATUS=""
 REVIEW_UPDATED_AT=0
 IMPLEMENTATION_PHASE=""
 while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR COMMENT_SECOND; do
   if [ "${COMMENT_AUTHOR}" = "${EXPECTED_PR_AUTHOR}" ] &&
-     [ "${COMMENT_BODY}" = "${SYNC_CONFLICT_MARKER}" ]; then
+     [[ "${COMMENT_BODY}" =~ ${SYNC_CONFLICT_RE} ]]; then
     SYNC_CONFLICT_CONFIRMED=true
+    CONFLICT_IDENTITY="${BASH_REMATCH[1]}"
   fi
   [ "${COMMENT_AUTHOR:-github-actions[bot]}" = 'github-actions[bot]' ] || continue
   case "${COMMENT_BODY}" in
@@ -150,18 +151,45 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR C
       ;;
     *) continue ;;
   esac
-  STATE_COMMENT_ID="${COMMENT_ID}"
-  STATE_UPDATED_AT="$(jq -rn --arg t "${COMMENT_UPDATED}" '$t | fromdateiso8601')"
   PARSED_STATUS="$(sed -n 's/.*central-ai-remediation pr='"${PR_NUMBER}"' episode=\([^ ]*\) attempt=\([0-9]*\) max=\([0-9]*\) status=\([^ ]*\) run=\([^ ]*\) head=\([^ ]*\).*/\4/p' <<<"${COMMENT_BODY}" | head -n 1)"
   if [ -n "${PARSED_STATUS}" ]; then
-    STATE_STATUS="${PARSED_STATUS}"
-    STATE_EPISODE_SHA="$(sed -n 's/.*episode=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
-    STATE_ATTEMPT="$(sed -n 's/.*attempt=\([0-9]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
-    STATE_MAX="$(sed -n 's/.* max=\([0-9]*\) .*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
-    STATE_RUN_ID="$(sed -n 's/.*run=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
-    STATE_LAST_HEAD="$(sed -n 's/.*head=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_EPISODE="$(sed -n 's/.*episode=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_ATTEMPT="$(sed -n 's/.*attempt=\([0-9]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_MAX="$(sed -n 's/.* max=\([0-9]*\) .*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_RUN_ID="$(sed -n 's/.*run=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_LAST_HEAD="$(sed -n 's/.*head=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_KIND="$(sed -n 's/.* kind=\([a-z]*\) identity=.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_IDENTITY="$(sed -n 's/.* identity=\([0-9a-f]*\) -->.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_UPDATED_AT="$(jq -rn --arg t "${COMMENT_UPDATED}" '$t | fromdateiso8601')"
+    if [ "${PARSED_KIND}" = conflict ]; then
+      CONFLICT_COMMENT_ID="${COMMENT_ID}"; CONFLICT_UPDATED_AT="${PARSED_UPDATED_AT}"
+      CONFLICT_STATUS="${PARSED_STATUS}"; CONFLICT_EPISODE_SHA="${PARSED_EPISODE}"
+      CONFLICT_ATTEMPT="${PARSED_ATTEMPT}"; CONFLICT_MAX="${PARSED_MAX}"
+      CONFLICT_RUN_ID="${PARSED_RUN_ID}"; CONFLICT_LAST_HEAD="${PARSED_LAST_HEAD}"
+      CONFLICT_STORED_IDENTITY="${PARSED_IDENTITY}"
+    else
+      CI_COMMENT_ID="${COMMENT_ID}"; CI_UPDATED_AT="${PARSED_UPDATED_AT}"
+      CI_STATUS="${PARSED_STATUS}"; CI_EPISODE_SHA="${PARSED_EPISODE}"
+      CI_ATTEMPT="${PARSED_ATTEMPT}"; CI_MAX="${PARSED_MAX}"
+      CI_RUN_ID="${PARSED_RUN_ID}"; CI_LAST_HEAD="${PARSED_LAST_HEAD}"
+    fi
   fi
 done <<<"${COMMENTS}"
+if [ -n "${EXPECTED_CONFLICT_BASE:-}" ]; then
+  EPISODE_KIND=conflict
+  STATE_STATUS="${CONFLICT_STATUS}"; STATE_EPISODE_SHA="${CONFLICT_EPISODE_SHA}"
+  STATE_LAST_HEAD="${CONFLICT_LAST_HEAD}"; STATE_ATTEMPT="${CONFLICT_ATTEMPT}"
+  STATE_MAX="${CONFLICT_MAX}"; STATE_RUN_ID="${CONFLICT_RUN_ID}"
+  STATE_UPDATED_AT="${CONFLICT_UPDATED_AT}"; STATE_COMMENT_ID="${CONFLICT_COMMENT_ID}"
+  STATE_IDENTITY="${CONFLICT_STORED_IDENTITY}"
+else
+  EPISODE_KIND=ci
+  STATE_STATUS="${CI_STATUS}"; STATE_EPISODE_SHA="${CI_EPISODE_SHA}"
+  STATE_LAST_HEAD="${CI_LAST_HEAD}"; STATE_ATTEMPT="${CI_ATTEMPT}"
+  STATE_MAX="${CI_MAX}"; STATE_RUN_ID="${CI_RUN_ID}"
+  STATE_UPDATED_AT="${CI_UPDATED_AT}"; STATE_COMMENT_ID="${CI_COMMENT_ID}"
+  STATE_IDENTITY=""
+fi
 [ -z "${STATE_COMMENT_ID}" ] && STATE_STATUS=none
 [ -n "${REVISION_STATUS:-}" ] || REVISION_STATUS=""
 IMPLEMENTATION_PENDING=false
@@ -272,6 +300,9 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_ISSUE_STATUS_CATEGORY="$(jq -r '.status.category // ""' <<<"${ISSUE_DATA}")" \
   GATE_ISSUE_BODY_NONEMPTY="${CLAIMED_BODY_NONEMPTY}" \
   GATE_EPISODE_STATUS="${STATE_STATUS}" \
+  GATE_EPISODE_KIND="${EPISODE_KIND}" \
+  GATE_EPISODE_IDENTITY="${STATE_IDENTITY}" \
+  GATE_CONFLICT_IDENTITY="${CONFLICT_IDENTITY}" \
   GATE_EPISODE_SHA="${STATE_EPISODE_SHA}" \
   GATE_EPISODE_LAST_HEAD="${STATE_LAST_HEAD}" \
   GATE_EPISODE_ATTEMPT="${STATE_ATTEMPT}" \
@@ -300,6 +331,9 @@ printf 'base_sha=%s\n' "${HEAD_SHA}"
 printf 'failed_checks=%s\n' "${FAILED_CHECKS}"
 printf 'status_comment_id=%s\n' "${STATE_COMMENT_ID}"
 printf 'episode_status=%s\n' "${STATE_STATUS}"
+printf 'episode_kind=%s\n' "${EPISODE_KIND}"
+printf 'episode_identity=%s\n' "${STATE_IDENTITY}"
+printf 'conflict_identity=%s\n' "${CONFLICT_IDENTITY}"
 if [ -n "${STATE_EPISODE_SHA}" ]; then
   printf 'episode_sha=%s\n' "${STATE_EPISODE_SHA}"
 else

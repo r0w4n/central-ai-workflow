@@ -195,6 +195,35 @@ class EventRecovery(unittest.TestCase):
         self.assertGreaterEqual(hub.sleeps, 30)
         self.assertTrue(any("attempt=2 head=" in c["body"] for c in hub.comments))
 
+    def test_accepted_verdict_starts_fresh_episode_after_base_sync(self):
+        hub = GitHub("worker-failed")
+        sleep = hub.sleep
+        def fail_once_then_pass(seconds):
+            failing = hub.delivery == "worker-failed"
+            sleep(seconds)
+            if failing:
+                # The trusted reviewer publishes its validation failure.
+                hub.comment("<!-- central-ai-advisory-review comment=99 -->\n"
+                            "### Independent AI review: incomplete\n\n"
+                            "Review validation failed at acceptance history: Invalid requirement assessment.")
+                hub.delivery = "success"
+        hub.sleep = fail_once_then_pass
+        for _ in range(6):
+            self.run_controller(hub)
+            if len(hub.dispatches) >= 2:
+                break
+        self.assertEqual(len(hub.dispatches), 2)
+        # The base advance invalidates the accepted verdict. The pass closed
+        # the failed episode, so the synchronized snapshot starts at attempt 1
+        # instead of inheriting the exhausted episode.
+        hub.p["base"]["sha"] = "c" * 40
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 3)
+        self.assertFalse(any("recovery-escalated" in c["body"] for c in hub.comments))
+        reservations = [c for c in hub.comments if "central-ai-chain-recovery run=" in c["body"]]
+        self.assertIn("attempt=1 head=", reservations[-1]["body"])
+        self.assertIn("base=" + hub.p["base"]["sha"], reservations[-1]["body"])
+
     def test_new_head_or_base_cannot_inherit_verdict(self):
         for part in ("head", "base"):
             with self.subTest(part=part):
