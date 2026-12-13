@@ -138,3 +138,28 @@ both callers to the same reviewed central SHA; do not point one caller at an
 unreleased feature branch. Keep the consumer CI contexts required in native
 protection: a green AI status no longer implies passing CI or conflict-free
 mergeability, and the trusted direct merge gate remains authoritative.
+
+### Central revision changes and review recovery
+
+The immutable Central workflow SHA remains the conservative policy identity.
+A passing assessment from another SHA cannot authorise handover or merge.
+When a trusted, parsed passing assessment is bound to the exact pending
+handover and consumer snapshot but its Central SHA differs, reconciliation
+classifies it as stale policy, not a permanent terminal verdict. The existing
+bounded recovery reservation and episode budget allow a new independent review;
+handover discovery skips the stale record. A later incomplete review does not
+hide the historical stale assessment; only the latest current assessment can
+authorise delivery. An unknown or unparseable assessment
+does not authorise delivery and is not assumed to be a policy mismatch.
+An unfinished coding handoff, owner clarification and existing safety holds
+retain their authority.
+
+A narrower compatibility fingerprint is deliberately deferred: proving all
+review-policy inputs and their transitive trusted dependencies are equivalent
+is necessary before accepting evidence from different workflow revisions.
+No native mergeability or required-check protection is relaxed.
+
+The merge stage records a successful delivery only when the native merge API
+confirms the merge. A successful workflow exit following a deferral, decline
+or no-op is reported as waiting, blocked or skipped, respectively. Issue
+closure remains a separate post-merge obligation.

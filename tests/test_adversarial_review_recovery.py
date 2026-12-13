@@ -2,10 +2,15 @@
 import sys
 import unittest
 import copy
+import re
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
 import recovery_policy as policy
+import assessments
 
 HEAD, BASE = "a"*40, "b"*40
 REPO = "r0w4n/example"
@@ -84,6 +89,59 @@ class Recovery(unittest.TestCase):
         newer["head"]["sha"] = "c" * 40
         self.assertEqual(policy.decide(newer, [request(), claim], [], NOW), ("dispatch", 1))
         self.assertEqual(decide([request(), {**claim, "user": {"login": "other", "type": "User"}}]), ("dispatch", 1))
+
+    def test_stale_central_revision_reopens_bounded_exact_snapshot_review(self):
+        old, new = "c" * 40, "e" * 40
+        digest = "d" * 64
+        req = request()
+        accepted = comment(
+            f"<!-- central-ai-advisory-review comment={req['id']} -->\n"
+            f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+            f"```text\nCoverage: 1 file\n```\n"
+            f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={digest} merge=1 -->",
+            id=80)
+        obj = {"requirements": [{"requirement": "Preserve behaviour", "source": "issue #3",
+                                 "status": "met", "evidence": "a.py", "correction": ""}],
+               "findings": [], "verdict": "pass", "coverage": ["a.py"], "limitations": []}
+        def assessment(revision, id=81):
+            return comment(assessments.record(obj, "80", HEAD, BASE, digest, revision,
+                                              "f" * 40, {"a.py": "1" * 40},
+                                              chain_ready=True), id=id)
+        rows = [req, accepted, assessment(old)]
+        work = policy.work_identity("f" * 40, digest, new)
+        self.assertEqual(policy.terminal_evidence(rows, PR, old), "verdict")
+        self.assertEqual(policy.terminal_evidence(rows, PR, new), "")
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work, current_policy=new),
+                         ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, rows + [signed(1, work, age=30, id=82)], [],
+                                       NOW, work=work, current_policy=new), ("grace", 0))
+        self.assertEqual(policy.decide(PR, rows + [signed(3, work, id=82)], [],
+                                       NOW, work=work, current_policy=new), ("exhausted", 3))
+        self.assertEqual(policy.terminal_evidence(rows + [assessment(new, id=83)], PR, new),
+                         "verdict")
+        self.assertEqual(policy.terminal_evidence([req, accepted], PR, new), "verdict")
+        # Newer incomplete results must not hide the stale passing claim.
+        fresh_request = comment(f"<!-- central-ai-chain-review run=12 attempt=1 round=1 head={HEAD} base={BASE} -->", id=85)
+        fresh_claim = comment("<!-- central-ai-advisory-review comment=85 -->\n"
+                              "### Independent AI review: incomplete\n\n"
+                              "```text\nCoverage: a.py\n```", id=86)
+        incomplete = comment(assessments.record({**obj, "verdict": "incomplete"}, "86", HEAD, BASE,
+                                                digest, new, "f" * 40, {"a.py": "1" * 40}), id=87)
+        retry = rows + [signed(1, work, id=82), fresh_request, fresh_claim, incomplete]
+        self.assertEqual(policy.assessment_state(PR, retry, policy.pending_handover(PR, retry), new), "invalid")
+        self.assertEqual(policy.terminal_evidence(retry, PR, new), "")
+        self.assertEqual(policy.decide(PR, retry, [], NOW, work=work, current_policy=new), ("dispatch", 2))
+        self.assertEqual(policy.decide(PR, retry + [signed(2, work, id=88)], [], NOW,
+                                       work=work, current_policy=new), ("exhausted", 2))
+        self.assertEqual(policy.decide(PR, retry, [{"status": "in_progress", "event": "workflow_dispatch",
+                                                    "display_title": "AI review PR #42"}], NOW,
+                                       work=work, current_policy=new), ("active", 0))
+        blocked = {**fresh_claim, "body": fresh_claim["body"].replace("incomplete", "changes_required")}
+        self.assertEqual(policy.terminal_evidence(rows + [fresh_request, blocked, incomplete], PR, new), "verdict")
+        forged = {**assessment(old), "user": {"login": "other", "type": "User"}}
+        self.assertEqual(policy.terminal_evidence([req, accepted, forged], PR, new), "verdict")
+        handoff = comment(f"<!-- central-ai-chain-handoff run=12 attempt=1 round=1 head={HEAD} base={BASE} -->", id=84)
+        self.assertEqual(policy.terminal_evidence(rows + [handoff], PR, new), "revision-handoff")
 
     def test_replayed_reservation(self):
         start = comment("<!-- central-ai-chain-recovery-start reservation=5 run=11 -->")
@@ -379,7 +437,16 @@ class Recovery(unittest.TestCase):
 
     def test_isolated_runtime_has_policy_module(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertIn('cp automation/scripts/adversarial-review/recovery_policy.py', (root / ".github/workflows/opencode-ai-task.yml").read_text())
+        workflow = (root / ".github/workflows/opencode-ai-task.yml").read_text()
+        copied = re.findall(r'cp automation/scripts/adversarial-review/([\w.-]+) "\$\{TRUSTED_SCRIPTS\}/"', workflow)
+        self.assertIn("recovery_policy.py", copied)
+        self.assertIn("assessments.py", copied)
+        with tempfile.TemporaryDirectory() as directory:
+            for name in copied:
+                shutil.copyfile(root / "scripts/adversarial-review" / name, Path(directory) / name)
+            subprocess.run([sys.executable, "-I", "-c",
+                            "import sys; sys.path.insert(0, sys.argv[1]); import recovery_policy",
+                            directory], check=True, cwd=directory)
 
     def test_eligibility_and_dispatch_origin(self):
         env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE":"main", "AUTOMATION_PR_AUTHOR":PR["user"]["login"],

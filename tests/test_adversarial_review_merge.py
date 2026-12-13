@@ -28,6 +28,7 @@ SKIPPED = {"result": "skipped", "outputs": {}}
 PASS = {"result": "success", "outputs": {"decision": "ready", "reviewed_head": HEAD,
         "reviewed_base": BASE, "reviewed_context_digest": DIGEST, "review_claim_id": "51"}}
 ENV = {"GITHUB_REPOSITORY": "r0w4n/example", "PR_NUMBER": "42", "APPROVED_BASE": "main",
+       "CENTRAL_SHA": "e" * 40,
        "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "AUTO_MERGE_ENABLED": "true",
        "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "FINAL_HEAD": HEAD,
        "FINAL_BASE": BASE, "REQUIRED_CHECKS": '["CI"]', "REVIEW1": json.dumps(PASS),
@@ -201,7 +202,8 @@ class MergeGateTests(unittest.TestCase):
             with patch.object(review, "api", side_effect=[req, verdict]), \
                  patch.object(review, "review_context", return_value={}), \
                  patch.object(review, "context_digest", return_value=digest), \
-                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]):
+                 patch.object(review, "pages", return_value=[[{**verdict, "id": 51}]]), \
+                 patch.object(merge, "assessment_state", return_value="current"):
                 merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         verify(request, claim, DIGEST)
         recovery_claim = {**claim, "body": claim["body"] +
@@ -217,6 +219,13 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(req, verdict, digest)
 
+        with patch.object(review, "api", side_effect=[request, claim]), \
+             patch.object(review, "review_context", return_value={}), \
+             patch.object(review, "context_digest", return_value=DIGEST), \
+             patch.object(review, "pages", return_value=[[{**claim, "id": 51}]]), \
+             patch.object(merge, "assessment_state", return_value="stale-policy"):
+            with self.assertRaisesRegex(merge.MergeDeclined, "Central review policy changed"):
+                merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
         for newer in (
             {"id": 52, "user": {"login": "r0w4n", "type": "User"},
              "body": "/ai review", "issue_url": bot["issue_url"]},
@@ -356,6 +365,28 @@ class MergeGateTests(unittest.TestCase):
                  patch.object(merge, "report_declined") as report:
                 self.assertEqual(merge.main(), 0)
                 self.assertEqual(report.call_count, 1 if isinstance(outcome, merge.MergeDeclined) else 0)
+
+    def test_merge_output_distinguishes_native_merge_from_successful_noop(self):
+        for outcome, expected in (
+                (merge.MergeDeclined("stale", "Old policy"), "waiting"),
+                (merge.MergeDeclined("owner-hold", "Owner hold"), "blocked"),
+                (merge.MergeDeferred("mergeability", "GitHub not ready"), "waiting"),
+                (merge.MergeNoop("PR is closed"), "skipped")):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "MERGE_RECOVERY": "false"}), \
+                     patch.object(merge, "merge_candidate", side_effect=outcome), \
+                     patch.object(merge, "report_declined"), patch.object(merge, "report_deferred"):
+                    self.assertEqual(merge.main(), 0)
+                self.assertIn(f"merge_status={expected}\n", output.read_text())
+                self.assertNotIn("merge_status=succeeded", output.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "MERGE_RECOVERY": "false"}), \
+                 patch.object(merge, "merge_candidate", return_value=(COMMIT, HEAD, BASE, PR, 3, DIGEST)), \
+                 patch.object(merge, "complete_issue", return_value="closed"), patch.object(merge, "report"):
+                self.assertEqual(merge.main(), 0)
+            self.assertIn("merge_status=succeeded\n", output.read_text())
 
     def test_decline_report_is_deduplicated(self):
         posted, comments = [], []

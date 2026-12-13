@@ -4,6 +4,8 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
+import assessments
+
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 NUM = r"[1-9][0-9]*"
@@ -208,6 +210,14 @@ def pending_handover(p, comments):
     return max(records, key=lambda row: row[0])[1] if records else None
 
 
+def assessment_state(p, comments, record, current_policy, *, historical=False):
+    """Historical lookup is only for detecting stale obligations, never delivery."""
+    endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
+    latest = (assessments.latest(comments, endpoint, claim=record["claim"]) if historical
+              else assessments.latest(comments, endpoint))
+    return assessments.passing_state(latest, record, current_policy)
+
+
 def verify_origin(p, event, env, reservation):
     """The dispatch must be issued by Actions on the trusted default branch,
     with an immutable, same-PR reservation. Later rounds can change head."""
@@ -259,7 +269,7 @@ def clarification_terminal(rows, head):
     return False
 
 
-def terminal_evidence(comments, p):
+def terminal_evidence(comments, p, current_policy=None):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed)."""
     rows = [c for c in comments if trusted(c, p)]
@@ -268,6 +278,10 @@ def terminal_evidence(comments, p):
     # base: republishing the same question after a base advance is noise.
     if clarification_terminal(rows, head):
         return "owner-clarification"
+    # Only a matching parsed assessment proves this specific invalidation.
+    record = pending_handover(p, rows) if current_policy else None
+    stale_claim = (int(record["claim"]) if record and
+                   assessment_state(p, rows, record, current_policy, historical=True) == "stale-policy" else 0)
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
     # snapshot; they cannot suppress review after subsequent commits.
@@ -276,13 +290,16 @@ def terminal_evidence(comments, p):
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
     if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
         return "revision-handoff"
-    if any(first(c).endswith(f"head={head} base={base} -->") for c in handoffs):
+    if any(first(c).endswith(f"head={head} base={base} -->")
+           and (not stale_claim or c.get("id", stale_claim) >= stale_claim) for c in handoffs):
         return "revision-handoff"
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head and m[3] == base}
     for c in rows:
         m = CLAIM.fullmatch(first(c))
         if not m or m[1] not in ids:
+            continue
+        if stale_claim and type(c.get("id")) is int and c["id"] <= stale_claim:
             continue
         body = c.get("body") or ""
         # An incomplete worker result is not a code verdict. A fresh read-only
@@ -471,7 +488,7 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
-def decide(p, comments, runs, now, handoff_runs=None, work=None):
+def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -496,7 +513,7 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None):
                 return "escalated", 0
         elif not m[3] and m.groups()[:2] == (head, base):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p)
+    terminal = terminal_evidence(rows, p, current_policy)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":
