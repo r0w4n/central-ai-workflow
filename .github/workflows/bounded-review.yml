@@ -487,12 +487,12 @@ jobs:
         uses: ./automation/.github/actions/delivery-status
         env:
           GH_TOKEN: ${{ github.token }}
-          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'trusted native merge attempt returned successfully' || 'trusted merge did not complete; inspect the job evidence' }}
-          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'verify GitHub PR state and any remaining delivery requirements' || 'inspect branch protection, review and exact-head evidence' }}
+          DELIVERY_REASON: ${{ steps.merge.outputs.merge_reason || 'No confirmed native merge outcome; inspect job evidence' }}
+          DELIVERY_NEXT: ${{ steps.merge.outputs.merge_status == 'succeeded' && 'verify linked issue closure' || 'inspect the PR policy decision and current prerequisites' }}
         with:
           mode: stage
           stage: merge
-          status: ${{ steps.merge.outcome == 'success' && 'succeeded' || steps.merge.outcome == 'skipped' && 'skipped' || steps.merge.outcome == 'cancelled' && 'cancelled' || 'failed' }}
+          status: ${{ steps.merge.outputs.merge_status || (steps.merge.outcome == 'skipped' && 'skipped' || steps.merge.outcome == 'cancelled' && 'cancelled' || 'failed') }}
   publish_status:
     name: Publish native review and delivery statuses
     needs: final

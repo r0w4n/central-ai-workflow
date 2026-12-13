@@ -366,6 +366,28 @@ class MergeGateTests(unittest.TestCase):
                 self.assertEqual(merge.main(), 0)
                 self.assertEqual(report.call_count, 1 if isinstance(outcome, merge.MergeDeclined) else 0)
 
+    def test_merge_output_distinguishes_native_merge_from_successful_noop(self):
+        for outcome, expected in (
+                (merge.MergeDeclined("stale", "Old policy"), "waiting"),
+                (merge.MergeDeclined("owner-hold", "Owner hold"), "blocked"),
+                (merge.MergeDeferred("mergeability", "GitHub not ready"), "waiting"),
+                (merge.MergeNoop("PR is closed"), "skipped")):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "MERGE_RECOVERY": "false"}), \
+                     patch.object(merge, "merge_candidate", side_effect=outcome), \
+                     patch.object(merge, "report_declined"), patch.object(merge, "report_deferred"):
+                    self.assertEqual(merge.main(), 0)
+                self.assertIn(f"merge_status={expected}\n", output.read_text())
+                self.assertNotIn("merge_status=succeeded", output.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "MERGE_RECOVERY": "false"}), \
+                 patch.object(merge, "merge_candidate", return_value=(COMMIT, HEAD, BASE, PR, 3, DIGEST)), \
+                 patch.object(merge, "complete_issue", return_value="closed"), patch.object(merge, "report"):
+                self.assertEqual(merge.main(), 0)
+            self.assertIn("merge_status=succeeded\n", output.read_text())
+
     def test_decline_report_is_deduplicated(self):
         posted, comments = [], []
 

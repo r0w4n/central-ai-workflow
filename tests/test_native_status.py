@@ -143,6 +143,27 @@ class NativeStatusTests(unittest.TestCase):
             self.assertIn("Central review policy changed", description)
             self.assertIsNone(record)
 
+    def test_newer_incomplete_review_does_not_hide_stale_passing_obligation(self):
+        stale = {**ASSESSMENT, "policy": "0" * 40}
+        for verdict, criteria, expected in (
+                ("incomplete", [], "pending"),
+                ("pass", [], "pending"),  # assessment written before claim completion
+                ("changes_required", [], "failure"),
+                ("incomplete", [{"status": "owner_clarification_required"}], "failure")):
+            newer = {**ASSESSMENT, "claim": "52", "verdict": verdict, "criteria": criteria}
+            def latest(comments, endpoint, claim=None):
+                return stale if claim == RECORD["claim"] else newer
+            with self.subTest(verdict=verdict, criteria=criteria), \
+                 patch.object(status.review, "check_pr", return_value={"number": 3}), \
+                 patch.object(status.merge, "linked_issue_number", return_value=3), \
+                 patch.object(status, "pending_handover", return_value=RECORD), \
+                 patch.object(status.assessments, "latest", side_effect=latest), \
+                 patch.object(status.merge, "verify_context") as verify:
+                state, _, record = status.engineering(PR, [])
+                self.assertEqual(state, expected)
+                self.assertIsNone(record)
+                verify.assert_not_called()
+
     def test_owner_clarification_blocks_engineering(self):
         ambiguous = {**ASSESSMENT, "verdict": "incomplete",
                      "criteria": [{"status": "owner_clarification_required"}]}

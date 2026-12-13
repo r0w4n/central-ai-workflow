@@ -158,3 +158,8 @@ A narrower compatibility fingerprint is deliberately deferred: proving all
 review-policy inputs and their transitive trusted dependencies are equivalent
 is necessary before accepting evidence from different workflow revisions.
 No native mergeability or required-check protection is relaxed.
+
+The merge stage records a successful delivery only when the native merge API
+confirms the merge. A successful workflow exit following a deferral, decline
+or no-op is reported as waiting, blocked or skipped, respectively. Issue
+closure remains a separate post-merge obligation.

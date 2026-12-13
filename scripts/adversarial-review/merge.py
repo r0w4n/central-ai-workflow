@@ -478,6 +478,14 @@ def closure_gate():
         output.write("mint=" + ("true" if mint else "false") + "\n")
 
 
+def merge_result(status, reason):
+    """Expose the actual native merge outcome, independent of job exit status."""
+    if os.environ.get("GITHUB_OUTPUT"):
+        # Only fixed internal states/reasons are passed to this helper.
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"merge_status={status}\nmerge_reason={reason}\n")
+
+
 def main():
     try:
         if (os.environ.get("CLOSURE_TOKEN_MINT") == "failure"
@@ -490,14 +498,17 @@ def main():
             p = policy.pr()
             if p.get("state") != "open" or p.get("merged"):
                 print("PR already closed; no merge recovery needed")
+                merge_result("skipped", "PR already closed; no merge performed")
                 return 0
             if p.get("draft"):
                 print("Handover is incomplete; merge recovery waits for a ready PR")
+                merge_result("waiting", "Awaiting verified handover")
                 return 0
             comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
             record = pending_handover(p, comments)
             if record is None:
                 print("Review snapshot changed; no merge recovery needed")
+                merge_result("waiting", "Awaiting current review evidence")
                 return 0
             if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
                 raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
@@ -505,19 +516,24 @@ def main():
                       f"base={record['base']} claim={record['claim']} -->")
             if any(trusted(c, p) and first_line(c) == marker for c in comments):
                 print("Native merge already attempted; manual inspection retains control")
+                merge_result("blocked", "Native merge already attempted; inspect GitHub state")
                 return 0
         commit, sha, base, p, linked, body_digest = merge_candidate()
     except MergeNoop as exc:
         print("No merge action:", exc)
+        merge_result("skipped", "No native merge performed")
         return 0
     except MergeDeclined as exc:
         print("Automatic merge declined:", exc)
         report_declined(exc.reason, str(exc))
+        merge_result("waiting" if exc.reason == "stale" else "blocked",
+                     "Automatic merge declined; see policy decision in PR conversation")
         return 0
     except MergeDeferred as exc:
         reason = str(exc)
         print("Automatic merge deferred:", reason)
         report_deferred(exc.reason, reason)
+        merge_result("waiting", "Automatic merge deferred; see prerequisite in PR conversation")
         return 0
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         # A timeout may be ambiguous; never retry a merge blindly.
@@ -526,6 +542,7 @@ def main():
         report("### Automatic merge stopped — owner attention required\n\n"
                + reason + ". Inspect the current PR state, checks, and review evidence before retrying.")
         return 1
+    merge_result("succeeded", "GitHub confirmed native squash merge")
     report(f"### Automatically squash-merged\n\nGitHub confirmed merge commit `{commit}` "
            f"after independent review and mandatory CI on head `{sha}` (base `{base}`).")
     try:
