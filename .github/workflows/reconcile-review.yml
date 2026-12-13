@@ -210,8 +210,8 @@ jobs:
         uses: ./automation/.github/actions/delivery-status
         env:
           GH_TOKEN: ${{ github.token }}
-          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'reconciled native merge completed' || 'reconciled merge did not complete' }}
-          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'issue closure and cleanup reconciliation' || 'inspect branch protection, review and exact-head evidence' }}
+          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'reconciled native merge attempt returned successfully' || 'reconciled merge did not complete' }}
+          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'verify GitHub PR state and any remaining delivery requirements' || 'inspect branch protection, review and exact-head evidence' }}
         with:
           mode: stage
           stage: merge
@@ -398,8 +398,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: read
+      checks: read
       statuses: write
     steps:
       - uses: actions/checkout@v7
@@ -415,6 +416,8 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AUTO_MERGE_ENABLED: 'true'
+          REPORT_DELIVERY_LIFECYCLE: 'true'
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
