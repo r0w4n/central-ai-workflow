@@ -248,7 +248,7 @@ closed with an actionable diagnostic.
 
 | Reviewer label | Model |
 | --- | --- |
-| *(none)* | `opencode-go/subq-savant-1.4-free` (central reviewer default) |
+| *(none)* | `opencode-go/muse-ember-1.1-free` (central reviewer default) |
 | `reviewer:savant` | `opencode-go/subq-savant-1.4-free` |
 | `reviewer:glm` | `opencode-go/glm-5.3` |
 | `reviewer:free` | `opencode/deepseek-v4.1-flash-free` |
