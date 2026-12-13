@@ -46,6 +46,80 @@ def unquote(value):
     return value
 
 
+def promotion_trigger(path):
+    """Detect ready_for_review in pull_request.types, not comments or jobs.
+
+    Like calls(), this reads the conventional block-style caller YAML without
+    adding a YAML dependency. Handle inline and block activity lists, quoted
+    keys/items, and an inline pull_request mapping. Bare pull_request uses
+    GitHub's default activities, which do not include ready_for_review.
+    """
+    lines = []
+    for raw in Path(path).read_text().splitlines():
+        line = re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
+        if line.strip() and not line.lstrip().startswith("#"):
+            lines.append(line)
+    on = next((i for i, line in enumerate(lines)
+               if indent(line) == 0 and re.match(r"""^(?:on|'on'|"on")\s*:""", line)), None)
+    if on is None:
+        return False
+
+    def activity(value):
+        return any(unquote(item.strip()) == "ready_for_review"
+                   for item in value.strip().strip("[]").split(","))
+
+    def inline_types(value):
+        match = re.search(r"""(?:^|[{,])\s*(?:types|'types'|"types")\s*:\s*(\[[^\]]*\])""", value)
+        return bool(match and activity(match[1]))
+
+    header = lines[on].partition(":")[2].strip()
+    if header:
+        match = re.search(r"""(?:^|[{,])\s*(?:pull_request|'pull_request'|"pull_request")\s*:\s*(\{[^}]*\})""", header)
+        return bool(match and inline_types(match[1]))
+    block = []
+    for line in lines[on + 1:]:
+        if indent(line) == 0:
+            break
+        block.append(line)
+    if not block:
+        return False
+    event_indent = min(indent(line) for line in block)
+    event = next((i for i, line in enumerate(block)
+                  if indent(line) == event_indent and
+                  re.match(r"""^(?:pull_request|'pull_request'|"pull_request")\s*:""", line.strip())), None)
+    if event is None:
+        return False
+    header = block[event].partition(":")[2].strip()
+    if header:
+        return inline_types(header)
+    event_block = []
+    for line in block[event + 1:]:
+        if indent(line) <= event_indent:
+            break
+        event_block.append(line)
+    if not event_block:
+        return False
+    key_indent = min(indent(line) for line in event_block)
+    for i, line in enumerate(event_block):
+        if indent(line) != key_indent or not re.match(
+                r"""^(?:types|'types'|"types")\s*:""", line.strip()):
+            continue
+        value = line.partition(":")[2].strip()
+        for item in event_block[i + 1:]:
+            item_text = item.strip()
+            # YAML permits an indentationless block sequence under types.
+            if indent(item) < key_indent or (indent(item) == key_indent
+                                               and not item_text.startswith("- ")):
+                break
+            if item_text.startswith("- "):
+                if activity(item_text[2:]):
+                    return True
+            else:
+                value += " " + item_text
+        return activity(value)
+    return False
+
+
 def calls(path):
     """Yield (job, called workflow, {with key: raw value}) for Central calls."""
     lines = Path(path).read_text().splitlines()
@@ -214,7 +288,7 @@ def check(files, default_branch, policy=None, effective_checks=None):
             if not call["uses"] or not CENTRAL_CALL.match(call["uses"]):
                 continue
             if (CENTRAL_CALL.match(call["uses"])[1] == "validation-eligibility.yml"
-                    and re.search(r"\bready_for_review\b", Path(name).read_text())
+                    and promotion_trigger(name)
                     and not call["with"].get("required_checks")):
                 problems.append(f"{name}::{call['job']}: promotion eligibility requires explicit required_checks")
             for key in SHARED + ("approved_base_branch",):

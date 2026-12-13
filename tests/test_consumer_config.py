@@ -76,6 +76,38 @@ class ConsumerConfigTests(unittest.TestCase):
         _, problems = self.run_check([path])
         self.assertEqual(problems, [])
 
+    def test_promotion_trigger_only_matches_pull_request_activities(self):
+        positive = (
+            "on:\n  pull_request:\n    types: [opened, 'ready_for_review']\n",
+            '\"on\":\n  \"pull_request\":\n    \"types\":\n      - opened\n      - \"ready_for_review\" # comment\n',
+            "on:\n  pull_request:\n    types:\n    - ready_for_review\n",
+            "on:\n  pull_request:\n    types: [opened,\n      ready_for_review]\n",
+            "on:\n  pull_request: {types: [ready_for_review]}\n",
+            "on: {pull_request: {types: [ready_for_review]}}\n",
+        )
+        negative = (
+            "on: pull_request\n",
+            "on: [pull_request, push]\n",
+            "on:\n  pull_request:\n    types: [opened] # ready_for_review\n",
+            "on:\n  pull_request:\n    branches: [ready_for_review]\n",
+            "on:\n  pull_request_target:\n    types: [ready_for_review]\n",
+            "on:\n  pull_request:\n    types: [opened]\n  issues:\n    types: [ready_for_review]\n",
+            "on:\n  pull_request:\n    # types: [ready_for_review]\n    types: [opened]\n",
+            "on: {pull_request: {branches: [ready_for_review]}}\n",
+        )
+        job = ("jobs:\n  eligibility:\n    if: github.event.action == 'ready_for_review'\n"
+               "    uses: r0w4n/central-ai-workflow/.github/workflows/"
+               "validation-eligibility.yml@main\n    with:\n"
+               "      automation_pr_author: central-ai-publisher[bot]\n")
+        for expected, cases in ((True, positive), (False, negative)):
+            for trigger in cases:
+                with self.subTest(trigger=trigger):
+                    path = self.write("trigger.yml", trigger + job)
+                    self.assertEqual(consumer_config.promotion_trigger(path), expected)
+                    _, problems = self.run_check([path])
+                    self.assertEqual(any("promotion eligibility requires explicit required_checks"
+                                         in p for p in problems), expected, problems)
+
     def test_conflicting_shared_values_fail(self):
         first = self.write("a.yml", caller())
         second = self.write("b.yml", caller(author="someone-else"))

@@ -22,7 +22,7 @@ HEAD, and runs `scripts/validation-eligibility/decide.py`.
 
 ## Decision
 
-Validation **runs** for every event except a pull request that is simultaneously:
+Outside the verified ready-promotion case below, validation **runs** for every event except a pull request that is simultaneously:
 
 - `opened` or `reopened` (never `synchronize`, `ready_for_review`, `closed` or an
   edited event),
@@ -110,7 +110,36 @@ over or auto-merged as if it were validated.
 ```
 
 Callers must not duplicate the predicate or interpret lifecycle markers
-locally. Required check names and triggers stay with the consumer. All promotion callers must explicitly pass the same required_checks expression as the trusted review and reconciliation callers. The existing consumer-config checker rejects missing promotion inputs and divergent check lists. A repository variable is preferred; if a consumer uses a fallback, keep the same validated fallback in every caller. Preview-only callers without a ready_for_review trigger need no list.
+locally. Required check names and triggers stay with the consumer. All promotion callers must explicitly pass the same required_checks expression as the trusted review and reconciliation callers. The consumer-config checker now also rejects missing promotion inputs, in addition to its existing divergent-list checks. A repository variable is preferred; if a consumer uses a fallback, keep the same validated fallback in every caller. Preview-only callers without a ready_for_review trigger need no list.
+
+### Caller topology and conservative trade-off
+
+Every required check eligible for reuse must be produced by a job downstream
+of the shared eligibility job **in the same native Actions run and check
+suite**. A caller may own several required jobs, and several independent
+callers may contribute evidence to one snapshot. Required check names must
+be unique to the intended validation jobs. An additional same-named check
+from an unmarked run (for example push CI, manual dispatch, merge queue or
+a historical attempt) is intentionally not ignored, even if green. Because
+the policy reads all attempts, such a row can prevent reuse for that head;
+a fresh fully validated head is needed. Unsupported topologies continue
+running real validation, not reporting synthetic success.
+
+Each promotion caller receives the same full required-check list as the
+trusted merge/review policy. Evidence is assembled across marked runs, and
+all required checks must have proven primary success before any caller
+reuses validation. A missing, slow, failed or path-filtered check therefore
+can cause every caller to run its real suite again. This is an intentional
+conservative coupling: one policy, no additional per-workflow check
+configuration and no partial reuse. The trusted merge gate still performs
+its own independent AND across required checks. Revisit per-workflow reuse
+only if measured hosted results show that this trade-off is unacceptable.
+
+The configuration checker recognises conventional block-style trigger
+declarations and activity lists (including inline lists and common inline
+mappings); it is not a general YAML parser. Comments and job conditions
+do not declare promotion activity. GitHub/actionlint remain authoritative
+for workflow syntax.
 
 ## Evidence
 
@@ -128,6 +157,10 @@ The new eligibility check name is not itself a required check. Rollback to
 the previous Central revision and caller configuration is conservative: full
 validation resumes.
 
-Hosted evidence for the empty-draft → completed-push → ready transition and for
-the gate-failure path requires an eligible AI pull request in a consumer
-repository. It is not claimed here.
+Hosted evidence is a pre-release gate, not a unit-test substitute. Use the
+[isolated integration consumer](../examples/integration-consumer/README.md)
+with the candidate Central commit pinned by full SHA. The runbook there
+includes parallel promotion, check-name and suite association, visibility,
+negative evidence and native protection checks. Record exact check-run
+metadata and workflow logs as well as the final PR lifecycle. Do not
+enable the candidate broadly or close #154 on simulated evidence alone.

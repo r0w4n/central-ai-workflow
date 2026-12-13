@@ -147,6 +147,26 @@ class EligibilityDecisionTests(unittest.TestCase):
                 [marker()] + [{**row(n), "check_suite": {"id": 2}} for n in NAMES]):
             self.assertIs(decide_promotion(env, rows)[0], True, rows)
 
+    def test_primary_marker_must_itself_be_successful(self):
+        for conclusion in ("failure", "cancelled", "skipped", "neutral"):
+            rows = [marker(conclusion=conclusion)] + [row(n) for n in NAMES]
+            self.assertIs(decide_promotion(promotion(), rows)[0], True, rows)
+        rows = [marker(status="in_progress", conclusion=None)] + [row(n) for n in NAMES]
+        self.assertIs(decide_promotion(promotion(), rows)[0], True)
+
+    def test_cross_workflow_topology_and_conservative_global_policy(self):
+        # Each workflow has its own native suite and eligibility marker.
+        rows = [marker(run=str(i)) for i in range(1, 4)]
+        rows += [row(name, run=str(i)) for i, name in enumerate(NAMES, 1)]
+        self.assertFalse(decide_promotion(promotion(), rows)[0])
+        # Even a green unmarked duplicate prevents reuse of the snapshot.
+        for extra in (row("fast", run="8"), row("fast", run="8", conclusion="failure")):
+            self.assertIs(decide_promotion(promotion(), rows + [extra])[0], True)
+        # A missing or failed sibling's check causes all callers to run.
+        self.assertIs(decide_promotion(promotion(), rows[:-1])[0], True)
+        self.assertIs(decide_promotion(promotion(), rows[:-1] +
+                                       [row("fast", run="3", conclusion="failure")])[0], True)
+
     def test_parallel_promotion_reuses_only_primary_evidence(self):
         env = promotion(RUN_ID="777")
         siblings = [
@@ -176,6 +196,9 @@ class EligibilityDecisionTests(unittest.TestCase):
                 {"PR_BASE_SHA": ""}, {"PR_BASE_REF": ""}, {"PR_NUMBER": ""},
                 {"PR_AUTHOR": "human"}, {"EVENT_SENDER": "human"},
                 {"PR_HEAD_REPOSITORY": "someone/fork"}, {"PR_DRAFT": "true"},
+                {"PR_STATE": "closed"}, {"PR_STATE": ""},
+                {"PR_HEAD_REF": "feature/plain"}, {"PR_HEAD_REF": "ai/issue-x"},
+                {"PR_HEAD_REF": "ai/checkpoint/issue-42"}, {"PR_HEAD_REF": ""},
                 {"PR_CHANGED_FILES": ""}):
             self.assertIs(decide_promotion(promotion(**overrides), valid_rows())[0],
                           True, overrides)
