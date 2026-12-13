@@ -96,3 +96,27 @@ Tests live with the mechanism: `scripts/ci-remediation/test-router.sh` runs the
 real production script against a deterministic API stub covering authorisation,
 forks, humans, stale heads, mixed and pending checks, pagination, API failures,
 cancellation, dry run, manual recovery and the bounded wait.
+
+## Shared-failure correlation
+
+A red head is remediated at most once for a given structured failure signature.
+Before a new CI remediation attempt, the gate derives a bounded signature from
+the already-redacted failing-check excerpts: a recognised test identity plus a
+normalised failure mode. A check name alone is never a fingerprint, and
+unrecognised evidence yields no signature (no correlation).
+
+If another open AI pull request in the same repository has an active CI
+remediation episode with the same signature, this PR records one observable
+pause and does not start a second coding agent. The deferral is bounded: it ends
+when the other episode completes, escalates, becomes stale or the head/signature
+changes, and the next event evaluates normally. Remediation authorisations run
+one at a time per repository, so simultaneous first events cannot both dispatch.
+Correlation never marks checks green, merges, reuses validation or expands
+scope. When correlation evidence is unavailable it falls back to normal
+remediation: suppressing a legitimate repair is worse than a redundant bounded
+run.
+
+The signature is an optional `signature=` field on the existing remediation
+record. Older records remain valid and are simply not correlated. Tests live in
+`tests/test_failure_signature.py`, `tests/test_remediation_correlation.py` and
+`scripts/opencode-ai-task/test-remediation.sh`.
