@@ -3,6 +3,9 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+. "$here/local-test-support.sh"
+ensure_timeout "$tmp/bin"
+export PATH="$tmp/bin:$PATH"
 export GITHUB_WORKSPACE="$tmp/repo" RUNNER_TEMP="$tmp" TRUSTED_SCRIPTS="$here"
 export AI_GUARD_STATE="$tmp/central-diagnostic-state"
 mkdir -p "$AI_GUARD_STATE"

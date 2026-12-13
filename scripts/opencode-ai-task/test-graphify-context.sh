@@ -3,6 +3,8 @@
 # extraction sandbox. The fixture makes no network calls or model requests.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$here/local-test-support.sh"
+require_bwrap "graphify context"
 script="$here/graphify-context.sh"
 tmp="$(mktemp -d /var/tmp/central-graphify-test.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT

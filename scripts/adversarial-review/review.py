@@ -22,6 +22,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 # neither a pass nor a coding instruction: one exact owner question.
 CLARIFICATION_STATUS = "owner_clarification_required"
 STATUSES = ("met", "unmet", "unverified", "advisory", "manual_required", CLARIFICATION_STATUS)
+REQUIREMENT_KEYS = ("requirement", "source", "status", "evidence", "correction")
+FINDING_KEYS = ("severity", "path", "line", "evidence", "impact", "correction")
+CRITERION_ID = re.compile(r"AC-[0-9a-f]{12}")
+FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
 # Context is a bounded advisory input; source code is read from the local checkout.
 MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
@@ -365,6 +369,22 @@ def collect_ci_evidence(sha):
     return evidence
 
 
+def report_delivery(status_value, reason, next_step):
+    """Best-effort human-facing progress in the sticky delivery status.
+
+    Authoritative recovery markers are unchanged; this never affects the
+    review decision and a reporting failure is only logged.
+    """
+    env = {**os.environ, "PR_NUMBER": os.environ.get("PR_NUMBER", ""),
+           "DELIVERY_REASON": reason, "DELIVERY_NEXT": next_step}
+    try:
+        subprocess.run(["bash", str(ROOT / "scripts/delivery-report/delivery-status.sh"),
+                        "stage", "independent-review", status_value],
+                       env=env, timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError):
+        print("Delivery reporting unavailable; the review decision is unchanged.", file=sys.stderr)
+
+
 def readable_context(context):
     """Render the canonical JSON snapshot as readable, labelled source evidence.
 
@@ -532,8 +552,10 @@ def prepare_round():
             if reservation_consumed(comments, p, reservation_id):
                 print("Automatic review suppressed: recovery reservation already consumed")
                 return
-            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->\nRecovery reservation consumed by the review chain."
+            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->"
             gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+            report_delivery("waiting", "review recovery reservation consumed",
+                            "required checks must pass before the independent review starts")
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.
@@ -559,6 +581,7 @@ def prepare_round():
                     for c in page), "Review round already requested")
     row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
     require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
+    report_delivery("started", "independent review running", "wait for the independent verdict")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"comment_id={row['id']}\nhead={sha}\nbase={base}\n")
 
@@ -619,7 +642,7 @@ def final_outcome_reason(comments, p, round_number, claim_id):
             {f"{f['severity'].upper()} {f['path']}:{int(f['line'])}" for f in blocking})[:5]) + ".")
     if unmet:
         parts.append("Criteria: " + ", ".join(sorted(
-            {assessments.criterion_id(r) for r in unmet})[:5]) + ".")
+            {r["id"] for r in unmet})[:5]) + ".")
     if clarify:
         questions = "; ".join(f"\"{plain(r['requirement'])}\" - {plain(r['correction'])}"
                              for r in clarify[:3])
@@ -794,10 +817,14 @@ def result(text, expected_paths, manual_criteria=None):
             all(isinstance(x, str) and 0 < len(x) <= 1000 for x in obj["limitations"]), "Invalid limitations")
     require(isinstance(obj["findings"], list) and len(obj["findings"]) <= 30, "Invalid findings")
     for finding in obj["findings"]:
-        require(isinstance(finding, dict) and set(finding) == {"severity", "path", "line", "evidence", "impact", "correction"}, "Invalid finding")
+        require(isinstance(finding, dict) and set(FINDING_KEYS) <= set(finding)
+                <= set(FINDING_KEYS) | {"prior_id"}, "Invalid finding")
         require(finding["severity"] in ("critical", "high", "medium", "low") and finding["path"] in expected_paths
                 and type(finding["line"]) is int and finding["line"] > 0, "Invalid finding location")
         require(all(isinstance(finding[k], str) and 0 < len(finding[k]) <= 2000 for k in ("evidence", "impact", "correction")), "Invalid finding text")
+        if "prior_id" in finding:
+            require(isinstance(finding["prior_id"], str) and FINDING_ID.fullmatch(finding["prior_id"]),
+                    "Invalid finding prior_id")
     require(isinstance(obj["requirements"], list) and 0 < len(obj["requirements"]) <= 60,
             "Missing or oversized acceptance assessment")
     for index, criterion in enumerate(obj["requirements"]):
@@ -808,11 +835,14 @@ def result(text, expected_paths, manual_criteria=None):
         # same normalization in local validation and trusted publication.
         if criterion.get("status") in ("met", "unverified", "advisory", "manual_required"):
             criterion.setdefault("correction", "")
-        keys = {"requirement", "source", "status", "evidence", "correction"}
+        keys = set(REQUIREMENT_KEYS)
         missing = sorted(keys - set(criterion))
         # Only trusted schema keys and counts may enter the logs or retry prompt.
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
-        require(set(criterion) == keys, f"{prefix}: unexpected fields (use only schema keys)")
+        require(set(criterion) <= keys | {"prior_id"}, f"{prefix}: unexpected fields (use only schema keys)")
+        if "prior_id" in criterion:
+            require(isinstance(criterion["prior_id"], str) and CRITERION_ID.fullmatch(criterion["prior_id"]),
+                    f"{prefix}.prior_id: expected a prior AC- identifier")
         require(criterion["status"] in STATUSES,
                 f"{prefix}.status: expected met, unmet, unverified, advisory, manual_required or owner_clarification_required")
         for key in ("requirement", "source", "evidence"):
@@ -822,7 +852,7 @@ def result(text, expected_paths, manual_criteria=None):
                 f"{prefix}.correction: expected string of at most 2000 characters (empty string allowed)")
         require(criterion["status"] != "unmet" or bool(criterion["correction"].strip()),
                 f"{prefix}.correction: unmet requirement needs actionable correction")
-    require(len({assessments.criterion_id(c) for c in obj["requirements"]}) == len(obj["requirements"]),
+    require(len({assessments.requirement_identity(c) for c in obj["requirements"]}) == len(obj["requirements"]),
             "Duplicate acceptance criterion ID")
     # Local schema validation cannot authorize a manual criterion. On trusted
     # publication, require exact coverage of all owner declarations and reject
@@ -875,8 +905,12 @@ def validate_repair(previous, repaired, paths):
                 f"Repair must retain all prior {key}")
         for i, (before, after) in enumerate(zip(rows, obj[key])):
             require(isinstance(before, dict), f"Repair cannot verify prior {key}[{i}]")
+            claims_prior = (key in ("requirements", "findings") and "prior_id" in after
+                            and "prior_id" not in before)
             for field, value in before.items():
                 if field not in after:
+                    require(field != "prior_id",
+                            f"Repair cannot drop existing {key}[{i}].prior_id")
                     continue  # extra schema keys are not part of the contract
                 # Preserve existing well-formed content. Only missing or malformed
                 # fields may be repaired; valid negative findings cannot disappear.
@@ -888,11 +922,19 @@ def validate_repair(previous, repaired, paths):
                     valid = type(value) is int and value > 0
                 elif field == "path":
                     valid = isinstance(value, str) and value in paths
+                elif field == "prior_id":
+                    valid = isinstance(value, str) and (
+                        CRITERION_ID.fullmatch(value) if key == "requirements"
+                        else FINDING_ID.fullmatch(value))
                 elif field == "correction":
                     valid = isinstance(value, str) and len(value) <= 2000 and (
                         bool(value.strip()) or (key == "requirements" and before.get("status") != "unmet"))
                 else:
                     valid = isinstance(value, str) and 0 < len(value) <= 2000
+                # Adding a prior identity is the one repair that may also append
+                # its required explanation to the existing evidence.
+                if claims_prior and field == "evidence":
+                    continue
                 require(not valid or after[field] == value,
                         f"Repair changed existing {key}[{i}].{field}")
             if key == "requirements" and before.get("status") not in STATUSES:
@@ -911,9 +953,21 @@ def validate_local():
         raise ValueError("Invalid changed-file inventory")
     candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
     if len(sys.argv) == 5:
-        validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
+        obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
     else:
-        result(candidate, paths)
+        obj = result(candidate, paths)
+    # Preview the trusted acceptance-history transition on the isolated review
+    # runner so a bounded repair receives the exact missing or reclassified IDs
+    # instead of repeating the same ambiguous request. Publication revalidates
+    # the authoritative history, which may have changed during the review.
+    prior_path = os.environ.get("PRIOR_ASSESSMENTS")
+    if prior_path:
+        prior = json.loads(Path(prior_path).read_text(encoding="utf-8"))
+        if prior is not None:
+            digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
+            policy = os.environ.get("CENTRAL_SHA")
+            require(bool(digest) and bool(policy), "Missing prior acceptance context")
+            assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
 
 
 def publish():
@@ -1081,9 +1135,17 @@ def publish_revalidated(p, cid, claim_id, sha, base):
             "Mandatory exact-head CI did not pass")
     require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
     obj = {"verdict": previous["verdict"], "coverage": previous["coverage"],
-           "requirements": [{key: row[key] for key in ("requirement", "source", "status", "evidence", "correction")}
-                            for row in previous["criteria"]],
-           "findings": previous["findings"], "limitations": previous["limitations"]}
+           "requirements": [{
+               **{key: row[key] for key in REQUIREMENT_KEYS},
+               **({"prior_id": row["id"]}
+                  if row["id"] != assessments.criterion_id(row) else {})}
+               for row in previous["criteria"]],
+           "findings": [{
+               **{key: f[key] for key in FINDING_KEYS},
+               **({"prior_id": f["id"]}
+                  if f["id"] != assessments.finding_id(f) else {})}
+               for f in previous["findings"]],
+           "limitations": previous["limitations"]}
     require(set(obj["coverage"]) == set(fingerprints), "Reviewed file inventory changed")
     manual = bool(manual_acceptance_criteria(issue))
     result(json.dumps(obj), list(fingerprints), manual_acceptance_criteria(issue))
@@ -1116,15 +1178,16 @@ def publish_revalidated(p, cid, claim_id, sha, base):
 def chain_decision(obj, expected_paths, round_number):
     require(round_number in (1, 2, 3), "Invalid round")
     priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
-    findings = [{**f, "priority": priority[f["severity"]]} for f in obj["findings"]
-                if f["severity"] in ("critical", "high")]
+    findings = [{**{key: f[key] for key in FINDING_KEYS}, "priority": priority[f["severity"]]}
+                for f in obj["findings"] if f["severity"] in ("critical", "high")]
     findings.sort(key=lambda f: int(f["priority"][1]))
-    unmet = [{**c, "criterion_id": criterion_id(c), "priority": "P1"}
+    unmet = [{**{key: c[key] for key in REQUIREMENT_KEYS}, "criterion_id": criterion_id(c), "priority": "P1"}
              for c in obj["requirements"] if c["status"] == "unmet"]
     # An unverified engineering criterion with an implementable correction
     # belongs in the existing bounded revision loop. Missing infrastructure
     # evidence has no correction; explicit manual criteria use manual_required.
-    unmet += [{**c, "criterion_id": criterion_id(c), "priority": "P1", "evidence_gap": c["evidence"],
+    unmet += [{**{key: c[key] for key in REQUIREMENT_KEYS}, "criterion_id": criterion_id(c),
+               "priority": "P1", "evidence_gap": c["evidence"],
                "proposed_correction": c["correction"]}
               for c in obj["requirements"]
               if c["status"] == "unverified" and c["correction"].strip()]

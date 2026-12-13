@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 from datetime import datetime, timezone
 
@@ -18,6 +19,24 @@ from recovery_policy import GRACE_SECONDS
 POLL_SECONDS = 30
 WATCH_SECONDS = 5 * 60 + 50
 CHECK_SETTLE_SECONDS = 5 * 60
+REPORT_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..",
+                                             "delivery-report", "delivery-status.sh"))
+
+
+def report_delivery(p, status_value, reason, next_step):
+    """Best-effort progress in the sticky delivery status; never affects policy.
+
+    Machine-readable reservation/consumption markers remain authoritative.
+    This only gives the owner the meaningful human-facing state, and a failed
+    report is logged without changing the recovery decision.
+    """
+    env = {**os.environ, "PR_NUMBER": str(p["number"]),
+           "DELIVERY_REASON": reason, "DELIVERY_NEXT": next_step}
+    try:
+        subprocess.run(["bash", REPORT_SCRIPT, "stage", "independent-review", status_value],
+                       env=env, timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"PR #{p['number']}: delivery report unavailable: {review.diagnostic(exc)}")
 
 
 def reconcile_terminal_statuses(p, comments, observed, now):
@@ -154,6 +173,23 @@ def work_identity(issue, comments, endpoint, p, sha, cache):
         return None
 
 
+def latest_remediation_status(comments, p):
+    """Newest trusted CI or conflict remediation state, if any.
+
+    A terminal escalation is a stop for this work state, not a reason to keep
+    reserving review attempts or dispatching no-op workflows. The gate remains
+    authoritative: this is only a read of its durable sticky records.
+    """
+    rows = []
+    for c in comments:
+        if not trusted(c, p) or type(c.get("id")) is not int:
+            continue
+        m = REMEDIATION.fullmatch(first(c))
+        if m and int(m[1]) == p["number"]:
+            rows.append((c["id"], {"status": m[5], "kind": m[8] or "ci", "head": m[7]}))
+    return max(rows, key=lambda row: row[0])[1] if rows else None
+
+
 def scan(wait_for_checks=False, cache=None):
     cache = {} if cache is None else cache
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -234,11 +270,12 @@ def scan(wait_for_checks=False, cache=None):
             work = work_identity(issue, comments, endpoint, p, sha, cache)
             action, attempt = ("active", 0) if active_workers else decide(
                 p, comments, runs, datetime.now(timezone.utc), observed, work)
-            print(f"PR #{n}: {action}")
             if action in ("active", "grace"):
+                print(f"PR #{n}: {action}")
                 pending = True
                 continue
             if action in ("abandoned-handoff", "exhausted"):
+                print(f"PR #{n}: {action}")
                 state = policy.budget(comments, p, work)
                 reason = ("handoff" if action == "abandoned-handoff"
                           else policy.exhaustion_reason(state))
@@ -246,16 +283,29 @@ def scan(wait_for_checks=False, cache=None):
                                          abandoned=action == "abandoned-handoff")
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
+                    report_delivery(p, "blocked",
+                                    f"independent review recovery escalated ({reason})",
+                                    "inspect the escalation comment and post /ai review or change the source")
                 continue
             # CI completion wakes the controller. Missing/red checks never
             # spend review attempts; another completion will wake it again.
             if action != "dispatch":
+                print(f"PR #{n}: {action}")
                 continue
             if not review.required_checks_green(sha, required):
+                # Never announce a dispatch that the green-check precondition
+                # prevents. A terminal remediation escalation is owner-facing:
+                # do not keep observing it or reserving review attempts.
+                state = latest_remediation_status(comments, p)
+                if state and state["status"] == "escalated":
+                    print(f"PR #{n}: remediation escalated; owner action required before review")
+                    continue
                 # workflow_run may precede Checks API visibility. Give reads a
                 # bounded settling window without reserving a model attempt.
+                print(f"PR #{n}: waiting for required checks")
                 pending = pending or wait_for_checks
                 continue
+            print(f"PR #{n}: dispatch")
             if not review.same_snapshot(review.pr(), sha, base_sha):
                 continue
             pending = True
@@ -264,7 +314,7 @@ def scan(wait_for_checks=False, cache=None):
             identity = (f" signature={work['signature']} scope={work['scope']}" if work else "")
             marker = f"<!-- central-ai-chain-recovery run={os.environ['GITHUB_RUN_ID']} attempt={attempt} head={sha} base={base_sha}{identity} -->"
             row = json.loads(review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f",
-                "body=" + marker + f"\nAI review recovery attempt {attempt} reserved."))
+                "body=" + marker))
             cid = row.get("id")
             if type(cid) is not int or cid <= 0:
                 raise ValueError("Missing recovery reservation ID")
@@ -272,6 +322,9 @@ def scan(wait_for_checks=False, cache=None):
                 "-f", f"ref={base}", "-f", f"inputs[pr_number]={n}",
                 "-f", f"inputs[expected_head]={sha}", "-f", f"inputs[expected_base]={base_sha}",
                 "-f", f"inputs[reservation_id]={cid}")
+            report_delivery(p, "waiting",
+                            f"independent review recovery reserved (attempt {attempt})",
+                            "the review workflow will consume the reservation")
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             failures += 1
             pending = True
