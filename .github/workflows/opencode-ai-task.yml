@@ -904,7 +904,18 @@ jobs:
               python3 "${TRUSTED_SCRIPTS}/issue_contract.py" read-pr "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" \
                 "${PR_NUMBER}" >"${ISSUE_DATA_FILE}" || CLAIM_RC=$?
               if [ "${CLAIM_RC}" -eq 3 ]; then
+                # Legacy unclaimed PR: the REST issue reports comments as a
+                # count. Fetch actual rows so context building never iterates a
+                # number, keeping only authorised owner comments.
                 gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}" >"${ISSUE_DATA_FILE}"
+                LEGACY_COMMENTS="${RUNNER_TEMP}/issue-comments.json"
+                gh api --paginate --slurp \
+                  "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+                  >"${LEGACY_COMMENTS}"
+                bash "${TRUSTED_SCRIPTS}/prepare-legacy-issue-context.sh" \
+                  "${ISSUE_DATA_FILE}" "${LEGACY_COMMENTS}" "${AUTHORISED_USER}" \
+                  >"${ISSUE_DATA_FILE}.normalised"
+                mv "${ISSUE_DATA_FILE}.normalised" "${ISSUE_DATA_FILE}"
               elif [ "${CLAIM_RC}" -ne 0 ]; then
                 exit "${CLAIM_RC}"
               fi

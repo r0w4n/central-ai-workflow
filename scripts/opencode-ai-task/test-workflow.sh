@@ -280,6 +280,8 @@ assert_in "$workflow" "incomplete implementation dispatches a bounded continuati
   'Reconcile incomplete implementation'
 assert_in "$workflow" "continuation is dispatched through the caller workflow" \
   'actions/workflows/\$\{CALLER_WORKFLOW\}/dispatches'
+assert_in "$workflow" "legacy issue comment rows are normalised before iteration" \
+  'prepare-legacy-issue-context\.sh'
 assert_in "$workflow" "continuation stops when the checkpoint did not advance" \
   'continuing would repeat unchanged work'
 assert_in "$workflow" "continuation stops when the attempt budget is exhausted" \
