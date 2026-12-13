@@ -1,3 +1,6 @@
+# Advisory-only alternative to the composite caller in bounded-review.yml.
+# Install ONE of the two, not both. Keep this display name if the branch-sync
+# and reconciliation callers are configured to wake from it.
 name: Adversarial AI review routing
 on:
   issue_comment:
