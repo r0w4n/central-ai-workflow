@@ -656,6 +656,28 @@ class Lifecycle(unittest.TestCase):
                 handover.recover()
             retry.assert_not_called()
 
+    def test_stale_handover_discovery_is_a_noop_not_a_failure(self):
+        draft = {**PR, "draft": True}
+        status = {"id": 9, "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                  "created_at": "2026-12-06T09:05:00Z", "updated_at": "2026-12-06T09:05:00Z",
+                  "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "body": f"<!-- central-ai-chain-status run=11 -->\n<!-- central-ai-handover-pending head={HEAD} base={BASE} request=7 claim=8 round=1 digest={'d'*64} merge=0 -->"}
+        moved = {**status, "body": status["body"].replace(HEAD, "1" * 40)}
+        with patch.dict(os.environ, ENV), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "pages", return_value=[[moved]]), \
+                patch.object(handover, "handover") as retry:
+            handover.recover()
+            retry.assert_not_called()
+        malformed = {**status, "body": status["body"].replace("d" * 64, "short")}
+        with patch.dict(os.environ, ENV), \
+                patch.object(handover.review, "pr", return_value=draft), \
+                patch.object(handover.review, "pages", return_value=[[malformed]]), \
+                patch.object(handover, "handover") as retry:
+            with self.assertRaisesRegex(ValueError, "No trusted pending"):
+                handover.recover()
+            retry.assert_not_called()
+
     def test_final_review_records_recoverable_handover_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
