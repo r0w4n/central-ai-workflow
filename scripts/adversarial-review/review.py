@@ -369,6 +369,22 @@ def collect_ci_evidence(sha):
     return evidence
 
 
+def report_delivery(status_value, reason, next_step):
+    """Best-effort human-facing progress in the sticky delivery status.
+
+    Authoritative recovery markers are unchanged; this never affects the
+    review decision and a reporting failure is only logged.
+    """
+    env = {**os.environ, "PR_NUMBER": os.environ.get("PR_NUMBER", ""),
+           "DELIVERY_REASON": reason, "DELIVERY_NEXT": next_step}
+    try:
+        subprocess.run(["bash", str(ROOT / "scripts/delivery-report/delivery-status.sh"),
+                        "stage", "independent-review", status_value],
+                       env=env, timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError):
+        print("Delivery reporting unavailable; the review decision is unchanged.", file=sys.stderr)
+
+
 def readable_context(context):
     """Render the canonical JSON snapshot as readable, labelled source evidence.
 
@@ -536,8 +552,10 @@ def prepare_round():
             if reservation_consumed(comments, p, reservation_id):
                 print("Automatic review suppressed: recovery reservation already consumed")
                 return
-            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->\nRecovery reservation consumed by the review chain."
+            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->"
             gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+            report_delivery("waiting", "review recovery reservation consumed",
+                            "required checks must pass before the independent review starts")
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.
@@ -563,6 +581,7 @@ def prepare_round():
                     for c in page), "Review round already requested")
     row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
     require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
+    report_delivery("started", "independent review running", "wait for the independent verdict")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"comment_id={row['id']}\nhead={sha}\nbase={base}\n")
 

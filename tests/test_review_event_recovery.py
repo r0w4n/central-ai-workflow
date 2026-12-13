@@ -118,9 +118,14 @@ class EventRecovery(unittest.TestCase):
                 "AUTO_ROUND": "1", "EXPECTED_HEAD": HEAD}
             with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                     patch.object(review, "pages", side_effect=hub.pages), \
-                    patch.object(review, "gh", side_effect=hub.gh), contextlib.redirect_stdout(io.StringIO()):
+                    patch.object(review, "gh", side_effect=hub.gh), \
+                    patch.object(review, "report_delivery") as reported, \
+                    contextlib.redirect_stdout(io.StringIO()):
                 review.prepare_round()
                 review.prepare_round()
+            self.assertEqual([call.args[:2] for call in reported.call_args_list],
+                             [("waiting", "review recovery reservation consumed"),
+                              ("started", "independent review running")])
             self.assertEqual(output.read_text().count("comment_id="), 1)
             self.assertEqual(sum("chain-recovery-start" in c["body"] for c in hub.comments), 1)
             self.assertEqual(sum("chain-review run=" in c["body"] for c in hub.comments), 1)
@@ -135,6 +140,7 @@ class EventRecovery(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh), \
+                patch.object(reconcile.subprocess, "run", return_value=None), \
                 patch.object(reconcile.time, "monotonic", side_effect=lambda: hub.clock), \
                 patch.object(reconcile.time, "sleep", side_effect=hub.sleep), \
                 patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(output):
@@ -167,6 +173,25 @@ class EventRecovery(unittest.TestCase):
         self.run_controller(hub)
         self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
         self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
+
+    def test_reservation_reports_waiting_and_duplicate_wakeup_reports_nothing_new(self):
+        hub = GitHub()
+        with patch.object(reconcile, "report_delivery") as reported:
+            self.run_controller(hub)
+            self.run_controller(hub)
+        self.assertEqual([call.args[1] for call in reported.call_args_list], ["waiting"])
+        self.assertNotIn("started", [call.args[1] for call in reported.call_args_list])
+
+    def test_escalation_reports_blocked_once(self):
+        hub = GitHub("lost")
+        with patch.object(reconcile, "report_delivery") as reported:
+            for _ in range(12):
+                self.run_controller(hub)
+                if any("recovery-escalated head=" in c["body"] for c in hub.comments):
+                    break
+        statuses = [call.args[1] for call in reported.call_args_list]
+        self.assertEqual(statuses.count("blocked"), 1)
+        self.assertNotIn("started", statuses)
 
     def test_terminal_remediation_is_not_reported_as_a_dispatch(self):
         hub = GitHub()
