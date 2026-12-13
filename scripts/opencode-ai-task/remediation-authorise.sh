@@ -304,7 +304,12 @@ case "${GATE_REMEDIATION_EVENT}" in
       esac
     fi
     case "${STATUS}" in
-      none | escalated) deny "no open remediation episode to close" silent ;;
+      none) deny "no open remediation episode to close" silent ;;
+      escalated)
+        # A verified green exact head makes the escalation obsolete. Close the
+        # episode without an agent run; bounded review and merge policy remain
+        # the only routes to delivery.
+        allow "exact-head checks pass; closing the escalated episode without an agent run" public close-episode ;;
       ready-for-review) deny "remediation episode is already closed as ready for review" silent ;;
       *) allow "all ${CHECK_TOTAL} completed checks pass and the pull request merges cleanly; remediation episode closed" public close-episode ;;
     esac
