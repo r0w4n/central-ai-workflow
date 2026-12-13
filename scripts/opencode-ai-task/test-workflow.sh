@@ -155,6 +155,17 @@ assert_in "$workflow" "per-PR concurrency preserves running work" \
   "cancel-in-progress: false"
 assert_in "$workflow" "per-PR concurrency queues pending feedback explicitly" \
   "queue: max"
+assert_in "$workflow" "remediation authorisations share one concurrency group" \
+  'central-ai-authorise-.*shared'
+
+assert_in "$here/remediation-gate.sh" "the gate derives a structured failure signature" \
+  'failure-signature\.py'
+assert_in "$here/remediation-gate.sh" "the gate correlates an identical active signature" \
+  'remediation-correlate\.py'
+assert_in "$here/remediation-gate.sh" "the gate forwards the shared source to bounded policy" \
+  'GATE_SHARED_SOURCE='
+assert_in "$here/remediation-authorise.sh" "a shared active signature defers without consuming an attempt" \
+  'already being remediated on PR'
 
 # --- Job permissions -----------------------------------------------------------
 block_contains() { # $1 = job name, $2 = pattern; reads the whole block

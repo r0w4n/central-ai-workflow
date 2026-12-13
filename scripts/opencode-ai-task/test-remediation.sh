@@ -72,6 +72,16 @@ GATE_TRIGGER_ACTOR=mallory OUT="$(run_gate)"
 check "unapproved trigger actors are ignored" "grep -q '^proceed=false' <<<\"$OUT\""
 GATE_TRIGGER_ACTOR='github-actions[bot]' GATE_FAILED_CHECKS='' OUT="$(run_gate)"
 check "stale events without verifiable failures are skipped" "grep -q '^proceed=false' <<<\"$OUT\""
+GATE_FAILED_CHECKS='Quality assurance / code-and-unit|CodeQL (rust)'
+export GATE_SHARED_SOURCE=99
+OUT="$(run_gate)"
+check "an identical signature under active remediation elsewhere defers a new CI attempt" \
+  "grep -q 'action=skip' <<<\"$OUT\" && grep -q 'already being remediated on PR #99' <<<\"$OUT\""
+GATE_EPISODE_STATUS=in_progress GATE_CURRENT_RUN_ID=900 GATE_EPISODE_RUN_ID=900
+OUT="$(run_gate)"
+check "the owning in-progress run is not blocked by its own signature" "grep -q '^proceed=true' <<<\"$OUT\""
+export GATE_SHARED_SOURCE=''
+GATE_EPISODE_STATUS=none GATE_CURRENT_RUN_ID='' GATE_EPISODE_RUN_ID=''
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' OUT="$(run_gate)"
 check "checks-passed without an episode is skipped" "grep -q 'action=skip' <<<\"$OUT\""
 GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD=1111111111111111111111111111111111111111 GATE_HEAD_RELATION=identical GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean OUT="$(run_gate)"
@@ -537,7 +547,22 @@ check "in-progress marker carries the episode state" \
 check "in-progress lists attempt and limit" "grep -q 'attempt 2 of 3' '$tmp/status.md'"
 check "in-progress lists failing checks" "grep -q 'CodeQL (rust)' '$tmp/status.md'"
 
+CI_SIGNATURE="$(printf 'a%.0s' {1..64})"
+STATUS_DRY_RUN=1 STATUS=in_progress REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
+  HEAD_SHA=2222222222222222222222222222222222222222 SIGNATURE="$CI_SIGNATURE" \
+  RUN_ID=900 COMMENT_FILE="$tmp/status-signature.md" bash "${here}/remediation-status.sh" >/dev/null
+check "the CI status records the structured failure signature" \
+  "grep -q 'signature=${CI_SIGNATURE}' '$tmp/status-signature.md'"
+
 CONFLICT_ID="$(printf 'd%.0s' {1..64})"
+STATUS_DRY_RUN=1 STATUS=in_progress KIND=conflict IDENTITY="$CONFLICT_ID" SIGNATURE="$CI_SIGNATURE" \
+  REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  RUN_ID=900 COMMENT_FILE="$tmp/conflict-ignores-signature.md" bash "${here}/remediation-status.sh" >/dev/null
+check "a conflict record never carries a CI signature" \
+  "grep -q 'kind=conflict identity=${CONFLICT_ID} -->' '$tmp/conflict-ignores-signature.md'"
+
 STATUS_DRY_RUN=1 STATUS=in_progress KIND=conflict IDENTITY="$CONFLICT_ID" REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
   RUN_ID=900 COMMENT_FILE="$tmp/conflict-status.md" bash "${here}/remediation-status.sh" >/dev/null

@@ -57,6 +57,7 @@ MAX_ATTEMPTS="$(first_value max_attempts <<<"${GATE_OUT}")"
 EPISODE_SHA="$(first_value episode_sha <<<"${GATE_OUT}")"
 EPISODE_KIND="$(first_value episode_kind <<<"${GATE_OUT}")"
 CONFLICT_IDENTITY="$(first_value conflict_identity <<<"${GATE_OUT}")"
+SIGNATURE="$(first_value signature <<<"${GATE_OUT}")"
 FAILED_CHECKS="$(sed -n 's/^failed_checks=//p' <<<"${GATE_OUT}" | head -n 1)"
 STATUS_COMMENT_ID="$(first_value status_comment_id <<<"${GATE_OUT}")"
 ISSUE_NUMBER="$(first_value issue_number <<<"${GATE_OUT}")"
@@ -74,6 +75,7 @@ update_status() { # $1 = status
   STATUS_OUT="$(STATUS="$1" EPISODE_SHA="${EPISODE_SHA}" ATTEMPT="${ATTEMPT}" \
     MAX_ATTEMPTS="${MAX_ATTEMPTS}" FAILED_CHECKS="${FAILED_CHECKS}" \
     KIND="${EPISODE_KIND}" IDENTITY="${CONFLICT_IDENTITY}" \
+    SIGNATURE="${SIGNATURE}" \
     HEAD_SHA="${BASE_SHA}" \
     STATUS_COMMENT_ID="${STATUS_COMMENT_ID}" RUN_ID="${RUN_ID}" RUN_URL="${RUN_URL}" \
     REASON="${REASON}" \

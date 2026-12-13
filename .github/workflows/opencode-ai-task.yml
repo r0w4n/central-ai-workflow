@@ -189,6 +189,14 @@ jobs:
         github.event.action == 'created' &&
         github.event.issue.pull_request
       )
+    # One remediation authorisation at a time per repository: the first writes
+    # its in-progress signature marker before the next evaluates the same
+    # failure, closing the simultaneous-first-event race. Other task modes keep
+    # their per-PR parallelism.
+    concurrency:
+      group: central-ai-authorise-${{ github.repository }}-${{ inputs.task_mode }}-${{ inputs.task_mode == 'remediation' && 'shared' || inputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       # The authorise job records the accepted implementation on the issue by
