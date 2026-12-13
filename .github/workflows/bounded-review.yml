@@ -485,8 +485,8 @@ jobs:
         uses: ./automation/.github/actions/delivery-status
         env:
           GH_TOKEN: ${{ github.token }}
-          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'trusted native merge completed' || 'trusted merge did not complete; inspect the job evidence' }}
-          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'issue closure and cleanup reconciliation' || 'inspect branch protection, review and exact-head evidence' }}
+          DELIVERY_REASON: ${{ steps.merge.outcome == 'success' && 'trusted native merge attempt returned successfully' || 'trusted merge did not complete; inspect the job evidence' }}
+          DELIVERY_NEXT: ${{ steps.merge.outcome == 'success' && 'verify GitHub PR state and any remaining delivery requirements' || 'inspect branch protection, review and exact-head evidence' }}
         with:
           mode: stage
           stage: merge

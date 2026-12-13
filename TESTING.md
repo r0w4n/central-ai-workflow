@@ -168,20 +168,20 @@ earlier status remains green before an event is delivered. On a hosted
 App squash merge, check the issue's actual closed event and the merged head
 branch state; a closing keyword or mocked API response alone is insufficient.
 
-The status-driven implementation trigger has dedicated coverage.
-`test-authorise.sh` pins the trigger policy: only an explicit Backlog -> Todo
-move by the authorised user starts an agent; first status assignments, moves
-between other statuses, other users, closed issues, pull-request issues, empty
-descriptions, assignment-driven automatic transitions and unverified
-transitions are refused; the live status must still be Todo (stale, delayed and
-redelivered events are refused); and manual dispatch recovery requires Todo or
-In progress. `test-implementation-gate.sh` covers the network gate with
+The implementation trigger has dedicated coverage. `test-authorise.sh` pins
+the trigger policy: the authorised owner's `ai-task` label starts an agent and
+the live label must still be present; a verified checkpoint resume dispatched
+by the approved automation may continue from any reporting status; manual
+dispatch recovery still requires Todo or In progress. Other users, closed
+issues, pull-request issues, empty descriptions and stale or redelivered label
+events are refused. `test-callers.sh` pins the label routing in the supported
+examples. `test-implementation-gate.sh` covers the network gate with
 GitHub-shaped stubs: live-issue revalidation, assignment-timeline correlation
 (a fresh assignment blocks, an old assignment does not), explicit API
 diagnostics that are never converted into decisions, and the lifecycle status
 updates of `set-issue-status.sh`. `test-workflow.sh` asserts that the reusable
-workflow and every caller example use `issues.status_changed` with the
-Backlog -> planned conditions and that the `ai-task` label dependency is gone.
+workflow starts implementation on `labeled` events and requires the `ai-task`
+label; `test-callers.sh` pins the same routing in every supported example.
 
 Feedback classification and automated remediation have dedicated coverage.
 `test-feedback-classify.sh` pins the classifier contract: explicit

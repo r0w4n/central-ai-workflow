@@ -10,7 +10,7 @@ import assessments
 import issue_reference
 import merge
 import review
-from recovery_policy import pending_handover
+from recovery_policy import pending_handover, remediation_active, review_claim_active
 
 ENGINEERING = "central-ai/engineering-review"
 DELIVERY = "central-ai/merge-eligibility"
@@ -110,6 +110,39 @@ def publish(sha, context, state, description):
               + os.environ["GITHUB_REPOSITORY"] + "/actions/runs/" + os.environ["GITHUB_RUN_ID"])
 
 
+def report_lifecycle(p, engineering_result, delivery_result):
+    """Read exact-head metadata in the existing trusted reconciliation job."""
+    try:
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "delivery-report"))
+        import report
+        sha = p["head"]["sha"]
+        rows = [r for page in review.pages(
+            f"{review.repo()}/commits/{sha}/check-runs?per_page=100&filter=latest")
+                for r in page["check_runs"]]
+        comments = comments_for(p)
+        hold = ""
+        issue_number = int(p["head"]["ref"].split("-")[-1])
+        issue = review.api(f"{review.repo()}/issues/{issue_number}")
+        if any(label.get("name") == "ai-no-merge" for label in issue.get("labels", [])):
+            hold = "Owner auto-merge hold on linked issue; remove only when delivery is intended."
+        elif merge.policy.owner_draft_hold(p):
+            hold = "Owner draft hold; mark ready only when delivery is intended."
+        recovery = ""
+        if remediation_active(comments, p):
+            recovery = "Trusted CI-remediation lifecycle is active; await its outcome."
+        elif review_claim_active(comments, p):
+            # A review claim is observational; do not infer successful review.
+            if engineering_result[0] == "pending":
+                engineering_result = ("pending", "Independent review claim is active")
+        report.refresh_lifecycle(p, json.loads(os.environ["REQUIRED_CHECKS"]), rows,
+                                 os.environ["GITHUB_REPOSITORY"], engineering_result,
+                                 delivery_result, hold, recovery)
+    except Exception:
+        # The observational adapter is isolated from native status decisions.
+        print("::warning::Lifecycle comment reconciliation failed", file=sys.stderr)
+
+
 def one(p):
     if not candidate(p):
         return
@@ -127,6 +160,8 @@ def one(p):
         return
     publish(sha, ENGINEERING, engineering_state, description)
     publish(sha, DELIVERY, delivery_state, delivery_description)
+    if os.environ.get("REPORT_DELIVERY_LIFECYCLE") == "true":
+        report_lifecycle(p, (engineering_state, description), (delivery_state, delivery_description))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             out.write(f"### AI delivery status for PR #{p['number']}\n\n"

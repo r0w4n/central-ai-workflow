@@ -4,10 +4,10 @@
 #
 # Runs the authorisation gate against simulated GitHub event data and verifies
 # each policy scenario without any network access, credentials or model calls.
-# The trigger model under test: an implementation starts only on an explicit
-# Backlog -> Todo move by the authorised user (issues.status_changed) or on an
-# explicit manual dispatch; labels, assignments and every automatic GitHub
-# status transition are refused.
+# The trigger model under test: an implementation starts on the authorised
+# owner's ai-task label or an explicit manual dispatch. A verified checkpoint
+# resume may continue from any reporting status; assignments and automatic
+# GitHub status transitions are refused.
 # Usage: bash scripts/opencode-ai-task/test-authorise.sh
 
 set -euo pipefail
@@ -121,6 +121,10 @@ GATE_TRIGGER=dispatch GATE_SENDER=someone-else run_gate deny
 
 scenario="allowed: verified checkpoint resume dispatched by the approved automation"
 GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=started GATE_SENDER='github-actions[bot]' \
+  GATE_TRUSTED_RESUME=true GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate allow
+
+scenario="allowed: verified checkpoint resume is not stranded by a Backlog status"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=backlog GATE_SENDER='github-actions[bot]' \
   GATE_TRUSTED_RESUME=true GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate allow
 
 scenario="rejected: trusted-resume claim from an unapproved actor"

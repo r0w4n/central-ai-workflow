@@ -135,19 +135,19 @@ authorise (trusted API gate) -> prepare (branch + draft PR + status)
                                failures ----------------------> notify (issue/PR write)
 ```
 
-1. **Authorise** supports two modes. Initial implementation starts only when
-   the authorised human explicitly moves their own open issue from a Backlog
-   status to a planned status (Todo) using GitHub's native issue statuses
-   (`issues.status_changed`), applies `ai-task`, or manually dispatches the
-   task. The gate revalidates the live issue (author,
-   state, status, body, duplicate state), refuses GitHub's automatic
-   transitions (creation, closing, reopening, linked pull requests and
-   assignment-driven moves, correlated through the issue-event timeline), and
-   skips duplicates. It then records a bot-authored claim of the issue title,
-   body, labels and owner comments before starting the agent. The agent and
-   later review use that claim. Owner changes after claim become a new issue;
-   converting the PR to draft holds delivery. Manual dispatch recovery
-   evaluates the same live trigger fields before reusing a claim. Revision
+1. **Authorise** starts an implementation from an explicit `ai-task` label on
+   the owner's own open issue, or from an explicit dispatch. Issue statuses are
+   lifecycle reporting, not a trigger: Central records progress on the issue
+   but never requires a status move to start or resume authorised work. The
+   gate revalidates the live issue (author, state, body, label and duplicate
+   state), refuses pull-request issues and non-owner activity, and skips
+   duplicates. A verified checkpoint resume dispatched by the approved
+   automation may continue from any reporting status; an unverified manual
+   dispatch still requires an active (Todo or In progress) status. It then
+   records a bot-authored claim of the issue title, body, labels and owner
+   comments before starting the agent. The agent and later review use that
+   claim. Owner changes after claim become a new issue; converting the PR to
+   draft holds delivery. Revision
    mode re-reads the immutable feedback
    comment and verifies the human author, open PR state, Central AI
    provenance, automation PR author, approved base, same-repository
@@ -537,24 +537,23 @@ The draft PR records complexity, model, and central automation SHA.
 
 ## Issue lifecycle and manual testing
 
-The status-driven lifecycle uses GitHub's native issue statuses:
+Applying `ai-task` is the implementation trigger. GitHub's native issue
+statuses are lifecycle reporting:
 
 | Status | Behaviour |
 |---|---|
-| Backlog | No agent activity. |
-| Todo | Explicitly moving an authorised issue from Backlog here starts the implementation. |
+| Backlog | No agent activity until the owner applies `ai-task`; the label starts implementation regardless of status. |
+| Todo | Optional planning signal; it neither starts nor blocks implementation. |
 | In progress | The agent is implementing; Central records this on accept. |
 | In review | GitHub moves the issue itself when the AI pull request is published. |
 | Done | Set automatically when the pull request merges and closes the issue. |
 
-For status-driven callers, labels, assignments, commands and manual steps are
-not required. To use a
-GitHub Projects board, enable status sync on the project so board moves update
-the issue status; both paths produce the same `issues.status_changed` event.
+Assignments, commands and status moves do not otherwise start an agent. To use
+a GitHub Projects board, status sync is optional reporting.
 
-Dry-run performs authorisation, live-status and duplicate/idempotency checks
-only. For a live end-to-end test, use an open issue authored by `r0w4n`, move
-it from Backlog to Todo, and confirm that a `ai/issue-<n>` draft PR is created
+Dry-run performs authorisation, live-issue and duplicate/idempotency checks
+only. For a live end-to-end test, use an open issue authored by `r0w4n`, apply
+`ai-task`, and confirm that a `ai/issue-<n>` draft PR is created
 before the agent starts, that a repeated move while work is active is queued
 rather than starting a second agent, that a completed task is rejected as a
 duplicate while its pull request is open, and that `/ai revise` feedback appends
