@@ -5,10 +5,10 @@ run-name: >-
       format('Close AI CI remediation for PR #{0}', inputs.pr_number) || 'OpenCode AI task' }}
 
 on:
-  # An explicit move of an issue from Backlog to Todo starts the
-  # implementation; labels, assignments and automatic transitions never do.
+  # The owner explicitly authorises implementation by applying ai-task.
+  # Status changes are lifecycle reporting only and never start an agent.
   issues:
-    types: [status_changed]
+    types: [labeled]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -72,13 +72,12 @@ permissions:
 jobs:
   ai-task:
     # The central workflow owns all classification and authorisation; this
-    # caller only routes events (a Backlog -> Todo move, PR feedback comments
+    # caller only routes events (an ai-task label, PR feedback comments
     # and manual dispatch).
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'issues' && github.event.action == 'status_changed' &&
-       github.event.changes.status.from.category == 'backlog' &&
-       github.event.status.category == 'planned') ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' &&
+       github.event.label.name == 'ai-task') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request)
     uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
     with:
