@@ -46,11 +46,20 @@ case "$*" in
     ;;
   *-X\ POST*"issues/"*"/comments"*)
     for arg in "$@"; do
-      case "$arg" in body=@*) cat "${arg#body=@}" >"$PATCH_BODY_FILE" 2>/dev/null || printf '(unreadable body)' >"$PATCH_BODY_FILE" ;; esac
+      case "$arg" in
+        body=@*) cat "${arg#body=@}" >"$PATCH_BODY_FILE" 2>/dev/null || printf '(unreadable body)' >"$PATCH_BODY_FILE" ;;
+        body=*) printf '%s' "${arg#body=}" >"$PATCH_BODY_FILE" ;;
+      esac
     done
     apply "{\"id\":$(cat "$COMMENT_ID_FILE" 2>/dev/null || echo 0)}"
     ;;
-  *"issues/42/comments"*) printf '' ;;
+  *"issues/42/comments"*)
+    if [ -n "${PAUSE_MARKER_FILE:-}" ] && [ -s "$PAUSE_MARKER_FILE" ]; then
+      apply "$(cat "$PAUSE_MARKER_FILE")"
+    else
+      printf ''
+    fi
+    ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -163,6 +172,34 @@ rm -f "$CALL_LOG" "$PATCH_BODY_FILE" "$tmp/github-output.txt"
 OUT="$(run_decision "$GATE_SKIP" DRY_RUN=false)"
 check "a skip decision stops without status changes" \
   "[ \"\$(sed -n 's/^proceed=//p' <<<\"\$OUT\" | head -n 1)\" = false ] && [ ! -s '$PATCH_BODY_FILE' ]"
+
+# --- 4b. a public skip records the pause reason once ------------------------------
+CONFLICT_ID="$(printf 'd%.0s' {1..64})"
+GATE_PAUSED="proceed=false reason=conflict remediation was escalated for this exact conflict; human intervention is required acknowledge=public action=skip
+attempt=0
+max_attempts=3
+issue_number=17
+pr_number=42
+branch=ai/issue-17
+base_sha=1111111111111111111111111111111111111111
+failed_checks=
+status_comment_id=
+episode_status=escalated
+episode_kind=conflict
+episode_identity=${CONFLICT_ID}
+conflict_identity=${CONFLICT_ID}"
+rm -f "$CALL_LOG" "$PATCH_BODY_FILE" "$tmp/github-output.txt"
+OUT="$(run_decision "$GATE_PAUSED" DRY_RUN=false PAUSE_MARKER_FILE=)"
+check "a public skip records the pause reason" "grep -q 'Automatic recovery is paused' '$PATCH_BODY_FILE'"
+check "a public skip records the owner action" "grep -q 'Owner action:' '$PATCH_BODY_FILE'"
+check "a public skip names the exact conflict identity" "grep -q 'identity=${CONFLICT_ID}' '$PATCH_BODY_FILE'"
+check "a public skip never starts an agent run" \
+  "[ \"\$(sed -n 's/^proceed=//p' <<<\"\$OUT\" | head -n 1)\" = false ]"
+jq -Rn --rawfile body "$PATCH_BODY_FILE" '[{body: $body}]' >"$tmp/pause-existing.json"
+rm -f "$CALL_LOG" "$PATCH_BODY_FILE"
+OUT="$(run_decision "$GATE_PAUSED" DRY_RUN=false PAUSE_MARKER_FILE="$tmp/pause-existing.json")"
+check "the same pause is not recorded twice" \
+  "! grep -q 'POST.*issues/42/comments' '$CALL_LOG' && [ ! -s '$PATCH_BODY_FILE' ]"
 
 # --- 5. dry runs announce without writing ---------------------------------------
 rm -f "$CALL_LOG" "$PATCH_BODY_FILE" "$tmp/github-output.txt"

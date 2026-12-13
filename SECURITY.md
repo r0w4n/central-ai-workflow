@@ -218,7 +218,16 @@ queue. A trusted pre-merge attempt marker prevents replay after an ambiguous
 merge result.
 Conflict remediation retry dispatches preserve the original authorised
 head/base; a changed snapshot fails its gate before target pinning or agent
-execution. Historical checkpoint markers
+execution. Conflict recovery keeps a bounded episode record separate from CI
+remediation: each lifecycle has its own sticky record, so a CI escalation
+cannot suppress or overwrite a conflict episode and the reverse also holds. A
+conflict episode is identified by a digest of the exact conflicted paths'
+merged content, with conflict-marker commit labels removed: unrelated target
+churn and identical conflict content do not spend another attempt, while a
+materially changed conflict starts a new bounded episode. Dispatch reservations
+are deduplicated by that identity and bounded per conflict and per head. When a
+handoff pauses, the PR delivery status records the specific reason and owner
+action instead of a generic waiting state. Historical checkpoint markers
 do not permanently suppress review after a trusted completion status.
 
 Automatic review discovery runs from the trusted default branch after CI
@@ -226,10 +235,12 @@ workflow completion or a base push, with cron as a supplement. Completion
 payloads are wake-up signals: no preceding workflow code, caches, or artifacts
 are executed. Live PR provenance, active owner issue, exact head/base and all
 configured checks are verified before reserving and dispatching. The controller
-has no App/model secrets or contents-write permission. It observes the existing
-three-attempt durable budget; incomplete read-only workers can retry before any
-revision handoff. It never replays an ambiguous revision publication. The default
-public-repository `pull_request_target` event policy remains intact.
+has no App/model secrets or contents-write permission. It observes the durable
+per-episode attempt budget, the scope-wide safety cap and the cached-escalation
+revalidation; incomplete read-only workers can retry before any revision
+handoff, and an accepted verdict closes its episode. It never replays an
+ambiguous revision publication. The default public-repository
+`pull_request_target` event policy remains intact.
 
 A remediation source run ID is diagnostic, never authority to rerun CI. The
 trusted notifier discovers the actual failed first-attempt workflow run on the

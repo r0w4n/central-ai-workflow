@@ -3,13 +3,14 @@
 # Fetch and revalidate all GitHub state for one implementation request, then
 # delegate the policy to the pure authorise.sh.
 #
-# Implementation starts are triggered by an explicit Backlog -> Todo status
-# change of an authorised issue (issues.status_changed events), an authorised
-# ai-task label event, or explicit manual dispatch. This script fetches the LIVE issue, correlates the
-# transition with the issue-event timeline to reject GitHub's automatic
-# assignment-driven transitions, and evaluates the pure policy on trusted
-# fields. Stale, delayed or redelivered events are refused because every
-# decision uses the live issue, never the event payload.
+# Implementation starts are triggered by an authorised ai-task label event or
+# explicit manual dispatch; the pure gate still accepts status_changed for
+# compatibility, though the reusable workflow does not route it. This script
+# fetches the LIVE issue, correlates any status transition with the issue-event
+# timeline to reject GitHub's automatic assignment-driven transitions, and
+# evaluates the pure policy on trusted fields. Stale, delayed or redelivered
+# events are refused because every decision uses the live issue, never the
+# event payload.
 #
 # Inputs (environment):
 #   REPOSITORY                     owner/name (defaults to GITHUB_REPOSITORY)

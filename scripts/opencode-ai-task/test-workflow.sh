@@ -615,8 +615,19 @@ assert_not_in "$workflow" "no automatic merge" "gh pr merge"
 assert_not_in "$workflow" "no marking PR ready for review" "gh pr ready"
 assert_not_in "$workflow" "no admin bypass flags" --admin
 assert_not_in "$workflow" "no unconstrained force pushes" "git push[^|]*--force([^ -]|[[:space:]])"
-assert_not_in "$here/publish-pr.sh" "revision push never force-pushes" \
-  'force-with-lease|git push[^|]*--force'
+# Only the isolated checkpoint's create-only lease is permitted. An empty
+# expected object means the ref must not exist, not that it may be overwritten.
+# Keep the prohibition on all other force options, including PR branch pushes.
+force_options="$(grep -E -- 'force-with-lease|git push[^|]*--force|--force([=[:space:]]|$)' "$here/publish-pr.sh" || true)"
+if [ "$force_options" = '        --force-with-lease="$ref:" publish-origin "HEAD:$ref" ||' ]; then
+  ok "only the isolated checkpoint create-only lease is permitted"
+else
+  ko "unexpected force-push option in publisher"
+fi
+assert_in "$here/publish-pr.sh" "checkpoint lease targets the isolated run-specific namespace" \
+  '^    isolated="ai/checkpoint/pr-\$\{PR_NUMBER\}/\$\{TASK_MODE\}/\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}"'
+assert_in "$here/publish-pr.sh" "checkpoint lease and destination use the same isolated ref" \
+  '^    ref="refs/heads/\$\{isolated\}"'
 assert_in "$here/publish-pr.sh" "conflict publication retains both parents" \
   'commit-tree.*resolved_tree'
 assert_in "$here/publish-pr.sh" "revision publication preserves ancestry" \

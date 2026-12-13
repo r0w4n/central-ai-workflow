@@ -8,12 +8,13 @@
 # event payloads. Network lookups (the live issue, the assignment timeline and
 # their error handling) live in implementation-gate.sh.
 #
-# Trigger model: an implementation starts when the authorised human explicitly
-# moves their own open issue from a Backlog status to a planned status (Todo),
-# or when they explicitly dispatch a recovery run. Labels, assignments and
-# automatic GitHub status changes (issue creation, closing, reopening, linked
-# pull requests, and assigning a person, which GitHub moves from Backlog to
-# Todo) never start an agent.
+# Trigger model: an implementation starts when the authorised owner applies
+# the ai-task label to their own open issue, or when they explicitly dispatch
+# a recovery run. A verified checkpoint resume dispatched by the approved
+# automation continues already-authorised work regardless of the issue's
+# reporting status. Assignments and automatic GitHub status changes (issue
+# creation, closing, reopening, linked pull requests, and assigning a person)
+# never start an agent.
 #
 # Inputs (environment):
 #   GATE_REQUIRED_AUTHOR          Login allowed to author and trigger issues.
@@ -146,11 +147,14 @@ case "${trigger}" in
     # Explicit manual recovery by the authorised user. The live status must
     # still show an active task (Todo or In progress): Done, Not planned and
     # duplicate statuses belong to closed issues, and a Backlog issue was
-    # never deliberately submitted for implementation.
-    case "${issue_status_category}" in
-      planned | started) ;;
-      *) deny_because "issue status is '${issue_status_category:-<none>}'; dispatch recovery requires Todo or In progress" ;;
-    esac
+    # never deliberately submitted for implementation. A verified checkpoint
+    # resume is already-authorised work, so its reporting status is not a gate.
+    if [ "${GATE_TRUSTED_RESUME:-false}" != true ]; then
+      case "${issue_status_category}" in
+        planned | started) ;;
+        *) deny_because "issue status is '${issue_status_category:-<none>}'; dispatch recovery requires Todo or In progress" ;;
+      esac
+    fi
     ;;
 esac
 
@@ -158,6 +162,9 @@ esac
 # start an agent after the issue moved on (for example back to Backlog).
 if [ "${trigger}" = labeled ]; then
   allow "issue authorised: ai-task label and live issue verified"
+fi
+if [ "${trigger}" = dispatch ] && [ "${GATE_TRUSTED_RESUME:-false}" = true ]; then
+  allow "issue authorised: verified checkpoint resume"
 fi
 case "${issue_status_category}" in
   planned) ;;

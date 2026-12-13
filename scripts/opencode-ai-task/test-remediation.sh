@@ -533,6 +533,27 @@ check "in-progress marker carries the episode state" \
 check "in-progress lists attempt and limit" "grep -q 'attempt 2 of 3' '$tmp/status.md'"
 check "in-progress lists failing checks" "grep -q 'CodeQL (rust)' '$tmp/status.md'"
 
+CONFLICT_ID="$(printf 'd%.0s' {1..64})"
+STATUS_DRY_RUN=1 STATUS=in_progress KIND=conflict IDENTITY="$CONFLICT_ID" REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  RUN_ID=900 COMMENT_FILE="$tmp/conflict-status.md" bash "${here}/remediation-status.sh" >/dev/null
+check "conflict status is kind-scoped and identity-scoped" \
+  "grep -q 'kind=conflict identity=${CONFLICT_ID}' '$tmp/conflict-status.md'"
+check "conflict status describes conflict remediation" \
+  "grep -q 'Automatic conflict remediation in progress' '$tmp/conflict-status.md'"
+if STATUS_DRY_RUN=1 STATUS=in_progress KIND=conflict REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=1 MAX_ATTEMPTS=3 \
+  RUN_ID=900 COMMENT_FILE="$tmp/no-identity.md" bash "${here}/remediation-status.sh" >/dev/null 2>&1; then
+  ko "conflict status requires an identity"
+else
+  ok "conflict status requires an identity"
+fi
+STATUS_DRY_RUN=1 STATUS=escalated KIND=conflict IDENTITY="$CONFLICT_ID" REPOSITORY=r0w4n/example PR_NUMBER=42 \
+  EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
+  RUN_ID=900 COMMENT_FILE="$tmp/conflict-escalated.md" bash "${here}/remediation-status.sh" >/dev/null
+check "conflict escalation names the identity and the owner choice" \
+  "grep -q 'materially different conflict reopens' '$tmp/conflict-escalated.md'"
+
 STATUS_DRY_RUN=1 STATUS=failed REPOSITORY=r0w4n/example PR_NUMBER=42 \
   EPISODE_SHA=1111111111111111111111111111111111111111 ATTEMPT=2 MAX_ATTEMPTS=3 \
   HEAD_SHA=2222222222222222222222222222222222222222 \
@@ -562,8 +583,6 @@ STATUS_DRY_RUN=1 STATUS=ready-for-review REPOSITORY=r0w4n/example PR_NUMBER=42 \
   RUN_ID=900 COMMENT_FILE="$tmp/ready.md" bash "${here}/remediation-status.sh" >/dev/null
 check "ready-for-review closes CI only and keeps merging manual" "grep -q 'bounded independent review decides' '$tmp/ready.md' && grep -q 'Nothing is merged automatically' '$tmp/ready.md'"
 
-echo
-
 # A CI-only retry reserves the original CI run; stale events cannot launch
 # another coding agent, and a completed failed retry is escalated.
 OUT="$(env GATE_EPISODE_STATUS=ci-retry GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" GATE_HEAD_RELATION=identical GATE_CI_RETRY_COMPLETE=false GATE_REMEDIATION_EVENT=checks-failed GATE_FAILED_CHECKS=Browser GATE_ISSUE_STATUS_CATEGORY=started bash "$here/remediation-authorise.sh")"
@@ -577,19 +596,44 @@ check "successful CI-only retry closes through normal verification" "grep -q 'ac
 # the live branch ref and trusted App marker independently identify the pair.
 PIN_HEAD=1111111111111111111111111111111111111111
 PIN_BASE=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-export PIN_HEAD PIN_BASE
-export LIVE_BASE="$PIN_BASE" MARKER_AUTHOR='central-ai-publisher[bot]'
+PIN_IDENTITY="$(printf 'd%.0s' {1..64})"
+OTHER_IDENTITY="$(printf 'e%.0s' {1..64})"
+export PIN_HEAD PIN_BASE PIN_IDENTITY OTHER_IDENTITY
+export LIVE_BASE="$PIN_BASE" MARKER_AUTHOR='central-ai-publisher[bot]' MARKER_IDENTITY="$PIN_IDENTITY"
 jq --arg head "$PIN_HEAD" '.head.sha=$head | .base.sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" | .base.repo.full_name="r0w4n/example" | .mergeable=null | .mergeable_state="unknown"' \
   "$fixtures/pull-request.json" >"$tmp/stale-pr.json"
 export STALE_PR="$tmp/stale-pr.json" CONFLICT_ISSUE="$fixtures/issue.json"
+# The conflict lifecycle has its own sticky record; a CI escalation must remain
+# independent of it.
+CI_ESCALATED="<!-- central-ai-remediation pr=42 episode=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=3 max=3 status=escalated run=900 head=${PIN_HEAD} -->"
+CONFLICT_ESCALATED="<!-- central-ai-remediation pr=42 episode=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb attempt=2 max=3 status=escalated run=901 head=${PIN_HEAD} kind=conflict identity=${PIN_IDENTITY} -->"
+export CI_ESCALATED CONFLICT_ESCALATED CONFLICT_LINE="$CONFLICT_ESCALATED" CI_LINE="$CI_ESCALATED"
 cat >"$tmp/bin/gh" <<'FAKEGH'
 #!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "$@"; do
+  [ "${prev}" = "--jq" ] && jq_expr="${arg}"
+  prev="${arg}"
+done
 case "$*" in
   *"git/ref/heads/main"*) echo "$LIVE_BASE" ;;
   *"pulls/42"*) cat "$STALE_PR" ;;
   *"issues/17"*) cat "$CONFLICT_ISSUE" ;;
-  *"issues/42/comments"*) printf '%s\t%s\t%s\t%s\t%s\n' 9200 "2026-11-27T10:00:00Z" "<!-- central-ai-sync-conflict pr=42 head=$PIN_HEAD base=$PIN_BASE -->" "$MARKER_AUTHOR" "Conflict confirmed" ;;
-  *"check-runs"*) : ;;
+  *"issues/42/comments"*)
+    printf '%s\t%s\t%s\t%s\t%s\n' 9200 "2026-11-27T10:00:00Z" "<!-- central-ai-sync-conflict pr=42 head=$PIN_HEAD base=$PIN_BASE identity=$MARKER_IDENTITY -->" "$MARKER_AUTHOR" "Conflict confirmed"
+    if [ -n "$CI_LINE" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\n' 9100 "2026-11-27T09:00:00Z" "$CI_LINE" 'github-actions[bot]' 'CI paused'
+    fi
+    if [ -n "$CONFLICT_LINE" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\n' 9201 "2026-11-27T10:00:00Z" "$CONFLICT_LINE" 'github-actions[bot]' 'Conflict paused'
+    fi
+    ;;
+  *"check-runs"*)
+    if [ -n "${CI_FAILING:-}" ]; then
+      printf '%s\n' '{"total_count":1,"check_runs":[{"name":"CI","id":1,"status":"completed","conclusion":"failure","details_url":""}]}' | jq -r "${jq_expr:-.}"
+    fi
+    ;;
   *) echo "unexpected gh call" >&2; exit 1 ;;
 esac
 FAKEGH
@@ -601,18 +645,74 @@ exact_gate() {
     EXPECTED_CONFLICT_HEAD="$PIN_HEAD" EXPECTED_CONFLICT_BASE="$PIN_BASE" \
     bash "$here/remediation-gate.sh"
 }
+OUT="$(CONFLICT_LINE='' exact_gate)"
+check "a CI escalation does not suppress conflict recovery" "grep -q '^proceed=true' <<<\"\$OUT\""
 OUT="$(exact_gate)"
+check "an identical escalated conflict stays stopped" "grep -q 'action=skip' <<<\"\$OUT\" && grep -q 'exact conflict' <<<\"\$OUT\""
+OUT="$(CONFLICT_LINE='' MARKER_IDENTITY="$OTHER_IDENTITY" exact_gate)"
+check "a changed conflict identity reopens the conflict episode" "grep -q '^proceed=true' <<<\"\$OUT\""
+OUT="$(MARKER_IDENTITY="$OTHER_IDENTITY" exact_gate)"
+check "the stored episode is re-evaluated against the exact conflict identity" "grep -q '^proceed=true' <<<\"\$OUT\""
+OUT="$(CONFLICT_LINE='' MARKER_IDENTITY="$PIN_IDENTITY" exact_gate)"
 check "stale REST base accepts trusted exact conflict against live target" "grep -q '^proceed=true' <<<\"\$OUT\""
 if LIVE_BASE=cccccccccccccccccccccccccccccccccccccccc exact_gate >"$tmp/exact.out" 2>"$tmp/exact.err"; then
   ko "changed live target rejects conflict handoff"
 else
   check "changed live target rejects conflict handoff" "grep -q 'confirmed conflict base changed' '$tmp/exact.err'"
 fi
+if MARKER_IDENTITY='' exact_gate >"$tmp/exact.out" 2>"$tmp/exact.err"; then
+  ko "a conflict marker without an identity rejects handoff"
+else
+  check "a conflict marker without an identity rejects handoff" "grep -q 'trusted exact conflict marker missing' '$tmp/exact.err'"
+fi
 if MARKER_AUTHOR=untrusted-bot exact_gate >"$tmp/exact.out" 2>"$tmp/exact.err"; then
   ko "untrusted conflict marker rejects handoff"
 else
   check "untrusted conflict marker rejects handoff" "grep -q 'trusted exact conflict marker missing' '$tmp/exact.err'"
 fi
+
+# --- Conflict lifecycle is separate from the CI failure chain ------------------
+conflict_gate() {
+  env GATE_EPISODE_KIND=conflict GATE_CONFLICT_IDENTITY="$PIN_IDENTITY" \
+    GATE_SYNC_CONFLICT_CONFIRMED=true GATE_PR_MERGEABLE=false GATE_PR_MERGEABLE_STATE=dirty \
+    GATE_FAILED_CHECKS='' GATE_ISSUE_STATUS_CATEGORY=started \
+    GATE_EPISODE_RUN_ID='' GATE_CURRENT_RUN_ID='' GATE_HEAD_RELATION=identical \
+    GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA" "$@" bash "$here/remediation-authorise.sh"
+}
+OUT="$(conflict_gate GATE_EPISODE_STATUS=none GATE_EPISODE_ATTEMPT=0)"
+check "first conflict attempt starts a bounded episode" \
+  "grep -q '^proceed=true' <<<\"$OUT\" && grep -q '^attempt=1$' <<<\"\$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=escalated GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_IDENTITY="$PIN_IDENTITY")"
+check "an escalated identical conflict stays stopped" \
+  "grep -q 'action=skip' <<<\"$OUT\" && grep -q 'exact conflict' <<<\"\$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=escalated GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_IDENTITY="$OTHER_IDENTITY")"
+check "a materially changed conflict starts a new episode" \
+  "grep -q '^proceed=true' <<<\"$OUT\" && grep -q '^attempt=1$' <<<\"\$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=2 GATE_EPISODE_IDENTITY="$PIN_IDENTITY")"
+check "a repeated identical conflict consumes the next attempt" "grep -q '^attempt=3$' <<<\"$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=3 GATE_EPISODE_IDENTITY="$PIN_IDENTITY")"
+check "conflict attempts exhaust into a public escalation" \
+  "grep -q 'action=escalate' <<<\"$OUT\" && grep -q 'acknowledge=public' <<<\"\$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=failed GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_IDENTITY="$OTHER_IDENTITY")"
+check "a changed conflict identity resets attempts" "grep -q '^attempt=1$' <<<\"$OUT\""
+OUT="$(conflict_gate GATE_EPISODE_STATUS=in_progress GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_IDENTITY="$PIN_IDENTITY" GATE_EPISODE_UPDATED_AT=999000 GATE_NOW=1000000)"
+check "a fresh identical conflict run deduplicates" "grep -q 'already in progress' <<<\"$OUT\""
+OUT="$(conflict_gate GATE_REMEDIATION_EVENT=checks-passed GATE_FAILED_CHECKS='' GATE_CHECK_TOTAL=3 GATE_PENDING_CHECKS=0 GATE_PR_MERGEABLE=true GATE_PR_MERGEABLE_STATE=clean GATE_EPISODE_STATUS=completed GATE_EPISODE_ATTEMPT=1 GATE_EPISODE_IDENTITY="$PIN_IDENTITY" GATE_HEAD_RELATION=ahead GATE_EPISODE_LAST_HEAD="$GATE_HEAD_SHA")"
+check "a resolved conflict closes its episode when CI and mergeability are green" \
+  "grep -q 'action=close-episode' <<<\"$OUT\""
+
+# The reverse direction: the CI lifecycle keeps its own escalation while the
+# conflict record is present and cannot reset it.
+exact_ci_gate() {
+  PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 REMEDIATION_EVENT=checks-failed \
+    REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+    APPROVED_BASE_BRANCH=main TRIGGER_ACTOR='github-actions[bot]' MAX_ATTEMPTS=3 CI_FAILING=1 \
+    bash "$here/remediation-gate.sh"
+}
+OUT="$(exact_ci_gate)"
+check "an escalated CI episode still stops CI remediation" "grep -q 'action=skip' <<<\"$OUT\""
+OUT="$(CI_LINE='' exact_ci_gate)"
+check "a conflict escalation does not suppress CI remediation" "grep -q '^proceed=true' <<<\"$OUT\""
 
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
