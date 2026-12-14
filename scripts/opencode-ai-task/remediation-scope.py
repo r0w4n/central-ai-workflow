@@ -25,6 +25,9 @@ DOC_ONLY = re.compile(
 )
 SCOPE_PREFIX = re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?Remediation allowed paths[ \t]*:")
 SCOPE_LINE = re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?Remediation allowed paths:[ \t]*(\[[^\r\n]*\])[ \t]*$")
+MAX_QA_PATHS = 10
+MAX_MANIFEST_BYTES = 1_000_000
+MAX_REGISTERED_TESTS = 5000
 COMPLETED = re.compile(
     r"<!-- central-ai-implementation issue=([1-9][0-9]*) phase=completed "
     r"attempt=[1-9][0-9]* max=[1-9][0-9]* head=([0-9a-f]{40}) checkpoint=none run=[1-9][0-9]* -->"
@@ -74,16 +77,95 @@ def declared_scope(contract):
     return bool(DOC_ONLY.search(owner_text)), extra
 
 
-def enforce_scope(contract, original_paths, candidate_paths):
+def enforce_scope(contract, original_paths, candidate_paths, qa=None):
     docs_only, extra = declared_scope(contract)
     allowed = set(original_paths) | extra
     outside = set(candidate_paths) - allowed
+    if qa:
+        registrations = outside & qa["paths"]
+        if registrations:
+            enforce_registrations(qa["root"], registrations, qa["candidate"],
+                                  qa["registration_base"], qa["associated"])
+            outside -= registrations
     if docs_only:
         outside |= {p for p in candidate_paths if not documentation_path(p)}
     if outside:
         # Paths are untrusted; JSON escapes control characters for safe logs.
         raise ScopeViolation("Remediation would exceed issue/PR path scope: "
                              + json.dumps(sorted(outside), ensure_ascii=True))
+
+
+def qa_paths(value):
+    """Parse the consumer-declared exact QA registration manifest paths."""
+    if value is None or value == "":
+        return set()
+    try:
+        rows = json.loads(value) if isinstance(value, str) else value
+    except ValueError as exc:
+        raise ScopeViolation("Invalid QA registration path configuration") from exc
+    if (not isinstance(rows, list) or len(rows) > MAX_QA_PATHS
+            or not all(safe_path(path) for path in rows)):
+        raise ScopeViolation("QA registration paths must be exact repository-relative paths")
+    if len(set(rows)) != len(rows):
+        raise ScopeViolation("Duplicate QA registration path")
+    return set(rows)
+
+
+def object_bytes(root, sha, path):
+    """Read one exact Git object, never the working tree, with a size bound."""
+    try:
+        size = int(git(root, "cat-file", "-s", f"{sha}:{path}").decode().strip())
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        raise ScopeViolation(f"QA registration {path} is missing from {sha[:12]}") from exc
+    if size > MAX_MANIFEST_BYTES:
+        raise ScopeViolation(f"QA registration {path} exceeds the trusted size bound")
+    return git(root, "show", f"{sha}:{path}")
+
+
+def registration(root, sha, path):
+    """The ordered test list of a declarative v1 QA manifest."""
+    try:
+        value = json.loads(object_bytes(root, sha, path))
+    except ValueError as exc:
+        raise ScopeViolation(f"QA registration {path} is not valid JSON") from exc
+    if (not isinstance(value, dict) or set(value) != {"version", "tests"}
+            or value.get("version") != 1 or not isinstance(value.get("tests"), list)
+            or len(value["tests"]) > MAX_REGISTERED_TESTS
+            or not all(safe_path(test) for test in value["tests"])
+            or len(set(value["tests"])) != len(value["tests"])):
+        raise ScopeViolation(f"QA registration {path} does not match the declarative v1 contract")
+    return value["tests"]
+
+
+def tracked_file(root, sha, path):
+    try:
+        return git(root, "cat-file", "-t", f"{sha}:{path}").decode().strip() == "blob"
+    except subprocess.CalledProcessError:
+        return False
+
+
+def enforce_registrations(root, paths, candidate, registration_base, associated):
+    """Permit only ordered, task-associated additions to declared manifests.
+
+    Existing entries are immutable and may not be reordered or removed. Every
+    addition must be an existing file in the exact candidate tree and a path
+    the task already touched or was authorised to touch.
+    """
+    for path in sorted(paths):
+        before = registration(root, registration_base, path)
+        after = registration(root, candidate, path)
+        if after[:len(before)] != before:
+            raise ScopeViolation(
+                f"QA registration {path} did not preserve every existing entry in order")
+        added = after[len(before):]
+        if not added:
+            raise ScopeViolation(f"QA registration {path} changed without adding a test")
+        for test in added:
+            if test not in associated:
+                raise ScopeViolation(f"QA registration {path} adds an unassociated test")
+            if not tracked_file(root, candidate, test):
+                raise ScopeViolation(f"QA registration {path} adds a path that is not a file in the candidate")
+
 
 
 def git(root, *args):
@@ -196,12 +278,20 @@ def check(root, repo, pr_number, issue, original, target):
     candidate = git(root, "rev-parse", "HEAD").decode().strip()
     if merge_base(root, original, candidate) == original:
         candidate_base = original_base
+        registration_base = original
     else:
         issue_contract.require(bool(SHA.fullmatch(target)) and
                                merge_base(root, target, candidate) == target,
                                "Remediation candidate ancestry could not be verified")
         candidate_base = target
-    enforce_scope(contract, allowed, changed(root, candidate_base, candidate))
+        registration_base = target
+    qa = None
+    configured = qa_paths(os.environ.get("QA_REGISTRATION_PATHS"))
+    if configured:
+        qa = {"paths": configured, "root": root, "candidate": candidate,
+              "registration_base": registration_base,
+              "associated": set(allowed) | changed(root, registration_base, candidate)}
+    enforce_scope(contract, allowed, changed(root, candidate_base, candidate), qa)
 
 
 def main():
