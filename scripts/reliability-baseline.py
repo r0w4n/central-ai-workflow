@@ -363,6 +363,11 @@ def markdown(report):
                   f"failing checks: {s['failing_checks']}",
                   f"- Failure-to-pass candidates: {s['failure_to_pass']}; "
                   f"unknown inputs: {len(evidence['unknowns'])}"]
+        label_rows = s.get("labels") or []
+        renames = s.get("rename_candidates") or []
+        if label_rows or renames:
+            lines.append(f"- Observed labels: {len(label_rows)}; possible rename candidates: "
+                         f"{len(renames)} (reported, never merged into one identity)")
         if evidence["truncated"]:
             lines.append("- Evidence was truncated at the contract bounds.")
         ranked = sorted(

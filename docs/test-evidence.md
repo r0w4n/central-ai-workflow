@@ -80,6 +80,15 @@ The corrected downloads have distinct timestamps and hashes matching their
 runs. This is recorded because it is exactly the kind of attribution error the
 contract must not hide.
 
+## Renames and partial histories
+
+Each label reports how many distinct tests and failures it actually observed.
+A label with a shorter history is shown as partial; nothing is filled with
+zero. When the same project, file and line carry different test names across
+labels, they are listed as **rename candidates** but deliberately kept as
+separate identities: a line can legitimately host a different test later.
+Expired or absent artifacts remain unknown inputs, never empty results.
+
 ## Running with the reliability baseline
 
 ```sh
