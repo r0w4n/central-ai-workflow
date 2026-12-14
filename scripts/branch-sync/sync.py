@@ -31,9 +31,52 @@ DISPATCH_GRACE_SECONDS = 900
 MAX_DISPATCHES_PER_CONFLICT = 3
 MAX_DISPATCHES_PER_HEAD = 6
 CONFLICT_STALE_SECONDS = 7200
-# Conflict markers embed the commit ids as labels, so the same conflict looks
-# different after unrelated base churn. Only the marker token is identity.
-MARKER_LABEL = re.compile(rb"^(?:<{7}|={7}|\|{7}|>{7})(?: .*)?$", re.M)
+# Conflict markers are structural; their commit labels and the clean context
+# around them are not part of a retry identity.
+MARKER = re.compile(rb"^(<{7}|={7}|\|{7}|>{7})(?: .*)?$")
+
+
+def conflict_sections(blob):
+    """Conflicting sections only, or None when the markers are not verifiable.
+
+    Preserves sides, ordering, multiplicity and content. Clean surrounding edits
+    and line offsets cannot change the result. Binary, delete/rename and
+    ambiguous marker states fall back to the conservative full content.
+    """
+    lines = blob.splitlines(keepends=True)
+    if b"\0" in blob:
+        # Binary or otherwise non-textual merges are not safely parseable.
+        return None
+    sections, index = [], 0
+    while index < len(lines):
+        token = MARKER.match(lines[index].rstrip(b"\r\n"))
+        if not token or token[1] != b"<<<<<<<":
+            index += 1
+            continue
+        inner = []
+        index += 1
+        while index < len(lines):
+            token = MARKER.match(lines[index].rstrip(b"\r\n"))
+            inner.append((token[1] if token else None, lines[index]))
+            if token and token[1] == b">>>>>>>":
+                break
+            index += 1
+        markers = [row[0] for row in inner if row[0]]
+        if (not inner or inner[-1][0] != b">>>>>>>"
+                or markers.count(b">>>>>>>") != 1 or markers.count(b"=======") != 1
+                or markers.count(b"|||||||") > 1 or b"<<<<<<<" in markers):
+            return None
+        sections.append(b"<<<<<<<\n" + b"".join(
+            token + b"\n" if token else line for token, line in inner))
+        index += 1
+    return sections or None
+
+
+def conflict_identity_content(blob):
+    sections = conflict_sections(blob)
+    if sections is None:
+        return b"unparsed\0" + blob
+    return b"".join(b"section\0" + section + b"\0" for section in sections)
 
 
 def valid(p):
@@ -244,11 +287,6 @@ def git_capture(root, args, env):
         raise review.ReviewPolicyError("Exact-snapshot Git conflict probe unavailable") from None
 
 
-def conflict_content(blob):
-    """Merged conflict content without the commit labels that base churn changes."""
-    return MARKER_LABEL.sub(lambda m: m[0].split(b" ", 1)[0], blob)
-
-
 def pinned_conflict_identity(root, head, base, env):
     """Content identity of the exact merge conflict, or None when it merges cleanly.
 
@@ -279,7 +317,7 @@ def pinned_conflict_identity(root, head, base, env):
     digest = hashlib.sha256()
     for path in sorted(conflicted):
         blob = git_capture(root, ["cat-file", "blob", f"{tree}:{os.fsdecode(path)}"], env)
-        content = (conflict_content(blob.stdout) if blob.returncode == 0
+        content = (conflict_identity_content(blob.stdout) if blob.returncode == 0
                    else b"\n".join(conflicted[path]))
         digest.update(path + b"\0" + content + b"\0")
     return digest.hexdigest()
