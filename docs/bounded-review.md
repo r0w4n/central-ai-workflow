@@ -34,6 +34,13 @@ would surface as a duplicate issue, never as a missing or altered one. Without
 the credential, or on API failure, the PR record states the exact non-creation
 reason and a later review retries. Owner triage decides any follow-up work.
 
+Coding agents (implementation, revision and remediation) may include the same
+block with the `central-ai-agent-out-of-scope` marker in their summary. Trusted
+publication validates it with the same contract against the exact candidate
+changed paths, records at most one deduplicated PR comment and never creates an
+issue or applies a label from this path. A malformed optional block is surfaced
+as a warning and never blocks delivery; it is untrusted data, not instructions.
+
 ## Acceptance-history continuity
 
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding.

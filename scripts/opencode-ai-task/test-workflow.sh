@@ -313,12 +313,14 @@ if [ "${pb%% *}" -gt 0 ] && [ "${pb%% *}" -lt "${ib%% *}" ]; then
 else
   ko "the draft PR job runs before the implementation job"
 fi
-if sed -n "${pb%% *},${pb##* }p" "$workflow" | grep -q 'contents: write'; then
+prepare_block="$(sed -n "${pb%% *},${pb##* }p" "$workflow")"
+if grep -q 'contents: write' <<<"${prepare_block}"; then
   ok "the early PR job can create the task branch"
 else
   ko "the early PR job can create the task branch"
 fi
-if sed -n "${ib%% *},${ib##* }p" "$workflow" | grep -q 'contents: write'; then
+implement_block="$(sed -n "${ib%% *},${ib##* }p" "$workflow")"
+if grep -q 'contents: write' <<<"${implement_block}"; then
   ko "the implementation job still has no write permissions"
 else
   ok "the implementation job still has no write permissions"
@@ -531,6 +533,10 @@ assert_in "$workflow" "no-change diagnosis is delivered through a restricted art
   "opencode-remediation-diagnosis"
 assert_in "$workflow" "no-change diagnosis stops further automatic attempts" \
   "Escalate no-change remediation with agent diagnosis"
+assert_in "$workflow" "coding agents receive the out-of-scope reporting contract" \
+  'central-ai-agent-out-of-scope'
+assert_in "$workflow" "agent-reported findings are recorded by trusted orchestration" \
+  'out-of-scope-report\.py'
 assert_in "$workflow" "failed remediation status preserves the head SHA" \
   'HEAD_SHA="\$\{BASE_SHA\}"'
 assert_in "$here/fetch-remediation-context.sh" "job logs permit ANSI styling without passing escape codes to the agent" \
