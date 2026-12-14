@@ -239,6 +239,66 @@ def attribute_test_evidence(evidence, records, runs, ai_pattern, mapping):
                     "not billing. Co-occurrence is not causation, and unattributed time is separate."}
 
 
+METRIC_LINE = re.compile(r"^CENTRAL_AGENT_METRICS\s+(\{.*\})\s*$")
+
+
+def load_agent_metrics(mapping):
+    """Aggregate trusted agent metric records per pull request.
+
+    The caller supplies PR=FILE mappings because the metric line itself has no
+    PR identity. Each PR is counted once; missing values stay unknown and a
+    file that cannot be read is reported, never turned into zeros. Reported
+    cost is the CLI estimate, not provider billing.
+    """
+    rows, errors, seen = [], [], set()
+    for item in mapping:
+        number, separator, path = item.partition("=")
+        if not separator or not number.isdigit() or int(number) in seen:
+            raise ValueError("agent metrics require unique PR=FILE mappings")
+        seen.add(int(number))
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            errors.append({"pr": int(number), "error": "metric file is unreadable"})
+            continue
+        seconds, cost, attempts = 0.0, 0.0, 0
+        tokens = collections.Counter()
+        tokens_unknown = cost_unknown = False
+        for line in text.splitlines():
+            match = METRIC_LINE.match(line)
+            if not match:
+                continue
+            try:
+                doc = json.loads(match[1])
+            except ValueError:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            attempts += 1
+            if isinstance(doc.get("stream_seconds"), (int, float)):
+                seconds += doc["stream_seconds"]
+            observed = doc.get("observed_tokens") or {}
+            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                value = observed.get(key) if isinstance(observed, dict) else None
+                if isinstance(value, (int, float)):
+                    tokens[key] += value
+                else:
+                    tokens_unknown = True
+            if isinstance(doc.get("reported_cost_usd"), (int, float)):
+                cost += doc["reported_cost_usd"]
+            else:
+                cost_unknown = True
+        rows.append({"pr": int(number), "attempts": attempts,
+                     "agent_seconds": round(seconds, 1),
+                     "observed_tokens": dict(sorted(tokens.items())),
+                     "tokens_unknown": tokens_unknown,
+                     "reported_cost_usd": None if cost_unknown else round(cost, 6),
+                     "cost_unknown": cost_unknown})
+    return {"by_pr": rows, "errors": errors,
+            "note": "Active agent seconds and provider usage are only as complete as the "
+                    "supplied metric logs; reported cost is the CLI estimate, not billing."}
+
+
 def summarise(records, runs, ai_pattern, since, until, repo):
     terminal = [r for r in records if r["terminal_reason"] not in ("pending",)]
     merged = [r for r in records if r["terminal_reason"] == "merged"]
@@ -387,6 +447,12 @@ def markdown(report):
                       f"unattributed: {attribution['unattributed_ai_runner_minutes']}; "
                       f"attributed remediation attempts: {attribution['attributed_remediation_attempts']}",
                       f"- {attribution['note']}"]
+        metrics = evidence.get("agent_metrics")
+        if metrics:
+            lines += [f"- Active agent seconds: attributed {metrics['attributed_agent_seconds']}; "
+                      f"unattributed {metrics['unattributed_agent_seconds']}; "
+                      f"PR metric files with errors: {len(metrics['errors'])}",
+                      f"- {metrics['note']}"]
         lines += ["- A shared failure is a suspicion of a common cause, not proof; "
                   "list-reporter evidence carries no revision identity.", ""]
     lines += ["## Unknowns", *[f"- {k}: {v}" for k, v in report["unknown"].items()],
@@ -440,6 +506,8 @@ def main():
                         help="Hosted test-evidence artifact directory; repeatable, its name is the label")
     parser.add_argument("--test-results-pr", action="append", default=[], metavar="LABEL=PR",
                         help="Map an artifact label to a pull-request number for explicit attribution")
+    parser.add_argument("--agent-metrics", action="append", default=[], metavar="PR=FILE",
+                        help="CENTRAL_AGENT_METRICS log lines for one pull request; repeatable")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
         parser.error("Expected owner/repository")
@@ -461,6 +529,21 @@ def main():
         evidence["attribution"] = attribute_test_evidence(
             evidence, records, runs, re.compile(args.ai_workflow_regex), mapping)
         report["test_evidence"] = evidence
+    if args.agent_metrics:
+        metrics = load_agent_metrics(args.agent_metrics)
+        evidence = report.get("test_evidence")
+        if evidence:
+            attributed = {number for row in evidence["attribution"]["per_test"]
+                          for number in row["prs"]}
+            for row in metrics["by_pr"]:
+                row["attributed"] = row["pr"] in attributed
+            metrics["attributed_agent_seconds"] = round(
+                sum(row["agent_seconds"] for row in metrics["by_pr"] if row["attributed"]), 1)
+            metrics["unattributed_agent_seconds"] = round(
+                sum(row["agent_seconds"] for row in metrics["by_pr"] if not row["attributed"]), 1)
+            evidence["agent_metrics"] = metrics
+        else:
+            report["agent_metrics"] = metrics
     print(markdown(report))
     if args.output:
         Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

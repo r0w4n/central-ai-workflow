@@ -1,5 +1,6 @@
 """Pure aggregation tests for the read-only reliability baseline."""
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -177,6 +178,31 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(partial["per_test"][0]["unmapped_labels"], ["pr-2"])
         self.assertEqual(partial["attributed_ai_runner_minutes"], 90.0)
         self.assertEqual(partial["unattributed_ai_runner_minutes"], 120.0)
+
+    def test_agent_metrics_are_bounded_and_never_invented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one = Path(tmp, "one.log")
+            one.write_text(
+                'CENTRAL_AGENT_METRICS {"stream_seconds": 12.5, "observed_tokens": '
+                '{"input": 10, "output": 5, "total": null}, "reported_cost_usd": 0.25}\n'
+                'CENTRAL_AGENT_METRICS {"stream_seconds": 7.5, "observed_tokens": '
+                '{"input": 2, "output": 3, "total": null}, "reported_cost_usd": null}\n'
+                "not a metric line\n")
+            result = baseline.load_agent_metrics([f"101={one}"])
+            missing = baseline.load_agent_metrics([f"102={Path(tmp, 'missing.log')}"])
+        row = result["by_pr"][0]
+        self.assertEqual((row["pr"], row["attempts"]), (101, 2))
+        self.assertEqual(row["agent_seconds"], 20.0)
+        self.assertEqual(row["observed_tokens"]["input"], 12)
+        self.assertTrue(row["tokens_unknown"])
+        self.assertIsNone(row["reported_cost_usd"])
+        self.assertTrue(row["cost_unknown"])
+        self.assertEqual(missing["by_pr"], [])
+        self.assertEqual(missing["errors"][0]["pr"], 102)
+        with self.assertRaises(ValueError):
+            baseline.load_agent_metrics(["101=a", "101=b"])
+        with self.assertRaises(ValueError):
+            baseline.load_agent_metrics(["not-a-mapping"])
 
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))
