@@ -42,6 +42,10 @@ on:
         required: false
         default: '3'
         type: string
+      remediation_run_id:
+        description: Caller CI run id that triggered remediation (diagnostics only)
+        required: false
+        type: string
       conflict_head:
         description: Exact PR head for a confirmed sync conflict
         required: false

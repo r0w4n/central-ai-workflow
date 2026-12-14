@@ -134,6 +134,10 @@ Then make the configuration explicit in every caller:
   This is not the workflow display name.
 - `caller_workflow: opencode-ai-task.yml` in the sync and CI-remediation callers.
 - `review_router: adversarial-review.yml` in the reconciliation caller.
+- Every `workflow_dispatch` input the router sends must be declared by the task
+  caller. In particular, keep `remediation_run_id` (diagnostics only) declared
+  alongside `remediation_event` and `remediation_max_attempts`; otherwise GitHub
+  rejects the remediation dispatch with HTTP 422.
 - `workflow_run.workflows` lists: the **workflow display names** that produce
   those checks, plus `OpenCode AI task` and `Adversarial AI review routing`.
 - `auto_merge: false` until the merge gate has been validated live under strict
