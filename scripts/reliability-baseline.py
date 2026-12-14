@@ -269,6 +269,13 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                          "escalation is included and counts as not delivered",
                      "merge_rate_of_terminal": round(len(merged) / len(terminal), 4) if terminal else None},
         "terminal_reasons": dict(sorted(reasons.items())),
+        "cohorts": {"merged": len(merged),
+                    "in_flight": sum(r["terminal_reason"] == "pending" for r in records),
+                    "closed_unmerged": sum(r["terminal_reason"] == "closed-unmerged" for r in records),
+                    "no_pull_request": sum(r["terminal_reason"] == "no-pr" for r in records),
+                    "window": {"since": since, "until": until},
+                    "note": "Cohorts are reported separately with the request window; "
+                            "in-flight work is not part of the terminal denominator."},
         "time_to_merge_hours": {"count": len(time_to_merge),
                                 "median": percentile(time_to_merge, 0.5),
                                 "p95": percentile(time_to_merge, 0.95)},
@@ -307,7 +314,15 @@ def markdown(report):
              f"Window: {report['since']} to {report['until']} (inclusive)", ""]
     c = report["cohort"]
     lines += ["## Cohort", f"- Eligible issues: {c['eligible_issues']}",
-              f"- With PR: {c['with_pr']}; without PR: {c['without_pr']}", ""]
+              f"- With PR: {c['with_pr']}; without PR: {c['without_pr']}"]
+    cohorts = report.get("cohorts")
+    if cohorts:
+        lines += [f"- Merged: {cohorts['merged']}; in flight: {cohorts['in_flight']}; "
+                  f"closed unmerged: {cohorts['closed_unmerged']}; "
+                  f"no pull request: {cohorts['no_pull_request']}",
+                  f"- Window: {cohorts['window']['since']} to {cohorts['window']['until']}. "
+                  f"{cohorts['note']}"]
+    lines += [""]
     o = report["outcomes"]
     lines += ["## Outcomes", f"- Merged: {o['merged']}",
               f"- Closed unmerged: {o['closed_unmerged']}",
