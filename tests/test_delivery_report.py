@@ -74,6 +74,22 @@ class MergePolicy(unittest.TestCase):
         latest = report.latest_per_stage(rows)
         self.assertEqual(latest["implementation"]["status"], "succeeded")
 
+    def test_terminal_job_settles_a_started_summary_of_the_same_run(self):
+        rows = [record(stage="ci-remediation", run_id=100, status="started"),
+                record(stage="ci-remediation", run_id=100, job="Validate and re-export",
+                       status="failed", reason="github job conclusion: failure", sequence=2)]
+        latest = report.latest_per_stage(rows)
+        self.assertEqual(latest["ci-remediation"]["status"], "failed")
+        self.assertEqual(latest["ci-remediation"]["job"], "Validate and re-export")
+        # A newer retry is not hidden by the older terminal job.
+        rows.append(record(stage="ci-remediation", run_id=101, status="started", sequence=3))
+        self.assertEqual(report.latest_per_stage(rows)["ci-remediation"]["status"], "started")
+
+    def test_terminal_job_cannot_replace_an_explicit_success(self):
+        rows = [record(stage="ci-remediation", run_id=100, status="succeeded"),
+                record(stage="ci-remediation", run_id=100, job="late detail", status="failed")]
+        self.assertEqual(report.latest_per_stage(rows)["ci-remediation"]["status"], "succeeded")
+
     def test_prune_is_bounded_and_retains_stage_summaries(self):
         rows = [record(run_id=i, sequence=i) for i in range(1, 500)]
         rows.append(record(run_id=1, status="blocked", stage="merge", sequence=999))

@@ -147,16 +147,28 @@ def merge_record(records, incoming):
 
 
 def latest_per_stage(records):
-    latest = {}
+    summaries, terminal_jobs = {}, {}
     for record in records:
-        # Run-level and explicit stage records summarise a stage; individual
-        # job records are detail only.
         if record.get("job"):
+            # A failed/cancelled job is terminal evidence for its run. Keep it
+            # available in case the run-level summary is still nonterminal.
+            if (record.get("status") in ("failed", "cancelled")
+                    and record_authority(record) >= 5):
+                current = terminal_jobs.get(record["stage"])
+                if current is None or record_priority(record) > record_priority(current):
+                    terminal_jobs[record["stage"]] = record
             continue
-        current = latest.get(record["stage"])
+        current = summaries.get(record["stage"])
         if current is None or record_priority(record) > record_priority(current):
-            latest[record["stage"]] = record
-    return latest
+            summaries[record["stage"]] = record
+    for stage_name, job in terminal_jobs.items():
+        summary = summaries.get(stage_name)
+        # Only settle a nonterminal summary of the SAME execution. A newer
+        # retry keeps precedence, and an explicit success is never replaced.
+        if (summary is not None and run_key(job) == run_key(summary)
+                and summary.get("status") in ("queued", "waiting", "started")):
+            summaries[stage_name] = job
+    return summaries
 
 
 def explicit_outcomes(records):
