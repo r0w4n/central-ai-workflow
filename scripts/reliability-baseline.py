@@ -157,22 +157,86 @@ def terminal_reason(pr, facts):
     return "pending"
 
 
+def run_minutes(run):
+    if run.get("status") != "completed":
+        return None
+    start = run.get("run_started_at") or run.get("created_at")
+    duration = hours(start, run.get("updated_at"))
+    return None if duration is None else duration * 60
+
+
 def workflow_minutes(runs, ai_pattern):
     total, ai = 0.0, 0.0
     for run in runs:
-        if run.get("status") != "completed":
+        minutes = run_minutes(run)
+        if minutes is None:
             continue
-        start = run.get("run_started_at") or run.get("created_at")
-        duration = hours(start, run.get("updated_at"))
-        if duration is None:
-            continue
-        minutes = duration * 60
         total += minutes
         if ai_pattern.search(run.get("name") or ""):
             ai += minutes
     return {"total_runner_minutes": round(total, 1),
             "ai_system_runner_minutes": round(ai, 1),
             "control_plane_share": round(ai / total, 4) if total else None}
+
+
+TASK_TITLE = re.compile(r"^AI task (issue|PR) #([1-9][0-9]*)$")
+
+
+def run_matches_pr(run, pr, issue):
+    """Whether a run can be attributed to this PR without guessing."""
+    if run.get("head_branch") == f"ai/issue-{issue}":
+        return True
+    if any(isinstance(row, dict) and row.get("number") == pr
+           for row in run.get("pull_requests") or []):
+        return True
+    match = TASK_TITLE.match(run.get("display_title") or "")
+    return bool(match and ((match[1] == "issue" and int(match[2]) == issue)
+                           or (match[1] == "PR" and int(match[2]) == pr)))
+
+
+def attribute_test_evidence(evidence, records, runs, ai_pattern, mapping):
+    """Attribute observed AI runner time to failing test signatures.
+
+    Mapping an artifact label to a PR is caller-supplied. Attribution is an
+    observation (the PR had both this failure and this AI work), never proof
+    that the remediation was caused by the signature. Wall-clock minutes are
+    estimates, not billing, and unattributed time stays separate.
+    """
+    by_pr = {row["pr"]: row for row in records if row["pr"] is not None}
+    rows = []
+    attributed_minutes = 0.0
+    attributed_attempts = 0
+    for test in evidence["tests"]:
+        if test["final"] != "failed" and test["classification"] != "failure-to-pass":
+            continue
+        prs = sorted({int(mapping[label]) for label in test["labels"]
+                      if label in mapping and mapping[label].isdigit()})
+        unmapped = sorted(label for label in test["labels"] if label not in mapping)
+        minutes, attempts, unknown_prs = 0.0, 0, []
+        for number in prs:
+            record = by_pr.get(number)
+            if record is None:
+                unknown_prs.append(number)
+                continue
+            attempts += record["facts"]["remediation_attempts"]
+            minutes += sum(value for run in runs
+                           if run_matches_pr(run, number, record["issue"])
+                           and ai_pattern.search(run.get("name") or "")
+                           and (value := run_minutes(run)) is not None)
+        attributed_minutes += minutes
+        attributed_attempts += attempts
+        rows.append({"test": test["test"], "project": test["project"], "prs": prs,
+                     "unmapped_labels": unmapped, "unknown_prs": unknown_prs,
+                     "remediation_attempts": attempts,
+                     "ai_runner_minutes": round(minutes, 1),
+                     "classification": test["classification"]})
+    total_ai = workflow_minutes(runs, ai_pattern)["ai_system_runner_minutes"] or 0
+    return {"per_test": rows,
+            "attributed_ai_runner_minutes": round(attributed_minutes, 1),
+            "unattributed_ai_runner_minutes": round(max(0, total_ai - attributed_minutes), 1),
+            "attributed_remediation_attempts": attributed_attempts,
+            "note": "Label-to-PR mapping is caller supplied; minutes are wall-clock estimates, "
+                    "not billing. Co-occurrence is not causation, and unattributed time is separate."}
 
 
 def summarise(records, runs, ai_pattern, since, until, repo):
@@ -297,6 +361,12 @@ def markdown(report):
                       f"{row['affected_prs']} | {row['classification']} |" for row in ranked]
         else:
             lines.append("- No failing test identities in the supplied evidence.")
+        attribution = evidence.get("attribution")
+        if attribution:
+            lines += [f"- Attributed AI runner minutes (estimate): {attribution['attributed_ai_runner_minutes']}; "
+                      f"unattributed: {attribution['unattributed_ai_runner_minutes']}; "
+                      f"attributed remediation attempts: {attribution['attributed_remediation_attempts']}",
+                      f"- {attribution['note']}"]
         lines += ["- A shared failure is a suspicion of a common cause, not proof; "
                   "list-reporter evidence carries no revision identity.", ""]
     lines += ["## Unknowns", *[f"- {k}: {v}" for k, v in report["unknown"].items()],
@@ -348,6 +418,8 @@ def main():
     parser.add_argument("--output", help="Write JSON here; Markdown goes to stdout")
     parser.add_argument("--test-results", action="append", default=[], metavar="DIR",
                         help="Hosted test-evidence artifact directory; repeatable, its name is the label")
+    parser.add_argument("--test-results-pr", action="append", default=[], metavar="LABEL=PR",
+                        help="Map an artifact label to a pull-request number for explicit attribution")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
         parser.error("Expected owner/repository")
@@ -359,7 +431,16 @@ def main():
     report = summarise(records, runs, re.compile(args.ai_workflow_regex),
                        args.since, args.until, args.repo)
     if args.test_results:
-        report["test_evidence"] = test_results.collect(args.test_results)
+        evidence = test_results.collect(args.test_results)
+        mapping = {}
+        for row in args.test_results_pr:
+            label, separator, number = row.partition("=")
+            if not separator or not label or not number.isdigit():
+                parser.error("--test-results-pr expects LABEL=PR")
+            mapping[label] = number
+        evidence["attribution"] = attribute_test_evidence(
+            evidence, records, runs, re.compile(args.ai_workflow_regex), mapping)
+        report["test_evidence"] = evidence
     print(markdown(report))
     if args.output:
         Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
