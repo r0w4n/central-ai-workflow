@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Trusted, text-only adversarial review orchestration. Never execute PR code."""
+import copy
 import hashlib
 import json
 import os
@@ -850,14 +851,24 @@ def safe_identity(value, limit=48):
 
 
 def normalise_prior_ids(obj, previous):
-    """Drop a redundant prior_id when exact text already retains the identity.
+    """Drop identity claims that add no safety.
 
-    A prior_id only claims continuity. If the row's derived identity already
-    exists in the prior assessment, the claim adds no safety and a cosmetic
-    error should not reject the whole review. Non-redundant invalid claims are
-    left for a precise rejection and repair.
+    An empty prior_id claims nothing, and a prior_id whose identity is already
+    retained by exact text duplicates that retention. Neither may reject the
+    whole review; non-empty, non-redundant invalid claims stay for a precise
+    rejection and repair.
     """
-    if not isinstance(previous, dict) or not isinstance(obj, dict):
+    if not isinstance(obj, dict):
+        return obj
+    for key in ("requirements", "findings"):
+        rows = obj.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if (isinstance(row, dict) and isinstance(row.get("prior_id"), str)
+                    and not row["prior_id"].strip()):
+                row.pop("prior_id", None)
+    if not isinstance(previous, dict):
         return obj
     old_criteria = {row.get("id") for row in previous.get("criteria", [])
                     if isinstance(row, dict) and isinstance(row.get("id"), str)}
@@ -985,11 +996,72 @@ def result(text, expected_paths, manual_criteria=None, repository=None, previous
         obj["verdict"] = "pass"
     return obj
 
+def repair_identity(key, row):
+    """Content identity used to align a repaired row with the original report."""
+    if not isinstance(row, dict):
+        return None
+    try:
+        return (assessments.criterion_id(row) if key == "requirements"
+                else assessments.finding_id(row))
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def merge_repair(previous, repaired):
+    """Restore rows a repair omitted.
+
+    The repair contract is to copy every field the diagnostic did not name from
+    the original rejected report. When the model returns only an ordered subset
+    of rows, the omitted rows are exactly the original bytes: restoring them is
+    deterministic and cannot change anything the model actually returned. Any
+    reordered, duplicate or unrelated row leaves the candidate untouched so the
+    existing validator rejects it instead of guessing.
+    """
+    if not isinstance(previous, dict) or not isinstance(repaired, dict):
+        return repaired
+    merged = dict(repaired)
+    for key in ("requirements", "findings"):
+        old_rows, new_rows = previous.get(key), repaired.get(key)
+        if not isinstance(old_rows, list) or not isinstance(new_rows, list):
+            continue
+        identities = [repair_identity(key, row) for row in old_rows]
+        if None in identities or len(set(identities)) != len(identities):
+            continue
+        kept, cursor, aligned = [], 0, True
+        for row in new_rows:
+            ident = repair_identity(key, row)
+            while cursor < len(identities) and identities[cursor] != ident:
+                cursor += 1
+            if ident is None or ident in kept or cursor == len(identities):
+                aligned = False
+                break
+            kept.append(ident)
+            cursor += 1
+        if not aligned or len(kept) == len(identities):
+            continue
+        restored, cursor = [], 0
+        for row in new_rows:
+            ident = repair_identity(key, row)
+            while identities[cursor] != ident:
+                restored.append(copy.deepcopy(old_rows[cursor]))
+                cursor += 1
+            restored.append(row)
+            cursor += 1
+        restored.extend(copy.deepcopy(old_rows[cursor:]))
+        merged[key] = restored
+    return merged
+
+
 def validate_repair(previous, repaired, paths, history=None):
     """A format repair must not silently discard prior assessments or findings."""
-    obj = result(repaired, paths, previous=history)
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
+    try:
+        candidate = json.loads(repaired)
+    except json.JSONDecodeError as exc:
+        raise ReviewPolicyError("Review result must be valid JSON") from exc
+    obj = result(json.dumps(merge_repair(old, candidate), separators=(",", ":")),
+                 paths, previous=history)
     # A repair must not turn explicit uncertainty or an invalid verdict into approval.
     require(old.get("verdict") == "pass" or obj["verdict"] != "pass",
             "Repair cannot promote a prior non-pass verdict")

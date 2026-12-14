@@ -357,6 +357,14 @@ assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports m
   'stage: merge'
 assert_in "$root/.github/workflows/adversarial-review.yml" "the review worker reconciles its execution" \
   'Reconcile independent review worker execution'
+assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is preserved only on failure" \
+  'if: failure\(\)'
+assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is short-lived" \
+  'name: adversarial-rejected-\$\{\{ github.run_id \}\}'
+assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output excludes the review context" \
+  'review-output/result\.json'
+assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output keeps one-day retention" \
+  'retention-days: 1'
 assert_in "$root/.github/workflows/sync-ready-prs.yml" "branch synchronisation reports meaningful outcomes" \
   'Report branch synchronisation outcome'
 assert_in "$root/.github/workflows/reconcile-review.yml" "recovery reports reconciliation and merge" \
