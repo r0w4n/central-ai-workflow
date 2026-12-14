@@ -73,7 +73,8 @@ Defaults (validated, not service guarantees), overridable per caller:
 | --- | --- | --- |
 | Unacknowledged owner command | 5 min | Automation, else owner |
 | Idle admitted work / failed CI without a decision / green CI without review | 15 min | Automation |
-| Missed reconciler or watchdog heartbeat | 20 min | On-call owner / external observer |
+| Missed reconciler heartbeat | 20 min | On-call owner / external observer |
+| Missed watchdog heartbeat | 90 min (30 min cadence) | On-call owner / external monitor |
 | Unresolved stall surfaced as escalation | 60 min | Owner |
 
 Automation owns recovery and escalation while `owner="automation"`. Owner
@@ -170,7 +171,8 @@ maximum 10):
 - Post one durable outcome record for an ineligible or orphaned owner command
   (`central-ai-obligation-outcome`), so the command is no longer silent.
 - Post one escalation record for other actionable obligations that cannot be
-  reconciled (`central-ai-obligation-escalated`).
+  reconciled (`central-ai-obligation-outcome` with `state=escalated`; the
+  legacy `central-ai-obligation-escalated` marker is still recognised).
 - Optionally request an existing recovery workflow (`--dispatch-workflow`) for
   eligible orphaned review work. Dispatch is skipped while that workflow has an
   active run, so duplicate scans cannot create a retry storm; the workflow then
@@ -206,7 +208,7 @@ Three independent reusable workflows, each with a caller in `examples/`:
 
 | Workflow | Trigger | Permissions |
 | --- | --- | --- |
-| `delivery-watchdog.yml` | Schedule (default every 6 hours) | Read-only audit |
+| `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
 | `delivery-watchdog-recovery.yml` | Owner `workflow_dispatch` only | Issues/PRs/actions write, serialised |
 

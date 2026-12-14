@@ -248,12 +248,14 @@ def aggregate_reports(entries):
                          "actionable": 0, "obligations": 0, "heartbeat": {}})
             unknowns.append({"repository": repository, "unknown": "report unavailable"})
             continue
-        if report.get("repository") != repository:
+        mismatched = report.get("repository") != repository
+        if mismatched:
             unknowns.append({"repository": repository,
                              "unknown": f"report belongs to {report.get('repository')}"})
         summary = report.get("summary") or {}
-        rows.append({"repository": repository, "healthy": bool(summary.get("healthy")),
-                     "degraded": bool(summary.get("degraded")),
+        rows.append({"repository": repository,
+                     "healthy": bool(summary.get("healthy")) and not mismatched,
+                     "degraded": bool(summary.get("degraded")) or mismatched,
                      "actionable": int(summary.get("actionable") or 0),
                      "obligations": int(summary.get("obligations") or 0),
                      "heartbeat": {name: beat.get("state") for name, beat
@@ -299,7 +301,7 @@ def recovery_plan(report):
     """Bounded, idempotent actions for the authorised recovery pass."""
     plan = []
     for row in report["obligations"]:
-        if row["state"] not in liveness.ACTIONABLE or row["state"] == "escalated":
+        if row["state"] not in liveness.ACTIONABLE:
             continue
         if row["kind"] == "command" and not row["eligible"]:
             action = "acknowledge-terminal-outcome"
@@ -311,11 +313,13 @@ def recovery_plan(report):
                      "repository": row["repository"], "number": row["number"],
                      "owner": row["owner"], "state": row["state"],
                      "next_action": row["next_action"], "evidence": row["evidence"],
-                     "idempotency_key": row["id"]})
+                     "blocker": row["blocker"], "idempotency_key": row["id"]})
     return sorted(plan, key=lambda row: row["obligation"])
 
 
 def outcome_body(row, state):
+    if "-->" in row["obligation"] or "\n" in row["obligation"]:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
     heading = ("AI command not executed" if state == "rejected"
                else "AI delivery obligation: owner attention required")
     lines = [f"<!-- central-ai-obligation-outcome obligation={row['obligation']} state={state} -->",
@@ -324,6 +328,9 @@ def outcome_body(row, state):
              f"- Obligation: `{row['obligation']}`",
              f"- Owner: {row['owner']}",
              f"- State observed: {row['state']}"]
+    detail = (row.get("blocker") or {}).get("detail")
+    if detail:
+        lines.insert(3, f"- Blocker: {detail}")
     links = [link for link in row.get("evidence") or [] if str(link).startswith("https://")]
     if links:
         lines += ["", "Evidence:"] + [f"- {link}" for link in links[:5]]
@@ -331,10 +338,22 @@ def outcome_body(row, state):
     return "\n".join(lines)
 
 
-def existing_outcome(comments, obligation):
+TERMINAL_OUTCOME_STATES = frozenset(("rejected", "held", "escalated", "completed"))
+
+
+def existing_outcome(comments, obligation, intended=None):
+    """A terminal record, or the exact record about to be written, is enough.
+
+    Non-terminal acknowledgements never suppress a later terminal outcome or a
+    recovery dispatch.
+    """
     for comment in comments or []:
-        match = liveness.OUTCOME.match(liveness.marker(comment))
-        if match and match[1] == obligation:
+        first = liveness.marker(comment)
+        match = liveness.OUTCOME.match(first) or liveness.OBLIGATION_ESCALATION.match(first)
+        if not (match and match[1] == obligation):
+            continue
+        state = match[2] if match.re is liveness.OUTCOME else "escalated"
+        if state in TERMINAL_OUTCOME_STATES or state == intended:
             return True
     return False
 
@@ -346,18 +365,24 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
     has no writer, and a duplicate scan is provably a no-op. The caller owns
     repository scoping and trusted credentials.
     """
+    max_actions = min(max_actions, 10)
     done = []
     for row in plan:
         if len(done) >= max_actions:
             break
-        if existing_outcome(read_comments(row), row["obligation"]):
-            continue
-        if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
-            outcome = dispatch(row)
-        else:
-            state = "rejected" if row["action"] == "acknowledge-terminal-outcome" else "escalated"
-            write(row, outcome_body(row, state))
-            outcome = f"wrote-{state}"
+        state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
+                 else "escalated")
+        intended = None if row["action"] == "reconcile-existing-recovery" else state
+        try:
+            if existing_outcome(read_comments(row), row["obligation"], intended):
+                continue
+            if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
+                outcome = dispatch(row)
+            else:
+                write(row, outcome_body(row, state))
+                outcome = f"wrote-{state}"
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            outcome = "failed: " + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "result": outcome})
     return done
@@ -373,9 +398,10 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             raise ValueError("Recovery target is outside this repository")
         key = (row["repository"], row["number"])
         if key not in cache:
-            cache[key] = [c for page in review.pages(
-                f"repos/{row['repository']}/issues/{row['number']}/comments?per_page=100")
-                for c in page]
+            cache[key] = liveness.trusted_comments(
+                [c for page in review.pages(
+                    f"repos/{row['repository']}/issues/{row['number']}/comments?per_page=100")
+                 for c in page], row["repository"], row["number"])
         return cache[key]
 
     def write(row, body):
@@ -386,13 +412,22 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
 
     dispatch = None
     if dispatch_workflow:
+        dispatched = set()
+
         def dispatch(row):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", dispatch_workflow):
+                raise ValueError("Invalid dispatch workflow")
+            if dispatch_workflow in dispatched:
+                return "deduplicated-this-run"
             if row["repository"] != repository:
                 raise ValueError("Recovery target is outside this repository")
             runs = workflow_runs(review.pages(
                 f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
                 return "deduplicated-active"
+            # Record intent before the POST: an ambiguous response must not
+            # cause a second dispatch later in the same run.
+            dispatched.add(dispatch_workflow)
             review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
             return "dispatched"
@@ -454,7 +489,8 @@ def main(argv=None):
             raise ValueError("Replayed observation must include now")
     else:
         observation = collect(args.limit)
-    mode = "recover-plan" if args.mode in ("recover-plan", "recover") else "audit"
+    mode = ("recover" if args.mode == "recover" and args.confirm
+            else "recover-plan" if args.mode in ("recover-plan", "recover") else "audit")
     report = liveness.audit(observation, thresholds, mode=mode)
     if args.mode in ("recover-plan", "recover"):
         report["recovery_plan"] = recovery_plan(report)

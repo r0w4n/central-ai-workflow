@@ -4,7 +4,7 @@
 name: Delivery liveness
 on:
   schedule:
-    - cron: '13 */6 * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 permissions: {}
 jobs:

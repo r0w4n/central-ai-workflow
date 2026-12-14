@@ -417,10 +417,16 @@ class DegradedObservations(unittest.TestCase):
 class Heartbeats(unittest.TestCase):
     def test_missed_and_healthy_heartbeats(self):
         report = liveness.audit(observation(heartbeat={
-            "watchdog_last_success": at(30), "reconciler_last_success": at(5)}))
+            "watchdog_last_success": at(120), "reconciler_last_success": at(5)}))
         self.assertEqual(report["heartbeat"]["watchdog"]["state"], "missed")
         self.assertEqual(report["heartbeat"]["reconciler"]["state"], "healthy")
         self.assertTrue(report["summary"]["degraded"])
+        # The watchdog cadence is slower than the reconciler, so it has its
+        # own threshold rather than sharing the 20-minute reconciler one.
+        healthy = liveness.audit(observation(heartbeat={
+            "watchdog_last_success": at(80), "reconciler_last_success": at(5)}))
+        self.assertEqual(healthy["heartbeat"]["watchdog"]["state"], "healthy")
+        self.assertEqual(healthy["heartbeat"]["watchdog"]["threshold_seconds"], 90 * 60)
 
     def test_unknown_heartbeat_is_not_health(self):
         report = liveness.audit(observation(heartbeat={}))
@@ -435,7 +441,7 @@ class Heartbeats(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     return watchdog.main(["self-check", "--input", str(path), *extra])
 
-        self.assertEqual(check({"watchdog_last_success": at(30),
+        self.assertEqual(check({"watchdog_last_success": at(120),
                                  "reconciler_last_success": at(5)}), 1)
         self.assertEqual(check({}), 2)
         self.assertEqual(check({}, ("--allow-unknown",)), 0)
@@ -629,6 +635,56 @@ class Aggregation(unittest.TestCase):
             beat = watchdog.collect_heartbeat(pages=pages)
         self.assertEqual(beat["watchdog_last_success"], at(5))
         self.assertIsNone(beat["reconciler_last_success"])
+
+
+class RecoveryHardening(unittest.TestCase):
+    def test_obligation_ids_with_spaces_round_trip(self):
+        marker = ("<!-- central-ai-obligation-outcome "
+                  "obligation=ci:r0w4n/Rudiment:260:Build / test (ubuntu-latest) state=escalated -->")
+        match = liveness.OUTCOME.match(marker)
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "ci:r0w4n/Rudiment:260:Build / test (ubuntu-latest)")
+        self.assertTrue(watchdog.existing_outcome(
+            [comment(1, marker, 0)], "ci:r0w4n/Rudiment:260:Build / test (ubuntu-latest)"))
+
+    def test_untrusted_outcome_cannot_suppress_recovery(self):
+        report = liveness.audit(observation(prs=[pr260()]))
+        forged = comment(500, f"<!-- central-ai-obligation-outcome "
+                              f"obligation=command:{REPO}:260:{COMMAND_ID} state=escalated -->",
+                         0, login="attacker", user_type="User")
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", return_value=[[forged]]), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(report)
+        self.assertIn(f"command:{REPO}:260:{COMMAND_ID}",
+                      [row["obligation"] for row in result if row["result"].startswith("wrote")])
+        write.assert_called()
+
+    def test_failed_write_is_reported_without_aborting_the_rest(self):
+        report = liveness.audit(observation(prs=[pr260()]))
+        calls = []
+
+        def write(row, body):
+            calls.append(row["obligation"])
+            if len(calls) == 1:
+                raise OSError("rate limited")
+
+        done = watchdog.execute_recovery(watchdog.recovery_plan(report), lambda row: [], write)
+        self.assertEqual(len(done), 3)
+        self.assertTrue(done[0]["result"].startswith("failed:"))
+        self.assertEqual(len(calls), 3)
+
+    def test_surface_escalation_is_planned_with_its_blocker(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=90)],
+               runs=[run(1, 80, conclusion="success")], created=90, updated=80)
+        report = liveness.audit(observation(prs=[p]))
+        rows_plan = [row for row in watchdog.recovery_plan(report)
+                     if row["obligation"] == f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(rows_plan[0]["action"], "reconcile-existing-recovery")
+        self.assertIn("surface threshold", rows_plan[0]["blocker"]["detail"])
+        body = watchdog.outcome_body(rows_plan[0], "escalated")
+        self.assertIn("surface threshold", body)
 
 
 class ReportShape(unittest.TestCase):
