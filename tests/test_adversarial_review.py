@@ -519,7 +519,9 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('deadline=$((SECONDS + 1800))', workflow)
         self.assertIn('remaining=$((deadline - SECONDS))', workflow)
         self.assertIn('timeout "$remaining" env -i', workflow)
-        self.assertIn('for attempt in 1 2 3; do', workflow)
+        self.assertIn('for attempt in 1 2 3 4; do', workflow)
+        self.assertIn('starting one fresh bounded review with the original task', workflow)
+        self.assertIn('review-prompt-original', workflow)
         self.assertIn('CENTRAL_REVIEW_ATTEMPT schema=1 attempt=$1 model=$2 repair=$3 outcome=$4', workflow)
         # Repair keeps the selected model; no automatic paid fallback.
         self.assertNotIn("model='opencode-go/glm-5.3#high'", workflow)

@@ -132,10 +132,10 @@ class ReportTests(unittest.TestCase):
             "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=2 "
             "model=opencode-go/subq-savant-1.4-free repair=true outcome=valid",
             "agent: CENTRAL_REVIEW_ATTEMPT schema=1 attempt=1 model=bad model repair=false outcome=valid",
-            "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=3 model=x repair=false outcome=valid",
+            "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=3 model=x repair=true outcome=valid",
         ])
         rows = compare.parse_review_attempts(log)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 3)
         summary = compare.review_validity(rows, [
             {"mode": "review", "attempt": 1, "model": "opencode-go/subq-savant-1.4-free",
              "stream_seconds": 10.0},

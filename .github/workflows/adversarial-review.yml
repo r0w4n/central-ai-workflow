@@ -361,9 +361,12 @@ jobs:
           attempt_record() {
             echo "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=$1 model=$2 repair=$3 outcome=$4"
           }
-          for attempt in 1 2 3; do
+          cp "$RUNNER_TEMP/review-prompt" "$RUNNER_TEMP/review-prompt-original"
+          for attempt in 1 2 3 4; do
             repair=false
-            [ "$attempt" -ge 2 ] && repair=true
+            [ "$attempt" -ge 2 ] && [ "$attempt" -le 3 ] && repair=true
+            prompt_file="$RUNNER_TEMP/review-prompt"
+            [ "$attempt" -eq 4 ] && prompt_file="$RUNNER_TEMP/review-prompt-original"
             remaining=$((deadline - SECONDS))
             if [ "$remaining" -le 0 ]; then
               echo "exit_code=124" >> "$GITHUB_OUTPUT"
@@ -371,7 +374,7 @@ jobs:
             fi
             rm -f "$REVIEW_OUT/result.json"
             set +e
-            timeout "$remaining" env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" CENTRAL_AI_WORKFLOW=true AI_TASK_MODE=review OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "$RUNNER_TEMP/review-prompt")" > "$RUNNER_TEMP/review-events.jsonl" &
+            timeout "$remaining" env -i PATH="$PATH" HOME="$RUNNER_TEMP/reviewer-home" CENTRAL_AI_WORKFLOW=true AI_TASK_MODE=review OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"external_directory","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"allow"}],"update":"disable"}' OPENCODE_DISABLE_PROJECT_CONFIG=true OPENCODE_DISABLE_AUTOUPDATE=true opencode run --archived --format json --model "$model" "$(cat "${prompt_file}")" > "$RUNNER_TEMP/review-events.jsonl" &
             review_pid=$!
             elapsed=0
             while kill -0 "$review_pid" 2>/dev/null; do
@@ -395,7 +398,7 @@ jobs:
             # Event-policy violations are terminal; never retry prohibited tools.
             python3 "$REVIEW_WORKSPACE/../review-input/parse_events.py" "$RUNNER_TEMP/review-events.jsonl" "$REVIEW_OUT/result.json"
             validation_args=("$REVIEW_WORKSPACE/manifest.json" "$REVIEW_OUT/result.json")
-            if [ "$attempt" -ge 2 ]; then
+            if [ "$attempt" -ge 2 ] && [ "$attempt" -le 3 ]; then
               validation_args+=("$REVIEW_WORKSPACE/repo/.central-review/previous-result.json")
             fi
             if validation_error="$(python3 "$REVIEW_WORKSPACE/../review-input/review.py" validate-local "${validation_args[@]}" 2>&1)"; then
@@ -420,9 +423,13 @@ jobs:
             fi
             printf '%s\n' "$validation_error"
             attempt_record "$attempt" "$model" "$repair" invalid
-            if [ "$attempt" -eq 3 ] || [ "$((deadline - SECONDS))" -lt 60 ]; then
+            if [ "$attempt" -eq 4 ] || [ "$((deadline - SECONDS))" -lt 60 ]; then
               echo "exit_code=1" >> "$GITHUB_OUTPUT"
               exit 1
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::Repair did not converge; starting one fresh bounded review with the original task."
+              continue
             fi
             echo "::warning::Review schema invalid; attempting targeted repair $((attempt - 1)) of 2 within the original deadline."
             # Preserve the ORIGINAL rejected candidate as the validation
