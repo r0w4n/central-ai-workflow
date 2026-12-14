@@ -174,6 +174,22 @@ class EventRecovery(unittest.TestCase):
         self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
         self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
 
+    def test_base_advance_supersedes_handover_and_reserves_one_fresh_review(self):
+        hub = GitHub()
+        sha, base = hub.p["head"]["sha"], hub.p["base"]["sha"]
+        hub.comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                    f"<!-- central-ai-handover-pending head={sha} base={base} request=7 "
+                    f"claim=8 round=1 digest={'d' * 64} merge=1 -->")
+        # The merge gate deferred on a moved base; synchronisation produced a new
+        # head/base. The old handover is snapshot-bound and cannot authorise it.
+        hub.p["head"]["sha"] = "9" * 40
+        hub.p["base"]["sha"] = "8" * 40
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+        # The resulting review is for the new snapshot: exactly one, no duplicate.
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+
     def test_reservation_reports_waiting_and_duplicate_wakeup_reports_nothing_new(self):
         hub = GitHub()
         with patch.object(reconcile, "report_delivery") as reported:
