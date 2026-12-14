@@ -2197,6 +2197,51 @@
         "Close PR"
       ],
       "status": "untested"
+    },
+    {
+      "id": "INT-CI-008",
+      "area": "continuous-integration",
+      "title": "An identical test failure across PRs defers duplicate remediation",
+      "purpose": "One shared failure must not start an independent coding agent on every affected PR.",
+      "preconditions": [
+        "Two open AI PRs fail the same structured test signature",
+        "The first remediation is active"
+      ],
+      "trigger": "CI failure completion on the second PR",
+      "inputs": {
+        "shared_failure": "same test identity and normalised failure mode"
+      },
+      "expected": [
+        "The first PR starts bounded remediation",
+        "The second records one observable pause naming the first PR",
+        "No second coding agent starts while the first episode is active",
+        "After the first episode ends the second re-evaluates normally"
+      ],
+      "success": [
+        "Pause comment names the active source PR",
+        "A later run dispatches with a per-test signature set",
+        "No check is marked green and no merge occurs"
+      ],
+      "failure": [
+        "Both PRs start independent agents for the same unchanged failure",
+        "The wait persists after the source episode ends"
+      ],
+      "evidence": [
+        "Pause comment URL",
+        "Both remediation run URLs"
+      ],
+      "cleanup": [
+        "Revert the controlled failure",
+        "Close scratch PRs and issues"
+      ],
+      "status": "passed",
+      "candidate_sha": "4251f703cef8a066119a2417f3923de85fbba7c2",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/pull/32#issuecomment-7693405965",
+        "https://github.com/r0w4n/central-integration/pull/33#issuecomment-7693394790",
+        "https://github.com/r0w4n/central-integration/actions/runs/49253445464"
+      ],
+      "notes": "A separate dispatch defect (undeclared remediation_run_id) was found and fixed as Central #195 before correlation could be observed."
     }
   ]
 }
