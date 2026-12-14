@@ -18,8 +18,8 @@ jobs:
     uses: ./.github/workflows/delivery-watchdog-observer.yml
     with:
       approved_base: main
-      watchdog_workflow: Central AI liveness
-      reconciler_workflow: Reconcile Central AI reviews
+      watchdog_workflow: central-ai-liveness.yml
+      reconciler_workflow: central-ai-reconciliation.yml
       # Keep both thresholds above their caller cadence: reconciliation sweeps
       # hourly and the audit runs every 30 minutes.
       watchdog_stale_seconds: 5400
