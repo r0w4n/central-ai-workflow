@@ -1,0 +1,83 @@
+name: Central AI recovery
+
+# Owner-dispatched recovery that executes a validated Central revision instead
+# of the candidate on main (#237). The revision is identified by a protected
+# known-good/* tag matching the admin-owned CENTRAL_KNOWN_GOOD_SHA repository
+# variable. This workflow can itself be dispatched at the known-good ref, so a
+# broken candidate on main cannot disable recovery.
+on:
+  workflow_dispatch:
+    inputs:
+      known_good_ref:
+        description: Known-good tag to execute (known-good/<name>)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: central-ai-recovery
+  cancel-in-progress: false
+  queue: single
+
+jobs:
+  recover:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+      startsWith(github.ref, 'refs/tags/known-good/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out the known-good revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.known_good_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify the known-good release authority
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
+          PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}
+          WORKFLOW: central-ai-scheduler.yml
+        run: |
+          set -euo pipefail
+          [[ "${KNOWN_GOOD_REF}" =~ ^known-good/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+            echo "::error::known_good_ref must match known-good/<name>"
+            exit 1
+          }
+          REF_DATA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${KNOWN_GOOD_REF}")" || {
+            echo "::error::known-good tag ${KNOWN_GOOD_REF} does not exist"
+            exit 1
+          }
+          REF_SHA="$(jq -r '.object.sha' <<<"${REF_DATA}")"
+          if [ "$(jq -r '.object.type' <<<"${REF_DATA}")" = tag ]; then
+            REF_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${REF_SHA}" --jq '.object.sha')"
+          fi
+          MAIN_TIP="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+          ANCESTOR=false
+          STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${REF_SHA}...${MAIN_TIP}" --jq '.status')"
+          if [ "${STATUS}" = ahead ] || [ "${STATUS}" = identical ]; then
+            ANCESTOR=true
+          fi
+          python3 scripts/central-maintenance/release.py verify \
+            --ref "${KNOWN_GOOD_REF}" --ref-sha "${REF_SHA}" \
+            --pinned-sha "${PINNED_SHA}" --main-tip "${MAIN_TIP}" \
+            --ancestor-ok "${ANCESTOR}"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/${WORKFLOW}?ref=${REF_SHA}" \
+            >/dev/null || {
+            echo "::error::${WORKFLOW} does not exist at ${KNOWN_GOOD_REF}"
+            exit 1
+          }
+      - name: Dispatch the known-good scheduler
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
+        run: |
+          set -euo pipefail
+          gh workflow run central-ai-scheduler.yml \
+            --repo "${GITHUB_REPOSITORY}" --ref "${KNOWN_GOOD_REF}" \
+            -f dry_run=false
