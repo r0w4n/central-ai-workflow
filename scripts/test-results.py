@@ -92,43 +92,84 @@ def parse_qa_report(path, text):
     return records, meta
 
 
-def classify(rows):
+def meta_for(metadata, label):
+    value = (metadata or {}).get(label)
+    return value if isinstance(value, dict) else {}
+
+
+def classify(rows, metadata=None):
     by_label = {}
     for row in rows:
         by_label.setdefault(row["label"], []).append(row)
     labels = sorted(by_label)
-    failure_to_pass, persistent = [], []
-    max_attempts = 0
-    for label in labels:
-        sequence = [row["status"] for row in sorted(by_label[label], key=lambda row: row["attempt"])]
-        max_attempts = max(max_attempts, len(sequence))
-        if any(before == "failed" and after == "passed"
-               for before, after in zip(sequence, sequence[1:])):
-            failure_to_pass.append(label)
-        elif sequence[-1] == "failed":
-            persistent.append(label)
+    sequences = {label: [row["status"] for row in
+                         sorted(by_label[label], key=lambda row: row["attempt"])]
+                 for label in labels}
+    failure_to_pass = [label for label, seq in sequences.items()
+                       if any(before == "failed" and after == "passed"
+                              for before, after in zip(seq, seq[1:]))]
+    failed_labels = [label for label, seq in sequences.items() if "failed" in seq]
+    passed_labels = [label for label, seq in sequences.items()
+                     if all(status == "passed" for status in seq)]
+    max_attempts = max((len(seq) for seq in sequences.values()), default=0)
     if failure_to_pass:
-        kind = "failure-to-pass"
-    elif len(persistent) >= 2:
-        # Identical failure on unrelated labels is a suspicion, not proof of a
-        # common cause; the report keeps the affected PRs visible.
+        label = failure_to_pass[0]
+        info = meta_for(metadata, label)
+        if int(info.get("run_attempt") or 1) > 1:
+            kind = "workflow-rerun"
+        elif len(by_label[label]) > 1:
+            kind = "test-retry"
+        else:
+            kind = "unverified-failure-to-pass"
+    elif failed_labels and passed_labels:
+        # A pass in another label is only same-revision evidence when the
+        # caller supplied a revision for every participating label.
+        revisions = {meta_for(metadata, label).get("revision")
+                     for label in failed_labels + passed_labels}
+        if None in revisions or "" in revisions:
+            kind = "unverified-failure-to-pass"
+        elif len(revisions) == 1:
+            kind = "same-revision-rerun"
+        else:
+            kind = "different-revision-pass"
+    elif len(failed_labels) >= 2:
         kind = "shared-failure"
-    elif persistent:
+    elif failed_labels:
         kind = "persistent-failure"
     elif max_attempts == 1:
         kind = "passed-first-attempt"
     else:
         kind = "passed-after-retry"
+    category = {
+        "test-retry": "harness-or-flake",
+        "workflow-rerun": "harness-or-flake",
+        "same-revision-rerun": "harness-or-flake",
+        "unverified-failure-to-pass": "unknown",
+        "different-revision-pass": "changed-revision",
+        "shared-failure": "shared-test-failure",
+        "persistent-failure": "test-failure",
+    }.get(kind, "passed")
     return {"test": rows[0]["test"], "project": rows[0]["project"],
             "attempts": max_attempts, "occurrences": len(rows), "labels": labels,
             "first": rows[0]["status"], "final": rows[-1]["status"],
-            "classification": kind,
-            "failing_prs": len(set(persistent) | set(failure_to_pass)),
+            "classification": kind, "category": category,
+            "failing_prs": len(set(failed_labels) | set(failure_to_pass)),
             "affected_prs": len(labels),
             "duration_ms": sum(row["duration_ms"] or 0 for row in rows)}
 
 
-def aggregate(records):
+def check_category(row):
+    name = row["check"]
+    if row["status"] == "cancelled":
+        return "cancelled"
+    if re.search(r"(?i)codeql|security|audit|dependency-review", name):
+        return "security-advisory"
+    if row["status"] == "failed":
+        return "check-failure"
+    return "check-passed" if row["status"] == "passed" else "check-unknown"
+
+
+def aggregate(records, metadata=None):
     grouped = {}
     for row in records:
         if row.get("kind") == "test":
@@ -136,11 +177,13 @@ def aggregate(records):
     tests = []
     for key in sorted(grouped):
         rows = sorted(grouped[key], key=lambda row: (row["label"], row["attempt"]))
-        tests.append(classify(rows))
-    checks = [{key: row[key] for key in ("check", "label", "status", "mandatory",
-                                        "duration_ms", "source")}
+        tests.append(classify(rows, metadata))
+    checks = [{**{key: row[key] for key in ("check", "label", "status", "mandatory",
+                                            "duration_ms", "source")},
+               "category": check_category(row)}
               for row in records if row.get("kind") == "check"]
     counts = Counter(row["classification"] for row in tests)
+    categories = Counter(row["category"] for row in tests + checks)
     # Per-label observed coverage. A label with fewer tests is not zero: it is
     # a partial history and stays visible as such.
     coverage = {}
@@ -174,20 +217,23 @@ def aggregate(records):
         sites.setdefault((row["project"], file, row["line"]), set()).add(name)
     renames = [{"project": key[0], "file": key[1], "line": key[2], "names": sorted(names)}
                for key, names in sorted(sites.items()) if len(names) > 1][:50]
+    failure_kinds = {"test-retry", "workflow-rerun", "same-revision-rerun",
+                     "unverified-failure-to-pass"}
     return tests, checks, {
         "tests": len(tests),
         "classification": dict(sorted(counts.items())),
+        "categories": dict(sorted(categories.items())),
         "checks": len(checks),
         "failing_checks": sum(row["status"] == "failed" for row in checks),
         "failed_tests": sum(row["final"] == "failed" for row in tests),
-        "failure_to_pass": counts.get("failure-to-pass", 0),
+        "failure_to_pass": sum(1 for row in tests if row["classification"] in failure_kinds),
         "labels": label_rows,
         "trend": trend,
         "rename_candidates": renames,
     }
 
 
-def collect(directories):
+def collect(directories, metadata=None):
     inputs, records, unknowns = [], [], []
     truncated = False
     for entry in directories:
@@ -232,7 +278,7 @@ def collect(directories):
                 truncated = True
         if not found:
             unknowns.append({"path": str(root), "reason": "no supported evidence found"})
-    tests, checks, summary = aggregate(records)
+    tests, checks, summary = aggregate(records, metadata)
     return {"schema": SCHEMA, "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "inputs": inputs, "tests": tests, "checks": checks, "summary": summary,
             "unknowns": unknowns, "truncated": truncated,
@@ -249,8 +295,15 @@ def main(argv):
     parser.add_argument("--artifacts", action="append", default=[], required=True,
                         metavar="DIR", help="artifact directory; its name is the evidence label")
     parser.add_argument("--output", required=True, help="normalised contract JSON")
+    parser.add_argument("--metadata", help="JSON object mapping artifact label to "
+                                           "{revision, run_attempt} for comparability")
     args = parser.parse_args(argv[1:])
-    report = collect(args.artifacts)
+    metadata = None
+    if args.metadata:
+        metadata = json.loads(Path(args.metadata).read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            parser.error("--metadata must be a JSON object")
+    report = collect(args.artifacts, metadata)
     Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     summary = report["summary"]
     print(f"test-results: tests={summary['tests']} failed={summary['failed_tests']} "

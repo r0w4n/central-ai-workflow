@@ -33,10 +33,29 @@ class TestResultsContract(unittest.TestCase):
                 line("✘", 2, "broken case")])
             report = results.collect([first])
         rows = {row["test"].split("::")[1]: row for row in report["tests"]}
-        self.assertEqual(rows["flaky case"]["classification"], "failure-to-pass")
+        self.assertEqual(rows["flaky case"]["classification"], "test-retry")
+        self.assertEqual(rows["flaky case"]["category"], "harness-or-flake")
         self.assertEqual(rows["flaky case"]["attempts"], 2)
         self.assertEqual(rows["broken case"]["classification"], "persistent-failure")
         self.assertEqual(report["summary"]["failure_to_pass"], 1)
+
+    def test_comparability_metadata_separates_rerun_from_changed_revision(self):
+        with tempfile.TemporaryDirectory() as root:
+            failed = self.artifact(root, "pr-1", [line("✘", 1, "case")])
+            passed = self.artifact(root, "pr-2", [line("✓", 1, "case")])
+            same = results.collect([failed, passed], {"pr-1": {"revision": "a"},
+                                                      "pr-2": {"revision": "a"}})
+            different = results.collect([failed, passed], {"pr-1": {"revision": "a"},
+                                                           "pr-2": {"revision": "b"}})
+            unknown = results.collect([failed, passed])
+            rerun = results.collect([self.artifact(root, "pr-3", [
+                line("✘", 1, "other"), line("✓", 1, "other")])],
+                {"pr-3": {"run_attempt": 2}})
+        self.assertEqual(same["tests"][0]["classification"], "same-revision-rerun")
+        self.assertEqual(different["tests"][0]["classification"], "different-revision-pass")
+        self.assertEqual(unknown["tests"][0]["classification"], "unverified-failure-to-pass")
+        self.assertEqual(rerun["tests"][0]["classification"], "workflow-rerun")
+        self.assertEqual(different["tests"][0]["category"], "changed-revision")
 
     def test_identical_failure_across_labels_is_a_suspected_shared_failure(self):
         with tempfile.TemporaryDirectory() as root:
