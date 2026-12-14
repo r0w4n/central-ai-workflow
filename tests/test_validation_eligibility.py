@@ -13,6 +13,8 @@ spec = importlib.util.spec_from_file_location(
     "eligibility", ROOT / "scripts/validation-eligibility/decide.py")
 eligibility = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(eligibility)
+# Unit tests must never sleep; only the two wait tests enable a positive bound.
+eligibility.PRIMARY_WAIT_SECONDS = 0
 
 MARKER = "<!-- central-ai-implementation-pending -->"
 HEAD = "a" * 40
@@ -60,6 +62,10 @@ def marker(run="1", event="synchronize", base_sha=BASE, pr="42", **kwargs):
 
 def valid_rows():
     return [marker()] + [row(n) for n in NAMES]
+
+
+def pending_rows():
+    return [marker()] + [row(n, status="in_progress", conclusion=None) for n in NAMES]
 
 
 def promotion(**overrides):
@@ -189,12 +195,41 @@ class EligibilityDecisionTests(unittest.TestCase):
             self.assertIs(decide_promotion(env, valid_rows() + siblings + [bad])[0],
                           True, bad)
 
+    def test_promotion_reuse_is_author_agnostic(self):
+        # Issue #217: any PR author may reuse proven exact-head/base primary
+        # validation; the empty-draft deferral remains automation-only.
+        for author in ("r0w4n", "central-ai-publisher[bot]"):
+            run, reason = decide_promotion(
+                promotion(PR_AUTHOR=author, EVENT_SENDER=author), valid_rows())
+            self.assertIs(run, False, (author, reason))
+        self.assertIn("exact head and base already validated", reason)
+
+    def test_promotion_waits_for_inflight_primary_validation_then_reuses(self):
+        responses = iter([pending_rows(), valid_rows()])
+        with patch.object(eligibility, "PRIMARY_WAIT_SECONDS", 120), \
+                patch.object(eligibility.time, "sleep") as sleep, \
+                patch.object(eligibility.time, "monotonic", side_effect=[0, 1]):
+            run, reason = eligibility.decide(
+                promotion(), fetch=lambda sha: next(responses),
+                fetch_base=lambda env: BASE)
+        self.assertIs(run, False, reason)
+        sleep.assert_called_once_with(eligibility.PRIMARY_POLL_SECONDS)
+
+    def test_promotion_does_not_wait_forever_for_primary_validation(self):
+        with patch.object(eligibility, "PRIMARY_WAIT_SECONDS", 120), \
+                patch.object(eligibility.time, "sleep") as sleep, \
+                patch.object(eligibility.time, "monotonic", side_effect=[0, 1000]):
+            run, reason = eligibility.decide(
+                promotion(), fetch=lambda sha: pending_rows(),
+                fetch_base=lambda env: BASE)
+        self.assertIs(run, True, reason)
+        sleep.assert_not_called()
+
     def test_promotion_defaults_to_running_when_evidence_is_unavailable(self):
         for overrides in (
                 {"REQUIRED_CHECKS": ""}, {"REQUIRED_CHECKS": "not-json"},
                 {"REQUIRED_CHECKS": '["a", "a"]'}, {"PR_HEAD_SHA": ""},
                 {"PR_BASE_SHA": ""}, {"PR_BASE_REF": ""}, {"PR_NUMBER": ""},
-                {"PR_AUTHOR": "human"}, {"EVENT_SENDER": "human"},
                 {"PR_HEAD_REPOSITORY": "someone/fork"}, {"PR_DRAFT": "true"},
                 {"PR_STATE": "closed"}, {"PR_STATE": ""},
                 {"PR_HEAD_REF": "feature/plain"}, {"PR_HEAD_REF": "ai/issue-x"},

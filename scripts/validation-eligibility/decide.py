@@ -22,12 +22,14 @@ A ``ready_for_review`` promotion is never allowed to turn a skipped required
 job into passing evidence:
 
 - an empty head is refused outright (nothing was ever implemented);
-- a non-empty App promotion reuses only successful synchronize-event
-  checks for the same PR/head/base, associated with a successful native
-  eligibility check whose name binds that event and snapshot. Promotion
-  checks never become primary evidence. Unproven evidence runs real validation.
-  Pending sibling promotion checks may be ignored only when their native
-  eligibility marker identifies the same snapshot; failures are not ignored.
+- a non-empty promotion reuses only successful synchronize-event checks for
+  the same PR/head/base, associated with a successful native eligibility check
+  whose name binds that event and snapshot. Any PR author may qualify;
+  automation identity is required only for the empty early-draft deferral.
+  Promotion checks never become primary evidence. Unproven evidence runs real
+  validation. Pending sibling promotion checks may be ignored only when their
+  native eligibility marker identifies the same snapshot; failures are not
+  ignored.
 
 Environment (all values come from the native event payload):
   EVENT_NAME            github.event_name
@@ -57,11 +59,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 PENDING_MARKER = "<!-- central-ai-implementation-pending -->"
 ZERO = re.compile(r"0")
 SHA = re.compile(r"[0-9a-f]{40}")
+# A promotion may wait for the existing primary validation of the same head,
+# never for a sibling promotion gate. Both bounds are deliberately short.
+PRIMARY_WAIT_SECONDS = 120
+PRIMARY_POLL_SECONDS = 15
 MARKER = re.compile(
     r"(?:^| / )eligibility evidence v1 pr=([1-9][0-9]*) "
     r"base=([0-9a-f]{40}) event=([a-z_]+)$")
@@ -125,6 +132,44 @@ def pending_or_green(row):
         and row.get("conclusion") is None)
 
 
+def marker_records(rows, env):
+    markers = {}
+    for row in rows:
+        match = MARKER.search(row.get("name") or "")
+        key = check_key(row, env)
+        if match and key:
+            markers.setdefault(key, []).append((match.groups(), row))
+    return markers
+
+
+def primary_states(rows, names, env):
+    """State of the existing synchronize-event validation per required check."""
+    markers = marker_records(rows, env)
+    snapshot = (env["PR_NUMBER"], env["PR_BASE_SHA"])
+    states = {}
+    for row in rows:
+        name = row.get("name")
+        if name not in names:
+            continue
+        key = check_key(row, env)
+        if not key or key[0] == env["RUN_ID"]:
+            continue
+        records = markers.get(key, [])
+        if (not records or any(meta[:2] != snapshot for meta, _ in records)
+                or len({meta[2] for meta, _ in records}) != 1
+                or records[0][0][2] != "synchronize"):
+            continue
+        if green(row) and all(green(m) for _, m in records):
+            value = "green"
+        elif pending_or_green(row) and all(pending_or_green(m) for _, m in records):
+            value = "pending"
+        else:
+            value = "failed"
+        if states.get(name) != "failed":
+            states[name] = value
+    return states
+
+
 def promotion_evidence(rows, names, env):
     """Use only primary synchronize checks, never reuse a reuse.
 
@@ -132,12 +177,7 @@ def promotion_evidence(rows, names, env):
     unlike mutable PR associations on the checks API. Unknown rows cannot
     authorize reuse.
     """
-    markers = {}
-    for row in rows:
-        match = MARKER.search(row.get("name") or "")
-        key = check_key(row, env)
-        if match and key:
-            markers.setdefault(key, []).append((match.groups(), row))
+    markers = marker_records(rows, env)
     snapshot = (env["PR_NUMBER"], env["PR_BASE_SHA"])
     proven = set()
     problems = []
@@ -195,14 +235,11 @@ def decide(env, fetch=None, fetch_base=None):
         if ZERO.fullmatch(env.get("PR_CHANGED_FILES", "")):
             return "blocked", ("promotion of an empty implementation: no changed files; "
                                "push the completed work before marking it ready")
-        automation = env.get("AUTOMATION_PR_AUTHOR", "")
-        if (not automation or env.get("PR_AUTHOR") != automation
-                or env.get("EVENT_SENDER") != automation
-                or env.get("PR_STATE") != "open" or env.get("PR_DRAFT") != "false"
+        if (env.get("PR_STATE") != "open" or env.get("PR_DRAFT") != "false"
                 or env.get("PR_HEAD_REPOSITORY") != env.get("REPOSITORY")
                 or not re.fullmatch(r"ai/issue-[1-9][0-9]*", env.get("PR_HEAD_REF", ""))
                 or not re.fullmatch(r"[1-9][0-9]*", env.get("PR_CHANGED_FILES", ""))):
-            return True, "not a verified automation promotion; running validation"
+            return True, "not a verified promotion snapshot; running validation"
         names = required(env)
         if names is None:
             return True, "required checks are not configured; running validation"
@@ -217,7 +254,16 @@ def decide(env, fetch=None, fetch_base=None):
         try:
             if (fetch_base or live_base)(env) != env["PR_BASE_SHA"]:
                 return True, "target base changed; running validation"
-            rows = (fetch or check_runs)(sha)
+            deadline = time.monotonic() + PRIMARY_WAIT_SECONDS
+            while True:
+                rows = (fetch or check_runs)(sha)
+                states = primary_states(rows, names, env)
+                if (len(states) != len(names) or "failed" in states.values()
+                        or all(value == "green" for value in states.values())):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(PRIMARY_POLL_SECONDS)
             problems = promotion_evidence(rows, names, env)
             if (fetch_base or live_base)(env) != env["PR_BASE_SHA"]:
                 return True, "target base changed during evidence read; running validation"
