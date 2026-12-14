@@ -428,6 +428,12 @@ def markdown(report):
         if label_rows or renames:
             lines.append(f"- Observed labels: {len(label_rows)}; possible rename candidates: "
                          f"{len(renames)} (reported, never merged into one identity)")
+        trend = s.get("trend") or []
+        if trend:
+            shown = trend[:8]
+            lines.append("- Chronological trend (oldest first; unknown time last): " + ", ".join(
+                f"{row['label']} {row['failed']}/{row['tests']} failed" for row in shown)
+                + (f"; +{len(trend) - len(shown)} more" if len(trend) > len(shown) else ""))
         if evidence["truncated"]:
             lines.append("- Evidence was truncated at the contract bounds.")
         ranked = sorted(

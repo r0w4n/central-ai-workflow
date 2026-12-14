@@ -67,14 +67,14 @@ def parse_playwright(path, text):
 
 
 def parse_qa_report(path, text):
-    """Check-level records from the consumer QA report."""
+    """Check-level records plus the report's own observation times."""
     try:
         doc = json.loads(text)
     except ValueError:
-        return []
+        return [], {}
     if (not isinstance(doc, dict) or doc.get("schemaVersion") != 1
             or not isinstance(doc.get("results"), list)):
-        return []
+        return [], {}
     records = []
     for row in doc["results"]:
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
@@ -87,7 +87,9 @@ def parse_qa_report(path, text):
             "duration_ms": row.get("durationMs") if type(row.get("durationMs")) is int else None,
             "source": str(path),
         })
-    return records
+    meta = {"started_at": clean(doc.get("startedAt")) or None,
+            "finished_at": clean(doc.get("finishedAt")) or None}
+    return records, meta
 
 
 def classify(rows):
@@ -145,13 +147,23 @@ def aggregate(records):
     for row in records:
         if row.get("kind") != "test":
             continue
-        entry = coverage.setdefault(row["label"], {"tests": set(), "failed": set()})
+        entry = coverage.setdefault(row["label"], {"tests": set(), "failed": set(),
+                                                   "started_at": None})
         entry["tests"].add((row["test"], row["project"]))
         if row["status"] == "failed":
             entry["failed"].add((row["test"], row["project"]))
+        stamp = row.get("started_at")
+        if stamp and (entry["started_at"] is None or stamp < entry["started_at"]):
+            entry["started_at"] = stamp
     label_rows = [{"label": label, "tests": len(value["tests"]),
-                   "failed": len(value["failed"])}
+                   "failed": len(value["failed"]), "started_at": value["started_at"],
+                   "failure_rate": (round(len(value["failed"]) / len(value["tests"]), 4)
+                                    if value["tests"] else None)}
                   for label, value in sorted(coverage.items())]
+    # Chronological where the QA report supplies a time; unknown times sort last
+    # and are never assigned a fabricated timestamp.
+    trend = sorted(label_rows, key=lambda row: (row["started_at"] is None,
+                                                row["started_at"] or "", row["label"]))
     # Renamed tests are reported as candidates and never merged into one
     # identity: the same file/line can legitimately host a different test.
     sites = {}
@@ -170,6 +182,7 @@ def aggregate(records):
         "failed_tests": sum(row["final"] == "failed" for row in tests),
         "failure_to_pass": counts.get("failure-to-pass", 0),
         "labels": label_rows,
+        "trend": trend,
         "rename_candidates": renames,
     }
 
@@ -196,20 +209,23 @@ def collect(directories):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             if path.name == "latest.json" and path.parent.name == "quality-results":
-                rows = parse_qa_report(path, text)
+                rows, meta = parse_qa_report(path, text)
                 kind = "qa-report"
             elif path.suffix == ".log":
                 rows = parse_playwright(path, text)
+                meta = {}
                 kind = "playwright-list"
             else:
                 continue
-            if not rows:
+            if not rows and not meta:
                 continue
             found = True
             for row in rows:
                 row["label"] = label
+                if meta.get("started_at"):
+                    row["started_at"] = meta["started_at"]
             inputs.append({"path": str(path), "kind": kind, "bytes": size,
-                           "records": len(rows)})
+                           "records": len(rows), **meta})
             records.extend(rows)
             if len(records) > MAX_RECORDS:
                 records = records[:MAX_RECORDS]

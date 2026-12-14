@@ -110,6 +110,24 @@ class TestResultsContract(unittest.TestCase):
         counts = {row["label"]: row["tests"] for row in report["summary"]["labels"]}
         self.assertEqual(counts, {"pr-1": 2, "pr-2": 1})
 
+    def test_trend_is_chronological_and_keeps_denominators(self):
+        with tempfile.TemporaryDirectory() as root:
+            late = self.artifact(
+                root, "pr-late", [line("✘", 1, "late case")],
+                {"schemaVersion": 1, "startedAt": "2026-12-02T00:00:00Z",
+                 "finishedAt": "2026-12-02T01:00:00Z", "results": []})
+            early = self.artifact(
+                root, "pr-early", [line("✓", 1, "early case")],
+                {"schemaVersion": 1, "startedAt": "2026-12-01T00:00:00Z",
+                 "finishedAt": "2026-12-01T01:00:00Z", "results": []})
+            unknown = self.artifact(root, "pr-unknown", [line("✓", 1, "unknown case")])
+            report = results.collect([late, early, unknown])
+        trend = report["summary"]["trend"]
+        self.assertEqual([row["label"] for row in trend],
+                         ["pr-early", "pr-late", "pr-unknown"])
+        self.assertEqual([row["failure_rate"] for row in trend], [0.0, 1.0, 0.0])
+        self.assertIsNone(trend[-1]["started_at"])
+
     def test_playwright_missing_project_or_duration_is_not_a_test(self):
         with tempfile.TemporaryDirectory() as root:
             report = results.collect([self.artifact(root, "pr-1", [
