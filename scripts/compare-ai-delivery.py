@@ -13,7 +13,7 @@ STAMP = r"(?:\d{4}-\d{2}-\d{2}T\S+\s+)?"
 METRIC = re.compile(r"^" + STAMP + r"(CENTRAL_AGENT_METRICS|CENTRAL_GRAPHIFY_METRICS) (\{.*\})$")
 PROMPT = re.compile(r"^" + STAMP + r"CENTRAL_GRAPHIFY_PROMPT available=(true|false)$")
 BUDGET = re.compile(r"^" + STAMP + r"CENTRAL_VALIDATION_BUDGET (\{.*\})$")
-REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=([12]) "
+REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=(\d{1,2}) "
                            r"model=([A-Za-z0-9_.#/-]{1,128}) repair=(true|false) outcome=(valid|invalid)$")
 AGENT_STEPS = {"Implement the task", "Independent on-demand code review (read-only, no GitHub token)"}
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
