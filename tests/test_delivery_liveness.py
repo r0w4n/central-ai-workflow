@@ -469,6 +469,8 @@ class Collector(unittest.TestCase):
                 return {"total_count": 1, "workflow_runs": [row]}
             if "/commits/" in endpoint:
                 return {"commit": {"committer": {"date": at(20)}}}
+            if "/actions/workflows/" in endpoint:
+                return {"workflow_runs": []}
             raise AssertionError(endpoint)
 
         def pages(endpoint):
@@ -624,15 +626,19 @@ class Aggregation(unittest.TestCase):
                             for row in merged["unknowns"]))
 
     def test_heartbeat_only_collection_is_bounded(self):
-        def pages(endpoint):
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
             if "delivery-watchdog" in endpoint:
-                return [{"workflow_runs": [{"updated_at": at(5)}]}]
+                return {"workflow_runs": [{"updated_at": at(5)}]}
             if "reconcile-review" in endpoint:
-                return [{"workflow_runs": []}]
+                return {"workflow_runs": []}
             raise AssertionError(endpoint)
 
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-            beat = watchdog.collect_heartbeat(pages=pages)
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(beat["watchdog_last_success"], at(5))
         self.assertIsNone(beat["reconciler_last_success"])
 
