@@ -99,7 +99,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DELIVERY_REASON: ${{ steps.sync.outcome == 'failure' && 'branch synchronisation did not complete; inspect the job log' || steps.sync.outputs.detail }}
-          DELIVERY_NEXT: ${{ steps.sync.outputs.action == 'updated' && 'consumer CI and review run against the new merge commit' || steps.sync.outputs.action == 'conflicted' && 'bounded conflict remediation was requested' || steps.sync.outputs.action == 'blocked' && 'follow the owner action in the reason; a materially different conflict reopens a bounded episode' || steps.sync.outputs.action == 'deferred' && 'wait for the owning AI work to finish' || 'inspect the synchronisation job evidence' }}
+          DELIVERY_NEXT: ${{ steps.sync.outputs.action == 'updated' && 'consumer CI and review run against the new merge commit' || steps.sync.outputs.action == 'conflicted' && 'bounded conflict remediation was requested' || steps.sync.outputs.action == 'blocked' && 'follow the owner action in the reason; a materially different conflict reopens a bounded episode' || steps.sync.outputs.action == 'deferred' && 'wait for the active review or merge episode; branch synchronisation resumes on its completion' || 'inspect the synchronisation job evidence' }}
         with:
           mode: stage
           stage: branch-sync

@@ -222,12 +222,13 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(self.real_base_tip(), NEW)
             api.assert_called_once_with(f"repos/{REPO}/git/ref/heads/main")
 
-    def test_task_run_matching(self):
-        for title in ("AI task issue #3", "AI task PR #42", "Close AI CI remediation for PR #42", "legacy run"):
+    def test_task_run_matching_is_attributable_only(self):
+        for title in ("AI task issue #3", "AI task PR #42"):
             self.assertTrue(sync.active_task_for([{"display_title": title}], PR))
-        self.assertFalse(sync.active_task_for([{"display_title": "AI task issue #42"},
-                                              {"display_title": "AI task PR #3"},
-                                              {"display_title": "Close AI CI remediation for PR #3"}], PR))
+        for title in ("Close AI CI remediation for PR #42", "legacy run",
+                      "AI task issue #42", "AI task PR #3"):
+            with self.subTest(title=title):
+                self.assertFalse(sync.active_task_for([{"display_title": title}], PR))
 
     def test_busy_reads_actions_using_caller_token(self):
         env = {**ENV, "CALLER_WORKFLOW": "opencode-ai-task.yml",
@@ -239,6 +240,32 @@ class Lifecycle(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(sync.review, "pages", side_effect=pages):
             self.assertTrue(self.real_busy(PR))
             self.assertEqual(os.environ["GH_TOKEN"], "app-token")
+
+    def test_unattributable_active_task_does_not_starve_other_prs(self):
+        env = {**ENV, "CALLER_WORKFLOW": "opencode-ai-task.yml",
+               "GH_TOKEN": "app-token", "ACTIONS_READ_TOKEN": "actions-token"}
+        def pages(endpoint):
+            if "opencode-ai-task.yml" in endpoint:
+                return [{"workflow_runs": [{"display_title": "OpenCode AI task"}]}]
+            return [{"workflow_runs": []}]
+        with patch.dict(os.environ, env), patch.object(sync.review, "pages", side_effect=pages):
+            self.assertFalse(self.real_busy(PR))
+
+    def test_active_review_run_still_defers_synchronisation(self):
+        env = {**ENV, "CALLER_WORKFLOW": "opencode-ai-task.yml",
+               "GH_TOKEN": "app-token", "ACTIONS_READ_TOKEN": "actions-token"}
+        def pages(endpoint):
+            if "adversarial-review.yml" in endpoint:
+                return [{"workflow_runs": [{"display_title": "AI review PR #42"}]}]
+            return [{"workflow_runs": []}]
+        with patch.dict(os.environ, env), patch.object(sync.review, "pages", side_effect=pages):
+            self.assertTrue(self.real_busy(PR))
+
+    def test_task_caller_run_names_are_attributable(self):
+        for name in ("generic-opencode-ai-task.yml", "custom-environment-opencode-ai-task.yml"):
+            text = (ROOT / "examples" / name).read_text()
+            self.assertIn("AI task issue #", text)
+            self.assertIn("AI task PR #", text)
 
     def test_completion_event_revisits_existing_prs(self):
         with tempfile.TemporaryDirectory() as tmp:
