@@ -521,6 +521,10 @@ jobs:
       - uses: actions/create-github-app-token@v3
         id: escalation-token
         if: steps.escalation.outputs.available == 'true'
+        # Secondary capability: a missing Issues permission or transient mint
+        # failure must not fail review publication. The publisher records the
+        # exact non-creation reason when no token is available.
+        continue-on-error: true
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
