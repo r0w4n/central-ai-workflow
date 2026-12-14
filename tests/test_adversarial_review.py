@@ -252,6 +252,29 @@ class ReviewTests(unittest.TestCase):
         for model in sorted(models):
             self.assertIn(model + "#high", workflow, model)
 
+    def test_redundant_prior_id_is_normalised_before_rejection(self):
+        criterion_id = review.assessments.criterion_id(self.criterion)
+        finding = {"severity": "low", "path": "a.py", "line": 1, "evidence": "bug",
+                   "impact": "minor", "correction": "fix"}
+        finding_id = review.assessments.finding_id(finding)
+        previous = {"criteria": [{"id": criterion_id}], "finding_ids": [finding_id]}
+        payload = {**self.valid,
+                   "requirements": [{**self.criterion, "prior_id": "AC-not-an-id"}],
+                   "findings": [{**finding, "prior_id": "F-not-an-id"}]}
+        accepted = review.result(json.dumps(payload), ["a.py"],
+                                 repository="r0w4n/example", previous=previous)
+        self.assertNotIn("prior_id", accepted["requirements"][0])
+        self.assertNotIn("prior_id", accepted["findings"][0])
+
+    def test_nonredundant_invalid_prior_id_has_a_precise_diagnostic(self):
+        previous = {"criteria": [{"id": "AC-" + "0" * 12}], "finding_ids": []}
+        payload = {**self.valid, "requirements": [{**self.criterion, "prior_id": "AC-nope"}]}
+        with self.assertRaises(ValueError) as caught:
+            review.result(json.dumps(payload), ["a.py"], repository="r0w4n/example",
+                          previous=previous)
+        self.assertIn("requirements[0].prior_id", str(caught.exception))
+        self.assertIn("AC-nope", str(caught.exception))
+
     def test_out_of_scope_contract_is_structured_and_never_defers_changed_paths(self):
         base = {"title": "Unrelated cache never expires", "severity": "high",
                 "repository": "r0w4n/example", "paths": ["src/cache.py"],
@@ -511,6 +534,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('chmod a-w "$prior" "$REVIEW_WORKSPACE/repo/.central-review"', workflow)
         self.assertIn('Read .central-review/previous-result.json as the ORIGINAL rejected report', workflow)
         self.assertIn('never return an empty list merely because the field was absent', workflow)
+        self.assertIn('Allowed prior identities', workflow)
         self.assertIn('do not restart the full review', workflow)
         self.assertIn('[ "$((deadline - SECONDS))" -lt 60 ]', workflow)
         self.assertIn('echo "exit_code=$status" >> "$GITHUB_OUTPUT"', workflow)
