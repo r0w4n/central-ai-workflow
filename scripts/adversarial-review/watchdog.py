@@ -236,35 +236,47 @@ def outcome_body(row, state):
     return "\n".join(lines)
 
 
-def existing_outcome(comments, obligation):
+TERMINAL_OUTCOME_STATES = frozenset(("rejected", "held", "escalated", "completed"))
+
+
+def existing_outcome(comments, obligation, intended=None):
+    """A terminal record, or the exact record about to be written, is enough.
+
+    Non-terminal acknowledgements never suppress a later terminal outcome or a
+    recovery dispatch.
+    """
     for comment in comments or []:
         first = liveness.marker(comment)
         match = liveness.OUTCOME.match(first) or liveness.OBLIGATION_ESCALATION.match(first)
-        if match and match[1] == obligation:
+        if not (match and match[1] == obligation):
+            continue
+        state = match[2] if match.re is liveness.OUTCOME else "escalated"
+        if state in TERMINAL_OUTCOME_STATES or state == intended:
             return True
     return False
 
 
 def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRITE_CAP):
-    max_actions = min(max_actions, 10)
     """Execute at most ``max_actions`` idempotent actions.
 
     ``read_comments``, ``write`` and ``dispatch`` are injected: the audit path
     has no writer, and a duplicate scan is provably a no-op. The caller owns
     repository scoping and trusted credentials.
     """
+    max_actions = min(max_actions, 10)
     done = []
     for row in plan:
         if len(done) >= max_actions:
             break
-        if existing_outcome(read_comments(row), row["obligation"]):
-            continue
+        state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
+                 else "escalated")
+        intended = None if row["action"] == "reconcile-existing-recovery" else state
         try:
+            if existing_outcome(read_comments(row), row["obligation"], intended):
+                continue
             if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
                 outcome = dispatch(row)
             else:
-                state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
-                         else "escalated")
                 write(row, outcome_body(row, state))
                 outcome = f"wrote-{state}"
         except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
@@ -301,6 +313,8 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
         dispatched = set()
 
         def dispatch(row):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", dispatch_workflow):
+                raise ValueError("Invalid dispatch workflow")
             if dispatch_workflow in dispatched:
                 return "deduplicated-this-run"
             if row["repository"] != repository:
@@ -309,9 +323,11 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
                 return "deduplicated-active"
+            # Record intent before the POST: an ambiguous response must not
+            # cause a second dispatch later in the same run.
+            dispatched.add(dispatch_workflow)
             review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
-            dispatched.add(dispatch_workflow)
             return "dispatched"
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 

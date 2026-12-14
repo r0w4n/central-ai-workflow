@@ -413,7 +413,8 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               now, command["created_at"], progress,
                               blocker(kind, failure_detail(run), [run.get("html_url")]),
                               "Owner: inspect the failed run and correct the input or policy, then retry.",
-                              owner="owner", evidence=evidence + [run.get("html_url")])
+                              owner="owner", eligible=eligible,
+                              evidence=evidence + [run.get("html_url")])
         return obligation(obligation_id, "command", repository, pr["number"], "orphaned",
                           now, command["created_at"], progress,
                           blocker(kind, failure_detail(run), [run.get("html_url")]),
@@ -439,7 +440,7 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               now, command["created_at"], progress,
                               blocker("unknown", "Stall exceeded the surface threshold", evidence),
                               "Owner: inspect the delivery report and decide whether to resume or close.",
-                              owner="owner", evidence=evidence)
+                              owner="owner", eligible=eligible, evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], "stalled",
                           now, command["created_at"], progress,
                           blocker("unknown", "No meaningful progress within the idle threshold", evidence),
