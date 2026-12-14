@@ -170,7 +170,8 @@ maximum 10):
 - Post one durable outcome record for an ineligible or orphaned owner command
   (`central-ai-obligation-outcome`), so the command is no longer silent.
 - Post one escalation record for other actionable obligations that cannot be
-  reconciled (`central-ai-obligation-escalated`).
+  reconciled (`central-ai-obligation-outcome` with `state=escalated`; the
+  legacy `central-ai-obligation-escalated` marker is still recognised).
 - Optionally request an existing recovery workflow (`--dispatch-workflow`) for
   eligible orphaned review work. Dispatch is skipped while that workflow has an
   active run, so duplicate scans cannot create a retry storm; the workflow then
