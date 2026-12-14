@@ -1200,6 +1200,14 @@ jobs:
           Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture.
           EOF
           fi
+          cat >>"${INSTRUCTIONS_FILE}" <<'GUIDANCE'
+
+          If you discover a concrete defect outside this task's authorised scope, do not fix it and do not expand scope. You may report it once in your summary using this exact machine-readable block:
+          <!-- central-ai-agent-out-of-scope
+          [{"title":"10-120 chars","severity":"critical|high|medium","repository":"owner/name","paths":["exact unchanged path"],"evidence":"...","impact":"...","scope_rationale":"...","suggested_action":"..."}]
+          -->
+          At most five, P0-P2 only, the current repository only, and exact paths this task did not change. Never use it for a finding required to satisfy this task or for a PR-introduced regression. Omitting it is normal; an invalid block is rejected and recorded as a warning.
+          GUIDANCE
           # The execution contract is supplied by trusted orchestration, not the consumer.
           context_file="${RUNNER_TEMP}/central-agent-context.txt"
           cat >"${context_file}" <<EOF
@@ -1594,6 +1602,22 @@ jobs:
             echo "scope_blocked=true" >>"${GITHUB_OUTPUT}"
           fi
           exit "$rc"
+      - name: Record agent-reported out-of-scope findings
+        # Observational: an invalid optional report is warned about, never used
+        # to authorise a change and never allowed to fail delivery.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SUMMARY_FILE: ${{ runner.temp }}/opencode-validated/pr-summary.md
+          CHANGED_PATHS_FILE: ${{ runner.temp }}/agent-changed-paths.txt
+          PUBLISH_WORK: ${{ env.PUBLISH_WORK }}
+        run: |
+          set -euo pipefail
+          [ -n "${PR_NUMBER}" ] && [ -f "${SUMMARY_FILE}" ] || exit 0
+          git -C "${PUBLISH_WORK}" diff --no-renames --name-only "${BASE_SHA}" HEAD >"${CHANGED_PATHS_FILE}"
+          python3 automation/scripts/opencode-ai-task/out-of-scope-report.py \
+            "${SUMMARY_FILE}" "${REPOSITORY}" "${PR_NUMBER}" "${CHANGED_PATHS_FILE}"
       - name: Mint GitHub App publication token
         id: app-token
         env:

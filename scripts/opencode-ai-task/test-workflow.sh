@@ -531,6 +531,10 @@ assert_in "$workflow" "no-change diagnosis is delivered through a restricted art
   "opencode-remediation-diagnosis"
 assert_in "$workflow" "no-change diagnosis stops further automatic attempts" \
   "Escalate no-change remediation with agent diagnosis"
+assert_in "$workflow" "coding agents receive the out-of-scope reporting contract" \
+  'central-ai-agent-out-of-scope'
+assert_in "$workflow" "agent-reported findings are recorded by trusted orchestration" \
+  'out-of-scope-report\.py'
 assert_in "$workflow" "failed remediation status preserves the head SHA" \
   'HEAD_SHA="\$\{BASE_SHA\}"'
 assert_in "$here/fetch-remediation-context.sh" "job logs permit ANSI styling without passing escape codes to the agent" \
