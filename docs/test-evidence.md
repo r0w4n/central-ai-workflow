@@ -109,11 +109,14 @@ co-occurrence is not causation. Unmapped labels, PRs with no baseline record
 and all unattributed AI time are reported separately, and minutes remain
 wall-clock estimates rather than billing.
 
+Add `--agent-metrics PR=FILE` (repeatable) with `CENTRAL_AGENT_METRICS` log
+lines to attribute observed active agent seconds and provider-reported token
+usage. Each PR is counted once; null values stay unknown, unreadable files are
+reported as errors, and the CLI-reported cost is an estimate, not billing.
+
 ## Remaining work (#174)
 
 - Extend `compare-ai-delivery.py` trends and confidence denominators from the
   same contract.
-- Attribute per-attempt retry time and provider-reported usage, not only
-  wall-clock AI runner minutes and remediation markers.
 - Separate merged and in-flight cohorts with date windows and coverage limits.
 - Handle renamed tests, partial histories and expired artifacts in the report.
