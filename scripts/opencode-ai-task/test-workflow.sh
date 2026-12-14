@@ -313,12 +313,14 @@ if [ "${pb%% *}" -gt 0 ] && [ "${pb%% *}" -lt "${ib%% *}" ]; then
 else
   ko "the draft PR job runs before the implementation job"
 fi
-if sed -n "${pb%% *},${pb##* }p" "$workflow" | grep -q 'contents: write'; then
+prepare_block="$(sed -n "${pb%% *},${pb##* }p" "$workflow")"
+if grep -q 'contents: write' <<<"${prepare_block}"; then
   ok "the early PR job can create the task branch"
 else
   ko "the early PR job can create the task branch"
 fi
-if sed -n "${ib%% *},${ib##* }p" "$workflow" | grep -q 'contents: write'; then
+implement_block="$(sed -n "${ib%% *},${ib##* }p" "$workflow")"
+if grep -q 'contents: write' <<<"${implement_block}"; then
   ko "the implementation job still has no write permissions"
 else
   ok "the implementation job still has no write permissions"
