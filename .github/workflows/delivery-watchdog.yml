@@ -1,0 +1,69 @@
+name: Delivery liveness watchdog (reusable)
+on:
+  workflow_call:
+    inputs:
+      approved_base:
+        description: Approved base branch for the audited repository
+        type: string
+        required: true
+      owner:
+        description: Authenticated owner whose /ai commands are obligations
+        type: string
+        required: true
+      automation_pr_author:
+        description: GitHub App login expected on Central AI branches
+        type: string
+        required: true
+      required_checks:
+        description: JSON list of mandatory check names; empty means CI is not audited
+        type: string
+        required: true
+      thresholds:
+        description: JSON overrides for the documented liveness thresholds
+        type: string
+        default: "{}"
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  actions: read
+concurrency:
+  group: delivery-watchdog-${{ github.repository }}
+  cancel-in-progress: false
+  queue: single
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Audit delivery obligations (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          OWNER: ${{ inputs.owner }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          THRESHOLDS: ${{ inputs.thresholds }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          mkdir -p "$RUNNER_TEMP/watchdog"
+          python3 automation/scripts/adversarial-review/watchdog.py audit \
+            --thresholds "$THRESHOLDS" \
+            --output "$RUNNER_TEMP/watchdog/report.json" \
+            --markdown "$RUNNER_TEMP/watchdog/report.md"
+          cat "$RUNNER_TEMP/watchdog/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivery-liveness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/watchdog/
+          if-no-files-found: warn
+          retention-days: 7

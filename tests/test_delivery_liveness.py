@@ -570,6 +570,67 @@ class Recovery(unittest.TestCase):
             write.assert_not_called()
 
 
+class Aggregation(unittest.TestCase):
+    @staticmethod
+    def report(repository, obligations=(), unknowns=(), heartbeat=None):
+        actionable = sum(1 for state in obligations if state in liveness.ACTIONABLE)
+        return {"schema": 1, "repository": repository, "generated_at": at(0),
+                "summary": {"obligations": len(obligations), "actionable": actionable,
+                            "degraded": bool(unknowns), "healthy": not obligations and not unknowns},
+                "heartbeat": heartbeat or {"watchdog": {"state": "healthy"},
+                                           "reconciler": {"state": "healthy"}},
+                "obligations": [{"id": f"{repository}:{index}", "repository": repository,
+                                 "state": state} for index, state in enumerate(obligations)],
+                "unknowns": list(unknowns)}
+
+    def test_registry_aggregates_and_keeps_missing_reports_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a.json").write_text(json.dumps(self.report("r0w4n/a", ["orphaned"])))
+            Path(root, "b.json").write_text(json.dumps(self.report("r0w4n/b", unknowns=["rate limited"])))
+            registry = {"consumers": [{"repository": "r0w4n/a", "report": "a.json"},
+                                      {"repository": "r0w4n/b", "report": "b.json"},
+                                      {"repository": "r0w4n/c", "report": "missing.json"}]}
+            merged = watchdog.aggregate_reports(watchdog.load_registry(registry, root))
+        self.assertEqual(merged["summary"]["repositories"], 3)
+        self.assertEqual(merged["summary"]["healthy"], 0)
+        self.assertEqual(sorted(merged["summary"]["degraded"]), ["r0w4n/b", "r0w4n/c"])
+        self.assertEqual(merged["summary"]["actionable"], 1)
+        self.assertTrue(any(row["repository"] == "r0w4n/c" and row["unknown"] == "report unavailable"
+                            for row in merged["unknowns"]))
+        self.assertIn("Cross-consumer delivery liveness",
+                      watchdog.render_aggregate_markdown(merged))
+
+    def test_registry_rejects_duplicates_and_invalid_entries(self):
+        for registry in (
+                {"consumers": [{"repository": "r0w4n/a", "report": "a.json"},
+                               {"repository": "r0w4n/a", "report": "b.json"}]},
+                {"consumers": [{"repository": "bad", "report": "a.json"}]},
+                {"consumers": [{"repository": "r0w4n/a", "report": ""}]},
+                {"consumers": ["not-an-object"]},
+                {}):
+            with self.subTest(registry=registry), self.assertRaises(ValueError):
+                watchdog.load_registry(registry)
+
+    def test_mismatched_report_repository_is_unknown(self):
+        merged = watchdog.aggregate_reports(
+            [{"repository": "r0w4n/a", "report": self.report("r0w4n/z")}])
+        self.assertTrue(any("report belongs to r0w4n/z" in row["unknown"]
+                            for row in merged["unknowns"]))
+
+    def test_heartbeat_only_collection_is_bounded(self):
+        def pages(endpoint):
+            if "delivery-watchdog" in endpoint:
+                return [{"workflow_runs": [{"updated_at": at(5)}]}]
+            if "reconcile-review" in endpoint:
+                return [{"workflow_runs": []}]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            beat = watchdog.collect_heartbeat(pages=pages)
+        self.assertEqual(beat["watchdog_last_success"], at(5))
+        self.assertIsNone(beat["reconciler_last_success"])
+
+
 class ReportShape(unittest.TestCase):
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))

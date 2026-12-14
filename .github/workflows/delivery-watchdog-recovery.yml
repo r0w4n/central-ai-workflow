@@ -1,0 +1,83 @@
+name: Delivery liveness recovery (reusable)
+# Separate from the read-only audit so an audit caller never needs write
+# permission. The owner, not a schedule, decides when this runs.
+on:
+  workflow_call:
+    inputs:
+      approved_base:
+        description: Approved base branch for the audited repository
+        type: string
+        required: true
+      owner:
+        description: Authenticated owner whose /ai commands are obligations
+        type: string
+        required: true
+      automation_pr_author:
+        description: GitHub App login expected on Central AI branches
+        type: string
+        required: true
+      required_checks:
+        description: JSON list of mandatory check names; empty means CI is not audited
+        type: string
+        required: true
+      thresholds:
+        description: JSON overrides for the documented liveness thresholds
+        type: string
+        default: "{}"
+      max_writes:
+        description: Maximum recovery writes per run (1-10)
+        type: number
+        default: 3
+      dispatch_workflow:
+        description: Existing recovery workflow to request for eligible orphaned work
+        type: string
+        default: ""
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: write
+concurrency:
+  group: delivery-watchdog-writes-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Execute bounded recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          OWNER: ${{ inputs.owner }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          THRESHOLDS: ${{ inputs.thresholds }}
+          MAX_WRITES: ${{ inputs.max_writes }}
+          DISPATCH_WORKFLOW: ${{ inputs.dispatch_workflow }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          mkdir -p "$RUNNER_TEMP/watchdog"
+          python3 automation/scripts/adversarial-review/watchdog.py recover \
+            --confirm --max-writes "$MAX_WRITES" \
+            --dispatch-workflow "$DISPATCH_WORKFLOW" \
+            --thresholds "$THRESHOLDS" \
+            --output "$RUNNER_TEMP/watchdog/recovery.json" \
+            --markdown "$RUNNER_TEMP/watchdog/recovery.md"
+          cat "$RUNNER_TEMP/watchdog/recovery.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivery-liveness-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/watchdog/
+          if-no-files-found: warn
+          retention-days: 7

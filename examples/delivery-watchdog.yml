@@ -1,0 +1,24 @@
+# Scheduled, read-only delivery-liveness audit. Install beside the
+# reconciliation caller and follow protected central main (or pin every
+# Central caller to the same reviewed release SHA).
+name: Delivery liveness
+on:
+  schedule:
+    - cron: '13 */6 * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog.yml@main
+    with:
+      approved_base: ${{ github.event.repository.default_branch }}
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      # Replace with the consumer's mandatory check names. An empty list means
+      # CI obligations are not audited and the report is degraded.
+      required_checks: '["CI"]'
