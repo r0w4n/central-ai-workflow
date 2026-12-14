@@ -74,9 +74,12 @@ def collect(limit=50, api=None, pages=None):
         unknowns.append(f"pull request discovery truncated at {limit}")
     recent_runs = []
     try:
-        recent_runs = workflow_runs(pages(
-            f"{endpoint}/actions/runs?per_page=100&exclude_pull_requests=false"))
-    except (ValueError, OSError, review.subprocess.SubprocessError):
+        run_page = api(f"{endpoint}/actions/runs?per_page=100")
+        recent_runs = [row for row in run_page.get("workflow_runs") or []
+                       if isinstance(row, dict)]
+        if (run_page.get("total_count") or 0) > len(recent_runs):
+            unknowns.append("workflow run index truncated to the latest 100")
+    except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
         unknowns.append("workflow run index unavailable")
     runs_by_id = {str(run.get("id")): run for run in recent_runs}
     observed = []
@@ -91,7 +94,9 @@ def collect(limit=50, api=None, pages=None):
             unknowns.append(f"comments unavailable for PR #{number}")
         trusted = liveness.trusted_comments(row["comments"], repository, number)
         linked = liveness.linked_run_ids(trusted)
-        for run_id in sorted(linked, key=int)[:20]:
+        if len(linked) > 20:
+            unknowns.append(f"linked run evidence truncated for PR #{number}")
+        for run_id in sorted(linked, key=int)[-20:]:
             if run_id in runs_by_id:
                 row["runs"].append(runs_by_id[run_id])
                 continue
@@ -104,6 +109,23 @@ def collect(limit=50, api=None, pages=None):
                         and (run.get("head_sha") == head
                              or number in {r.get("number") for r in run.get("pull_requests") or []
                                            if isinstance(r, dict)})]
+        # Job conclusions are not part of the runs envelope; a bounded read is
+        # required to see all-skipped successes. Unavailable detail is unknown.
+        for run_row in row["runs"][:10]:
+            if run_row.get("jobs") is not None or not run_row.get("id"):
+                continue
+            try:
+                run_row["jobs"] = flatten_pages(pages(
+                    f"{endpoint}/actions/runs/{run_row['id']}/jobs?per_page=100"))
+            except (ValueError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"jobs unavailable for run {run_row['id']}")
+        if len(row["runs"]) > 10:
+            unknowns.append(f"job detail truncated for PR #{number}")
+        try:
+            row["reviews"] = flatten_pages(pages(
+                f"{endpoint}/pulls/{number}/reviews?per_page=100"))
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            unknowns.append(f"reviews unavailable for PR #{number}")
         if head:
             try:
                 row["checks"] = flatten_pages(pages(
@@ -111,6 +133,7 @@ def collect(limit=50, api=None, pages=None):
                 if row["checks"] and isinstance(row["checks"][0], dict) and "check_runs" in row["checks"][0]:
                     row["checks"] = [check for page in row["checks"] for check in page["check_runs"]]
             except (ValueError, OSError, review.subprocess.SubprocessError):
+                row["checks_unavailable"] = True
                 unknowns.append(f"check runs unavailable for PR #{number}")
         match = liveness.AI_BRANCH.fullmatch((pr.get("head") or {}).get("ref") or "")
         if match:
@@ -177,8 +200,6 @@ def main(argv=None):
                         help="self-check: warn instead of failing when a heartbeat is unknown")
     args = parser.parse_args(argv)
     thresholds = json.loads(args.thresholds)
-    observation = (json.loads(Path(args.input).read_text(encoding="utf-8"))
-                   if args.input else collect(args.limit))
     if args.mode == "heartbeat":
         payload = {"component": "delivery-watchdog", "status": "success",
                    "at": liveness.iso(datetime.now(timezone.utc)),
@@ -188,6 +209,12 @@ def main(argv=None):
         if args.output:
             Path(args.output).write_text(text + "\n", encoding="utf-8")
         return 0
+    if args.input:
+        observation = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not observation.get("now"):
+            raise ValueError("Replayed observation must include now")
+    else:
+        observation = collect(args.limit)
     report = liveness.audit(observation, thresholds,
                             mode="recover-plan" if args.mode == "recover-plan" else "audit")
     if args.mode == "recover-plan":

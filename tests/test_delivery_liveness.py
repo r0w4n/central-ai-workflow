@@ -50,7 +50,7 @@ def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabo
     return {"number": number, "state": "open", "merged": False, "draft": False,
             "user": {"login": login, "type": user_type},
             "head": {"ref": head_ref, "sha": HEAD, "repo": {"full_name": REPO}},
-            "base": {"ref": "main", "sha": BASE_TIP},
+            "base": {"ref": "main", "sha": BASE_TIP, "repo": {"full_name": REPO}},
             "labels": [], "comments": list(comments), "runs": list(runs),
             "checks": list(checks), "created_at": at(created), "updated_at": at(updated),
             **change}
@@ -70,14 +70,14 @@ def command(cid=COMMAND_ID, minutes_ago=310, body="/ai review"):
     return comment(cid, body, minutes_ago, login="r0w4n", user_type="User")
 
 
-def assessment_comments(status, number=260):
+def assessment_comments(status, number=260, head=HEAD, base=BASE_TIP):
     row = {"requirement": "Listen to the preview and approve the tom sound",
            "source": "issue #43", "status": status, "evidence": "Owner must listen",
            "correction": "Is the tom acceptable?" if status == "owner_clarification_required" else ""}
     body = assessments.record(
         {"verdict": "pass", "coverage": [FILE], "requirements": [row],
          "findings": [], "limitations": []},
-        "7", HEAD, BASE_TIP, "e" * 64, "c" * 40, "d" * 40, {})
+        "7", head, base, "e" * 64, "c" * 40, "d" * 40, {})
     return [comment(7, "<!-- central-ai-advisory-review comment=5 -->\n"
                        "### Independent AI review: pass", 20, number=number),
             comment(8, body, 20, number=number)]
@@ -241,21 +241,114 @@ class LifecycleStates(unittest.TestCase):
 
     def test_stale_delivery_report_without_progress_is_stalled(self):
         delivery = comment(60, "<!-- central-ai-delivery-status pr=260 -->\n"
-                               "### Central AI delivery status", 60)
+                               "### Central AI delivery status", 30)
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
-               comments=[command(minutes_ago=90), delivery],
-               runs=[run(1, 80, conclusion="success")], created=90, updated=60)
+               comments=[command(minutes_ago=40), delivery],
+               runs=[run(1, 30, conclusion="success")], created=40, updated=30)
         row = rows(self.project(p))[f"command:{REPO}:260:{COMMAND_ID}"]
         self.assertEqual(row["state"], "stalled")
         self.assertGreater(row["idle_seconds"], 15 * 60)
 
+    def test_unresolved_stall_surfaces_to_the_owner(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=90)],
+               runs=[run(1, 80, conclusion="success")], created=90, updated=80)
+        row = rows(self.project(p))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+
     def test_review_invalidation_without_a_current_assessment_is_stalled(self):
         claim = comment(70, "<!-- central-ai-advisory-review comment=5 -->\n"
-                            "### Independent AI review: pass", 70)
+                            "### Independent AI review: pass", 25)
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
-               comments=[command(minutes_ago=90), claim], created=90, updated=70)
+               comments=[command(minutes_ago=40), claim], created=40, updated=25)
         row = rows(self.project(p))[f"command:{REPO}:260:{COMMAND_ID}"]
         self.assertEqual(row["state"], "stalled")
+
+
+class IdentityAndEvidence(unittest.TestCase):
+    def test_unknown_outcome_state_is_not_completed(self):
+        obligation_id = f"command:{REPO}:260:1"
+        outcome = comment(90, f"<!-- central-ai-obligation-outcome obligation={obligation_id} "
+                              "state=weird -->", 20)
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(1, 30), outcome], created=40, updated=20)
+        row = rows(liveness.audit(observation(prs=[p])))[obligation_id]
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["owner"], "owner")
+
+    def test_escalation_is_obligation_scoped(self):
+        other = comment(90, f"<!-- central-ai-obligation-escalated "
+                            f"obligation=command:{REPO}:260:999 -->", 20)
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(1, 40), other], runs=[run(5, 20, conclusion="success")],
+               created=40, updated=20)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:1"]
+        self.assertEqual(row["state"], "stalled")
+
+    def test_edited_command_is_visible_but_not_executed(self):
+        edited = {**command(minutes_ago=10), "updated_at": at(2)}
+        p = pr(comments=[edited], created=10, updated=2)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["owner"], "owner")
+        self.assertIn("edited", row["blocker"]["detail"])
+
+    def test_stale_assessment_cannot_hold_the_current_snapshot(self):
+        stale = assessment_comments("manual_required", head="9" * 40)
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=40)] + stale, created=40, updated=30)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertNotEqual(row["state"], "held")
+
+    def test_human_review_veto_is_collected_not_fixture_only(self):
+        review_row = {"id": 9, "state": "CHANGES_REQUESTED",
+                      "user": {"login": "r0w4n", "type": "User"}}
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)], reviews=[review_row], created=40, updated=30)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["state"], "held")
+
+    def test_generic_failure_detail_comes_from_jobs(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=20)],
+               runs=[run(1, 10, jobs=(("review", "failure"),))], created=20, updated=10)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["blocker"]["detail"], "Failed jobs: review")
+
+    def test_missing_and_skipped_required_checks_are_obligations(self):
+        base = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+                  comments=[command(minutes_ago=40)], created=40, updated=30)
+        missing = rows(liveness.audit(observation(prs=[base])))[f"ci:{REPO}:260:browser"]
+        self.assertEqual(missing["state"], "stalled")
+        skipped = rows(liveness.audit(observation(prs=[base | {"checks": [
+            {"name": "browser", "head_sha": HEAD, "status": "completed",
+             "conclusion": "skipped", "updated_at": at(20)}]}])))[f"ci:{REPO}:260:browser"]
+        self.assertEqual(skipped["state"], "orphaned")
+
+    def test_failed_or_stale_remediation_does_not_suppress_ci_failure(self):
+        failed = comment(70, f"<!-- central-ai-remediation pr=260 episode={'1' * 40} "
+                             f"attempt=1 max=3 status=failed run=5 head={HEAD} -->", 70)
+        check = [{"name": "browser", "head_sha": HEAD, "status": "completed",
+                  "conclusion": "failure", "updated_at": at(60)}]
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=40), failed], checks=check, created=90, updated=60)
+        self.assertEqual(rows(liveness.audit(observation(prs=[p])))[
+            f"ci:{REPO}:260:browser"]["state"], "orphaned")
+        active = {**failed, "body": failed["body"].replace("status=failed", "status=in_progress"),
+                  "updated_at": at(5)}
+        p["comments"] = [command(minutes_ago=40), active]
+        self.assertEqual(rows(liveness.audit(observation(prs=[p])))[
+            f"ci:{REPO}:260:browser"]["state"], "in_flight")
+
+    def test_fork_pr_cannot_mask_an_ai_task_issue(self):
+        issue = {"number": 221, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(5)}
+        fork = pr(number=300, head_ref="ai/issue-221", login="central-ai-publisher[bot]",
+                  created=30, updated=10)
+        fork["head"]["repo"] = {"full_name": "someone/fork"}
+        report = liveness.audit(observation(prs=[fork], issues=[issue]))
+        self.assertEqual(rows(report)["issue:r0w4n/Rudiment:221"]["state"], "waiting")
 
 
 class IntentionalHolds(unittest.TestCase):
@@ -295,6 +388,16 @@ class DegradedObservations(unittest.TestCase):
         p = {"number": 260, "state": "open", "merged": False}
         report = liveness.audit(observation(prs=[p]))
         self.assertIsInstance(report["obligations"], list)
+        self.assertTrue(report["summary"]["degraded"])
+        self.assertFalse(report["summary"]["healthy"])
+        self.assertTrue(any("PR observation 0 is missing" in row for row in report["unknowns"]))
+
+    def test_replayed_observation_requires_now(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "obs.json")
+            path.write_text(json.dumps({"repository": REPO}))
+            with self.assertRaisesRegex(ValueError, "must include now"):
+                watchdog.main(["audit", "--input", str(path)])
 
     def test_flatten_pages_handles_pagination_and_empty_pages(self):
         self.assertEqual(watchdog.flatten_pages([[{"a": 1}], None, [{"b": 2}], []]),
@@ -345,6 +448,9 @@ class Collector(unittest.TestCase):
                 return {"number": 43, "labels": [], "state": "open"}
             if endpoint.endswith("/issues/362"):
                 return {"number": 362, "labels": [], "state": "open"}
+            if "/actions/runs?" in endpoint:
+                row = {k: v for k, v in run(5, 8).items() if k != "jobs"}
+                return {"total_count": 1, "workflow_runs": [row]}
             raise AssertionError(endpoint)
 
         def pages(endpoint):
@@ -354,8 +460,10 @@ class Collector(unittest.TestCase):
                 return [[command(minutes_ago=10)]]
             if "/check-runs" in endpoint:
                 raise ValueError("checks unavailable")
-            if "/actions/runs?" in endpoint:
-                return [{"workflow_runs": [run(5, 8)]}]
+            if "/actions/runs/5/jobs" in endpoint:
+                return [[{"name": "review", "conclusion": "skipped"}]]
+            if "/pulls/260/reviews" in endpoint:
+                return [[{"id": 9, "state": "APPROVED", "user": {"login": "r0w4n", "type": "User"}}]]
             if "/actions/workflows/" in endpoint:
                 return [[]]
             if "/issues?labels=ai-task" in endpoint:
@@ -368,6 +476,9 @@ class Collector(unittest.TestCase):
         self.assertEqual(observed["base_tip"], BASE_TIP)
         self.assertEqual(observed["issues"][0]["number"], 43)
         self.assertEqual(observed["pull_requests"][0]["runs"][0]["id"], 5)
+        self.assertEqual(observed["pull_requests"][0]["runs"][0]["jobs"][0]["conclusion"],
+                         "skipped")
+        self.assertEqual(observed["pull_requests"][0]["reviews"][0]["state"], "APPROVED")
         self.assertIn("check runs unavailable for PR #260", observed["unknowns"])
         report = liveness.audit(observed)
         self.assertTrue(report["summary"]["degraded"])

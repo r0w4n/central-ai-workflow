@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timezone
 
 import assessments
+from recovery_policy import remediation_active
 
 THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
@@ -42,6 +43,9 @@ OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obliga
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
                     REMEDIATION, REVISION)
+TERMINAL_OUTCOMES = {"acknowledged": "completed", "completed": "completed",
+                     "rejected": "held", "held": "held", "escalated": "escalated",
+                     "recovered": "in_flight"}
 
 
 def parse_time(value):
@@ -192,6 +196,39 @@ def outcome_for(obligation_id, comments):
     return {"state": state, "comment": comment}
 
 
+def escalation_for(obligation_id, comments, pr):
+    """A durable escalation that belongs to this obligation and snapshot."""
+    head = (pr.get("head") or {}).get("sha")
+    base = (pr.get("base") or {}).get("sha")
+    for comment in comments:
+        first = marker(comment)
+        match = OBLIGATION_ESCALATION.match(first)
+        if match:
+            if match[1] == obligation_id:
+                return True
+            continue
+        if (ESCALATION.match(first) and head and base
+                and f"head={head}" in first and f"base={base}" in first):
+            return True
+    return False
+
+
+def human_change_requested(pr):
+    """Latest per-user PR review state, matching the trusted merge veto."""
+    latest = {}
+    for row in sorted(pr.get("reviews") or [], key=lambda r: r.get("id") or 0):
+        user = row.get("user") or {}
+        if user.get("type") == "User" and row.get("state") in (
+                "APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[user.get("login")] = row.get("state")
+    return "CHANGES_REQUESTED" in latest.values()
+
+
+def sanitize_cell(text):
+    return " ".join(str(text or "").replace("|", "/").split())
+
+
+
 def obligation(obligation_id, kind, repository, number, state, now, created_at=None,
                progress_at=None, blocker=None, next_action="", owner="automation",
                eligible=True, terminal=False, evidence=None, detail=""):
@@ -216,6 +253,17 @@ def obligation(obligation_id, kind, repository, number, state, now, created_at=N
     }
 
 
+def failure_detail(run):
+    explicit = run.get("failure_detail")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit
+    failed = [job.get("name") for job in run.get("jobs") or []
+              if (job.get("conclusion") or "") in ("failure", "timed_out", "cancelled")]
+    if failed:
+        return "Failed jobs: " + ", ".join(str(name) for name in failed)
+    return f"Run concluded {run.get('conclusion') or 'without a verdict'}"
+
+
 def blocker(kind, detail, evidence=None):
     return {"class": kind if kind in ("transient", "deterministic", "policy", "unknown")
             else "unknown", "detail": detail, "evidence": [e for e in (evidence or []) if e]}
@@ -232,6 +280,10 @@ def is_automation_pr(pr, observation):
             and (head.get("repo") or {}).get("full_name") == observation.get("repository"))
 
 
+def same_repo(pr, observation):
+    return ((pr.get("head") or {}).get("repo") or {}).get("full_name") == observation.get("repository")
+
+
 def review_eligibility(pr, observation):
     if is_automation_pr(pr, observation):
         return True, ""
@@ -244,14 +296,14 @@ def owner_commands(pr, owner):
     for comment in pr.get("comments") or []:
         body = (comment.get("body") or "").strip()
         if (user_login(comment.get("user")) != owner
-                or user_type(comment.get("user")) != "User"
-                or comment.get("created_at") != comment.get("updated_at")):
+                or user_type(comment.get("user")) != "User"):
             continue
         match = COMMAND.match(body)
         if not match:
             continue
         rows.append({"comment_id": comment.get("id"), "family": match[1] or "unknown",
                      "body": body, "created_at": parse_time(comment.get("created_at")),
+                     "edited": comment.get("created_at") != comment.get("updated_at"),
                      "url": comment.get("html_url") or ""})
     rows.sort(key=lambda row: (row["created_at"] or datetime.min.replace(tzinfo=timezone.utc),
                                row["comment_id"] or 0))
@@ -265,11 +317,14 @@ def hold_reason(pr, observation, comments):
     holds = labels_of(pr) | labels_of(linked)
     if "ai-no-merge" in holds:
         return "Owner merge hold (ai-no-merge label)"
-    if pr.get("human_veto"):
+    if pr.get("human_veto") or human_change_requested(pr):
         return "Owner change request (human veto)"
     if pr.get("draft"):
         return "Draft PR hold"
     latest = assessments.latest(comments, f"https://api.github.com/repos/{repository}/issues/{pr['number']}")
+    if latest and (latest.get("head") != (pr.get("head") or {}).get("sha")
+                   or latest.get("base") != (pr.get("base") or {}).get("sha")):
+        latest = None  # A stale assessment cannot hold the current snapshot.
     statuses = {row.get("status") for row in (latest or {}).get("criteria", [])}
     if "owner_clarification_required" in statuses:
         return "Owner clarification required"
@@ -294,13 +349,27 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                           now, command["created_at"], command["created_at"], terminal=True,
                           evidence=evidence,
                           detail=f"Superseded by command {later[-1]['comment_id']}")
+    if command.get("edited"):
+        return obligation(obligation_id, "command", repository, pr["number"], "unknown",
+                          now, command["created_at"], command["created_at"],
+                          blocker("policy", "Owner command was edited after posting", evidence),
+                          "Owner: re-issue the command or confirm the edited text; "
+                          "edited commands are not executed automatically.",
+                          owner="owner", evidence=evidence)
     outcome = outcome_for(obligation_id, comments)
     if outcome:
-        state = ("escalated" if outcome["state"] == "escalated" else
-                 "held" if outcome["state"] in ("rejected", "held") else "completed")
+        state = TERMINAL_OUTCOMES.get(outcome["state"])
+        if state is None:
+            return obligation(obligation_id, "command", repository, pr["number"], "unknown",
+                              now, command["created_at"], comment_time(outcome["comment"]),
+                              blocker("unknown", f"Unknown durable outcome: {outcome['state']}",
+                                      [outcome["comment"].get("html_url")]),
+                              "Owner: inspect the durable outcome and decide the next step.",
+                              owner="owner", evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], state, now,
                           command["created_at"], comment_time(outcome["comment"]),
-                          terminal=True, owner="owner" if state != "completed" else "automation",
+                          terminal=state != "in_flight",
+                          owner="owner" if state not in ("completed", "in_flight") else "automation",
                           evidence=evidence + [outcome["comment"].get("html_url")],
                           detail=f"Durable outcome: {outcome['state']}")
     hold = hold_reason(pr, observation, comments)
@@ -320,14 +389,14 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
     progress = progress_time(command["created_at"], comments, command_runs)
     idle = seconds_between(now, progress)
     failures = [run for run in command_runs if run_failed(run)]
-    escalated = any(OBLIGATION_ESCALATION.match(marker(c)) for c in comments)
+    escalated = escalation_for(obligation_id, comments, pr)
     if escalated:
         return obligation(obligation_id, "command", repository, pr["number"], "escalated",
                           now, command["created_at"], progress, owner="owner",
                           evidence=evidence, detail="Durable escalation exists")
     if failures and not eligible:
         run = failures[-1]
-        detail = run.get("failure_detail") or f"Run concluded {run.get('conclusion')}"
+        detail = failure_detail(run)
         return obligation(obligation_id, "command", repository, pr["number"], "orphaned",
                           now, command["created_at"], progress,
                           blocker("policy", detail, [run.get("html_url"), command["url"]]),
@@ -342,14 +411,12 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
         if idle > thresholds["surface_stall_seconds"]:
             return obligation(obligation_id, "command", repository, pr["number"], "escalated",
                               now, command["created_at"], progress,
-                              blocker(kind, run.get("failure_detail") or "Repeated review failure",
-                                      [run.get("html_url")]),
+                              blocker(kind, failure_detail(run), [run.get("html_url")]),
                               "Owner: inspect the failed run and correct the input or policy, then retry.",
                               owner="owner", evidence=evidence + [run.get("html_url")])
         return obligation(obligation_id, "command", repository, pr["number"], "orphaned",
                           now, command["created_at"], progress,
-                          blocker(kind, run.get("failure_detail") or f"Run concluded {run.get('conclusion')}",
-                                  [run.get("html_url")]),
+                          blocker(kind, failure_detail(run), [run.get("html_url")]),
                           "Automation: recover through the existing review reconciler or escalate with the exact blocker.",
                           evidence=evidence + [run.get("html_url")],
                           detail="" if delivery_report_present(comments)
@@ -367,12 +434,18 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                           eligible=eligible, evidence=evidence,
                           detail="Within command acknowledgement threshold")
     if idle > thresholds["work_idle_seconds"]:
+        if idle > thresholds["surface_stall_seconds"]:
+            return obligation(obligation_id, "command", repository, pr["number"], "escalated",
+                              now, command["created_at"], progress,
+                              blocker("unknown", "Stall exceeded the surface threshold", evidence),
+                              "Owner: inspect the delivery report and decide whether to resume or close.",
+                              owner="owner", evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], "stalled",
                           now, command["created_at"], progress,
                           blocker("unknown", "No meaningful progress within the idle threshold", evidence),
                           "Automation: inspect the delivery report and resume or escalate.", evidence=evidence)
     return obligation(obligation_id, "command", repository, pr["number"], "in_flight",
-                      now, command["created_at"], progress, evidence=evidence)
+                      now, command["created_at"], progress, eligible=eligible, evidence=evidence)
 
 
 def project_checks(pr, observation, now, thresholds):
@@ -380,31 +453,52 @@ def project_checks(pr, observation, now, thresholds):
     required = observation.get("required_checks") or []
     comments = pr.get("comments") or []
     head = (pr.get("head") or {}).get("sha")
+    repository = observation["repository"]
+    if pr.get("checks_unavailable"):
+        return rows  # The health report already carries this unknown.
+    trusted_rows = trusted_comments(comments, repository, pr["number"])
+    first_seen = parse_time(pr.get("updated_at")) or now
     for name in required:
         matching = [row for row in pr.get("checks") or []
-                    if row.get("name") == name
-                    and (row.get("head_sha") in (None, head))]
+                    if row.get("name") == name and row.get("head_sha") in (None, head)]
+        obligation_id = f"ci:{repository}:{pr['number']}:{name}"
         if not matching:
+            age = seconds_between(now, first_seen)
+            stalled = age > thresholds["work_idle_seconds"]
+            rows.append(obligation(
+                obligation_id, "ci", repository, pr["number"],
+                "stalled" if stalled else "waiting", now, first_seen, first_seen,
+                blocker("deterministic", f"Required check {name} has not run", []) if stalled else None,
+                "Automation: run or explain the missing required check." if stalled else "",
+                detail="Required check has no exact-head result"))
             continue
         latest = max(matching, key=lambda row: row.get("updated_at") or "")
         conclusion = (latest.get("conclusion") or "").lower()
-        if conclusion not in FAILED_RUN:
-            continue
-        obligation_id = f"ci:{observation['repository']}:{pr['number']}:{name}"
-        active = any(REMEDIATION.match(marker(c)) for c in trusted_comments(
-            comments, observation["repository"], pr["number"]))
+        status = (latest.get("status") or "").lower()
+        created = parse_time(latest.get("started_at")) or parse_time(latest.get("updated_at")) or now
         evidence = [latest.get("html_url") or ""]
+        if conclusion == "success":
+            continue
+        active = remediation_active(trusted_rows, pr, now)
         if active:
             state, detail = "in_flight", "CI remediation lifecycle is active"
+            block, action = None, ""
+        elif status and status != "completed":
+            state = "in_flight" if seconds_between(now, created) <= thresholds["work_idle_seconds"] else "stalled"
+            detail = f"Required check {name} is {status}"
+            block = blocker("unknown", detail, evidence) if state == "stalled" else None
+            action = "Automation: inspect the queued check." if state == "stalled" else ""
+        elif conclusion in FAILED_RUN or conclusion == "skipped":
+            state, detail = "orphaned", f"Required check {name} concluded {conclusion}"
+            block = blocker("deterministic", detail, evidence)
+            action = "Automation: decide a CI remediation or escalate with the failing evidence."
         else:
-            state, detail = "orphaned", "Required check failed with no active remediation"
-        rows.append(obligation(obligation_id, "ci", observation["repository"], pr["number"],
-                               state, now, parse_time(latest.get("started_at")) or parse_time(latest.get("updated_at")),
-                               parse_time(latest.get("updated_at")),
-                               blocker("deterministic" if not active else "unknown",
-                                       f"Required check {name} concluded {conclusion}", evidence),
-                               "Automation: decide a CI remediation or escalate with the failing evidence."
-                               if not active else "", evidence=evidence, detail=detail))
+            state, detail = "stalled", f"Required check {name} is not passing ({conclusion or 'unknown'})"
+            block = blocker("unknown", detail, evidence)
+            action = "Automation: explain or recover the non-passing required check."
+        rows.append(obligation(obligation_id, "ci", repository, pr["number"], state, now,
+                               created, parse_time(latest.get("updated_at")),
+                               block, action, evidence=evidence, detail=detail))
     return rows
 
 
@@ -468,11 +562,13 @@ def project_issues(observation, now, thresholds, prs):
         # is evidence of work in progress. A reference is not an execution
         # authorisation; it only keeps ordinary in-flight work out of alerts.
         reference = re.compile(rf"(?<![0-9])#{number}(?![0-9])")
-        linked = [p for p in prs if (p.get("head") or {}).get("ref") == f"ai/issue-{number}"
-                  or reference.search(p.get("body") or "")]
+        linked = [p for p in prs if is_open(p) and same_repo(p, observation)
+                  and ((is_automation_pr(p, observation)
+                        and (p.get("head") or {}).get("ref") == f"ai/issue-{number}")
+                       or reference.search(p.get("body") or ""))]
         created = parse_time(issue.get("created_at")) or parse_time(issue.get("updated_at")) or now
         progress = parse_time(issue.get("updated_at")) or created
-        if any(is_open(p) for p in linked):
+        if linked:
             state, detail, action = "in_flight", "An open PR references this issue", ""
         elif seconds_between(now, progress) > thresholds["work_idle_seconds"]:
             state = "stalled"
@@ -557,6 +653,17 @@ def audit(observation, thresholds=None, mode="audit"):
                                       effective["reconciler_heartbeat_seconds"]),
     }
     unknowns = [str(row) for row in observation.get("unknowns") or []]
+    for index, row in enumerate(observation.get("pull_requests") or []):
+        if not isinstance(row, dict):
+            unknowns.append(f"pull request observation {index} is not an object")
+            continue
+        missing = [key for key in ("number", "state") if row.get(key) in (None, "")]
+        missing += [f"{parent}.{child}" for parent, child in (("head", "sha"), ("base", "sha"))
+                    if not isinstance((row.get(parent) or {}).get(child), str)]
+        if missing:
+            unknowns.append(f"PR observation {index} is missing: {', '.join(missing)}")
+    if not observation.get("required_checks"):
+        unknowns.append("required checks are not configured; CI obligations were not audited")
     for name, beat in heartbeat.items():
         if beat["state"] == "unknown":
             unknowns.append(f"{name} heartbeat unavailable")
@@ -599,7 +706,7 @@ def render_markdown(report):
         for row in actionable:
             detail = (row["blocker"] or {}).get("detail", "") if row["blocker"] else row["detail"]
             rows.append(f"| `{row['id']}` | {row['state']} | {row['age_seconds']}s | {row['owner']} "
-                        f"| {str(detail).replace('|', '/')} | {row['next_action'].replace('|', '/')} |")
+                        f"| {sanitize_cell(detail)} | {sanitize_cell(row['next_action'])} |")
     if report["unknowns"]:
         rows += ["", "## Unknown / degraded observations", ""]
         rows += [f"- {row}" for row in report["unknowns"]]

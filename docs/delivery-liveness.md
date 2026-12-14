@@ -110,6 +110,28 @@ Known gaps for later slices: durable acknowledgement writes and recovery
 routing (#225), cross-consumer registry and external monitoring (#223), and
 hosted integration validation (#224).
 
+## Observation and environment interface
+
+`watchdog.py collect` reads only authoritative GitHub data: open PRs for the
+approved base, their comments, reviews, check runs, bounded run indexes and
+job conclusions, linked issues, open `ai-task` issues, and recent successful
+runs of the watchdog/reconciler workflows. Inputs:
+
+| Variable | Meaning |
+| --- | --- |
+| `GITHUB_REPOSITORY` | Repository under audit (required) |
+| `APPROVED_BASE` | Approved base branch (default `main`) |
+| `OWNER` | Authenticated owner whose commands are obligations |
+| `AUTOMATION_PR_AUTHOR` | GitHub App login expected on AI branches |
+| `REQUIRED_CHECKS` | JSON list of mandatory check names; empty means CI obligations are not audited and the report is degraded |
+| `WATCHDOG_WORKFLOW` / `RECONCILER_WORKFLOW` | Workflow names used for heartbeat evidence |
+
+Missing reads, truncated pages, unavailable job detail, unknown heartbeats and
+unconfigured checks are recorded under `unknowns`; `summary.healthy` is false
+whenever an unknown exists. An edited owner command is visible but is never
+executed silently. A PR review with an outstanding change request is a hold,
+not an orphan.
+
 ## Health report
 
 `watchdog.py audit` emits one JSON document and an optional Markdown view:
