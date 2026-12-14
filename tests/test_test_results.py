@@ -92,6 +92,24 @@ class TestResultsContract(unittest.TestCase):
         self.assertTrue(report["truncated"])
         self.assertLessEqual(sum(len(rows) for rows in [report["tests"]]), 2)
 
+    def test_rename_candidates_are_reported_but_never_merged(self):
+        with tempfile.TemporaryDirectory() as root:
+            one = self.artifact(root, "pr-1", [line("✓", 1, "old name")])
+            two = self.artifact(root, "pr-2", [line("✓", 1, "new name")])
+            report = results.collect([one, two])
+        self.assertEqual(len(report["tests"]), 2)
+        candidates = report["summary"]["rename_candidates"]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["names"], ["new name", "old name"])
+
+    def test_partial_label_history_is_visible_not_zero(self):
+        with tempfile.TemporaryDirectory() as root:
+            one = self.artifact(root, "pr-1", [line("✓", 1, "a"), line("✓", 2, "b")])
+            two = self.artifact(root, "pr-2", [line("✓", 1, "a")])
+            report = results.collect([one, two])
+        counts = {row["label"]: row["tests"] for row in report["summary"]["labels"]}
+        self.assertEqual(counts, {"pr-1": 2, "pr-2": 1})
+
     def test_playwright_missing_project_or_duration_is_not_a_test(self):
         with tempfile.TemporaryDirectory() as root:
             report = results.collect([self.artifact(root, "pr-1", [

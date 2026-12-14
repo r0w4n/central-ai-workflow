@@ -139,6 +139,29 @@ def aggregate(records):
                                         "duration_ms", "source")}
               for row in records if row.get("kind") == "check"]
     counts = Counter(row["classification"] for row in tests)
+    # Per-label observed coverage. A label with fewer tests is not zero: it is
+    # a partial history and stays visible as such.
+    coverage = {}
+    for row in records:
+        if row.get("kind") != "test":
+            continue
+        entry = coverage.setdefault(row["label"], {"tests": set(), "failed": set()})
+        entry["tests"].add((row["test"], row["project"]))
+        if row["status"] == "failed":
+            entry["failed"].add((row["test"], row["project"]))
+    label_rows = [{"label": label, "tests": len(value["tests"]),
+                   "failed": len(value["failed"])}
+                  for label, value in sorted(coverage.items())]
+    # Renamed tests are reported as candidates and never merged into one
+    # identity: the same file/line can legitimately host a different test.
+    sites = {}
+    for row in records:
+        if row.get("kind") != "test" or "::" not in row["test"]:
+            continue
+        file, name = row["test"].split("::", 1)
+        sites.setdefault((row["project"], file, row["line"]), set()).add(name)
+    renames = [{"project": key[0], "file": key[1], "line": key[2], "names": sorted(names)}
+               for key, names in sorted(sites.items()) if len(names) > 1][:50]
     return tests, checks, {
         "tests": len(tests),
         "classification": dict(sorted(counts.items())),
@@ -146,6 +169,8 @@ def aggregate(records):
         "failing_checks": sum(row["status"] == "failed" for row in checks),
         "failed_tests": sum(row["final"] == "failed" for row in tests),
         "failure_to_pass": counts.get("failure-to-pass", 0),
+        "labels": label_rows,
+        "rename_candidates": renames,
     }
 
 
