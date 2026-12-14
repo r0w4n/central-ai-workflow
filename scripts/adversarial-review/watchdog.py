@@ -52,25 +52,32 @@ def workflow_jobs(pages):
     return rows
 
 
-def read_heartbeat(pages, endpoint):
+def read_heartbeat(api, endpoint):
+    """One bounded read per heartbeat.
+
+    Pagination must never be used with a small page size here: a busy workflow
+    would make ``--paginate`` walk hundreds of pages and time out, which is an
+    unknown observation, not evidence that the heartbeat is missing.
+    """
     heartbeat = {}
     for name, key, workflow in (
             ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
-            runs = workflow_runs(pages(
-                f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1"))
+            page = api(f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1")
+            runs = page.get("workflow_runs") or []
             heartbeat[key] = runs[0].get("updated_at") if runs else None
-        except (ValueError, OSError, review.subprocess.SubprocessError):
+        except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError) as exc:
+            print(f"{name} heartbeat read failed: {review.diagnostic(exc)}", file=sys.stderr)
             heartbeat[key] = None
     return heartbeat
 
 
-def collect_heartbeat(pages=None):
+def collect_heartbeat(api=None):
     """Heartbeat evidence only: bounded and safe to run from the observer."""
-    pages = pages or review.pages
+    api = api or review.api
     repository = os.environ["GITHUB_REPOSITORY"]
-    return read_heartbeat(pages, "repos/" + repository)
+    return read_heartbeat(api, "repos/" + repository)
 
 
 def env_json(name, default):
@@ -198,7 +205,7 @@ def collect(limit=50, api=None, pages=None):
             if not issue.get("pull_request")]
     except (ValueError, OSError, review.subprocess.SubprocessError):
         unknowns.append("ai-task issue discovery unavailable")
-    heartbeat = read_heartbeat(pages, endpoint)
+    heartbeat = read_heartbeat(api, endpoint)
     return {"repository": repository, "owner": owner, "automation_author": automation,
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
