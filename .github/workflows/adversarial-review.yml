@@ -44,6 +44,12 @@ on:
         required: false
       OPENAI_API_KEY:
         required: false
+      APP_ID:
+        description: Optional publication App client ID for trusted follow-up issue creation
+        required: false
+      APP_PRIVATE_KEY:
+        description: Optional publication App private key for trusted follow-up issue creation
+        required: false
 concurrency:
   group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}
   cancel-in-progress: false
@@ -485,6 +491,26 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
+      - name: Check trusted escalation credential presence
+        id: escalation
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "${APP_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
+            echo "available=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >>"${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/create-github-app-token@v3
+        id: escalation-token
+        if: steps.escalation.outputs.available == 'true'
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          # Least privilege: follow-up issue creation only.
+          permission-issues: write
       - uses: actions/download-artifact@v4
         if: needs.review.result == 'success'
         with:
@@ -494,6 +520,7 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          ESCALATION_TOKEN: ${{ steps.escalation-token.outputs.token }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           REVIEW_SHA: ${{ needs.authorise.outputs.sha }}
           REVIEW_BASE: ${{ needs.authorise.outputs.base }}

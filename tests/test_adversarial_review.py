@@ -331,6 +331,61 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(write.call_count, 1)
             self.assertIn(ident, write.call_args.args[-1])
 
+    def test_out_of_scope_escalation_reuses_an_existing_issue(self):
+        row = {"title": "Unrelated cache never expires", "severity": "medium",
+               "repository": "r0w4n/example", "paths": ["src/cache.py"],
+               "evidence": "no TTL", "impact": "unbounded memory",
+               "scope_rationale": "outside the task", "suggested_action": "evict"}
+        ident = review.out_of_scope_fingerprint(row)
+        found = {"items": [{"number": 5,
+                            "html_url": "https://github.com/r0w4n/example/issues/5",
+                            "body": review.FINGERPRINT_TOKEN + ident,
+                            "pull_request": None}]}
+        env = {**self.env, "GITHUB_REPOSITORY": "r0w4n/example",
+               "ESCALATION_TOKEN": "test-token", "CENTRAL_SHA": "c" * 40}
+        with patch.dict(os.environ, env), \
+                patch.object(review, "gh", return_value=json.dumps(found)) as call:
+            links = review.escalate_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+        self.assertEqual(links[ident]["url"], "https://github.com/r0w4n/example/issues/5")
+        self.assertEqual(call.call_count, 1)
+
+    def test_out_of_scope_escalation_creates_one_issue_when_absent(self):
+        row = {"title": "Unrelated cache never expires", "severity": "high",
+               "repository": "r0w4n/example", "paths": ["src/cache.py"],
+               "evidence": "no TTL", "impact": "unbounded memory",
+               "scope_rationale": "outside the task", "suggested_action": "evict"}
+        ident = review.out_of_scope_fingerprint(row)
+        env = {**self.env, "GITHUB_REPOSITORY": "r0w4n/example",
+               "ESCALATION_TOKEN": "test-token", "CENTRAL_SHA": "c" * 40}
+        saved = {"id": 9, "html_url": "https://github.com/r0w4n/example/issues/9"}
+        with patch.dict(os.environ, env), \
+                patch.object(review, "gh", side_effect=[json.dumps({"items": []}),
+                                                       json.dumps(saved)]) as call:
+            links = review.escalate_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+        self.assertEqual(links[ident]["url"], saved["html_url"])
+        self.assertEqual(call.call_count, 2)
+        posted = " ".join(str(arg) for arg in call.call_args_list[1].args)
+        self.assertIn(review.FINGERPRINT_TOKEN + ident, posted)
+        self.assertIn("central=cccccccc", posted)
+        self.assertNotIn("ai-task", posted)
+
+    def test_out_of_scope_escalation_records_missing_credential_and_api_failure(self):
+        row = {"title": "Unrelated cache never expires", "severity": "medium",
+               "repository": "r0w4n/example", "paths": ["src/cache.py"],
+               "evidence": "no TTL", "impact": "unbounded memory",
+               "scope_rationale": "outside the task", "suggested_action": "evict"}
+        ident = review.out_of_scope_fingerprint(row)
+        env = {**self.env, "GITHUB_REPOSITORY": "r0w4n/example", "ESCALATION_TOKEN": ""}
+        with patch.dict(os.environ, env), patch.object(review, "gh") as call:
+            links = review.escalate_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+        self.assertIn("no trusted issue-creation credential", links[ident]["reason"])
+        call.assert_not_called()
+        env["ESCALATION_TOKEN"] = "test-token"
+        with patch.dict(os.environ, env), \
+                patch.object(review, "gh", side_effect=subprocess.CalledProcessError(1, "gh")):
+            links = review.escalate_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+        self.assertIn("publication failed", links[ident]["reason"])
+
     def test_discussion_and_context_digest(self):
         owner = {"login": "r0w4n", "type": "User"}
         bot = {"login": "github-actions[bot]", "type": "Bot"}

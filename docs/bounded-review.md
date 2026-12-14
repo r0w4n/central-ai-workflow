@@ -19,10 +19,20 @@ outside the authorised task in the optional `out_of_scope` array: title,
 severity, repository, exact paths, evidence, impact, scope rationale and
 suggested action. Only the current repository is eligible, and a path the pull
 request changed is rejected, so a possible PR-introduced regression cannot be
-deferred as out of scope. The trusted publisher records fresh findings once in a
-deduplicated PR comment keyed by stable fingerprints. It creates no issue and
-grants the reviewer no issue-creation authority; owner triage decides any
-follow-up.
+deferred as out of scope.
+
+The trusted publisher records fresh findings once in a deduplicated PR comment
+keyed by stable fingerprints. When the caller supplies the publication App
+credentials, it also creates or reuses exactly one follow-up issue per
+fingerprint **in the current repository**, using a least-privilege
+`issues: write` installation token that no agent receives. Issues carry no
+labels - never `ai-task` - so they cannot trigger implementation. The body
+carries the fingerprint, origin PR, reviewed head and Central policy for
+traceability. Search-before-create plus the per-PR review queue is the
+idempotency control; a cross-PR creation race remains a documented residual and
+would surface as a duplicate issue, never as a missing or altered one. Without
+the credential, or on API failure, the PR record states the exact non-creation
+reason and a later review retries. Owner triage decides any follow-up work.
 
 ## Acceptance-history continuity
 
