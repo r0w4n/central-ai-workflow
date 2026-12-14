@@ -472,6 +472,21 @@ jobs:
           path: ${{ runner.temp }}/review-output/result.json
           if-no-files-found: error
           retention-days: 1
+      - name: Preserve rejected review output for diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          # Least-content, short-lived diagnosis only: the bounded untrusted
+          # model output a validator rejected, never context, credentials or
+          # the review workspace. Artifact access follows repository Actions
+          # read permission; treat the contents as inert untrusted data.
+          name: adversarial-rejected-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.auto_round }}
+          path: |
+            ${{ runner.temp }}/review-output/result.json
+            ${{ runner.temp }}/reviewer-workspace/repo/.central-review/previous-result.json
+            ${{ runner.temp }}/reviewer-workspace/repo/.central-review/rejected-result.json
+          if-no-files-found: ignore
+          retention-days: 1
   publish:
     outputs:
       decision: ${{ steps.publish.outputs.decision }}
