@@ -21,6 +21,6 @@ jobs:
       owner: r0w4n
       automation_pr_author: central-ai-publisher[bot]
       required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
-      # These are workflow display names, not check contexts.
-      watchdog_workflow: Central AI liveness
-      reconciler_workflow: Reconcile Central AI reviews
+      # The heartbeat API resolves workflow file names, not display names.
+      watchdog_workflow: central-ai-liveness.yml
+      reconciler_workflow: central-ai-reconciliation.yml
