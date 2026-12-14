@@ -42,11 +42,22 @@ contract does not pretend to support a format that has not been observed.
 
 | Value | Meaning |
 | --- | --- |
-| `failure-to-pass` | Within one evidence label a test failed and then passed. The log does not prove whether this was an explicit retry or a rerun, so it is a flake candidate, not a verified flake. |
+| `test-retry` | Within one label a test failed and then passed on a later recorded attempt |
+| `workflow-rerun` | Failure then pass where the caller metadata records a workflow rerun (`run_attempt > 1`) |
+| `same-revision-rerun` | Failure in one label and pass in another, with every participating label mapped to the same revision |
+| `different-revision-pass` | The same, but the mapped revisions differ; this is not treated as a flake |
+| `unverified-failure-to-pass` | Failure and pass observed without enough revision/attempt metadata to distinguish retry, rerun or revision |
 | `shared-failure` | The same test failed in two or more labels with no pass. This is a **suspicion** of a common cause, never proof: matching signatures can be coincidental. Affected PRs stay visible. |
-| `persistent-failure` | The test failed in exactly one label with no later pass. |
-| `passed-after-retry` | Every attempt in the label passed but more than one attempt was recorded. |
-| `passed-first-attempt` | Exactly one passing attempt. |
+| `persistent-failure` | The test failed in exactly one label with no later pass |
+| `passed-after-retry` | Every attempt in the label passed but more than one attempt was recorded |
+| `passed-first-attempt` | Exactly one passing attempt |
+
+A `--metadata` JSON object may map each artifact label to `{revision, run_attempt}`.
+Without it, a failure-to-pass stays `unverified` rather than being called a
+flake. Categories (`harness-or-flake`, `changed-revision`, `unknown`,
+`shared-test-failure`, `test-failure`, `passed`, plus check categories such as
+`check-failure`, `cancelled` and `security-advisory`) are report-only and never
+change a check conclusion.
 
 Missing artifacts produce an `unknowns` entry, never a zero or a pass. A
 repeated identical line is counted as the next attempt because the list format
@@ -116,9 +127,13 @@ lines to attribute observed active agent seconds and provider-reported token
 usage. Each PR is counted once; null values stay unknown, unreadable files are
 reported as errors, and the CLI-reported cost is an estimate, not billing.
 
-## Remaining work (#174)
+## Remaining limitations (#174)
 
-- Extend `compare-ai-delivery.py` trends and confidence denominators from the
-  same contract.
-- Separate merged and in-flight cohorts with date windows and coverage limits.
-- Handle renamed tests, partial histories and expired artifacts in the report.
+- The list-reporter format does not distinguish an explicit test retry from a
+  duplicate line; retry versus rerun versus different revision depends on
+  caller-supplied `--metadata`.
+- Categories are report-only inferences from available evidence. Application
+  regression versus harness versus infrastructure cannot always be established
+  and is reported as `unknown`, never invented.
+- Rename candidates are surfaced but never merged automatically.
+- Artifacts are downloaded by the caller; this tool does not fetch them.
