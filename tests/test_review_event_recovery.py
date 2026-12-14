@@ -228,6 +228,40 @@ class EventRecovery(unittest.TestCase):
         self.run_controller(hub)
         self.assertEqual(len(hub.dispatches), 1)
 
+    def test_policy_revision_turns_a_passing_verdict_into_one_fresh_review(self):
+        import assessments
+        hub = GitHub()
+        sha, base = hub.p["head"]["sha"], hub.p["base"]["sha"]
+        old_policy, new_policy = "a" * 40, "b" * 40
+        context = "c" * 64
+        request = hub.comment(
+            f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={sha} base={base} -->\n"
+            "Independent review requested by the trusted workflow.")
+        claim = hub.comment(
+            f"<!-- central-ai-advisory-review comment={request['id']} -->\n"
+            f"### Independent AI review: pass\nReviewed commit: `{sha}` (base `{base}`).\n\n"
+            "```text\nCoverage: 1 file(s) reviewed.\n```\n"
+            f"<!-- central-ai-review-ready head={sha} base={base} round=1 "
+            f"digest={context} merge=1 -->")
+        obj = {"verdict": "pass", "coverage": ["a.py"],
+               "requirements": [{"requirement": "Do it", "source": "issue #3",
+                                 "status": "met", "evidence": "a.py does it",
+                                 "correction": ""}],
+               "findings": [], "limitations": []}
+        hub.comment(assessments.record(obj, claim["id"], sha, base, context, old_policy,
+                                       "d" * 40, {"a.py": "e" * 40}, chain_ready=True))
+        hub.comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                    f"<!-- central-ai-handover-pending head={sha} base={base} "
+                    f"request={request['id']} claim={claim['id']} round=1 "
+                    f"digest={context} merge=1 -->")
+        # Same immutable head/base: current policy evidence stays terminal.
+        self.assertEqual(reconcile.decide(hub.p, hub.comments, [], hub.now,
+                                         current_policy=old_policy)[0], "verdict")
+        # A Central revision change invalidates it and makes room for exactly
+        # one bounded fresh review instead of a permanent terminal verdict.
+        self.assertEqual(reconcile.decide(hub.p, hub.comments, [], hub.now,
+                                         current_policy=new_policy)[0], "dispatch")
+
     def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):
             with self.subTest(mode=mode):
