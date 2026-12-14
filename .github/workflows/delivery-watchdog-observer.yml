@@ -19,9 +19,9 @@ on:
         type: number
         default: 5400
       reconciler_stale_seconds:
-        description: Reconciler heartbeat age that counts as missed
+        description: Reconciler heartbeat age that counts as missed (must exceed its sweep cadence)
         type: number
-        default: 1200
+        default: 3900
 permissions:
   contents: read
   actions: read

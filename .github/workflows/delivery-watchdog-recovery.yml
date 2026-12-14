@@ -24,6 +24,14 @@ on:
         description: JSON overrides for the documented liveness thresholds
         type: string
         default: "{}"
+      watchdog_workflow:
+        description: Workflow name whose successful runs are the watchdog heartbeat
+        type: string
+        default: delivery-watchdog.yml
+      reconciler_workflow:
+        description: Workflow name whose successful runs are the reconciler heartbeat
+        type: string
+        default: reconcile-review.yml
       max_writes:
         description: Maximum recovery writes per run (1-10)
         type: number
@@ -61,6 +69,8 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           THRESHOLDS: ${{ inputs.thresholds }}
+          WATCHDOG_WORKFLOW: ${{ inputs.watchdog_workflow }}
+          RECONCILER_WORKFLOW: ${{ inputs.reconciler_workflow }}
           MAX_WRITES: ${{ inputs.max_writes }}
           DISPATCH_WORKFLOW: ${{ inputs.dispatch_workflow }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
