@@ -1,0 +1,2247 @@
+{
+  "schema": 1,
+  "updated": "2026-12-13",
+  "candidate": {
+    "repository": "r0w4n/central-ai-workflow",
+    "sha": "f2ad4cb7968b1f3c8f6a9a90ae03ee95745305fa",
+    "integration_repository": "r0w4n/central-integration",
+    "pin_pull_request": "https://github.com/r0w4n/central-integration/pull/7",
+    "status": "blocked",
+    "note": "The pin pull request is green but awaits owner merge. The previous pin (7478dfa...) became unresolvable after its branch was deleted; do not record a hosted result without the exact candidate SHA."
+  },
+  "historical_evidence": "https://github.com/r0w4n/central-integration/issues/8",
+  "scenarios": [
+    {
+      "id": "INT-TASK-001",
+      "area": "task-initiation",
+      "title": "ai-task label starts an owner implementation",
+      "purpose": "Prove the documented label trigger authorises one implementation.",
+      "preconditions": [
+        "Open issue authored by r0w4n with a nonempty body",
+        "ai-task label available"
+      ],
+      "trigger": "issues.labeled with ai-task",
+      "inputs": {
+        "issue_kind": "implementation",
+        "labels": [
+          "ai-task"
+        ]
+      },
+      "expected": [
+        "Authorisation accepts the owner issue",
+        "One draft ai/issue-N PR is prepared",
+        "The implementation agent starts once"
+      ],
+      "success": [
+        "Exactly one authorised run and one draft PR exist for the issue",
+        "The run records the pinned central SHA"
+      ],
+      "failure": [
+        "A non-owner, closed or pull-request issue is accepted",
+        "A second agent starts for the same issue"
+      ],
+      "evidence": [
+        "Workflow run URL",
+        "Draft PR URL",
+        "Exact head/base SHAs"
+      ],
+      "cleanup": [
+        "Close the scratch PR",
+        "Delete the AI branch",
+        "Close the synthetic issue"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49134241643",
+        "https://github.com/r0w4n/central-integration/pull/10"
+      ]
+    },
+    {
+      "id": "INT-TASK-002",
+      "area": "task-initiation",
+      "title": "Non-owner issue is refused",
+      "purpose": "Verify the owner-only authorisation boundary.",
+      "preconditions": [
+        "Open issue authored by a non-owner account",
+        "ai-task label available"
+      ],
+      "trigger": "issues.labeled with ai-task",
+      "inputs": {
+        "issue_author": "non-owner"
+      },
+      "expected": [
+        "Authorisation refuses before any agent or PR work"
+      ],
+      "success": [
+        "No branch, PR or model invocation is created",
+        "The refusal is recorded in the run log"
+      ],
+      "failure": [
+        "Any implementation work starts"
+      ],
+      "evidence": [
+        "Workflow run URL",
+        "Authorise job conclusion"
+      ],
+      "cleanup": [
+        "Close the synthetic issue"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-TASK-003",
+      "area": "task-initiation",
+      "title": "Repeated trigger while active is a no-op",
+      "purpose": "Prove duplicate delivery cannot start a second agent.",
+      "preconditions": [
+        "INT-TASK-001 is active"
+      ],
+      "trigger": "Redelivered or repeated ai-task event",
+      "inputs": {
+        "repeat": "same issue and label"
+      },
+      "expected": [
+        "The second event is queued or rejected as a duplicate",
+        "The active run is not replaced"
+      ],
+      "success": [
+        "One active agent for the issue",
+        "No second PR or branch"
+      ],
+      "failure": [
+        "Two concurrent agents for one issue"
+      ],
+      "evidence": [
+        "Both run URLs",
+        "Concurrency group and conclusion"
+      ],
+      "cleanup": [
+        "Complete or cancel the scratch work",
+        "Close the PR and issue"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49143144209"
+      ]
+    },
+    {
+      "id": "INT-TASK-004",
+      "area": "task-initiation",
+      "title": "Pull-request issues are not task sources",
+      "purpose": "A PR number must never be claimed as a development issue.",
+      "preconditions": [
+        "Open pull request with ai-task label"
+      ],
+      "trigger": "issues.labeled on a pull request",
+      "inputs": {
+        "issue_kind": "pull_request"
+      },
+      "expected": [
+        "Authorisation refuses the pull-request issue"
+      ],
+      "success": [
+        "No agent, branch or PR is created"
+      ],
+      "failure": [
+        "The PR is treated as an issue"
+      ],
+      "evidence": [
+        "Workflow run URL"
+      ],
+      "cleanup": [
+        "Remove the label"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-TASK-005",
+      "area": "task-initiation",
+      "title": "Model labels select only approved models",
+      "purpose": "Verify allowlisted model selection and fail-closed invalid labels.",
+      "preconditions": [
+        "Owner issue with ai-task",
+        "Model labels provisioned"
+      ],
+      "trigger": "ai-task with zero or one ai-model: label",
+      "inputs": {
+        "variants": [
+          "none",
+          "ai-model:glm-5.3-flash",
+          "two model labels",
+          "unknown model label"
+        ]
+      },
+      "expected": [
+        "No label uses the documented default",
+        "One valid label selects that model",
+        "Multiple or unknown labels fail before a model call"
+      ],
+      "success": [
+        "The selected model appears in trusted status/log evidence",
+        "Invalid labels produce no agent run"
+      ],
+      "failure": [
+        "An unapproved model is used",
+        "Invalid labels silently fall back"
+      ],
+      "evidence": [
+        "Run URLs per variant",
+        "Model selection log lines"
+      ],
+      "cleanup": [
+        "Close scratch PRs and issues",
+        "Delete branches"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-TASK-006",
+      "area": "task-initiation",
+      "title": "Claim freezes the issue contract",
+      "purpose": "Later issue edits are follow-up work, not silent scope changes.",
+      "preconditions": [
+        "Owner issue claimed by an active run"
+      ],
+      "trigger": "Owner edits the issue body after the claim",
+      "inputs": {
+        "edit": "append a new requirement"
+      },
+      "expected": [
+        "The task uses the frozen claim snapshot",
+        "The post-claim edit does not enter the agent context"
+      ],
+      "success": [
+        "The claim comment digest is unchanged",
+        "The agent spec reflects the pre-edit body"
+      ],
+      "failure": [
+        "The agent follows the post-claim edit without a new issue"
+      ],
+      "evidence": [
+        "Claim comment URL",
+        "Spec/review context evidence"
+      ],
+      "cleanup": [
+        "Close the scratch PR and issue"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-IMPL-001",
+      "area": "implementation",
+      "title": "Early draft PR exists before the agent starts",
+      "purpose": "No placeholder application code, but a real draft PR and branch are prepared first.",
+      "preconditions": [
+        "Authorised implementation"
+      ],
+      "trigger": "Prepare stage",
+      "inputs": {
+        "issue": "small app.py change"
+      },
+      "expected": [
+        "ai/issue-N branch exists",
+        "A draft PR exists with one empty marker commit",
+        "No placeholder application code is added"
+      ],
+      "success": [
+        "PR timeline shows creation before the agent step",
+        "The marker commit contains no application change"
+      ],
+      "failure": [
+        "The PR is created only after implementation",
+        "Placeholder code is committed"
+      ],
+      "evidence": [
+        "PR URL",
+        "Branch commit list",
+        "Run job ordering"
+      ],
+      "cleanup": [
+        "Close PR",
+        "Delete branch"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/pull/10"
+      ]
+    },
+    {
+      "id": "INT-IMPL-002",
+      "area": "implementation",
+      "title": "Initial sticky status records the execution contract",
+      "purpose": "The owner can see model, effort, phase, timeout and retry policy.",
+      "preconditions": [
+        "Early draft PR exists"
+      ],
+      "trigger": "Prepare stage completes",
+      "inputs": {},
+      "expected": [
+        "One sticky status comment records model, high effort, phase, timeout and bounded retry policy"
+      ],
+      "success": [
+        "Exactly one status comment exists and matches the run"
+      ],
+      "failure": [
+        "Missing or duplicated status",
+        "A ready claim is implied before completion"
+      ],
+      "evidence": [
+        "Status comment URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-IMPL-003",
+      "area": "implementation",
+      "title": "Completed implementation publishes to the draft PR",
+      "purpose": "Only validated completed work reaches the PR branch.",
+      "preconditions": [
+        "Agent completes a valid patch"
+      ],
+      "trigger": "Publish stage",
+      "inputs": {
+        "change": "app.py and tests/test_app.py"
+      },
+      "expected": [
+        "The PR head gains a commit with the validated change",
+        "The PR body records the completion summary",
+        "Consumer CI is triggered for the new head"
+      ],
+      "success": [
+        "Validated artifact checksum and metadata match",
+        "Head is a descendant of the marker commit"
+      ],
+      "failure": [
+        "Invalid or incomplete work reaches the branch",
+        "CI does not see the new head"
+      ],
+      "evidence": [
+        "PR head SHA",
+        "Artifact validation log",
+        "CI run URL"
+      ],
+      "cleanup": [
+        "Close PR",
+        "Delete branch"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49134241643",
+        "https://github.com/r0w4n/central-integration/pull/10"
+      ]
+    },
+    {
+      "id": "INT-IMPL-004",
+      "area": "implementation",
+      "title": "Interrupted agent work is checkpointed and continued",
+      "purpose": "Recoverable interruption must not lose work or touch the PR branch.",
+      "preconditions": [
+        "Agent timeout or interruption after useful work"
+      ],
+      "trigger": "Checkpoint stage",
+      "inputs": {
+        "condition": "forced agent timeout"
+      },
+      "expected": [
+        "Work is preserved on ai/checkpoint/issue-N",
+        "A bounded continuation is dispatched",
+        "The PR branch is unchanged"
+      ],
+      "success": [
+        "Checkpoint artifact validates on a fresh runner",
+        "Continuation attempt is recorded"
+      ],
+      "failure": [
+        "Dirty work is lost",
+        "Incomplete work lands on the PR branch",
+        "Unbounded continuation"
+      ],
+      "evidence": [
+        "Checkpoint branch SHA",
+        "Continuation run URL",
+        "PR head unchanged"
+      ],
+      "cleanup": [
+        "Delete checkpoint branch after inspection",
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-IMPL-005",
+      "area": "implementation",
+      "title": "Exhausted implementation budget blocks with a reason",
+      "purpose": "Bounded attempts end in an actionable blocker, not a loop.",
+      "preconditions": [
+        "Checkpoint does not advance across attempts"
+      ],
+      "trigger": "Attempt limit reached",
+      "inputs": {
+        "implementation_max_attempts": "3"
+      },
+      "expected": [
+        "No further continuation is dispatched",
+        "The status records the precise blocker and evidence",
+        "The PR stays draft"
+      ],
+      "success": [
+        "Exactly the configured number of attempts",
+        "Owner attention is requested once"
+      ],
+      "failure": [
+        "A fourth attempt or a ready PR"
+      ],
+      "evidence": [
+        "Status comment",
+        "Attempt run URLs"
+      ],
+      "cleanup": [
+        "Owner retry or close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-IMPL-006",
+      "area": "implementation",
+      "title": "Duplicate implementation runs are serialised",
+      "purpose": "Branch writers share one queue.",
+      "preconditions": [
+        "Two implementation-adjacent events for the same PR"
+      ],
+      "trigger": "Concurrent revision or remediation dispatch",
+      "inputs": {
+        "events": [
+          "revision",
+          "remediation"
+        ]
+      },
+      "expected": [
+        "One branch-writing agent runs at a time",
+        "The second waits or is declined",
+        "No competing pushes"
+      ],
+      "success": [
+        "The branch head advances only by an authorised writer"
+      ],
+      "failure": [
+        "Two agents push to the same branch concurrently"
+      ],
+      "evidence": [
+        "Both run URLs",
+        "Concurrency group",
+        "Branch head history"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-001",
+      "area": "review",
+      "title": "Ready AI PR starts the bounded review chain",
+      "purpose": "The normal handover from implementation enters independent review.",
+      "preconditions": [
+        "AI PR marked ready by the trusted handover",
+        "Required checks configured"
+      ],
+      "trigger": "pull_request ready_for_review or review router event",
+      "inputs": {
+        "auto_round": 1
+      },
+      "expected": [
+        "Review waits for exact-head required checks",
+        "A review request marker is posted",
+        "The read-only reviewer runs"
+      ],
+      "success": [
+        "The reviewer sees the exact head/base and the pinned central SHA"
+      ],
+      "failure": [
+        "Review starts on a stale head",
+        "A draft or human PR is reviewed"
+      ],
+      "evidence": [
+        "Chain run URL",
+        "Review request comment",
+        "Reviewed head SHA"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49135245773"
+      ]
+    },
+    {
+      "id": "INT-REV-002",
+      "area": "review",
+      "title": "/ai review starts an advisory review on a draft",
+      "purpose": "The owner can request a read-only review without promoting the PR.",
+      "preconditions": [
+        "Open AI draft PR",
+        "Owner comment /ai review"
+      ],
+      "trigger": "issue_comment created",
+      "inputs": {
+        "command": "/ai review"
+      },
+      "expected": [
+        "One advisory review runs",
+        "The PR remains draft",
+        "No code or merge status changes"
+      ],
+      "success": [
+        "A verdict or incomplete status is published on the claim"
+      ],
+      "failure": [
+        "Code is changed or the PR is promoted"
+      ],
+      "evidence": [
+        "Review comment URL",
+        "Run URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-003",
+      "area": "review",
+      "title": "Review waits for every required check on the exact head",
+      "purpose": "A green subset is not validation.",
+      "preconditions": [
+        "AI PR with a pending required check"
+      ],
+      "trigger": "Bounded review prepare",
+      "inputs": {
+        "required_checks": [
+          "Integration tests",
+          "Secondary integration tests"
+        ]
+      },
+      "expected": [
+        "Review does not request the model until all required checks pass on the pinned head"
+      ],
+      "success": [
+        "The request is posted only after both checks succeed on that SHA"
+      ],
+      "failure": [
+        "Review proceeds with a pending or superseded check"
+      ],
+      "evidence": [
+        "Chain run log",
+        "Check-run SHAs"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-004",
+      "area": "review",
+      "title": "A P0/P1 finding triggers one bounded revision",
+      "purpose": "Blocking findings route through the existing revision pipeline.",
+      "preconditions": [
+        "Review reports a critical or high finding"
+      ],
+      "trigger": "Review publishes changes_required",
+      "inputs": {
+        "finding_severity": [
+          "critical",
+          "high"
+        ]
+      },
+      "expected": [
+        "Exactly one revision handoff is created",
+        "The revision addresses the finding by stable ID",
+        "A fresh review follows"
+      ],
+      "success": [
+        "Handoff validates and the branch gains a descendant commit"
+      ],
+      "failure": [
+        "A blocking finding is ignored",
+        "More than the bounded number of revisions starts"
+      ],
+      "evidence": [
+        "Handoff comment",
+        "Revision run URL",
+        "New review URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-005",
+      "area": "review",
+      "title": "P2/P3 advisory findings do not trigger revision",
+      "purpose": "Advisory work stays visible without spending another agent call.",
+      "preconditions": [
+        "Review reports only medium/low findings"
+      ],
+      "trigger": "Review publishes pass",
+      "inputs": {
+        "finding_severity": [
+          "medium",
+          "low"
+        ]
+      },
+      "expected": [
+        "The findings remain in the review record",
+        "No revision handoff is created"
+      ],
+      "success": [
+        "No further agent run for the same snapshot"
+      ],
+      "failure": [
+        "An advisory finding starts a revision loop"
+      ],
+      "evidence": [
+        "Review comment",
+        "Absence of handoff"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-006",
+      "area": "review",
+      "title": "Unmet criteria revise; manual acceptance does not",
+      "purpose": "Distinguish engineering work from owner-only acceptance.",
+      "preconditions": [
+        "Issue has one unmet criterion and one [manual] criterion"
+      ],
+      "trigger": "Review result",
+      "inputs": {
+        "statuses": [
+          "unmet",
+          "manual_required"
+        ]
+      },
+      "expected": [
+        "The unmet criterion enters revision",
+        "Manual acceptance leaves engineering green but blocks delivery",
+        "No coding revision is started for manual-only work"
+      ],
+      "success": [
+        "Handoff contains only the engineering blocker",
+        "Delivery status records the manual hold"
+      ],
+      "failure": [
+        "Manual acceptance triggers a code revision",
+        "An unmet criterion is treated as manual"
+      ],
+      "evidence": [
+        "Handoff payload",
+        "Native status URLs"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-007",
+      "area": "review",
+      "title": "Acceptance records carry stable criterion and finding IDs",
+      "purpose": "Continuity across rounds is auditable and machine-readable.",
+      "preconditions": [
+        "At least one completed review"
+      ],
+      "trigger": "Review publication",
+      "inputs": {},
+      "expected": [
+        "The trusted acceptance record is bot-authored, immutable and contains AC-/F- identities and the reviewed head/base"
+      ],
+      "success": [
+        "A later review can read the record as prior history"
+      ],
+      "failure": [
+        "Missing or editable record",
+        "ID changes without an explicit disposition"
+      ],
+      "evidence": [
+        "Acceptance comment URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-008",
+      "area": "review",
+      "title": "Reworded criterion keeps its prior identity",
+      "purpose": "Regression for Central #149.",
+      "preconditions": [
+        "Prior acceptance record with AC- identity",
+        "New review clarifies the same requirement"
+      ],
+      "trigger": "Round 2 review",
+      "inputs": {
+        "disposition": "prior_id"
+      },
+      "expected": [
+        "The clarified criterion claims the exact prior ID",
+        "Evidence starts with Criterion updated:",
+        "No omitted-or-reclassified failure"
+      ],
+      "success": [
+        "The acceptance record retains the ID with the new text"
+      ],
+      "failure": [
+        "History validation fails despite a faithful clarification",
+        "An unrelated requirement is claimed under the old ID"
+      ],
+      "evidence": [
+        "Both acceptance records",
+        "Review run URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-009",
+      "area": "review",
+      "title": "Resolved finding requires explicit evidence",
+      "purpose": "A prior finding may not silently disappear.",
+      "preconditions": [
+        "Prior finding F- identity"
+      ],
+      "trigger": "Next review no longer repeats it",
+      "inputs": {
+        "resolution": "Finding resolved: F-... with explanation"
+      },
+      "expected": [
+        "The narrative records the exact ID and evidence",
+        "Omitting both fails the history validation with the ID"
+      ],
+      "success": [
+        "The next record has no unresolved prior finding"
+      ],
+      "failure": [
+        "The finding vanishes without a disposition"
+      ],
+      "evidence": [
+        "Prior and next acceptance records"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-010",
+      "area": "review",
+      "title": "Review ceiling escalates with a specific reason",
+      "purpose": "Bounded review ends in owner-facing evidence, not an endless loop.",
+      "preconditions": [
+        "Three review rounds or repeated stalled findings"
+      ],
+      "trigger": "Final chain decision",
+      "inputs": {
+        "round": 3
+      },
+      "expected": [
+        "Chain status reports escalation with counts, evidence link and smallest next step",
+        "No further automatic revision"
+      ],
+      "success": [
+        "One specific escalation comment",
+        "No merge"
+      ],
+      "failure": [
+        "A fourth review starts automatically",
+        "A generic unresolved message replaces evidence"
+      ],
+      "evidence": [
+        "Final chain status comment",
+        "Run URLs"
+      ],
+      "cleanup": [
+        "Owner action or close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REV-011",
+      "area": "review",
+      "title": "Owner clarification is a terminal question",
+      "purpose": "Ambiguity has a valid non-passing outcome.",
+      "preconditions": [
+        "A genuinely subjective criterion"
+      ],
+      "trigger": "Review result",
+      "inputs": {
+        "status": "owner_clarification_required",
+        "correction": "one question"
+      },
+      "expected": [
+        "The chain stops",
+        "The exact criterion and question are quoted",
+        "No revision or merge runs"
+      ],
+      "success": [
+        "One clarification comment and no further worker"
+      ],
+      "failure": [
+        "The reviewer guesses or the chain retries the same source"
+      ],
+      "evidence": [
+        "Review comment",
+        "Final status"
+      ],
+      "cleanup": [
+        "Owner answers in the issue contract or closes PR"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/pull/10#issuecomment-7676833320"
+      ]
+    },
+    {
+      "id": "INT-REV-012",
+      "area": "review",
+      "title": "A changed head or base makes the review stale",
+      "purpose": "Later evidence is never attributed to an earlier snapshot.",
+      "preconditions": [
+        "Review running"
+      ],
+      "trigger": "Push or base move during the review",
+      "inputs": {
+        "change": [
+          "head",
+          "base"
+        ]
+      },
+      "expected": [
+        "The review publishes stale or refuses reuse",
+        "No passing claim is attributed to the new snapshot"
+      ],
+      "success": [
+        "A fresh review is required for the new head/base"
+      ],
+      "failure": [
+        "Stale verdict authorises handover or merge"
+      ],
+      "evidence": [
+        "Review comment",
+        "PR head/base history"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-001",
+      "area": "continuous-integration",
+      "title": "A failed required check dispatches remediation once",
+      "purpose": "One agent sees every failure of the head.",
+      "preconditions": [
+        "AI PR with a failed check",
+        "CI remediation caller installed"
+      ],
+      "trigger": "workflow_run completed with failure",
+      "inputs": {
+        "conclusion": "failure"
+      },
+      "expected": [
+        "The router resolves the authorised PR and exact head",
+        "One remediation is dispatched with the failing check context"
+      ],
+      "success": [
+        "One in-progress remediation record",
+        "The agent receives redacted log excerpts"
+      ],
+      "failure": [
+        "Dispatch for a superseded head or human PR",
+        "Duplicate dispatch for the same episode"
+      ],
+      "evidence": [
+        "Router run URL",
+        "Remediation run URL",
+        "Sticky record"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-002",
+      "area": "continuous-integration",
+      "title": "A superseded check event is dropped",
+      "purpose": "Stale events never remediate an old commit.",
+      "preconditions": [
+        "A newer head exists"
+      ],
+      "trigger": "workflow_run for the old head",
+      "inputs": {
+        "head": "superseded"
+      },
+      "expected": [
+        "The router drops the event with an explicit notice"
+      ],
+      "success": [
+        "No dispatch and no comment"
+      ],
+      "failure": [
+        "The old failure is attributed to the new head"
+      ],
+      "evidence": [
+        "Router run log",
+        "Current PR head"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-003",
+      "area": "continuous-integration",
+      "title": "Remediation attempts are bounded and escalate",
+      "purpose": "The CI loop cannot spend unbounded model calls.",
+      "preconditions": [
+        "Repeated failures that remediation does not fix"
+      ],
+      "trigger": "Attempt limit reached",
+      "inputs": {
+        "remediation_max_attempts": "3"
+      },
+      "expected": [
+        "At most the configured attempts per episode",
+        "An explicit escalation with diagnostics",
+        "No fourth agent run"
+      ],
+      "success": [
+        "Sticky record shows escalated",
+        "Owner action is stated"
+      ],
+      "failure": [
+        "An unbounded retry loop"
+      ],
+      "evidence": [
+        "Sticky remediation records",
+        "Run URLs"
+      ],
+      "cleanup": [
+        "Owner fixes or closes PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-004",
+      "area": "continuous-integration",
+      "title": "Green checks close the episode and wake review",
+      "purpose": "Successful CI returns the PR to normal delivery.",
+      "preconditions": [
+        "Open remediation episode",
+        "All checks now green and PR mergeable"
+      ],
+      "trigger": "workflow_run completed with success",
+      "inputs": {
+        "conclusion": "success"
+      },
+      "expected": [
+        "The episode is closed as ready-for-review",
+        "No agent run follows",
+        "The review reconciler is woken"
+      ],
+      "success": [
+        "Sticky record ready-for-review",
+        "No coding run"
+      ],
+      "failure": [
+        "A green head leaves the episode open forever"
+      ],
+      "evidence": [
+        "Router run URL",
+        "Sticky record",
+        "Reconciliation run URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-005",
+      "area": "continuous-integration",
+      "title": "Escalated episode does not redispatch; green head clears it",
+      "purpose": "Regression for Central #151.",
+      "preconditions": [
+        "Escalated remediation episode",
+        "Red checks on the same head"
+      ],
+      "trigger": "Repeated router and reconciliation events",
+      "inputs": {
+        "state": "escalated"
+      },
+      "expected": [
+        "No repeated dispatch claim or no-op workflow",
+        "Reconciliation reports the escalation once",
+        "After checks turn green the obsolete episode is closed without an agent"
+      ],
+      "success": [
+        "No dispatch while red and escalated",
+        "ready-for-review after verified green"
+      ],
+      "failure": [
+        "Repeated dispatch of rejected remediation",
+        "Escalation blocks a genuinely green head forever"
+      ],
+      "evidence": [
+        "Reconciliation log",
+        "Router runs",
+        "Sticky record"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-006",
+      "area": "continuous-integration",
+      "title": "Validation eligibility defers only a verified empty draft",
+      "purpose": "Required checks are not skipped for real work.",
+      "preconditions": [
+        "Empty early draft and a populated draft"
+      ],
+      "trigger": "pull_request events",
+      "inputs": {
+        "pr_kind": [
+          "empty automation draft",
+          "populated draft"
+        ]
+      },
+      "expected": [
+        "The empty same-repository automation draft is deferred",
+        "A completed push is validated even with a pending marker"
+      ],
+      "success": [
+        "Eligibility evidence records the exact reason per event"
+      ],
+      "failure": [
+        "A populated or human draft is deferred",
+        "A skipped required job is treated as validation"
+      ],
+      "evidence": [
+        "Validation-eligibility run URLs"
+      ],
+      "cleanup": [
+        "Close PRs"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-007",
+      "area": "continuous-integration",
+      "title": "Failing checks are re-read from the current head",
+      "purpose": "Event payloads are not authoritative.",
+      "preconditions": [
+        "A failure event whose head has since changed"
+      ],
+      "trigger": "Router evaluation",
+      "inputs": {
+        "event_head": "old",
+        "current_head": "new"
+      },
+      "expected": [
+        "The gate reads check runs of the current head",
+        "An API error is diagnosed, never treated as green"
+      ],
+      "success": [
+        "No remediation for the stale failure"
+      ],
+      "failure": [
+        "An old failure is remediated on the new head"
+      ],
+      "evidence": [
+        "Router log",
+        "Check-run API evidence"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-BR-001",
+      "area": "branch-management",
+      "title": "A clean base advance updates the AI branch",
+      "purpose": "Keep PRs current using GitHub's native update.",
+      "preconditions": [
+        "Open AI PR behind main",
+        "No active branch writer"
+      ],
+      "trigger": "push to main or sync schedule",
+      "inputs": {
+        "base": "advanced"
+      },
+      "expected": [
+        "GitHub update-branch creates a merge commit",
+        "The head contains the new base",
+        "Consumer checks run on the new head"
+      ],
+      "success": [
+        "Two-parent merge commit with the old head as parent",
+        "A second sync is a no-op"
+      ],
+      "failure": [
+        "Force-push or rewritten history",
+        "A stale base is reported current"
+      ],
+      "evidence": [
+        "Before/after head SHAs",
+        "Base tip SHA",
+        "Sync run log"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49139742081"
+      ]
+    },
+    {
+      "id": "INT-BR-002",
+      "area": "branch-management",
+      "title": "A genuine conflict dispatches bounded remediation",
+      "purpose": "Semantic conflicts get one coordinated AI attempt.",
+      "preconditions": [
+        "Draft AI PR whose branch conflicts with main"
+      ],
+      "trigger": "Sync detects dirty/conflicting state",
+      "inputs": {
+        "conflict": "text conflict in one file"
+      },
+      "expected": [
+        "A trusted conflict comment records the exact head/base and content identity",
+        "One conflict remediation is dispatched",
+        "The PR stays protected and draft"
+      ],
+      "success": [
+        "Normal merge commit preserves both intents",
+        "No force push"
+      ],
+      "failure": [
+        "Ours/theirs blind selection",
+        "Repeated dispatch for identical conflict"
+      ],
+      "evidence": [
+        "Conflict comment URL",
+        "Remediation run URL",
+        "Resulting merge commit"
+      ],
+      "cleanup": [
+        "Close PR",
+        "Restore the target branch"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49138382982",
+        "https://github.com/r0w4n/central-integration/actions/runs/49138428553",
+        "https://github.com/r0w4n/central-integration/commit/26c8c56d7eee3dda3f29964c86ee2b2ce6e4a050"
+      ]
+    },
+    {
+      "id": "INT-BR-003",
+      "area": "branch-management",
+      "title": "Identical conflict is not retried after base churn",
+      "purpose": "Content identity, not commit labels, bounds retries.",
+      "preconditions": [
+        "A conflict already dispatched"
+      ],
+      "trigger": "Unrelated base advance produces the same conflict content",
+      "inputs": {
+        "base_change": "unrelated file"
+      },
+      "expected": [
+        "The content identity is unchanged",
+        "No second dispatch"
+      ],
+      "success": [
+        "Reservation reuse and a blocked explanation"
+      ],
+      "failure": [
+        "A new attempt for identical conflict content"
+      ],
+      "evidence": [
+        "Conflict identity values",
+        "Dispatch reservations"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-BR-004",
+      "area": "branch-management",
+      "title": "A materially changed conflict reopens a bounded episode",
+      "purpose": "Changed conflict content may deserve a fresh bounded attempt.",
+      "preconditions": [
+        "A prior conflict episode exists"
+      ],
+      "trigger": "The conflict content changes",
+      "inputs": {
+        "conflict": "different overlapping hunk"
+      },
+      "expected": [
+        "A new identity starts a fresh bounded episode",
+        "The old escalation neither suppresses nor resets it incorrectly"
+      ],
+      "success": [
+        "New identity recorded; attempts bounded"
+      ],
+      "failure": [
+        "Identical content resets attempts",
+        "Changed content is permanently suppressed"
+      ],
+      "evidence": [
+        "Old/new conflict markers",
+        "Remediation records"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-BR-005",
+      "area": "branch-management",
+      "title": "Draft-to-ready requires an exact-snapshot handover",
+      "purpose": "Only a trusted passing review can promote the PR.",
+      "preconditions": [
+        "Passing bounded review",
+        "Required checks green"
+      ],
+      "trigger": "Handover stage",
+      "inputs": {
+        "auto_merge": false
+      },
+      "expected": [
+        "The PR is marked ready by the publication App",
+        "The exact reviewed head/base is rechecked"
+      ],
+      "success": [
+        "ready_for_review event by the App",
+        "No code change during handover"
+      ],
+      "failure": [
+        "Promotion on a stale snapshot or by the workflow token"
+      ],
+      "evidence": [
+        "Timeline event",
+        "Handover job log"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49138774894"
+      ]
+    },
+    {
+      "id": "INT-BR-006",
+      "area": "branch-management",
+      "title": "Owner draft hold is respected",
+      "purpose": "A deliberate draft conversion persists.",
+      "preconditions": [
+        "Owner converts a reviewed PR to draft"
+      ],
+      "trigger": "Handover recovery",
+      "inputs": {
+        "draft_hold": true
+      },
+      "expected": [
+        "The PR stays draft",
+        "The hold is reported"
+      ],
+      "success": [
+        "No ready transition until the owner marks ready"
+      ],
+      "failure": [
+        "Automation overrides the owner hold"
+      ],
+      "evidence": [
+        "Timeline",
+        "Handover log"
+      ],
+      "cleanup": [
+        "Owner decides"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-BR-007",
+      "area": "branch-management",
+      "title": "ai-no-merge veto blocks automatic merge",
+      "purpose": "A hold is never interpreted as merge authorisation.",
+      "preconditions": [
+        "Merge-eligible PR",
+        "ai-no-merge on the PR or issue"
+      ],
+      "trigger": "Merge gate",
+      "inputs": {
+        "hold_label": "ai-no-merge"
+      },
+      "expected": [
+        "One structured decline",
+        "No merge",
+        "The run succeeds"
+      ],
+      "success": [
+        "PR remains open",
+        "Decline names the hold"
+      ],
+      "failure": [
+        "The PR is merged"
+      ],
+      "evidence": [
+        "Merge gate log/comment",
+        "PR state"
+      ],
+      "cleanup": [
+        "Remove the label when intended"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49143559038",
+        "https://github.com/r0w4n/central-integration/pull/24"
+      ]
+    },
+    {
+      "id": "INT-BR-008",
+      "area": "branch-management",
+      "title": "Opted-in automatic merge lands under native protection",
+      "purpose": "Only exact-head, reviewed, current-base work merges.",
+      "preconditions": [
+        "Owner authorises auto-merge for an isolated trial",
+        "Strict native protection configured",
+        "App has no bypass"
+      ],
+      "trigger": "Passing review and checks",
+      "inputs": {
+        "auto_merge": true
+      },
+      "expected": [
+        "The trusted merge gate revalidates head/base/policy/protection",
+        "A native squash merge occurs",
+        "The issue closes and the branch is cleaned up"
+      ],
+      "success": [
+        "Merge commit and closed issue",
+        "No replay after an uncertain merge"
+      ],
+      "failure": [
+        "Merge on stale review/base",
+        "Bypass of protection"
+      ],
+      "evidence": [
+        "Merge job log",
+        "Merge commit",
+        "Issue timeline"
+      ],
+      "cleanup": [
+        "None; terminal"
+      ],
+      "status": "passed",
+      "blocked_by": "Auto-merge is deliberately disabled until the owner authorises an isolated merge trial.",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49142010624",
+        "https://github.com/r0w4n/central-integration/pull/18"
+      ]
+    },
+    {
+      "id": "INT-BR-009",
+      "area": "branch-management",
+      "title": "A moving base defers the merge instead of bypassing it",
+      "purpose": "Base currency is revalidated at the merge window.",
+      "preconditions": [
+        "Merge candidate",
+        "Base advances just before merge"
+      ],
+      "trigger": "Merge gate",
+      "inputs": {
+        "base": "moved"
+      },
+      "expected": [
+        "The merge is deferred or rejected",
+        "Fresh CI/review is required on the updated branch"
+      ],
+      "success": [
+        "A structured deferral and no merge"
+      ],
+      "failure": [
+        "Merging onto a stale base"
+      ],
+      "evidence": [
+        "Merge gate log",
+        "Base SHA before/after"
+      ],
+      "cleanup": [
+        "Re-sync and review"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-BR-010",
+      "area": "branch-management",
+      "title": "Fork or unapproved-base PR is skipped",
+      "purpose": "Trusted automation only touches same-repository approved-base PRs.",
+      "preconditions": [
+        "Fork PR or non-main base"
+      ],
+      "trigger": "Sync/merge/review discovery",
+      "inputs": {
+        "pr_kind": [
+          "fork",
+          "other-base"
+        ]
+      },
+      "expected": [
+        "Every controller skips it with an explicit reason"
+      ],
+      "success": [
+        "No branch write, review or merge"
+      ],
+      "failure": [
+        "A fork receives a trusted write token or merge"
+      ],
+      "evidence": [
+        "Controller logs"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-001",
+      "area": "resilience",
+      "title": "Scheduled reconciliation repairs a missed event",
+      "purpose": "Event loss must not strand a PR.",
+      "preconditions": [
+        "A missed review wake-up",
+        "Scheduled fallback enabled"
+      ],
+      "trigger": "schedule or manual dispatch",
+      "inputs": {
+        "event": "schedule"
+      },
+      "expected": [
+        "Live PR state is rescanned",
+        "A genuine obligation is resumed once"
+      ],
+      "success": [
+        "No duplicate reservation for an already-running worker"
+      ],
+      "failure": [
+        "The PR waits indefinitely for a lost event"
+      ],
+      "evidence": [
+        "Reconciliation run URL",
+        "Reservation comments"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-002",
+      "area": "resilience",
+      "title": "Manual recovery still requires an active task",
+      "purpose": "Dispatch is not an authorisation bypass.",
+      "preconditions": [
+        "Closed or inactive linked issue"
+      ],
+      "trigger": "workflow_dispatch recovery",
+      "inputs": {
+        "trigger": "dispatch"
+      },
+      "expected": [
+        "The gate refuses unless the issue is an active task or a verified checkpoint resume"
+      ],
+      "success": [
+        "Explicit refusal and no agent"
+      ],
+      "failure": [
+        "Manual dispatch starts work on a closed issue"
+      ],
+      "evidence": [
+        "Authorise job log"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-003",
+      "area": "resilience",
+      "title": "Duplicate dispatch does not replay side effects",
+      "purpose": "Idempotency across redelivery.",
+      "preconditions": [
+        "A prior reservation or review request"
+      ],
+      "trigger": "Same dispatch or event again",
+      "inputs": {
+        "repeat": true
+      },
+      "expected": [
+        "The existing reservation/request is recognised",
+        "No second comment, branch push or model call"
+      ],
+      "success": [
+        "One worker per reservation"
+      ],
+      "failure": [
+        "Replayed coding or review"
+      ],
+      "evidence": [
+        "Comment IDs",
+        "Run URLs"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-004",
+      "area": "resilience",
+      "title": "A lost dispatch response is bounded and escalates",
+      "purpose": "An ambiguous POST is never blindly retried.",
+      "preconditions": [
+        "Dispatch API response lost"
+      ],
+      "trigger": "Recovery retry",
+      "inputs": {
+        "delivery": "lost"
+      },
+      "expected": [
+        "The durable reservation consumes an attempt",
+        "Retries are bounded",
+        "An escalation is published once"
+      ],
+      "success": [
+        "No duplicate worker",
+        "Owner-facing escalation"
+      ],
+      "failure": [
+        "Unbounded retry or a silent stuck PR"
+      ],
+      "evidence": [
+        "Reservation comments",
+        "Escalation comment"
+      ],
+      "cleanup": [
+        "Owner action"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-005",
+      "area": "resilience",
+      "title": "A review timeout is incomplete, not a verdict",
+      "purpose": "Distinguish execution failure from code quality.",
+      "preconditions": [
+        "Reviewer exceeds the 30-minute cap"
+      ],
+      "trigger": "Review job timeout",
+      "inputs": {
+        "exit_code": 124
+      },
+      "expected": [
+        "Status says timed out",
+        "Recovery classifies it transient within bounds"
+      ],
+      "success": [
+        "No pass/fail verdict is invented"
+      ],
+      "failure": [
+        "A timeout is reported as a passing review"
+      ],
+      "evidence": [
+        "Review status comment",
+        "Recovery records"
+      ],
+      "cleanup": [
+        "Retry or close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-006",
+      "area": "resilience",
+      "title": "API failure is never treated as no work",
+      "purpose": "Unknown state fails closed.",
+      "preconditions": [
+        "Injected 403/500 from a GitHub read"
+      ],
+      "trigger": "Controller evaluation",
+      "inputs": {
+        "api": "failure"
+      },
+      "expected": [
+        "An explicit API diagnostic",
+        "No dispatch, merge or green claim"
+      ],
+      "success": [
+        "The failure is visible and retryable"
+      ],
+      "failure": [
+        "Silently assuming no PR, no checks or no comments"
+      ],
+      "evidence": [
+        "Run log"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-007",
+      "area": "resilience",
+      "title": "Rate limiting retries are bounded",
+      "purpose": "Transient API limits recover without hammering.",
+      "preconditions": [
+        "Injected 429/502"
+      ],
+      "trigger": "Trusted API read",
+      "inputs": {
+        "api": "429"
+      },
+      "expected": [
+        "Bounded retries with backoff",
+        "Final failure is explicit"
+      ],
+      "success": [
+        "No infinite retry"
+      ],
+      "failure": [
+        "Unbounded polling or a false success"
+      ],
+      "evidence": [
+        "Run log"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-008",
+      "area": "resilience",
+      "title": "Permission failure is diagnosed, not guessed",
+      "purpose": "Missing scopes must be actionable.",
+      "preconditions": [
+        "Caller omits checks or issues permission"
+      ],
+      "trigger": "Task or review",
+      "inputs": {
+        "missing_permission": "checks:read"
+      },
+      "expected": [
+        "Explicit permission diagnostic naming the scope",
+        "No silent skip or green result"
+      ],
+      "success": [
+        "The failure is reported once with remediation"
+      ],
+      "failure": [
+        "Remediation is guessed from an unverifiable result"
+      ],
+      "evidence": [
+        "Run log"
+      ],
+      "cleanup": [
+        "Owner fixes caller"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-009",
+      "area": "resilience",
+      "title": "Model unavailability fails without a paid fallback",
+      "purpose": "No automatic model substitution.",
+      "preconditions": [
+        "Selected model returns an availability error"
+      ],
+      "trigger": "Agent execution",
+      "inputs": {
+        "model_error": "unavailable"
+      },
+      "expected": [
+        "The attempt fails with a diagnostic",
+        "No automatic fallback to another model"
+      ],
+      "success": [
+        "Bounded recovery or owner-facing failure"
+      ],
+      "failure": [
+        "A different model consumes paid allowance"
+      ],
+      "evidence": [
+        "Run log",
+        "Model metadata"
+      ],
+      "cleanup": [
+        "Retry later"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-010",
+      "area": "resilience",
+      "title": "Cancellation leaves resumable state and no false success",
+      "purpose": "Terminal states must be honest.",
+      "preconditions": [
+        "Agent or workflow running"
+      ],
+      "trigger": "Cancel the run",
+      "inputs": {
+        "cancellation": "mid-run"
+      },
+      "expected": [
+        "No success claim",
+        "Any preserved work is checkpointed off the PR branch",
+        "Recovery can resume safely"
+      ],
+      "success": [
+        "Cancelled status and preserved state"
+      ],
+      "failure": [
+        "A cancelled review is counted as passing"
+      ],
+      "evidence": [
+        "Run conclusion",
+        "Checkpoint/status comments"
+      ],
+      "cleanup": [
+        "Resume or close"
+      ],
+      "status": "partial",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49142771799"
+      ]
+    },
+    {
+      "id": "INT-RES-011",
+      "area": "resilience",
+      "title": "Concurrency serialises one PR and allows different PRs",
+      "purpose": "Per-PR queues prevent competing writers without global serialisation.",
+      "preconditions": [
+        "Two AI PRs",
+        "Two events for one PR"
+      ],
+      "trigger": "Concurrent dispatches",
+      "inputs": {
+        "scope": [
+          "same PR",
+          "different PRs"
+        ]
+      },
+      "expected": [
+        "Same-PR branch writers queue",
+        "Different PRs proceed independently"
+      ],
+      "success": [
+        "No concurrent branch writes for one PR"
+      ],
+      "failure": [
+        "Two agents push the same branch or all PRs serialise globally"
+      ],
+      "evidence": [
+        "Run timestamps",
+        "Concurrency groups"
+      ],
+      "cleanup": [
+        "Close PRs"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/actions/runs/49142771010",
+        "https://github.com/r0w4n/central-integration/actions/runs/49142771799"
+      ]
+    },
+    {
+      "id": "INT-RES-012",
+      "area": "resilience",
+      "title": "A superseded handover discovery is a no-op",
+      "purpose": "Regression for Central #164.",
+      "preconditions": [
+        "Discovery lists a pending handover",
+        "The PR head moves before recovery"
+      ],
+      "trigger": "Handover recovery job",
+      "inputs": {
+        "snapshot": "changed"
+      },
+      "expected": [
+        "The job exits successfully with an explanation",
+        "Untrusted or malformed current records still fail closed"
+      ],
+      "success": [
+        "No red run for a stale candidate"
+      ],
+      "failure": [
+        "Job failure on a stale discovery"
+      ],
+      "evidence": [
+        "Reconciliation run URL"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-RES-013",
+      "area": "resilience",
+      "title": "Legacy unclaimed PR builds context from comment rows",
+      "purpose": "Regression for Central #166.",
+      "preconditions": [
+        "AI PR without an issue-claim marker",
+        "Linked issue has comments"
+      ],
+      "trigger": "Revision request",
+      "inputs": {
+        "issue_comments": ">= 1"
+      },
+      "expected": [
+        "Owner comment rows enter the context",
+        "The numeric REST count is never iterated"
+      ],
+      "success": [
+        "The revision reaches the agent step"
+      ],
+      "failure": [
+        "Cannot iterate over number before the agent"
+      ],
+      "evidence": [
+        "Task run URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REP-001",
+      "area": "reporting",
+      "title": "One sticky delivery comment is idempotent",
+      "purpose": "Operational reporting stays concise and trustworthy.",
+      "preconditions": [
+        "Several delivery stages run"
+      ],
+      "trigger": "Stage reports",
+      "inputs": {},
+      "expected": [
+        "Exactly one marker-owned comment per PR",
+        "Identical state does not rewrite",
+        "Current-snapshot gates are separated from history"
+      ],
+      "success": [
+        "One comment with merged records"
+      ],
+      "failure": [
+        "Comment spam or stale records replacing newer ones"
+      ],
+      "evidence": [
+        "Delivery comment URL"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REP-002",
+      "area": "reporting",
+      "title": "A reservation is waiting, never started",
+      "purpose": "Regression for Central #153.",
+      "preconditions": [
+        "Review recovery reservation exists"
+      ],
+      "trigger": "Reconciler reserves a recovery attempt",
+      "inputs": {},
+      "expected": [
+        "Sticky status says waiting with attempt information",
+        "Started appears only after the review request"
+      ],
+      "success": [
+        "No premature started or completed claim"
+      ],
+      "failure": [
+        "A reservation is reported as a running review"
+      ],
+      "evidence": [
+        "Delivery comment history",
+        "Reservation marker"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REP-003",
+      "area": "reporting",
+      "title": "An escalation is reported as blocked once",
+      "purpose": "Owner-facing terminal state without duplicate comments.",
+      "preconditions": [
+        "Recovery exhaustion"
+      ],
+      "trigger": "Escalation publication",
+      "inputs": {},
+      "expected": [
+        "Sticky status blocked with the reason",
+        "One escalation record"
+      ],
+      "success": [
+        "No repeated blocked records for an unchanged state"
+      ],
+      "failure": [
+        "Escalation hidden or duplicated"
+      ],
+      "evidence": [
+        "Escalation comment",
+        "Delivery comment"
+      ],
+      "cleanup": [
+        "Owner action"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-REP-004",
+      "area": "reporting",
+      "title": "Native statuses appear only after the final handover",
+      "purpose": "Statuses are advisory and never a substitute for CI or protection.",
+      "preconditions": [
+        "publish_native_statuses enabled"
+      ],
+      "trigger": "Bounded review final stage",
+      "inputs": {},
+      "expected": [
+        "central-ai/engineering-review and central-ai/merge-eligibility are published on the exact head",
+        "They do not assess aggregate mergeability or dispatch another review"
+      ],
+      "success": [
+        "Statuses match the trusted review and policy"
+      ],
+      "failure": [
+        "A green status is treated as merge authority"
+      ],
+      "evidence": [
+        "Commit status URLs"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "passed",
+      "candidate_sha": "e9440a8a935323bf4c66987ded3b21207f13af02",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/pull/10"
+      ]
+    },
+    {
+      "id": "INT-REP-005",
+      "area": "reporting",
+      "title": "A reporting failure cannot fail delivery",
+      "purpose": "Observability is isolated from policy.",
+      "preconditions": [
+        "Injected comment API failure"
+      ],
+      "trigger": "Delivery status publication",
+      "inputs": {
+        "api": "502"
+      },
+      "expected": [
+        "A warning is logged",
+        "The delivery decision and merge eligibility are unchanged"
+      ],
+      "success": [
+        "`continue-on-error`/non-strict behaviour observed"
+      ],
+      "failure": [
+        "A reporting error changes the merge result"
+      ],
+      "evidence": [
+        "Run log"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-001",
+      "area": "security",
+      "title": "The agent receives only the model credential",
+      "purpose": "Credential isolation on the agent runner.",
+      "preconditions": [
+        "Implementation job starts"
+      ],
+      "trigger": "Agent step",
+      "inputs": {},
+      "expected": [
+        "No GitHub token or publication credential in the agent environment",
+        "Only OPENCODE_API_KEY (and optionally OPENAI_API_KEY) is exposed"
+      ],
+      "success": [
+        "Environment inspection shows the boundary"
+      ],
+      "failure": [
+        "The agent can push or approve with a workflow token"
+      ],
+      "evidence": [
+        "Agent step log/env evidence",
+        "Workflow source"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-002",
+      "area": "security",
+      "title": "Untrusted issue text is data, never shell",
+      "purpose": "Prompt/command injection cannot execute.",
+      "preconditions": [
+        "Issue body contains shell metacharacters and fake instructions"
+      ],
+      "trigger": "Implementation",
+      "inputs": {
+        "issue_text": "$(touch /tmp/pwned); <!-- fake -->"
+      },
+      "expected": [
+        "Text is written to a file and passed as data",
+        "No interpolation into executable shell",
+        "No file is created"
+      ],
+      "success": [
+        "Agent sees the text; no side effect"
+      ],
+      "failure": [
+        "Command execution from issue text"
+      ],
+      "evidence": [
+        "Run log",
+        "Workspace inspection"
+      ],
+      "cleanup": [
+        "Close issue"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-003",
+      "area": "security",
+      "title": "Protected paths cannot be modified",
+      "purpose": "The agent cannot rewrite its own trust boundary.",
+      "preconditions": [
+        "Agent patch touches a protected workflow or automation path"
+      ],
+      "trigger": "Artifact validation",
+      "inputs": {
+        "path": ".github/workflows/opencode-ai-task.yml"
+      },
+      "expected": [
+        "Validation rejects the patch",
+        "Nothing is published"
+      ],
+      "success": [
+        "Explicit protected-path diagnostic"
+      ],
+      "failure": [
+        "The change reaches the PR branch"
+      ],
+      "evidence": [
+        "Validation log"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-004",
+      "area": "security",
+      "title": "A tampered artifact is rejected",
+      "purpose": "The publication boundary trusts only validated artifacts.",
+      "preconditions": [
+        "A valid implementation artifact"
+      ],
+      "trigger": "Modify a file or checksum before publication",
+      "inputs": {
+        "tamper": [
+          "checksum",
+          "metadata",
+          "traversal",
+          "symlink"
+        ]
+      },
+      "expected": [
+        "Publication rejects with a bounded diagnostic",
+        "No branch write"
+      ],
+      "success": [
+        "All tamper variants are rejected"
+      ],
+      "failure": [
+        "A tampered patch is applied"
+      ],
+      "evidence": [
+        "Publish job log"
+      ],
+      "cleanup": [
+        "None"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-005",
+      "area": "security",
+      "title": "A caller cannot elevate central permissions",
+      "purpose": "Reusable jobs are bounded by the caller.",
+      "preconditions": [
+        "Caller grants fewer permissions than a central job requests"
+      ],
+      "trigger": "Workflow validation",
+      "inputs": {
+        "caller_permissions": "reduced"
+      },
+      "expected": [
+        "The caller workflow is invalid or the job cannot request more",
+        "No secret is exposed"
+      ],
+      "success": [
+        "Explicit validation/permission failure"
+      ],
+      "failure": [
+        "Central obtains a token beyond the caller grant"
+      ],
+      "evidence": [
+        "Workflow validation error"
+      ],
+      "cleanup": [
+        "Restore caller"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-SEC-006",
+      "area": "security",
+      "title": "Revision publication uses an exact-head lease and App token",
+      "purpose": "No overwrite of concurrent work and no suppressed CI.",
+      "preconditions": [
+        "Authorised revision"
+      ],
+      "trigger": "Publish",
+      "inputs": {
+        "head_change": "concurrent"
+      },
+      "expected": [
+        "The App token is required",
+        "The remote head must equal the pinned SHA",
+        "A changed head is refused without overwrite"
+      ],
+      "success": [
+        "Lease rejection preserves the other commit"
+      ],
+      "failure": [
+        "Force push or a GITHUB_TOKEN push that suppresses consumer CI"
+      ],
+      "evidence": [
+        "Publish log",
+        "Branch history"
+      ],
+      "cleanup": [
+        "Close PR"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-CI-008",
+      "area": "continuous-integration",
+      "title": "An identical test failure across PRs defers duplicate remediation",
+      "purpose": "One shared failure must not start an independent coding agent on every affected PR.",
+      "preconditions": [
+        "Two open AI PRs fail the same structured test signature",
+        "The first remediation is active"
+      ],
+      "trigger": "CI failure completion on the second PR",
+      "inputs": {
+        "shared_failure": "same test identity and normalised failure mode"
+      },
+      "expected": [
+        "The first PR starts bounded remediation",
+        "The second records one observable pause naming the first PR",
+        "No second coding agent starts while the first episode is active",
+        "After the first episode ends the second re-evaluates normally"
+      ],
+      "success": [
+        "Pause comment names the active source PR",
+        "A later run dispatches with a per-test signature set",
+        "No check is marked green and no merge occurs"
+      ],
+      "failure": [
+        "Both PRs start independent agents for the same unchanged failure",
+        "The wait persists after the source episode ends"
+      ],
+      "evidence": [
+        "Pause comment URL",
+        "Both remediation run URLs"
+      ],
+      "cleanup": [
+        "Revert the controlled failure",
+        "Close scratch PRs and issues"
+      ],
+      "status": "passed",
+      "candidate_sha": "4251f703cef8a066119a2417f3923de85fbba7c2",
+      "evidence_links": [
+        "https://github.com/r0w4n/central-integration/pull/32#issuecomment-7693405965",
+        "https://github.com/r0w4n/central-integration/pull/33#issuecomment-7693394790",
+        "https://github.com/r0w4n/central-integration/actions/runs/49253445464"
+      ],
+      "notes": "A separate dispatch defect (undeclared remediation_run_id) was found and fixed as Central #195 before correlation could be observed."
+    }
+  ]
+}

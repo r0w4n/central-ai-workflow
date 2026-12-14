@@ -22,6 +22,8 @@ PR_NUMBER="${PR_NUMBER:?PR_NUMBER is required}"
 STATUS="${STATUS:?STATUS is required}"
 KIND="${KIND:-ci}"
 IDENTITY="${IDENTITY:-}"
+SIGNATURE="${SIGNATURE:-}"
+SIGNATURES="${SIGNATURES:-}"
 EPISODE_SHA="${EPISODE_SHA:-}"
 ATTEMPT="${ATTEMPT:-0}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
@@ -44,8 +46,20 @@ case "$KIND" in ci | conflict) ;; *) echo "invalid remediation kind" >&2; exit 1
 if [ "$KIND" = conflict ]; then
   [[ "$IDENTITY" =~ ^[0-9a-f]{64}$ ]] || { echo "conflict identity is required" >&2; exit 1; }
   IDENTITY_SUFFIX=" kind=conflict identity=${IDENTITY}"
+  SIGNATURE_SUFFIX=""
+  SIGNATURES_SUFFIX=""
 else
   IDENTITY_SUFFIX=""
+  SIGNATURE_SUFFIX=""
+  SIGNATURES_SUFFIX=""
+  if [ -n "$SIGNATURE" ]; then
+    [[ "$SIGNATURE" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid failure signature" >&2; exit 1; }
+    SIGNATURE_SUFFIX=" signature=${SIGNATURE}"
+  fi
+  if [ -n "$SIGNATURES" ]; then
+    [[ "$SIGNATURES" =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,49}$ ]] || { echo "invalid failure signature set" >&2; exit 1; }
+    SIGNATURES_SUFFIX=" signatures=${SIGNATURES}"
+  fi
 fi
 case "$STATUS" in in_progress | completed | failed | escalated | ready-for-review | ci-retry) ;;
   *) echo "invalid remediation status" >&2; exit 1 ;;
@@ -62,7 +76,7 @@ checks_list() {
 }
 
 {
-  echo "<!-- central-ai-remediation pr=${PR_NUMBER} episode=${EPISODE_SHA} attempt=${ATTEMPT} max=${MAX_ATTEMPTS} status=${STATUS} run=${RUN_ID} head=${HEAD_SHA}${IDENTITY_SUFFIX} -->"
+  echo "<!-- central-ai-remediation pr=${PR_NUMBER} episode=${EPISODE_SHA} attempt=${ATTEMPT} max=${MAX_ATTEMPTS} status=${STATUS} run=${RUN_ID} head=${HEAD_SHA}${IDENTITY_SUFFIX}${SIGNATURE_SUFFIX}${SIGNATURES_SUFFIX} -->"
   case "$STATUS" in
     in_progress)
       if [ "$KIND" = conflict ]; then

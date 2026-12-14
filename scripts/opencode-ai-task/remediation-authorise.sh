@@ -33,6 +33,9 @@
 #                            current head vs GATE_EPISODE_LAST_HEAD
 #   GATE_MAX_ATTEMPTS        configured attempt limit (default 3)
 #   GATE_CURRENT_RUN_ID      this workflow run (recheck bookkeeping)
+#   GATE_SHARED_SOURCE       another open AI PR actively remediating the same
+#                            structured failure signature (empty otherwise)
+#   GATE_FAILURE_SIGNATURE   structured failure signature of the current head
 #   GATE_REVISION_STATUS     status of the latest revision on the PR
 #                            (accepted = a revision run is still in flight)
 #   GATE_REVIEW_ACTIVE       true while the latest independent review claim
@@ -321,6 +324,18 @@ case "${GATE_REMEDIATION_EVENT}" in
        ! { [ "${GATE_PR_MERGEABLE:-}" = false ] && [ "${GATE_PR_MERGEABLE_STATE:-}" = dirty ]; } &&
        [ "${GATE_SYNC_CONFLICT_CONFIRMED:-false}" != true ]; then
       deny "no failed checks could be verified for the current head" silent
+    fi
+    # A verified identical signature is actively owned by another AI PR. Defer
+    # only states that would otherwise start a new coding attempt; an
+    # in-progress recheck, a reserved retry and an existing escalation keep
+    # their own bounded handling.
+    shared_wait=false
+    case "${STATUS}" in
+      none | completed | failed | ready-for-review)
+        [ -n "${GATE_SHARED_SOURCE:-}" ] && shared_wait=true ;;
+    esac
+    if [ "${shared_wait}" = true ]; then
+      deny "an identical failure signature is already being remediated on PR #${GATE_SHARED_SOURCE}; waiting for that correction" public
     fi
     if [ "${GATE_REVISION_STATUS:-}" = accepted ]; then
       deny "a revision run is in progress; remediation waits for its result" silent

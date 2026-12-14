@@ -2,7 +2,10 @@ name: OpenCode AI task
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
       inputs.remediation_event == 'checks-passed' && !inputs.dry_run &&
-      format('Close AI CI remediation for PR #{0}', inputs.pr_number) || 'OpenCode AI task' }}
+      format('Close AI CI remediation for PR #{0}', inputs.pr_number) ||
+      (github.event_name == 'issues' && format('AI task issue #{0}', github.event.issue.number)) ||
+      (github.event_name == 'issue_comment' && format('AI task PR #{0}', github.event.issue.number)) ||
+      'OpenCode AI task' }}
 
 on:
   # The owner explicitly authorises implementation by applying ai-task.
@@ -41,6 +44,10 @@ on:
         description: Maximum remediation attempts per failure episode
         required: false
         default: '3'
+        type: string
+      remediation_run_id:
+        description: Caller CI run id that triggered remediation (diagnostics only)
+        required: false
         type: string
       conflict_head:
         description: Exact PR head for a confirmed sync conflict

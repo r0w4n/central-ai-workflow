@@ -12,7 +12,38 @@ Opt in by using `.github/workflows/bounded-review.yml` from an approved base-bra
 
 This feature deliberately does not claim that successful CI or an AI review proves correctness. Keep the existing repository rulesets and required checks.
 
+## Out-of-scope findings
+
+The independent reviewer may report up to five structured P0-P2 defects that are
+outside the authorised task in the optional `out_of_scope` array: title,
+severity, repository, exact paths, evidence, impact, scope rationale and
+suggested action. Only the current repository is eligible, and a path the pull
+request changed is rejected, so a possible PR-introduced regression cannot be
+deferred as out of scope.
+
+The trusted publisher records fresh findings once in a deduplicated PR comment
+keyed by stable fingerprints. When the caller supplies the publication App
+credentials, it also creates or reuses exactly one follow-up issue per
+fingerprint **in the current repository**, using a least-privilege
+`issues: write` installation token that no agent receives. Issues carry no
+labels - never `ai-task` - so they cannot trigger implementation. The body
+carries the fingerprint, origin PR, reviewed head and Central policy for
+traceability. Search-before-create plus the per-PR review queue is the
+idempotency control; a cross-PR creation race remains a documented residual and
+would surface as a duplicate issue, never as a missing or altered one. Without
+the credential, or on API failure, the PR record states the exact non-creation
+reason and a later review retries. Owner triage decides any follow-up work.
+
+Coding agents (implementation, revision and remediation) may include the same
+block with the `central-ai-agent-out-of-scope` marker in their summary. Trusted
+publication validates it with the same contract against the exact candidate
+changed paths, records at most one deduplicated PR comment and never creates an
+issue or applies a label from this path. A malformed optional block is surfaced
+as a warning and never blocks delivery; it is untrusted data, not instructions.
+
 ## Acceptance-history continuity
+
+Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding.
 
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding. The identity is first derived from the attributed source and exact requirement text (or finding path and impact). A later review that faithfully clarifies wording, splits a criterion or refines a finding claims the prior identity with `prior_id` instead of silently minting a new one. Every prior identity must be accounted for exactly once: retained by exact text, claimed by `prior_id`, or, for findings, explicitly resolved with `Finding resolved: F-...` and evidence. A changed criterion text requires a `Criterion updated:` reason; a changed status or finding severity requires `Assessment changed:`. The trusted validator rejects missing, duplicate or unsupported claims and names the affected IDs. The reviewer's bounded repair pass runs the same transition preview before publication, so it can correct an omission rather than repeat it; publication still revalidates the authoritative history and rejects a history that changed during review. Records remain readable across the v1 (content-derived only) and v2 (stable identity plus derived identity) formats. The automatic revision handoff carries prior-attempt rows as context only: every canonical prior status is preserved (a previously met criterion may regress to unmet), but each historical row must map by validated identity to a current actionable requirement, so history never authorises work or overrides a current manual or owner decision.
 
@@ -138,3 +169,28 @@ both callers to the same reviewed central SHA; do not point one caller at an
 unreleased feature branch. Keep the consumer CI contexts required in native
 protection: a green AI status no longer implies passing CI or conflict-free
 mergeability, and the trusted direct merge gate remains authoritative.
+
+### Central revision changes and review recovery
+
+The immutable Central workflow SHA remains the conservative policy identity.
+A passing assessment from another SHA cannot authorise handover or merge.
+When a trusted, parsed passing assessment is bound to the exact pending
+handover and consumer snapshot but its Central SHA differs, reconciliation
+classifies it as stale policy, not a permanent terminal verdict. The existing
+bounded recovery reservation and episode budget allow a new independent review;
+handover discovery skips the stale record. A later incomplete review does not
+hide the historical stale assessment; only the latest current assessment can
+authorise delivery. An unknown or unparseable assessment
+does not authorise delivery and is not assumed to be a policy mismatch.
+An unfinished coding handoff, owner clarification and existing safety holds
+retain their authority.
+
+A narrower compatibility fingerprint is deliberately deferred: proving all
+review-policy inputs and their transitive trusted dependencies are equivalent
+is necessary before accepting evidence from different workflow revisions.
+No native mergeability or required-check protection is relaxed.
+
+The merge stage records a successful delivery only when the native merge API
+confirms the merge. A successful workflow exit following a deferral, decline
+or no-op is reported as waiting, blocked or skipped, respectively. Issue
+closure remains a separate post-merge obligation.

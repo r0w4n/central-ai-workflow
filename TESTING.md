@@ -24,12 +24,11 @@ actionlint \
   -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/*.yml examples/*.yml
 python3 scripts/check-caller-compatibility.py examples/*.yml examples/integration-consumer/.github/workflows/*.yml
+python3 scripts/check-integration-catalogue.py integration/scenarios.json
 git diff --check
 ```
 
-The integration consumer fixture is actionlint-checked separately:
-
-```sh
+The integration consumer fixture is actionlint-checked separately:```sh
 actionlint \
   -ignore 'property "workflow_(repository|sha|ref)" is not defined' \
   examples/integration-consumer/.github/workflows/*.yml
@@ -39,6 +38,14 @@ These narrow actionlint exceptions exist because actionlint 1.7.12 does not yet
 model GitHub's documented `job.workflow_repository`, `job.workflow_sha`, and
 `job.workflow_ref` properties, the issue status event, or queued concurrency.
 The queue validator checks the latter's enum and cancellation constraint.
+
+The hosted integration scenario catalogue in `integration/scenarios.json` is
+validated by `scripts/check-integration-catalogue.py`: scenario IDs are unique,
+every documented area is represented, statuses come from the fixed set, and a
+passed/partial/failed result requires the exact candidate SHA and GitHub
+evidence links. `tests/test_integration_catalogue.py` mutates the catalogue to
+prove each rejection. [docs/integration-testing.md](docs/integration-testing.md)
+defines the execution, evidence and cleanup contract.
 
 The regression suite covers authorisation, duplicate prevention, restricted
 artifact export, checksum and metadata integrity, protected paths, symlinks,
@@ -276,8 +283,9 @@ Three bounded independent-review runs then returned malformed responses; the PR
 stayed draft and unmerged. The reviewer now reports missing fixed top-level
 schema keys and the count of unexpected keys without logging model fields or
 values. A missing top-level verdict is derived from validated evidence and can
-never default to approval; other fixed keys remain required. The single repair
-pass keeps the same selected model (currently SubQ Savant 1.4 Free): there is no
+never default to approval; other fixed keys remain required. The bounded repair
+passes keep the same selected model (currently SubQ Savant 1.4 Free) and are
+always validated against the original rejected report: there is no
 automatic paid fallback without explicit owner authorisation. Each attempt emits
 `CENTRAL_REVIEW_ATTEMPT`, which `compare-ai-delivery.py` aggregates per model.
 Fixture-based tests prove the contract, not a hosted improvement; record actual

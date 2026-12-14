@@ -13,7 +13,7 @@ STAMP = r"(?:\d{4}-\d{2}-\d{2}T\S+\s+)?"
 METRIC = re.compile(r"^" + STAMP + r"(CENTRAL_AGENT_METRICS|CENTRAL_GRAPHIFY_METRICS) (\{.*\})$")
 PROMPT = re.compile(r"^" + STAMP + r"CENTRAL_GRAPHIFY_PROMPT available=(true|false)$")
 BUDGET = re.compile(r"^" + STAMP + r"CENTRAL_VALIDATION_BUDGET (\{.*\})$")
-REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=([12]) "
+REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=(\d{1,2}) "
                            r"model=([A-Za-z0-9_.#/-]{1,128}) repair=(true|false) outcome=(valid|invalid)$")
 AGENT_STEPS = {"Implement the task", "Independent on-demand code review (read-only, no GitHub token)"}
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
@@ -89,14 +89,28 @@ def parse_review_attempts(log):
     """Trusted per-attempt review outcomes; malformed or model text is dropped."""
     rows, seen = [], set()
     for line in log.splitlines():
-        match = REVIEW_ATTEMPT.fullmatch(line.strip())
+        stripped = line.strip()
+        match = REVIEW_ATTEMPT.fullmatch(stripped)
         if not match:
             continue
+        stamp = re.match(r"^(\d{4}-\d{2}-\d{2}T\S+)", stripped)
         row = (int(match[1]), match[2], match[3] == "true", match[4])
         if row not in seen:
             seen.add(row)
-            rows.append({"attempt": row[0], "model": row[1], "repair": row[2], "outcome": row[3]})
+            rows.append({"attempt": row[0], "model": row[1], "repair": row[2],
+                         "outcome": row[3], "at": stamp[1] if stamp else None})
     return rows
+
+
+def wilson(valid, total, z=1.96):
+    """95% Wilson interval for a bounded proportion, or None without a sample."""
+    if not total:
+        return None
+    p = valid / total
+    denominator = 1 + z * z / total
+    centre = (p + z * z / (2 * total)) / denominator
+    margin = z * ((p * (1 - p) / total + z * z / (4 * total * total)) ** 0.5) / denominator
+    return [round(max(0.0, centre - margin), 3), round(min(1.0, centre + margin), 3)]
 
 
 def review_validity(attempts, records):
@@ -108,18 +122,28 @@ def review_validity(attempts, records):
                 and type(seconds) in (int, float) and seconds >= 0):
             durations[(record.get("attempt"), record["model"])] += seconds
     groups = collections.defaultdict(lambda: {
-        "attempts": 0, "valid": 0, "repair_attempts": 0, "repair_valid": 0, "observed_seconds": None})
+        "attempts": 0, "valid": 0, "repair_attempts": 0, "repair_valid": 0,
+        "observed_seconds": None, "trend": []})
     for row in attempts:
         group = groups[row["model"]]
         group["attempts"] += 1
         group["valid"] += row["outcome"] == "valid"
         group["repair_attempts"] += row["repair"]
         group["repair_valid"] += row["repair"] and row["outcome"] == "valid"
+        group["trend"].append({"at": row.get("at"), "attempt": row["attempt"],
+                               "repair": row["repair"], "outcome": row["outcome"]})
         seconds = durations.get((row["attempt"], row["model"]))
         if seconds is not None:
             group["observed_seconds"] = round((group["observed_seconds"] or 0) + seconds, 3)
     for group in groups.values():
         group["valid_rate"] = round(group["valid"] / group["attempts"], 3) if group["attempts"] else None
+        group["denominator"] = group["attempts"]
+        group["confidence_95"] = wilson(group["valid"], group["attempts"])
+        # Small samples are reported, never treated as a reliable rate.
+        group["small_sample"] = group["attempts"] < 20
+        group["undated_attempts"] = sum(row["at"] is None for row in group["trend"])
+        group["trend"] = sorted((row for row in group["trend"] if row["at"]),
+                                key=lambda row: row["at"])
         group["calls_per_valid_result"] = (round(group["attempts"] / group["valid"], 3)
                                            if group["valid"] else None)
         group["repair_success_rate"] = (round(group["repair_valid"] / group["repair_attempts"], 3)
@@ -136,7 +160,7 @@ def delivery_events(comments):
         match = re.fullmatch(r"<!-- central-ai-revision comment=(\d+) status=([a-z-]+) run=(\d+) -->", line)
         if match:
             revisions.append({"comment": int(match[1]), "status": match[2], "run": int(match[3])})
-        match = re.fullmatch(r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) max=(\d+) status=([a-z_-]+) run=(\d+) head=([0-9a-f]{40})(?: kind=([a-z]+) identity=([0-9a-f]{64}))? -->", line)
+        match = re.fullmatch(r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) max=(\d+) status=([a-z_-]+) run=(\d+) head=([0-9a-f]{40})(?: kind=([a-z]+) identity=([0-9a-f]{64}))?(?: signature=([0-9a-f]{64}))?(?: signatures=([0-9a-f,]+))? -->", line)
         if match:
             remediations.append({"episode": match[2], "attempt": int(match[3]), "status": match[5],
                                  "kind": match[8] or "ci", "identity": match[9] or ""})

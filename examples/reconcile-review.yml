@@ -19,6 +19,14 @@ on:
   schedule:
     - cron: '7 * * * *'
   workflow_dispatch:
+  # Required when the green-episode handover above calls this workflow
+  # directly (GitHub emits no workflow_run for a bot-dispatched close run).
+  workflow_call:
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
 permissions: {}
 jobs:
   reconcile:

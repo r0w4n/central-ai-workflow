@@ -1,5 +1,6 @@
 """Pure aggregation tests for the read-only reliability baseline."""
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -116,9 +117,92 @@ class BaselineTests(unittest.TestCase):
         self.assertIsNone(report["review"]["valid_rate_by_model"])
         self.assertIsNone(report["unknown"]["escaped_defect_rate"])
         self.assertEqual(report["cycles"]["reviews_per_pr"]["max"], 3)
+        self.assertEqual(report["cohorts"]["merged"], 1)
+        self.assertEqual(report["cohorts"]["in_flight"], 1)
+        self.assertEqual(report["cohorts"]["closed_unmerged"], 0)
+        self.assertEqual(report["cohorts"]["no_pull_request"], 1)
+        self.assertEqual(report["cohorts"]["window"],
+                         {"since": "2026-12-01", "until": "2026-12-12"})
         self.assertIn("Reliability baseline", baseline.markdown(report))
         self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
         self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
+
+    def test_test_evidence_is_optional_and_ranked(self):
+        report = baseline.summarise([], [], baseline.AI_WORKFLOW,
+                                    "2026-12-01", "2026-12-02", "r0w4n/example")
+        self.assertNotIn("Test-level evidence", baseline.markdown(report))
+        report["test_evidence"] = {
+            "inputs": [{"path": "x", "kind": "playwright-list", "bytes": 1, "records": 2}],
+            "tests": [
+                {"test": "tests/e2e/a.spec.ts::shared", "project": "desktop-chrome",
+                 "failing_prs": 4, "affected_prs": 4,
+                 "classification": "shared-failure", "final": "failed"},
+                {"test": "tests/e2e/b.spec.ts::ok", "project": "desktop-chrome",
+                 "failing_prs": 0, "affected_prs": 1,
+                 "classification": "passed-first-attempt", "final": "passed"},
+            ],
+            "summary": {"tests": 2, "failing_checks": 1, "failure_to_pass": 0},
+            "unknowns": [], "truncated": False,
+        }
+        text = baseline.markdown(report)
+        self.assertIn("Test-level evidence", text)
+        self.assertIn("tests/e2e/a.spec.ts::shared", text)
+        self.assertNotIn("tests/e2e/b.spec.ts::ok", text)
+        self.assertIn("suspicion", text)
+
+    def test_test_evidence_attribution_is_explicit_and_bounded(self):
+        evidence = {"tests": [{"test": "a::b", "project": "p", "labels": ["pr-1", "pr-2"],
+                               "final": "failed", "classification": "shared-failure"}]}
+        records = [{"pr": 101, "issue": 7, "facts": {"remediation_attempts": 2}},
+                   {"pr": 102, "issue": 8, "facts": {"remediation_attempts": 1}}]
+        runs = [
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "ai/issue-7",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"},
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "ai/issue-8",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T02:00:00Z"},
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "main",
+             "display_title": "AI task PR #101",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:30:00Z"},
+            {"status": "completed", "name": "Other", "head_branch": "ai/issue-7",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T03:00:00Z"},
+        ]
+        result = baseline.attribute_test_evidence(
+            evidence, records, runs, baseline.AI_WORKFLOW,
+            {"pr-1": "101", "pr-2": "102"})
+        self.assertEqual(result["per_test"][0]["ai_runner_minutes"], 210.0)
+        self.assertEqual(result["per_test"][0]["remediation_attempts"], 3)
+        self.assertEqual(result["attributed_ai_runner_minutes"], 210.0)
+        self.assertEqual(result["unattributed_ai_runner_minutes"], 0.0)
+        partial = baseline.attribute_test_evidence(
+            evidence, records, runs, baseline.AI_WORKFLOW, {"pr-1": "101"})
+        self.assertEqual(partial["per_test"][0]["unmapped_labels"], ["pr-2"])
+        self.assertEqual(partial["attributed_ai_runner_minutes"], 90.0)
+        self.assertEqual(partial["unattributed_ai_runner_minutes"], 120.0)
+
+    def test_agent_metrics_are_bounded_and_never_invented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one = Path(tmp, "one.log")
+            one.write_text(
+                'CENTRAL_AGENT_METRICS {"stream_seconds": 12.5, "observed_tokens": '
+                '{"input": 10, "output": 5, "total": null}, "reported_cost_usd": 0.25}\n'
+                'CENTRAL_AGENT_METRICS {"stream_seconds": 7.5, "observed_tokens": '
+                '{"input": 2, "output": 3, "total": null}, "reported_cost_usd": null}\n'
+                "not a metric line\n")
+            result = baseline.load_agent_metrics([f"101={one}"])
+            missing = baseline.load_agent_metrics([f"102={Path(tmp, 'missing.log')}"])
+        row = result["by_pr"][0]
+        self.assertEqual((row["pr"], row["attempts"]), (101, 2))
+        self.assertEqual(row["agent_seconds"], 20.0)
+        self.assertEqual(row["observed_tokens"]["input"], 12)
+        self.assertTrue(row["tokens_unknown"])
+        self.assertIsNone(row["reported_cost_usd"])
+        self.assertTrue(row["cost_unknown"])
+        self.assertEqual(missing["by_pr"], [])
+        self.assertEqual(missing["errors"][0]["pr"], 102)
+        with self.assertRaises(ValueError):
+            baseline.load_agent_metrics(["101=a", "101=b"])
+        with self.assertRaises(ValueError):
+            baseline.load_agent_metrics(["not-a-mapping"])
 
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))

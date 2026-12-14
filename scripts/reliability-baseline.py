@@ -26,6 +26,10 @@ SPEC = importlib.util.spec_from_file_location(
     "compare_delivery", ROOT / "scripts/compare-ai-delivery.py")
 compare = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(compare)
+TEST_SPEC = importlib.util.spec_from_file_location(
+    "hosted_test_results", ROOT / "scripts/test-results.py")
+test_results = importlib.util.module_from_spec(TEST_SPEC)
+TEST_SPEC.loader.exec_module(test_results)
 
 BOT = {"login": "github-actions[bot]", "type": "Bot"}
 CLAIM = re.compile(r"^<!-- central-ai-advisory-review comment=([1-9][0-9]*) -->$")
@@ -153,22 +157,146 @@ def terminal_reason(pr, facts):
     return "pending"
 
 
+def run_minutes(run):
+    if run.get("status") != "completed":
+        return None
+    start = run.get("run_started_at") or run.get("created_at")
+    duration = hours(start, run.get("updated_at"))
+    return None if duration is None else duration * 60
+
+
 def workflow_minutes(runs, ai_pattern):
     total, ai = 0.0, 0.0
     for run in runs:
-        if run.get("status") != "completed":
+        minutes = run_minutes(run)
+        if minutes is None:
             continue
-        start = run.get("run_started_at") or run.get("created_at")
-        duration = hours(start, run.get("updated_at"))
-        if duration is None:
-            continue
-        minutes = duration * 60
         total += minutes
         if ai_pattern.search(run.get("name") or ""):
             ai += minutes
     return {"total_runner_minutes": round(total, 1),
             "ai_system_runner_minutes": round(ai, 1),
             "control_plane_share": round(ai / total, 4) if total else None}
+
+
+TASK_TITLE = re.compile(r"^AI task (issue|PR) #([1-9][0-9]*)$")
+
+
+def run_matches_pr(run, pr, issue):
+    """Whether a run can be attributed to this PR without guessing."""
+    if run.get("head_branch") == f"ai/issue-{issue}":
+        return True
+    if any(isinstance(row, dict) and row.get("number") == pr
+           for row in run.get("pull_requests") or []):
+        return True
+    match = TASK_TITLE.match(run.get("display_title") or "")
+    return bool(match and ((match[1] == "issue" and int(match[2]) == issue)
+                           or (match[1] == "PR" and int(match[2]) == pr)))
+
+
+def attribute_test_evidence(evidence, records, runs, ai_pattern, mapping):
+    """Attribute observed AI runner time to failing test signatures.
+
+    Mapping an artifact label to a PR is caller-supplied. Attribution is an
+    observation (the PR had both this failure and this AI work), never proof
+    that the remediation was caused by the signature. Wall-clock minutes are
+    estimates, not billing, and unattributed time stays separate.
+    """
+    by_pr = {row["pr"]: row for row in records if row["pr"] is not None}
+    rows = []
+    attributed_minutes = 0.0
+    attributed_attempts = 0
+    for test in evidence["tests"]:
+        if test["final"] != "failed" and test["classification"] != "failure-to-pass":
+            continue
+        prs = sorted({int(mapping[label]) for label in test["labels"]
+                      if label in mapping and mapping[label].isdigit()})
+        unmapped = sorted(label for label in test["labels"] if label not in mapping)
+        minutes, attempts, unknown_prs = 0.0, 0, []
+        for number in prs:
+            record = by_pr.get(number)
+            if record is None:
+                unknown_prs.append(number)
+                continue
+            attempts += record["facts"]["remediation_attempts"]
+            minutes += sum(value for run in runs
+                           if run_matches_pr(run, number, record["issue"])
+                           and ai_pattern.search(run.get("name") or "")
+                           and (value := run_minutes(run)) is not None)
+        attributed_minutes += minutes
+        attributed_attempts += attempts
+        rows.append({"test": test["test"], "project": test["project"], "prs": prs,
+                     "unmapped_labels": unmapped, "unknown_prs": unknown_prs,
+                     "remediation_attempts": attempts,
+                     "ai_runner_minutes": round(minutes, 1),
+                     "classification": test["classification"]})
+    total_ai = workflow_minutes(runs, ai_pattern)["ai_system_runner_minutes"] or 0
+    return {"per_test": rows,
+            "attributed_ai_runner_minutes": round(attributed_minutes, 1),
+            "unattributed_ai_runner_minutes": round(max(0, total_ai - attributed_minutes), 1),
+            "attributed_remediation_attempts": attributed_attempts,
+            "note": "Label-to-PR mapping is caller supplied; minutes are wall-clock estimates, "
+                    "not billing. Co-occurrence is not causation, and unattributed time is separate."}
+
+
+METRIC_LINE = re.compile(r"^CENTRAL_AGENT_METRICS\s+(\{.*\})\s*$")
+
+
+def load_agent_metrics(mapping):
+    """Aggregate trusted agent metric records per pull request.
+
+    The caller supplies PR=FILE mappings because the metric line itself has no
+    PR identity. Each PR is counted once; missing values stay unknown and a
+    file that cannot be read is reported, never turned into zeros. Reported
+    cost is the CLI estimate, not provider billing.
+    """
+    rows, errors, seen = [], [], set()
+    for item in mapping:
+        number, separator, path = item.partition("=")
+        if not separator or not number.isdigit() or int(number) in seen:
+            raise ValueError("agent metrics require unique PR=FILE mappings")
+        seen.add(int(number))
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            errors.append({"pr": int(number), "error": "metric file is unreadable"})
+            continue
+        seconds, cost, attempts = 0.0, 0.0, 0
+        tokens = collections.Counter()
+        tokens_unknown = cost_unknown = False
+        for line in text.splitlines():
+            match = METRIC_LINE.match(line)
+            if not match:
+                continue
+            try:
+                doc = json.loads(match[1])
+            except ValueError:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            attempts += 1
+            if isinstance(doc.get("stream_seconds"), (int, float)):
+                seconds += doc["stream_seconds"]
+            observed = doc.get("observed_tokens") or {}
+            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                value = observed.get(key) if isinstance(observed, dict) else None
+                if isinstance(value, (int, float)):
+                    tokens[key] += value
+                else:
+                    tokens_unknown = True
+            if isinstance(doc.get("reported_cost_usd"), (int, float)):
+                cost += doc["reported_cost_usd"]
+            else:
+                cost_unknown = True
+        rows.append({"pr": int(number), "attempts": attempts,
+                     "agent_seconds": round(seconds, 1),
+                     "observed_tokens": dict(sorted(tokens.items())),
+                     "tokens_unknown": tokens_unknown,
+                     "reported_cost_usd": None if cost_unknown else round(cost, 6),
+                     "cost_unknown": cost_unknown})
+    return {"by_pr": rows, "errors": errors,
+            "note": "Active agent seconds and provider usage are only as complete as the "
+                    "supplied metric logs; reported cost is the CLI estimate, not billing."}
 
 
 def summarise(records, runs, ai_pattern, since, until, repo):
@@ -201,6 +329,13 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                          "escalation is included and counts as not delivered",
                      "merge_rate_of_terminal": round(len(merged) / len(terminal), 4) if terminal else None},
         "terminal_reasons": dict(sorted(reasons.items())),
+        "cohorts": {"merged": len(merged),
+                    "in_flight": sum(r["terminal_reason"] == "pending" for r in records),
+                    "closed_unmerged": sum(r["terminal_reason"] == "closed-unmerged" for r in records),
+                    "no_pull_request": sum(r["terminal_reason"] == "no-pr" for r in records),
+                    "window": {"since": since, "until": until},
+                    "note": "Cohorts are reported separately with the request window; "
+                            "in-flight work is not part of the terminal denominator."},
         "time_to_merge_hours": {"count": len(time_to_merge),
                                 "median": percentile(time_to_merge, 0.5),
                                 "p95": percentile(time_to_merge, 0.95)},
@@ -239,7 +374,15 @@ def markdown(report):
              f"Window: {report['since']} to {report['until']} (inclusive)", ""]
     c = report["cohort"]
     lines += ["## Cohort", f"- Eligible issues: {c['eligible_issues']}",
-              f"- With PR: {c['with_pr']}; without PR: {c['without_pr']}", ""]
+              f"- With PR: {c['with_pr']}; without PR: {c['without_pr']}"]
+    cohorts = report.get("cohorts")
+    if cohorts:
+        lines += [f"- Merged: {cohorts['merged']}; in flight: {cohorts['in_flight']}; "
+                  f"closed unmerged: {cohorts['closed_unmerged']}; "
+                  f"no pull request: {cohorts['no_pull_request']}",
+                  f"- Window: {cohorts['window']['since']} to {cohorts['window']['until']}. "
+                  f"{cohorts['note']}"]
+    lines += [""]
     o = report["outcomes"]
     lines += ["## Outcomes", f"- Merged: {o['merged']}",
               f"- Closed unmerged: {o['closed_unmerged']}",
@@ -272,6 +415,52 @@ def markdown(report):
               f"- AI-system: {p['ai_system_runner_minutes']} min",
               f"- Control-plane share: {p['control_plane_share']}",
               "- Workflow names are classified by regex; durations are wall-clock runner minutes, not billing.", ""]
+    evidence = report.get("test_evidence")
+    if evidence:
+        s = evidence["summary"]
+        lines += ["## Test-level evidence", "",
+                  f"- Artifact inputs: {len(evidence['inputs'])}; test identities: {s['tests']}; "
+                  f"failing checks: {s['failing_checks']}",
+                  f"- Failure-to-pass candidates: {s['failure_to_pass']}; "
+                  f"unknown inputs: {len(evidence['unknowns'])}"]
+        label_rows = s.get("labels") or []
+        renames = s.get("rename_candidates") or []
+        if label_rows or renames:
+            lines.append(f"- Observed labels: {len(label_rows)}; possible rename candidates: "
+                         f"{len(renames)} (reported, never merged into one identity)")
+        trend = s.get("trend") or []
+        if trend:
+            shown = trend[:8]
+            lines.append("- Chronological trend (oldest first; unknown time last): " + ", ".join(
+                f"{row['label']} {row['failed']}/{row['tests']} failed" for row in shown)
+                + (f"; +{len(trend) - len(shown)} more" if len(trend) > len(shown) else ""))
+        if evidence["truncated"]:
+            lines.append("- Evidence was truncated at the contract bounds.")
+        ranked = sorted(
+            (row for row in evidence["tests"]
+             if row["final"] == "failed" or row["classification"] == "failure-to-pass"),
+            key=lambda row: (-row["failing_prs"], -row["affected_prs"], row["test"]))[:15]
+        if ranked:
+            lines += ["", "| Test | Project | PRs failing | PRs seen | Classification |",
+                      "| --- | --- | ---: | ---: | --- |"]
+            lines += [f"| `{row['test']}` | {row['project']} | {row['failing_prs']} | "
+                      f"{row['affected_prs']} | {row['classification']} |" for row in ranked]
+        else:
+            lines.append("- No failing test identities in the supplied evidence.")
+        attribution = evidence.get("attribution")
+        if attribution:
+            lines += [f"- Attributed AI runner minutes (estimate): {attribution['attributed_ai_runner_minutes']}; "
+                      f"unattributed: {attribution['unattributed_ai_runner_minutes']}; "
+                      f"attributed remediation attempts: {attribution['attributed_remediation_attempts']}",
+                      f"- {attribution['note']}"]
+        metrics = evidence.get("agent_metrics")
+        if metrics:
+            lines += [f"- Active agent seconds: attributed {metrics['attributed_agent_seconds']}; "
+                      f"unattributed {metrics['unattributed_agent_seconds']}; "
+                      f"PR metric files with errors: {len(metrics['errors'])}",
+                      f"- {metrics['note']}"]
+        lines += ["- A shared failure is a suspicion of a common cause, not proof; "
+                  "list-reporter evidence carries no revision identity.", ""]
     lines += ["## Unknowns", *[f"- {k}: {v}" for k, v in report["unknown"].items()],
               "", "Source: GitHub REST API reads plus trusted PR comment markers. "
               "Single-commit merges are a proxy, not proof of first-pass success.",
@@ -319,6 +508,12 @@ def main():
     parser.add_argument("--limit-issues", type=int, default=100)
     parser.add_argument("--ai-workflow-regex", default=AI_WORKFLOW.pattern)
     parser.add_argument("--output", help="Write JSON here; Markdown goes to stdout")
+    parser.add_argument("--test-results", action="append", default=[], metavar="DIR",
+                        help="Hosted test-evidence artifact directory; repeatable, its name is the label")
+    parser.add_argument("--test-results-pr", action="append", default=[], metavar="LABEL=PR",
+                        help="Map an artifact label to a pull-request number for explicit attribution")
+    parser.add_argument("--agent-metrics", action="append", default=[], metavar="PR=FILE",
+                        help="CENTRAL_AGENT_METRICS log lines for one pull request; repeatable")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
         parser.error("Expected owner/repository")
@@ -329,6 +524,32 @@ def main():
                             re.compile(args.ai_workflow_regex), args.limit_issues)
     report = summarise(records, runs, re.compile(args.ai_workflow_regex),
                        args.since, args.until, args.repo)
+    if args.test_results:
+        evidence = test_results.collect(args.test_results)
+        mapping = {}
+        for row in args.test_results_pr:
+            label, separator, number = row.partition("=")
+            if not separator or not label or not number.isdigit():
+                parser.error("--test-results-pr expects LABEL=PR")
+            mapping[label] = number
+        evidence["attribution"] = attribute_test_evidence(
+            evidence, records, runs, re.compile(args.ai_workflow_regex), mapping)
+        report["test_evidence"] = evidence
+    if args.agent_metrics:
+        metrics = load_agent_metrics(args.agent_metrics)
+        evidence = report.get("test_evidence")
+        if evidence:
+            attributed = {number for row in evidence["attribution"]["per_test"]
+                          for number in row["prs"]}
+            for row in metrics["by_pr"]:
+                row["attributed"] = row["pr"] in attributed
+            metrics["attributed_agent_seconds"] = round(
+                sum(row["agent_seconds"] for row in metrics["by_pr"] if row["attributed"]), 1)
+            metrics["unattributed_agent_seconds"] = round(
+                sum(row["agent_seconds"] for row in metrics["by_pr"] if not row["attributed"]), 1)
+            evidence["agent_metrics"] = metrics
+        else:
+            report["agent_metrics"] = metrics
     print(markdown(report))
     if args.output:
         Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

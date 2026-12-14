@@ -101,7 +101,7 @@ fi
 # optional kind field is a CI episode (all pre-split records), so an escalation
 # in one lifecycle can never suppress or overwrite the other.
 CI_STATUS=none; CI_EPISODE_SHA=""; CI_LAST_HEAD=""; CI_ATTEMPT=0; CI_MAX=""
-CI_RUN_ID=""; CI_UPDATED_AT=0; CI_COMMENT_ID=""
+CI_RUN_ID=""; CI_UPDATED_AT=0; CI_COMMENT_ID=""; CI_SIGNATURE=""; CI_SIGNATURES=""
 CONFLICT_STATUS=none; CONFLICT_EPISODE_SHA=""; CONFLICT_LAST_HEAD=""; CONFLICT_ATTEMPT=0; CONFLICT_MAX=""
 CONFLICT_RUN_ID=""; CONFLICT_UPDATED_AT=0; CONFLICT_COMMENT_ID=""; CONFLICT_STORED_IDENTITY=""
 COMMENTS="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.user.type == "Bot") | [.id, .updated_at, ((.body // "") | split("\n")[0]), .user.login, ((.body // "") | split("\n")[1] // "")] | @tsv')" || {
@@ -160,6 +160,8 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR C
     PARSED_LAST_HEAD="$(sed -n 's/.*head=\([^ ]*\).*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
     PARSED_KIND="$(sed -n 's/.* kind=\([a-z]*\) identity=.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
     PARSED_IDENTITY="$(sed -n 's/.* identity=\([0-9a-f]*\) -->.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_SIGNATURE="$(sed -n 's/.* signature=\([0-9a-f]*\) -->.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
+    PARSED_SIGNATURES="$(sed -n 's/.* signatures=\([0-9a-f,]*\) -->.*/\1/p' <<<"${COMMENT_BODY}" | head -n 1)"
     PARSED_UPDATED_AT="$(jq -rn --arg t "${COMMENT_UPDATED}" '$t | fromdateiso8601')"
     if [ "${PARSED_KIND}" = conflict ]; then
       CONFLICT_COMMENT_ID="${COMMENT_ID}"; CONFLICT_UPDATED_AT="${PARSED_UPDATED_AT}"
@@ -172,6 +174,8 @@ while IFS=$'\t' read -r COMMENT_ID COMMENT_UPDATED COMMENT_BODY COMMENT_AUTHOR C
       CI_STATUS="${PARSED_STATUS}"; CI_EPISODE_SHA="${PARSED_EPISODE}"
       CI_ATTEMPT="${PARSED_ATTEMPT}"; CI_MAX="${PARSED_MAX}"
       CI_RUN_ID="${PARSED_RUN_ID}"; CI_LAST_HEAD="${PARSED_LAST_HEAD}"
+      CI_SIGNATURE="${PARSED_SIGNATURE}"
+      CI_SIGNATURES="${PARSED_SIGNATURES}"
     fi
   fi
 done <<<"${COMMENTS}"
@@ -279,6 +283,50 @@ if [ "$STATE_STATUS" = ci-retry ] && [ "$STATE_LAST_HEAD" = "$HEAD_SHA" ]; then
   fi
 fi
 
+# --- Shared-failure correlation (CI kind only) --------------------------------
+# A structured test signature may already be under active remediation on
+# another open AI PR. This only defers one bounded observation window; it never
+# marks checks green or suppresses the failure after the other episode ends.
+FAILURE_SIGNATURE=""
+FAILURE_SIGNATURES=""
+SHARED_SOURCE=""
+SHARED_ELIGIBLE=false
+case "${STATE_STATUS}" in
+  none | completed | failed | ready-for-review) SHARED_ELIGIBLE=true ;;
+esac
+if [ "${SHARED_ELIGIBLE}" = true ] && [ "${EPISODE_KIND}" = ci ] \
+   && [ "${REMEDIATION_EVENT}" = checks-failed ] \
+   && [ -n "${FAILED_CHECKS}" ] && [ "${DRY_RUN:-false}" != true ]; then
+  SIG_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/central-signature.XXXXXX")"
+  CHANGED_PATHS="${SIG_DIR}/changed-paths.txt"
+  : >"${CHANGED_PATHS}"
+  if gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
+       --jq '.[].filename' >"${CHANGED_PATHS}" 2>/dev/null; then
+    if CONTEXT_OUT="$(REPOSITORY="${REPOSITORY}" HEAD_SHA="${HEAD_SHA}" CONTEXT_DIR="${SIG_DIR}" \
+         bash "$(dirname "$0")/fetch-remediation-context.sh" 2>/dev/null)"; then
+      CONTEXT_FILE="$(sed -n 's/^context_file=//p' <<<"${CONTEXT_OUT}" | head -n 1)"
+      if [ -n "${CONTEXT_FILE}" ] && [ -f "${CONTEXT_FILE}" ]; then
+        SIG_OUT="$(python3 "$(dirname "$0")/failure-signature.py" "${CONTEXT_FILE}" "${CHANGED_PATHS}")" || SIG_OUT=""
+        FAILURE_SIGNATURE="$(sed -n 's/^signature=//p' <<<"${SIG_OUT}" | head -n 1)"
+        FAILURE_SIGNATURES="$(sed -n 's/^signatures=//p' <<<"${SIG_OUT}" | head -n 1)"
+      fi
+    else
+      echo "::warning::Failure signature evidence unavailable; shared-failure correlation skipped." >&2
+    fi
+  else
+    echo "::warning::Changed-file inventory unavailable; shared-failure correlation skipped to avoid suppressing a PR-introduced regression." >&2
+  fi
+  if [ -n "${FAILURE_SIGNATURES}" ]; then
+    CORRELATION="$(REPOSITORY="${REPOSITORY}" PR_NUMBER="${PR_NUMBER}" \
+      APPROVED_BASE="${APPROVED_BASE_BRANCH}" AUTOMATION_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
+      SIGNATURE="${FAILURE_SIGNATURES}" python3 "$(dirname "$0")/remediation-correlate.py" scan)" || CORRELATION=""
+    if [ "$(sed -n 's/^decision=//p' <<<"${CORRELATION}" | head -n 1)" = wait ]; then
+      SHARED_SOURCE="$(sed -n 's/^source_pr=//p' <<<"${CORRELATION}" | head -n 1)"
+    fi
+  fi
+  rm -rf "${SIG_DIR}"
+fi
+
 DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="${REMEDIATION_EVENT}" \
   GATE_FAILED_CHECKS="${FAILED_CHECKS}" \
   GATE_RECOVERY_CHECKPOINT="${RECOVERY_CHECKPOINT}" \
@@ -321,6 +369,8 @@ DECISION="$(GATE_CI_RETRY_COMPLETE="$CI_RETRY_COMPLETE" GATE_REMEDIATION_EVENT="
   GATE_IMPLEMENTATION_PENDING="${IMPLEMENTATION_PENDING}" \
   GATE_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
   GATE_CURRENT_RUN_ID="${CURRENT_RUN_ID}" \
+  GATE_SHARED_SOURCE="${SHARED_SOURCE}" \
+  GATE_FAILURE_SIGNATURE="${FAILURE_SIGNATURE}" \
   bash "$(dirname "$0")/remediation-authorise.sh")"
 
 printf '%s\n' "${DECISION}"
@@ -334,6 +384,9 @@ printf 'episode_status=%s\n' "${STATE_STATUS}"
 printf 'episode_kind=%s\n' "${EPISODE_KIND}"
 printf 'episode_identity=%s\n' "${STATE_IDENTITY}"
 printf 'conflict_identity=%s\n' "${CONFLICT_IDENTITY}"
+printf 'signature=%s\n' "${FAILURE_SIGNATURE}"
+printf 'signatures=%s\n' "${FAILURE_SIGNATURES}"
+printf 'shared_source=%s\n' "${SHARED_SOURCE}"
 if [ -n "${STATE_EPISODE_SHA}" ]; then
   printf 'episode_sha=%s\n' "${STATE_EPISODE_SHA}"
 else

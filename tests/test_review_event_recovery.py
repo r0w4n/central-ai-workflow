@@ -118,9 +118,14 @@ class EventRecovery(unittest.TestCase):
                 "AUTO_ROUND": "1", "EXPECTED_HEAD": HEAD}
             with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                     patch.object(review, "pages", side_effect=hub.pages), \
-                    patch.object(review, "gh", side_effect=hub.gh), contextlib.redirect_stdout(io.StringIO()):
+                    patch.object(review, "gh", side_effect=hub.gh), \
+                    patch.object(review, "report_delivery") as reported, \
+                    contextlib.redirect_stdout(io.StringIO()):
                 review.prepare_round()
                 review.prepare_round()
+            self.assertEqual([call.args[:2] for call in reported.call_args_list],
+                             [("waiting", "review recovery reservation consumed"),
+                              ("started", "independent review running")])
             self.assertEqual(output.read_text().count("comment_id="), 1)
             self.assertEqual(sum("chain-recovery-start" in c["body"] for c in hub.comments), 1)
             self.assertEqual(sum("chain-review run=" in c["body"] for c in hub.comments), 1)
@@ -135,6 +140,7 @@ class EventRecovery(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh), \
+                patch.object(reconcile.subprocess, "run", return_value=None), \
                 patch.object(reconcile.time, "monotonic", side_effect=lambda: hub.clock), \
                 patch.object(reconcile.time, "sleep", side_effect=hub.sleep), \
                 patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(output):
@@ -168,6 +174,41 @@ class EventRecovery(unittest.TestCase):
         self.assertEqual((len(hub.dispatches), hub.workers), (1, 1))
         self.assertTrue(any("head=" + HEAD + " base=" + BASE in c["body"] for c in hub.comments))
 
+    def test_base_advance_supersedes_handover_and_reserves_one_fresh_review(self):
+        hub = GitHub()
+        sha, base = hub.p["head"]["sha"], hub.p["base"]["sha"]
+        hub.comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                    f"<!-- central-ai-handover-pending head={sha} base={base} request=7 "
+                    f"claim=8 round=1 digest={'d' * 64} merge=1 -->")
+        # The merge gate deferred on a moved base; synchronisation produced a new
+        # head/base. The old handover is snapshot-bound and cannot authorise it.
+        hub.p["head"]["sha"] = "9" * 40
+        hub.p["base"]["sha"] = "8" * 40
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+        # The resulting review is for the new snapshot: exactly one, no duplicate.
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+
+    def test_reservation_reports_waiting_and_duplicate_wakeup_reports_nothing_new(self):
+        hub = GitHub()
+        with patch.object(reconcile, "report_delivery") as reported:
+            self.run_controller(hub)
+            self.run_controller(hub)
+        self.assertEqual([call.args[1] for call in reported.call_args_list], ["waiting"])
+        self.assertNotIn("started", [call.args[1] for call in reported.call_args_list])
+
+    def test_escalation_reports_blocked_once(self):
+        hub = GitHub("lost")
+        with patch.object(reconcile, "report_delivery") as reported:
+            for _ in range(12):
+                self.run_controller(hub)
+                if any("recovery-escalated head=" in c["body"] for c in hub.comments):
+                    break
+        statuses = [call.args[1] for call in reported.call_args_list]
+        self.assertEqual(statuses.count("blocked"), 1)
+        self.assertNotIn("started", statuses)
+
     def test_terminal_remediation_is_not_reported_as_a_dispatch(self):
         hub = GitHub()
         hub.comment(f"<!-- central-ai-remediation pr=42 episode={HEAD} attempt=3 max=3 "
@@ -186,6 +227,40 @@ class EventRecovery(unittest.TestCase):
                     f"status=escalated run=21 head={HEAD} -->")
         self.run_controller(hub)
         self.assertEqual(len(hub.dispatches), 1)
+
+    def test_policy_revision_turns_a_passing_verdict_into_one_fresh_review(self):
+        import assessments
+        hub = GitHub()
+        sha, base = hub.p["head"]["sha"], hub.p["base"]["sha"]
+        old_policy, new_policy = "a" * 40, "b" * 40
+        context = "c" * 64
+        request = hub.comment(
+            f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={sha} base={base} -->\n"
+            "Independent review requested by the trusted workflow.")
+        claim = hub.comment(
+            f"<!-- central-ai-advisory-review comment={request['id']} -->\n"
+            f"### Independent AI review: pass\nReviewed commit: `{sha}` (base `{base}`).\n\n"
+            "```text\nCoverage: 1 file(s) reviewed.\n```\n"
+            f"<!-- central-ai-review-ready head={sha} base={base} round=1 "
+            f"digest={context} merge=1 -->")
+        obj = {"verdict": "pass", "coverage": ["a.py"],
+               "requirements": [{"requirement": "Do it", "source": "issue #3",
+                                 "status": "met", "evidence": "a.py does it",
+                                 "correction": ""}],
+               "findings": [], "limitations": []}
+        hub.comment(assessments.record(obj, claim["id"], sha, base, context, old_policy,
+                                       "d" * 40, {"a.py": "e" * 40}, chain_ready=True))
+        hub.comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                    f"<!-- central-ai-handover-pending head={sha} base={base} "
+                    f"request={request['id']} claim={claim['id']} round=1 "
+                    f"digest={context} merge=1 -->")
+        # Same immutable head/base: current policy evidence stays terminal.
+        self.assertEqual(reconcile.decide(hub.p, hub.comments, [], hub.now,
+                                         current_policy=old_policy)[0], "verdict")
+        # A Central revision change invalidates it and makes room for exactly
+        # one bounded fresh review instead of a permanent terminal verdict.
+        self.assertEqual(reconcile.decide(hub.p, hub.comments, [], hub.now,
+                                         current_policy=new_policy)[0], "dispatch")
 
     def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):

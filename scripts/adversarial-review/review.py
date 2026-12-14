@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
@@ -26,6 +27,55 @@ REQUIREMENT_KEYS = ("requirement", "source", "status", "evidence", "correction")
 FINDING_KEYS = ("severity", "path", "line", "evidence", "impact", "correction")
 CRITERION_ID = re.compile(r"AC-[0-9a-f]{12}")
 FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
+OUT_OF_SCOPE_KEYS = {"title", "severity", "repository", "paths", "evidence",
+                    "impact", "scope_rationale", "suggested_action"}
+OUT_OF_SCOPE_SEVERITIES = ("critical", "high", "medium")  # P0-P2 only
+MAX_OUT_OF_SCOPE = 5
+
+
+def safe_path(path):
+    return (isinstance(path, str) and bool(path) and "\\" not in path
+            and not any(ord(ch) < 32 for ch in path)
+            and not path.startswith("/")
+            and all(part not in ("", ".", "..") for part in path.split("/"))
+            and not any(ch in path for ch in "*?[]"))
+
+
+def out_of_scope_fingerprint(row):
+    key = "\0".join([row["repository"], *sorted(row["paths"]),
+                     " ".join(row["title"].split()).casefold(),
+                     " ".join(row["impact"].split()).casefold()])
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def validate_out_of_scope(rows, expected_paths, repository):
+    """Structured P0-P2 reports outside the authorised task, not a deferral."""
+    require(isinstance(rows, list) and len(rows) <= MAX_OUT_OF_SCOPE,
+            "Invalid out-of-scope findings")
+    require(not rows or bool(repository), "Out-of-scope findings need the current repository")
+    seen = set()
+    for index, row in enumerate(rows):
+        prefix = f"out_of_scope[{index}]"
+        require(isinstance(row, dict) and set(row) == OUT_OF_SCOPE_KEYS,
+                f"{prefix}: use exactly the contract fields")
+        require(row["severity"] in OUT_OF_SCOPE_SEVERITIES,
+                f"{prefix}.severity: only P0-P2 (critical, high, medium) are eligible")
+        require(isinstance(row["repository"], str) and row["repository"] == repository,
+                f"{prefix}.repository: only the current repository is eligible")
+        require(isinstance(row["title"], str) and 10 <= len(row["title"]) <= 120,
+                f"{prefix}.title: expected 10-120 characters")
+        require(isinstance(row["paths"], list) and 0 < len(row["paths"]) <= 10
+                and all(safe_path(path) for path in row["paths"])
+                and len(set(row["paths"])) == len(row["paths"]),
+                f"{prefix}.paths: exact repository-relative paths required")
+        require(not set(row["paths"]) & set(expected_paths),
+                f"{prefix}.paths: a changed path cannot be deferred as out of scope")
+        for key in ("evidence", "impact", "scope_rationale", "suggested_action"):
+            require(isinstance(row[key], str) and 0 < len(row[key]) <= 2000,
+                    f"{prefix}.{key}: expected 1-2000 characters")
+        ident = out_of_scope_fingerprint(row)
+        require(ident not in seen, f"{prefix}: duplicate finding")
+        seen.add(ident)
 # Context is a bounded advisory input; source code is read from the local checkout.
 MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
@@ -369,6 +419,22 @@ def collect_ci_evidence(sha):
     return evidence
 
 
+def report_delivery(status_value, reason, next_step):
+    """Best-effort human-facing progress in the sticky delivery status.
+
+    Authoritative recovery markers are unchanged; this never affects the
+    review decision and a reporting failure is only logged.
+    """
+    env = {**os.environ, "PR_NUMBER": os.environ.get("PR_NUMBER", ""),
+           "DELIVERY_REASON": reason, "DELIVERY_NEXT": next_step}
+    try:
+        subprocess.run(["bash", str(ROOT / "scripts/delivery-report/delivery-status.sh"),
+                        "stage", "independent-review", status_value],
+                       env=env, timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError):
+        print("Delivery reporting unavailable; the review decision is unchanged.", file=sys.stderr)
+
+
 def readable_context(context):
     """Render the canonical JSON snapshot as readable, labelled source evidence.
 
@@ -528,7 +594,7 @@ def prepare_round():
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        if terminal_evidence(comments, p):
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA")):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -536,8 +602,10 @@ def prepare_round():
             if reservation_consumed(comments, p, reservation_id):
                 print("Automatic review suppressed: recovery reservation already consumed")
                 return
-            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->\nRecovery reservation consumed by the review chain."
+            body = f"<!-- central-ai-chain-recovery-start reservation={reservation_id} run={os.environ['GITHUB_RUN_ID']} -->"
             gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+            report_delivery("waiting", "review recovery reservation consumed",
+                            "required checks must pass before the independent review starts")
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     # A fresh revision triggers CI via the App token. Wait for all configured
     # mandatory checks, not merely for the currently visible set to be green.
@@ -563,6 +631,7 @@ def prepare_round():
                     for c in page), "Review round already requested")
     row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
     require(type(row.get("id")) is int and row["id"] > 0, "Missing review request ID")
+    report_delivery("started", "independent review running", "wait for the independent verdict")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"comment_id={row['id']}\nhead={sha}\nbase={base}\n")
 
@@ -746,9 +815,9 @@ def authorise():
         (out / "review-impact.json").write_text(json.dumps(impact, indent=2), encoding="utf-8")
         (out / "issue.json").write_text(json.dumps(issue))
         (out / "issue.md").write_text(issue["body"])
-        selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-model.sh")],
-            env={**os.environ, "SPEC_FILE": str(out / "issue.md"), "ISSUE_LABELS_FILE": str(out / "issue.json"),
-                 "MODEL_CONFIG": str(ROOT / "config/models.conf")}, text=True)
+        selection = subprocess.check_output(["bash", str(ROOT / "scripts/opencode-ai-task/select-review-model.sh")],
+            env={**os.environ, "ISSUE_LABELS_FILE": str(out / "issue.json"),
+                 "REVIEW_MODEL_CONFIG": str(ROOT / "config/review-models.conf")}, text=True)
         selected = dict(line.split("=", 1) for line in selection.splitlines())
         require(selected["variant"] == "high", "Missing high reasoning variant")
         (out / "model.txt").write_text(selected["model"] + "#high")
@@ -774,19 +843,58 @@ def manual_acceptance_criteria(issue):
             if (m := re.fullmatch(r"\s*- \[ \] \[manual\] (\S.*)", line))}
 
 
-def result(text, expected_paths, manual_criteria=None):
+def safe_identity(value, limit=48):
+    """Bounded printable claim text for a diagnostic; never instructions."""
+    text = " ".join(str(value or "").split())
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
+
+
+def normalise_prior_ids(obj, previous):
+    """Drop a redundant prior_id when exact text already retains the identity.
+
+    A prior_id only claims continuity. If the row's derived identity already
+    exists in the prior assessment, the claim adds no safety and a cosmetic
+    error should not reject the whole review. Non-redundant invalid claims are
+    left for a precise rejection and repair.
+    """
+    if not isinstance(previous, dict) or not isinstance(obj, dict):
+        return obj
+    old_criteria = {row.get("id") for row in previous.get("criteria", [])
+                    if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    old_findings = {row for row in previous.get("finding_ids") or [] if isinstance(row, str)}
+    for key, ids, derive in (("requirements", old_criteria, assessments.criterion_id),
+                             ("findings", old_findings, assessments.finding_id)):
+        rows = obj.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("prior_id"), str):
+                continue
+            if row["prior_id"] in ids:
+                continue
+            try:
+                derived = derive(row)
+            except (KeyError, TypeError, AttributeError):
+                continue
+            if derived in ids:
+                row.pop("prior_id", None)
+    return obj
+
+
+def result(text, expected_paths, manual_criteria=None, repository=None, previous=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     try:
         obj = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ReviewPolicyError("Review result must be valid JSON") from exc
     require(isinstance(obj, dict), "Invalid review schema: expected one JSON object")
+    obj = normalise_prior_ids(obj, previous)
     # The summary verdict is mechanical: it is re-derived from validated
     # evidence below. Never default a missing verdict to approval.
     verdict_supplied = "verdict" in obj
     obj.setdefault("verdict", "incomplete")
-    keys = {"verdict", "coverage", "requirements", "findings", "limitations"}
-    missing = sorted(keys - set(obj))
+    keys = {"verdict", "coverage", "requirements", "findings", "limitations", "out_of_scope"}
+    missing = sorted(keys - set(obj) - {"out_of_scope"})
     unexpected = len(set(obj) - keys)
     require(not missing and not unexpected,
             "Invalid review schema: missing " + (", ".join(missing) or "none") +
@@ -797,15 +905,16 @@ def result(text, expected_paths, manual_criteria=None):
     require(isinstance(obj["limitations"], list) and len(obj["limitations"]) <= 20 and
             all(isinstance(x, str) and 0 < len(x) <= 1000 for x in obj["limitations"]), "Invalid limitations")
     require(isinstance(obj["findings"], list) and len(obj["findings"]) <= 30, "Invalid findings")
-    for finding in obj["findings"]:
+    for index, finding in enumerate(obj["findings"]):
         require(isinstance(finding, dict) and set(FINDING_KEYS) <= set(finding)
                 <= set(FINDING_KEYS) | {"prior_id"}, "Invalid finding")
         require(finding["severity"] in ("critical", "high", "medium", "low") and finding["path"] in expected_paths
                 and type(finding["line"]) is int and finding["line"] > 0, "Invalid finding location")
         require(all(isinstance(finding[k], str) and 0 < len(finding[k]) <= 2000 for k in ("evidence", "impact", "correction")), "Invalid finding text")
         if "prior_id" in finding:
-            require(isinstance(finding["prior_id"], str) and FINDING_ID.fullmatch(finding["prior_id"]),
-                    "Invalid finding prior_id")
+            claimed = finding["prior_id"]
+            require(isinstance(claimed, str) and FINDING_ID.fullmatch(claimed),
+                    f"findings[{index}].prior_id: expected F-<12 hex>; got '{safe_identity(claimed)}'")
     require(isinstance(obj["requirements"], list) and 0 < len(obj["requirements"]) <= 60,
             "Missing or oversized acceptance assessment")
     for index, criterion in enumerate(obj["requirements"]):
@@ -822,8 +931,9 @@ def result(text, expected_paths, manual_criteria=None):
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
         require(set(criterion) <= keys | {"prior_id"}, f"{prefix}: unexpected fields (use only schema keys)")
         if "prior_id" in criterion:
-            require(isinstance(criterion["prior_id"], str) and CRITERION_ID.fullmatch(criterion["prior_id"]),
-                    f"{prefix}.prior_id: expected a prior AC- identifier")
+            claimed = criterion["prior_id"]
+            require(isinstance(claimed, str) and CRITERION_ID.fullmatch(claimed),
+                    f"{prefix}.prior_id: expected AC-<12 hex>; got '{safe_identity(claimed)}'")
         require(criterion["status"] in STATUSES,
                 f"{prefix}.status: expected met, unmet, unverified, advisory, manual_required or owner_clarification_required")
         for key in ("requirement", "source", "evidence"):
@@ -856,6 +966,9 @@ def result(text, expected_paths, manual_criteria=None):
     if manual_criteria is not None:
         require(not ({c["requirement"] for c in clarification_rows} & manual_criteria),
                 "Explicit manual criterion must use manual_required")
+    validate_out_of_scope(obj.get("out_of_scope", []), expected_paths,
+                          repository if repository is not None
+                          else os.environ.get("GITHUB_REPOSITORY", ""))
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     clarification = bool(clarification_rows)
@@ -872,9 +985,9 @@ def result(text, expected_paths, manual_criteria=None):
         obj["verdict"] = "pass"
     return obj
 
-def validate_repair(previous, repaired, paths):
+def validate_repair(previous, repaired, paths, history=None):
     """A format repair must not silently discard prior assessments or findings."""
-    obj = result(repaired, paths)
+    obj = result(repaired, paths, previous=history)
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
     # A repair must not turn explicit uncertainty or an invalid verdict into approval.
@@ -924,6 +1037,9 @@ def validate_repair(previous, repaired, paths):
     for key in ("coverage", "limitations"):
         require(isinstance(old.get(key), list) and old[key] == obj[key],
                 f"Repair must preserve prior {key}")
+    require(isinstance(old.get("out_of_scope", []), list)
+            and old.get("out_of_scope", []) == obj.get("out_of_scope", []),
+            "Repair must preserve prior out_of_scope")
     return obj
 
 
@@ -933,22 +1049,131 @@ def validate_local():
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise ValueError("Invalid changed-file inventory")
     candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
+    # Load the prior trusted history first so redundant identity claims can be
+    # normalised and non-redundant ones get a precise diagnostic.
+    prior_path = os.environ.get("PRIOR_ASSESSMENTS")
+    prior = (json.loads(Path(prior_path).read_text(encoding="utf-8"))
+             if prior_path else None)
     if len(sys.argv) == 5:
-        obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
+        obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate,
+                              paths, history=prior)
     else:
-        obj = result(candidate, paths)
+        obj = result(candidate, paths, previous=prior)
     # Preview the trusted acceptance-history transition on the isolated review
     # runner so a bounded repair receives the exact missing or reclassified IDs
     # instead of repeating the same ambiguous request. Publication revalidates
     # the authoritative history, which may have changed during the review.
-    prior_path = os.environ.get("PRIOR_ASSESSMENTS")
-    if prior_path:
-        prior = json.loads(Path(prior_path).read_text(encoding="utf-8"))
-        if prior is not None:
-            digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
-            policy = os.environ.get("CENTRAL_SHA")
-            require(bool(digest) and bool(policy), "Missing prior acceptance context")
-            assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+    if prior is not None:
+        digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
+        policy = os.environ.get("CENTRAL_SHA")
+        require(bool(digest) and bool(policy), "Missing prior acceptance context")
+        assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+
+
+OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
+FINGERPRINT_TOKEN = "central-ai-out-of-scope-fingerprint-"
+
+
+def escalate_out_of_scope(p, claim_id, sha, base, rows):
+    """Create or reuse one trusted follow-up issue per structured finding.
+
+    Only the current repository is a valid destination (enforced by
+    validate_out_of_scope). The App token is least-privilege issues: write and
+    is never exposed to an agent. Failures are recorded on the PR and retried
+    by a later review, never turned into a silent duplicate.
+    """
+    links = {}
+    if not rows:
+        return links
+    token = os.environ.get("ESCALATION_TOKEN", "")
+    for row in rows:
+        ident = out_of_scope_fingerprint(row)
+        if not token:
+            links[ident] = {"url": "", "reason": "no trusted issue-creation credential for this caller"}
+            continue
+        query = quote(f"repo:{os.environ['GITHUB_REPOSITORY']} {FINGERPRINT_TOKEN}{ident} in:body")
+        try:
+            found = json.loads(gh(f"search/issues?q={query}"))
+            existing = next((item for item in found.get("items", [])
+                             if not item.get("pull_request")
+                             and FINGERPRINT_TOKEN + ident in (item.get("body") or "")
+                             and isinstance(item.get("html_url"), str)),
+                            None)
+            if existing:
+                links[ident] = {"url": existing["html_url"], "reason": "existing follow-up issue"}
+                continue
+            title = f"[{ {'critical': 'P0', 'high': 'P1', 'medium': 'P2'}[row['severity']] }] {plain(row['title'], 100)}"
+            body = "\n".join([
+                f"<!-- {FINGERPRINT_TOKEN}{ident} origin={os.environ['GITHUB_REPOSITORY']}#{p['number']} "
+                f"head={sha} central={os.environ.get('CENTRAL_SHA', '')} -->",
+                "## Out-of-scope finding", "",
+                f"**Severity:** {row['severity'].upper()}",
+                f"**Affected repository:** `{plain(row['repository'], 120)}`",
+                "**Paths:** " + ", ".join(f"`{plain(path, 200)}`" for path in row["paths"]), "",
+                f"**Evidence:** {plain(row['evidence'])}", "",
+                f"**Impact:** {plain(row['impact'])}", "",
+                f"**Why out of scope:** {plain(row['scope_rationale'])}", "",
+                f"**Suggested action:** {plain(row['suggested_action'])}", "",
+                "## Provenance", "",
+                f"- Origin pull request: https://github.com/{os.environ['GITHUB_REPOSITORY']}/pull/{p['number']}",
+                f"- Reviewed head: `{sha}` (base `{base}`)",
+                f"- Central review policy: `{os.environ.get('CENTRAL_SHA', 'unavailable')}`",
+                "- Reported by the independent review through trusted Central orchestration; "
+                "no agent created this issue.",
+            ])
+            require(len(body.encode()) <= 50_000, "Follow-up issue body too large")
+            original = os.environ.get("GH_TOKEN", "")
+            os.environ["GH_TOKEN"] = token
+            try:
+                saved = json.loads(gh(f"{repo()}/issues", "-X", "POST", "-f", "title=" + title,
+                                      "-f", "body=" + body))
+            finally:
+                os.environ["GH_TOKEN"] = original
+            require(type(saved.get("id")) is int and isinstance(saved.get("html_url"), str),
+                    "Follow-up issue creation response was uncertain")
+            links[ident] = {"url": saved["html_url"], "reason": "created follow-up issue"}
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            links[ident] = {"url": "", "reason": f"publication failed ({diagnostic(exc)})"}
+    return links
+
+
+def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
+    """One deduplicated trusted record of structured out-of-scope findings."""
+    if not rows:
+        return
+    existing = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page
+                if bot_comment(c) and (c.get("body") or "").startswith(OUT_OF_SCOPE_MARKER)]
+    recorded = set()
+    for c in existing:
+        for value in re.findall(r"fingerprints=([0-9a-f,]+)",
+                                (c.get("body") or "").split("\n", 1)[0]):
+            recorded.update(part for part in value.split(",") if part)
+    fresh = [row for row in rows if out_of_scope_fingerprint(row) not in recorded]
+    if not fresh:
+        return
+    links = links or {}
+    fingerprints = ",".join(sorted(out_of_scope_fingerprint(row) for row in fresh))
+    lines = [f"<!-- central-ai-out-of-scope v=1 head={sha} base={base} claim={claim_id} "
+             f"fingerprints={fingerprints} -->",
+             "### Out-of-scope findings recorded for owner triage", "",
+             "The independent review validated these as outside the current task. "
+             "No code was changed and no agent was granted issue-creation authority.", ""]
+    for row in fresh:
+        link = links.get(out_of_scope_fingerprint(row)) or {}
+        lines += [f"- **{row['severity'].upper()}** {plain(row['title'], 120)}",
+                  f"  - Repository: `{plain(row['repository'], 120)}`",
+                  "  - Paths: " + ", ".join(f"`{plain(path, 200)}`" for path in row["paths"]),
+                  f"  - Evidence: {plain(row['evidence'])}",
+                  f"  - Impact: {plain(row['impact'])}",
+                  f"  - Why out of scope: {plain(row['scope_rationale'])}",
+                  f"  - Suggested action: {plain(row['suggested_action'])}",
+                  (f"  - Follow-up issue: {link['url']}" if link.get("url")
+                   else f"  - Follow-up issue not created: {plain(link.get('reason', 'not requested'), 200)}"),
+                  ""]
+    body = "\n".join(lines)
+    require(len(body.encode()) <= 50_000, "Out-of-scope record too large")
+    gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
 
 
 def publish():
@@ -992,11 +1217,14 @@ def publish():
         stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
-        stage = "review result schema"
-        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected, manual_acceptance_criteria(issue))
         stage = "acceptance history"
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+        stage = "review result schema"
+        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected,
+                     manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"],
+                     previous=previous)
+        stage = "acceptance history"
         require(str(previous["id"] if previous else 0) == os.environ.get("PREVIOUS_ASSESSMENT_ID", "0"),
                 "Acceptance history changed during review")
         fingerprints = reviewed_file_fingerprints(p)
@@ -1047,6 +1275,9 @@ def publish():
     require(len(history.encode()) <= 60_000, "Acceptance history too large")
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
+    publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []),
+                         escalate_out_of_scope(p, claim_id, sha, base,
+                                               obj.get("out_of_scope", [])))
     print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
     clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
@@ -1207,4 +1438,7 @@ if __name__ == "__main__":
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", diagnostic(exc), file=sys.stderr)
         # Only an actual policy rejection may request a model schema repair.
-        sys.exit(2 if sys.argv[1] == "validate-local" and not isinstance(exc, ReviewPolicyError) else 1)
+        # Acceptance history is policy too: its rejection is repairable and
+        # must not be mistaken for an unexecutable validator.
+        policy = isinstance(exc, (ReviewPolicyError, assessments.AcceptancePolicyError))
+        sys.exit(2 if sys.argv[1] == "validate-local" and not policy else 1)
