@@ -341,6 +341,7 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
              if not row.get("edited") and row["comment_id"] and command["comment_id"]
              and row["comment_id"] > command["comment_id"]]
     evidence = [command["url"]]
+    eligible, why = review_eligibility(pr, observation)
     if not is_open(pr):
         return obligation(obligation_id, "command", repository, pr["number"], "completed",
                           now, command["created_at"], command["created_at"], terminal=True,
@@ -366,10 +367,10 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               blocker("unknown", f"Unknown durable outcome: {outcome['state']}",
                                       [outcome["comment"].get("html_url")]),
                               "Owner: inspect the durable outcome and decide the next step.",
-                              owner="owner", evidence=evidence)
+                              owner="owner", eligible=eligible, evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], state, now,
                           command["created_at"], comment_time(outcome["comment"]),
-                          terminal=state != "in_flight",
+                          terminal=state != "in_flight", eligible=eligible,
                           owner="owner" if state not in ("completed", "in_flight") else "automation",
                           evidence=evidence + [outcome["comment"].get("html_url")],
                           detail=f"Durable outcome: {outcome['state']}")
@@ -378,7 +379,6 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
         return obligation(obligation_id, "command", repository, pr["number"], "held", now,
                           command["created_at"], command["created_at"], owner="owner",
                           evidence=evidence, detail=hold)
-    eligible, why = review_eligibility(pr, observation)
     command_runs = relevant_runs(pr, comments, runs, command["created_at"])
     active = [run for run in command_runs if run.get("status") in ACTIVE_RUN]
     if active:
@@ -394,7 +394,8 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
     if escalated:
         return obligation(obligation_id, "command", repository, pr["number"], "escalated",
                           now, command["created_at"], progress, owner="owner",
-                          evidence=evidence, detail="Durable escalation exists")
+                          eligible=eligible, evidence=evidence,
+                          detail="Durable escalation exists")
     if failures and not eligible:
         run = failures[-1]
         detail = failure_detail(run)
