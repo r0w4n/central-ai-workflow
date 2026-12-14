@@ -1,0 +1,31 @@
+name: Central AI liveness recovery
+
+# Owner-initiated bounded recovery over Central's own AI work (#237). Deliberately
+# not scheduled: the audit is the default and a write pass is an explicit
+# decision. The reusable workflow revalidates provenance and policy itself.
+on:
+  workflow_dispatch:
+    inputs:
+      max_writes:
+        description: Maximum writes (1-10)
+        default: '3'
+      dispatch_workflow:
+        description: Existing recovery workflow to request (optional)
+        default: ''
+permissions: {}
+jobs:
+  recover:
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: write
+    uses: ./.github/workflows/delivery-watchdog-recovery.yml
+    with:
+      approved_base: main
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      max_writes: ${{ fromJSON(inputs.max_writes) }}
+      dispatch_workflow: ${{ inputs.dispatch_workflow }}

@@ -1,0 +1,26 @@
+name: Central AI liveness observer
+
+# Independent heartbeat observer on a different schedule from the audit. It
+# opens or updates exactly one actionable issue when a heartbeat is missed or
+# unknown (#237, reusing #221/#224). A scheduler-level outage still needs an
+# external monitor.
+on:
+  schedule:
+    - cron: '43 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    uses: ./.github/workflows/delivery-watchdog-observer.yml
+    with:
+      approved_base: main
+      watchdog_workflow: Central AI liveness
+      reconciler_workflow: Reconcile Central AI reviews
+      # Keep both thresholds above their caller cadence: reconciliation sweeps
+      # hourly and the audit runs every 30 minutes.
+      watchdog_stale_seconds: 5400
+      reconciler_stale_seconds: 3900

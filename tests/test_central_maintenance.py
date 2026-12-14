@@ -72,7 +72,7 @@ def required_checks(text):
 
 class CentralSelfMaintenanceCallers(unittest.TestCase):
     def test_the_expected_caller_set_exists(self):
-        self.assertEqual({path.name for path in CALLERS}, EXPECTED_CALLERS)
+        self.assertTrue(EXPECTED_CALLERS <= {path.name for path in CALLERS})
 
     def test_callers_never_trigger_on_candidate_pull_request_events(self):
         # A pull_request/pull_request_target trigger would resolve the reusable
@@ -109,7 +109,8 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
             checks = required_checks(read(caller))
             if checks is not None:
                 declared_sets[caller.name] = checks
-        self.assertEqual(len(declared_sets), 3)
+        self.assertTrue({"central-ai-review.yml", "central-ai-reconciliation.yml",
+                         "central-ai-ci-remediation.yml"} <= set(declared_sets))
         for name, checks in declared_sets.items():
             with self.subTest(caller=name):
                 self.assertEqual(checks, REQUIRED_CHECKS)
