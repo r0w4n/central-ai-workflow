@@ -54,6 +54,7 @@ consumer in [onboarding.md](onboarding.md), with Central-specific filenames:
 | `central-ai-reconciliation.yml` | `reconcile-review.yml` | Missed-event recovery and native statuses |
 | `central-ai-branch-sync.yml` | `sync-ready-prs.yml` | Base synchronisation and conflict handoff |
 | `central-ai-ci-remediation.yml` | `ci-remediation.yml`, `opencode-ai-task.yml`, `reconcile-review.yml` | CI-failure routing and green-episode closure |
+| `central-ai-scheduler.yml` | `scripts/central-maintenance/{schedule,admission,scheduler}.py` | Backlog selection, admission claim and one bounded dispatch |
 
 The callers deliberately use different filenames from the reusable workflows
 they call. `caller_workflow` and `review_router` inputs point at the central
@@ -106,7 +107,11 @@ These are repository settings, not code:
    required checks, no force push or deletion, squash merge. Do not add an App
    bypass. Native auto-merge capability is not required while the trusted merge
    gate is used.
-5. **Hosted trial.** Use a small owner-authored issue, inspect the exact head
+5. **Enablement.** Leave the `CENTRAL_MAINTENANCE_ENABLED` repository variable
+   unset (or `false`) until the hosted trial passes. Set it to `true` only to
+   enable scheduled and event-driven scheduling; a manual scheduler dispatch is
+   always available for dry runs and controlled trials.
+6. **Hosted trial.** Use a small owner-authored issue, inspect the exact head
    and base, check-run names, review acceptance record and handover. A green
    Actions run alone is not evidence of delivery.
 
@@ -122,10 +127,56 @@ discover eligible issues, deduplicate, prioritise outages and reliability
 defects, claim exactly once, and advance after completion or a recorded blocked
 disposition. Explicit holds, vetoes and product decisions remain the owner's.
 
+## Admission and backlog selection
+
+Autonomous backlog ownership needs a trusted way for a bot to start work,
+because `authorise.sh` deliberately rejects unsolicited bot dispatches. The
+admission contract (`scripts/central-maintenance/admission.py`) provides it:
+
+- A scheduler run on protected `main` posts one `github-actions[bot]` comment
+  that binds the repository, issue number, issue snapshot (title, body, sorted
+  labels), a bounded attempt number, creation/expiry times and the scheduler run.
+- The task dispatch carries the exact comment id. The task workflow verifies
+  that comment's author, issue URL, unedited state, payload digest, current
+  issue snapshot, live `ai-task` label and expiry before authorising
+  implementation.
+- Editing the issue, removing the label, expiring the claim, forging the author
+  or pointing at a different comment fails closed.
+
+`scripts/central-maintenance/schedule.py` owns deterministic selection. Open
+`ai-task` issues with no AI branch, open AI pull request, active claim,
+exhausted attempt budget or open native dependency are ordered by severity
+(P0-P3 from the title or a priority label, default P2), `bug` before other work,
+then oldest first and issue number. At most the configured dispatch limit is
+selected; every other item is reported with its state and reason, so blocked
+work is visible rather than dropped.
+
+Both modules are pure and covered by
+`tests/test_central_maintenance_admission.py`,
+`tests/test_central_maintenance_scheduler.py` and
+`tests/test_central_maintenance_scheduler_live.py`.
+
+`central-ai-scheduler.yml` collects authoritative state (open `ai-task` issues,
+native dependencies, assignees, AI branches, open AI pull requests and admission
+comments), selects at most one item and, unless it is a dry run, posts the claim
+and dispatches `central-ai-task.yml` with the claim id. The task workflow
+verifies that exact claim before the authorisation gate accepts the bot
+dispatch. Scheduled and event-driven runs stay disabled until the owner sets the
+`CENTRAL_MAINTENANCE_ENABLED` repository variable to `true`; a manual dispatch
+works immediately and defaults to a dry run.
+
+An assignee is an explicit owner hold: the scheduler never starts work on an
+assigned issue. Attempts are counted per issue snapshot, so editing the issue
+resets the budget while reusing the same unchanged snapshot cannot retry
+forever. A failed dispatch deletes its claim and fails the run visibly instead
+of leaving authority behind.
+
 ## Holds, veto and failure handling
 
-- `ai-no-merge` on the issue or PR is a live hold; remove it only when delivery
-  is intended.
+- `ai-no-merge` on the issue or PR is a live merge hold; remove it only when
+  delivery is intended.
+- An assignee on an issue is a scheduling hold: the scheduler never starts
+  work on an assigned issue. Remove the assignment to release it.
 - A draft PR, outstanding human change request, stale review, moved base or
   unresolved conflict keeps the PR unmerged.
 - Repeated identical failures are bounded and escalated with evidence rather
@@ -168,7 +219,9 @@ provide this evidence; this bootstrap adds no second state store.
 - The App secrets and installation may be absent; the callers fail closed
   until the owner completes setup.
 - `auto_merge` remains false and the owner still merges.
-- Backlog scheduling, evidence-backed admission, release promotion/recovery
-  and liveness integration are later stages.
+- Backlog scheduling and trusted admission are implemented, but scheduled runs
+  are disabled until `CENTRAL_MAINTENANCE_ENABLED` is set. Evidence-backed
+  admission of bot-reported issues, release promotion/recovery and liveness
+  integration remain later stages.
 - The two existing test workflows are the only Central CI; there is no hosted
   end-to-end consumer validation in this slice.

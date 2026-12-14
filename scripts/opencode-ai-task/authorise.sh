@@ -34,7 +34,11 @@
 #                                 status_changed triggers; fail-closed.
 #   GATE_TRUSTED_RESUME          "true" when a dispatch resumes a verified
 #                                 implementation checkpoint owned by this issue.
-#   GATE_AUTOMATION_ACTOR        Approved automation login for a trusted resume.
+#   GATE_ADMISSION_VERIFIED      "true" when a dispatch carries a verified,
+#                                 unedited admission claim from protected
+#                                 Central automation for the live issue snapshot.
+#   GATE_AUTOMATION_ACTOR        Approved automation login for a trusted resume
+#                                 or admission dispatch.
 #
 # Output:
 #   A single line "proceed=<true|false> reason=<text>".
@@ -82,6 +86,12 @@ fi
 
 lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
+admission_verified="${GATE_ADMISSION_VERIFIED:-false}"
+# Admission is authority to dispatch work, never to relabel or resume events.
+if [ "${admission_verified}" = true ] && [ "${trigger}" != dispatch ]; then
+  deny_because "trusted admission is only valid for a dispatch trigger"
+fi
+
 # Never allow pull-request issues: AI tasks are created from development issues.
 if [ "$is_pull_request" = "true" ]; then
   deny_because "event belongs to a pull request, not a development issue"
@@ -99,7 +109,8 @@ fi
 if [ "$(lowercase "$sender")" != "$(lowercase "$required_author")" ]; then
   trusted_resume="${GATE_TRUSTED_RESUME:-false}"
   automation_actor="${GATE_AUTOMATION_ACTOR:-}"
-  if [ "${trigger}" != dispatch ] || [ "${trusted_resume}" != true ] ||
+  if [ "${trigger}" != dispatch ] ||
+    { [ "${trusted_resume}" != true ] && [ "${admission_verified}" != true ]; } ||
     [ -z "${automation_actor}" ] ||
     [ "$(lowercase "$sender")" != "$(lowercase "$automation_actor")" ]; then
     deny_because "triggered by '${sender}', not '${required_author}'"
@@ -144,12 +155,18 @@ case "${trigger}" in
     esac
     ;;
   dispatch)
-    # Explicit manual recovery by the authorised user. The live status must
-    # still show an active task (Todo or In progress): Done, Not planned and
-    # duplicate statuses belong to closed issues, and a Backlog issue was
-    # never deliberately submitted for implementation. A verified checkpoint
-    # resume is already-authorised work, so its reporting status is not a gate.
-    if [ "${GATE_TRUSTED_RESUME:-false}" != true ]; then
+    # A verified admission claim authorises one bounded implementation
+    # attempt without an owner status move; the claim already bound the live
+    # issue snapshot. Otherwise an explicit manual recovery by the authorised
+    # user requires the live status to show an active task (Todo or In
+    # progress): Done, Not planned and duplicate statuses belong to closed
+    # issues, and a Backlog issue was never deliberately submitted. A verified
+    # checkpoint resume is already-authorised work, so its reporting status is
+    # not a gate.
+    if [ "${admission_verified}" = true ]; then
+      [ "${GATE_HAS_AI_LABEL:-}" = true ] ||
+        deny_because "ai-task label is not present on the admitted issue"
+    elif [ "${GATE_TRUSTED_RESUME:-false}" != true ]; then
       case "${issue_status_category}" in
         planned | started) ;;
         *) deny_because "issue status is '${issue_status_category:-<none>}'; dispatch recovery requires Todo or In progress" ;;
@@ -165,6 +182,9 @@ if [ "${trigger}" = labeled ]; then
 fi
 if [ "${trigger}" = dispatch ] && [ "${GATE_TRUSTED_RESUME:-false}" = true ]; then
   allow "issue authorised: verified checkpoint resume"
+fi
+if [ "${trigger}" = dispatch ] && [ "${admission_verified}" = true ]; then
+  allow "issue authorised: trusted admission and live issue snapshot verified"
 fi
 case "${issue_status_category}" in
   planned) ;;
