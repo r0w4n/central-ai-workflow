@@ -94,11 +94,17 @@ unknown inputs and truncation warnings. The JSON report carries the full
 contract under `test_evidence`. Artifact directories are local downloads; the
 script never fetches or executes test code.
 
+Add `--test-results-pr LABEL=PR` to attribute observed AI runner minutes and
+remediation markers to a failing signature. The mapping is caller supplied;
+co-occurrence is not causation. Unmapped labels, PRs with no baseline record
+and all unattributed AI time are reported separately, and minutes remain
+wall-clock estimates rather than billing.
+
 ## Remaining work (#174)
 
 - Extend `compare-ai-delivery.py` trends and confidence denominators from the
   same contract.
-- Attribute retry runner time and remediation agent time/usage to verified
-  failures without double counting; report unattributed time separately.
+- Attribute per-attempt retry time and provider-reported usage, not only
+  wall-clock AI runner minutes and remediation markers.
 - Separate merged and in-flight cohorts with date windows and coverage limits.
 - Handle renamed tests, partial histories and expired artifacts in the report.

@@ -143,6 +143,35 @@ class BaselineTests(unittest.TestCase):
         self.assertNotIn("tests/e2e/b.spec.ts::ok", text)
         self.assertIn("suspicion", text)
 
+    def test_test_evidence_attribution_is_explicit_and_bounded(self):
+        evidence = {"tests": [{"test": "a::b", "project": "p", "labels": ["pr-1", "pr-2"],
+                               "final": "failed", "classification": "shared-failure"}]}
+        records = [{"pr": 101, "issue": 7, "facts": {"remediation_attempts": 2}},
+                   {"pr": 102, "issue": 8, "facts": {"remediation_attempts": 1}}]
+        runs = [
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "ai/issue-7",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"},
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "ai/issue-8",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T02:00:00Z"},
+            {"status": "completed", "name": "OpenCode AI task", "head_branch": "main",
+             "display_title": "AI task PR #101",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:30:00Z"},
+            {"status": "completed", "name": "Other", "head_branch": "ai/issue-7",
+             "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T03:00:00Z"},
+        ]
+        result = baseline.attribute_test_evidence(
+            evidence, records, runs, baseline.AI_WORKFLOW,
+            {"pr-1": "101", "pr-2": "102"})
+        self.assertEqual(result["per_test"][0]["ai_runner_minutes"], 210.0)
+        self.assertEqual(result["per_test"][0]["remediation_attempts"], 3)
+        self.assertEqual(result["attributed_ai_runner_minutes"], 210.0)
+        self.assertEqual(result["unattributed_ai_runner_minutes"], 0.0)
+        partial = baseline.attribute_test_evidence(
+            evidence, records, runs, baseline.AI_WORKFLOW, {"pr-1": "101"})
+        self.assertEqual(partial["per_test"][0]["unmapped_labels"], ["pr-2"])
+        self.assertEqual(partial["attributed_ai_runner_minutes"], 90.0)
+        self.assertEqual(partial["unattributed_ai_runner_minutes"], 120.0)
+
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))
         self.assertEqual(baseline.percentile([4], 0.95), 4)
