@@ -116,6 +116,12 @@ class BaselineTests(unittest.TestCase):
         self.assertIsNone(report["review"]["valid_rate_by_model"])
         self.assertIsNone(report["unknown"]["escaped_defect_rate"])
         self.assertEqual(report["cycles"]["reviews_per_pr"]["max"], 3)
+        self.assertEqual(report["cohorts"]["merged"], 1)
+        self.assertEqual(report["cohorts"]["in_flight"], 1)
+        self.assertEqual(report["cohorts"]["closed_unmerged"], 0)
+        self.assertEqual(report["cohorts"]["no_pull_request"], 1)
+        self.assertEqual(report["cohorts"]["window"],
+                         {"since": "2026-12-01", "until": "2026-12-12"})
         self.assertIn("Reliability baseline", baseline.markdown(report))
         self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
         self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
