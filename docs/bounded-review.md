@@ -48,6 +48,25 @@ Each trusted acceptance record carries a stable `AC-` identity per criterion and
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding. The identity is first derived from the attributed source and exact requirement text (or finding path and impact). A later review that faithfully clarifies wording, splits a criterion or refines a finding claims the prior identity with `prior_id` instead of silently minting a new one. Every prior identity must be accounted for exactly once: retained by exact text, claimed by `prior_id`, or, for findings, explicitly resolved with `Finding resolved: F-...` and evidence. A changed criterion text requires a `Criterion updated:` reason; a changed status or finding severity requires `Assessment changed:`. The trusted validator rejects missing, duplicate or unsupported claims and names the affected IDs. The reviewer's bounded repair pass runs the same transition preview before publication, so it can correct an omission rather than repeat it; publication still revalidates the authoritative history and rejects a history that changed during review. Records remain readable across the v1 (content-derived only) and v2 (stable identity plus derived identity) formats. The automatic revision handoff carries prior-attempt rows as context only: every canonical prior status is preserved (a previously met criterion may regress to unmet), but each historical row must map by validated identity to a current actionable requirement, so history never authorises work or overrides a current manual or owner decision.
 
 
+## Schema repair and diagnostic evidence
+
+Deterministic normalisation runs before any model repair: an optional `prior_id`
+that is empty claims no identity and is dropped, a missing optional `correction`
+is filled only for statuses that permit it, and a repair candidate that omits
+rows is completed from the original rejected report when the rows it returned
+are an ordered subset. Non-empty invalid identity claims, changed retained
+fields and unrelated, reordered or duplicate rows still fail closed: no prior
+identity is fabricated and no verdict is promoted. A repair that cannot be
+reconciled with the original report is never guessed.
+
+When validation and repair still fail, the review job uploads one short-lived
+artifact containing only the bounded untrusted model output (`result.json`,
+`previous-result.json`, `rejected-result.json`). It excludes the review
+context, workspace, credentials and telemetry, keeps GitHub's one-day
+retention, and inherits repository Actions read permission. Treat it as inert
+data for diagnosis only: never execute or interpolate its contents, and do not
+retain it beyond the investigation.
+
 ## Optional automatic squash merge
 
 Only the latest successful bounded review can supply a candidate. The separate gate validates the final bot-authored review request and published pass comment, the claimed issue contract and current owner PR feedback digest, authorised same-repository AI App provenance, exact head and base, and all configured required checks on that head. Legacy PRs without a claim retain live issue invalidation. A later owner review command or independent review claim supersedes the candidate even if the head is unchanged. The current direct gate rejects drafts, the `ai-no-merge` hold label on either the pull request or its original issue (checked live at both merge validations), outstanding human change requests, non-clean/unknown merge state and reruns. No agent receives the merge credential.

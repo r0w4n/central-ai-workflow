@@ -318,6 +318,33 @@ class Assessments(unittest.TestCase):
         self.assertEqual(parsed["criteria"][0]["id"], stable)
         self.assertNotEqual(parsed["criteria"][0]["derived_id"], stable)
 
+    def test_second_round_split_and_retained_finding_keep_identity(self):
+        retained_finding = finding("high")
+        old = prior_with_findings(retained_finding,
+                                  rows=(criterion("Advance covers every boundary"),))
+        stable = old["criteria"][0]["id"]
+        finding_ident = old["finding_ids"][0]
+        split = [{**criterion("Advance covers every boundary and early event order",
+                              evidence="Criterion updated: split across boundary and event-order checks."),
+                  "prior_id": stable},
+                 criterion("Early events are ordered correctly")]
+        payload = {"verdict": "changes_required", "coverage": [FILE], "requirements": split,
+                   "findings": [{**retained_finding, "impact": "A refined but related impact",
+                                 "prior_id": finding_ident}],
+                   "limitations": []}
+        current = review.result(json.dumps(payload), [FILE], previous=old)
+        self.assertEqual(current["requirements"][0]["prior_id"], stable)
+        self.assertEqual(current["findings"][0]["prior_id"], finding_ident)
+        counts = assessments.transition(old, current, CTX, POLICY)
+        self.assertEqual(counts["reassessed"], 2)
+        # Merging two prior criteria into one row drops an identity: fail closed.
+        two = prior(criterion("Repeat"), criterion("Advance"))[0]
+        merged = result({**criterion("Repeat and advance together",
+                                     evidence="Criterion updated: merged two related checks."),
+                         "prior_id": two["criteria"][0]["id"]})
+        with self.assertRaisesRegex(ValueError, "omitted or reclassified"):
+            assessments.transition(two, merged, CTX, POLICY)
+
     def test_unexplained_criterion_rewrite_is_rejected_with_its_id(self):
         old, _ = prior(criterion("Repeated attempts score every note"))
         stable = old["criteria"][0]["id"]

@@ -276,6 +276,50 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("requirements[0].prior_id", str(caught.exception))
         self.assertIn("AC-nope", str(caught.exception))
 
+    def test_empty_prior_id_is_normalised_without_weakening_identity(self):
+        finding = {"severity": "low", "path": "a.py", "line": 1, "evidence": "bug",
+                   "impact": "minor", "correction": "fix"}
+        payload = {**self.valid,
+                   "requirements": [{**self.criterion, "prior_id": ""}],
+                   "findings": [{**finding, "prior_id": "  "}]}
+        accepted = review.result(json.dumps(payload), ["a.py"])
+        self.assertNotIn("prior_id", accepted["requirements"][0])
+        self.assertNotIn("prior_id", accepted["findings"][0])
+        with self.assertRaisesRegex(ValueError, r"findings\[0\]\.prior_id"):
+            review.result(json.dumps({**payload, "findings": [{**finding, "prior_id": "F-nope"}]}),
+                          ["a.py"])
+        # An empty claim is no claim: it cannot satisfy prior-identity accounting.
+        previous = {"context": "e" * 64, "policy": "c" * 40, "findings": [], "finding_ids": [],
+                    "criteria": [{**self.criterion,
+                                  "id": review.assessments.criterion_id(self.criterion),
+                                  "files": {}, "head_bound": True}]}
+        changed = {**accepted, "requirements": [{**self.criterion, "requirement": "Different",
+                                                 "prior_id": ""}]}
+        with self.assertRaisesRegex(ValueError, "omitted or reclassified"):
+            review.assessments.transition(previous, changed, "e" * 64, "c" * 40)
+
+    def test_repair_restores_omitted_rows_deterministically(self):
+        second = {**self.criterion, "requirement": "Second feature"}
+        old = {**self.valid, "requirements": [self.criterion, second]}
+        dropped = {**self.valid, "requirements": [self.criterion]}
+        self.assertEqual(
+            review.validate_repair(json.dumps(old), json.dumps(dropped), ["a.py"])["requirements"],
+            [self.criterion, second])
+        finding = {"severity": "low", "path": "a.py", "line": 1, "evidence": "bug",
+                   "impact": "minor", "correction": "fix"}
+        old_findings = {**self.valid, "findings": [finding, {**finding, "impact": "other"}]}
+        dropped_findings = {**self.valid, "findings": [finding]}
+        self.assertEqual(
+            review.validate_repair(json.dumps(old_findings), json.dumps(dropped_findings),
+                                   ["a.py"])["findings"], old_findings["findings"])
+        # A changed retained field, an unrelated row or a reordered subset fails closed.
+        for repaired in (
+                {**dropped, "requirements": [{**self.criterion, "evidence": "invented"}]},
+                {**self.valid, "requirements": [{**self.criterion, "requirement": "Unrelated"}]},
+                {**self.valid, "requirements": [second, self.criterion]}):
+            with self.subTest(repaired=repaired), self.assertRaises(ValueError):
+                review.validate_repair(json.dumps(old), json.dumps(repaired), ["a.py"])
+
     def test_out_of_scope_contract_is_structured_and_never_defers_changed_paths(self):
         base = {"title": "Unrelated cache never expires", "severity": "high",
                 "repository": "r0w4n/example", "paths": ["src/cache.py"],
