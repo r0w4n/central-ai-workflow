@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
@@ -1070,13 +1071,74 @@ def validate_local():
 
 
 OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
+FINGERPRINT_TOKEN = "central-ai-out-of-scope-fingerprint-"
 
 
-def publish_out_of_scope(p, claim_id, sha, base, rows):
-    """One deduplicated trusted record of structured out-of-scope findings.
+def escalate_out_of_scope(p, claim_id, sha, base, rows):
+    """Create or reuse one trusted follow-up issue per structured finding.
 
-    This slice grants no issue-creation authority; the owner triages the record.
+    Only the current repository is a valid destination (enforced by
+    validate_out_of_scope). The App token is least-privilege issues: write and
+    is never exposed to an agent. Failures are recorded on the PR and retried
+    by a later review, never turned into a silent duplicate.
     """
+    links = {}
+    if not rows:
+        return links
+    token = os.environ.get("ESCALATION_TOKEN", "")
+    for row in rows:
+        ident = out_of_scope_fingerprint(row)
+        if not token:
+            links[ident] = {"url": "", "reason": "no trusted issue-creation credential for this caller"}
+            continue
+        query = quote(f"repo:{os.environ['GITHUB_REPOSITORY']} {FINGERPRINT_TOKEN}{ident} in:body")
+        try:
+            found = json.loads(gh(f"search/issues?q={query}"))
+            existing = next((item for item in found.get("items", [])
+                             if not item.get("pull_request")
+                             and FINGERPRINT_TOKEN + ident in (item.get("body") or "")
+                             and isinstance(item.get("html_url"), str)),
+                            None)
+            if existing:
+                links[ident] = {"url": existing["html_url"], "reason": "existing follow-up issue"}
+                continue
+            title = f"[{ {'critical': 'P0', 'high': 'P1', 'medium': 'P2'}[row['severity']] }] {plain(row['title'], 100)}"
+            body = "\n".join([
+                f"<!-- {FINGERPRINT_TOKEN}{ident} origin={os.environ['GITHUB_REPOSITORY']}#{p['number']} "
+                f"head={sha} central={os.environ.get('CENTRAL_SHA', '')} -->",
+                "## Out-of-scope finding", "",
+                f"**Severity:** {row['severity'].upper()}",
+                f"**Affected repository:** `{plain(row['repository'], 120)}`",
+                "**Paths:** " + ", ".join(f"`{plain(path, 200)}`" for path in row["paths"]), "",
+                f"**Evidence:** {plain(row['evidence'])}", "",
+                f"**Impact:** {plain(row['impact'])}", "",
+                f"**Why out of scope:** {plain(row['scope_rationale'])}", "",
+                f"**Suggested action:** {plain(row['suggested_action'])}", "",
+                "## Provenance", "",
+                f"- Origin pull request: https://github.com/{os.environ['GITHUB_REPOSITORY']}/pull/{p['number']}",
+                f"- Reviewed head: `{sha}` (base `{base}`)",
+                f"- Central review policy: `{os.environ.get('CENTRAL_SHA', 'unavailable')}`",
+                "- Reported by the independent review through trusted Central orchestration; "
+                "no agent created this issue.",
+            ])
+            require(len(body.encode()) <= 50_000, "Follow-up issue body too large")
+            original = os.environ.get("GH_TOKEN", "")
+            os.environ["GH_TOKEN"] = token
+            try:
+                saved = json.loads(gh(f"{repo()}/issues", "-X", "POST", "-f", "title=" + title,
+                                      "-f", "body=" + body))
+            finally:
+                os.environ["GH_TOKEN"] = original
+            require(type(saved.get("id")) is int and isinstance(saved.get("html_url"), str),
+                    "Follow-up issue creation response was uncertain")
+            links[ident] = {"url": saved["html_url"], "reason": "created follow-up issue"}
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            links[ident] = {"url": "", "reason": f"publication failed ({diagnostic(exc)})"}
+    return links
+
+
+def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
+    """One deduplicated trusted record of structured out-of-scope findings."""
     if not rows:
         return
     existing = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
@@ -1090,20 +1152,25 @@ def publish_out_of_scope(p, claim_id, sha, base, rows):
     fresh = [row for row in rows if out_of_scope_fingerprint(row) not in recorded]
     if not fresh:
         return
+    links = links or {}
     fingerprints = ",".join(sorted(out_of_scope_fingerprint(row) for row in fresh))
     lines = [f"<!-- central-ai-out-of-scope v=1 head={sha} base={base} claim={claim_id} "
              f"fingerprints={fingerprints} -->",
              "### Out-of-scope findings recorded for owner triage", "",
              "The independent review validated these as outside the current task. "
-             "No code was changed and no issue was created automatically.", ""]
+             "No code was changed and no agent was granted issue-creation authority.", ""]
     for row in fresh:
+        link = links.get(out_of_scope_fingerprint(row)) or {}
         lines += [f"- **{row['severity'].upper()}** {plain(row['title'], 120)}",
                   f"  - Repository: `{plain(row['repository'], 120)}`",
                   "  - Paths: " + ", ".join(f"`{plain(path, 200)}`" for path in row["paths"]),
                   f"  - Evidence: {plain(row['evidence'])}",
                   f"  - Impact: {plain(row['impact'])}",
                   f"  - Why out of scope: {plain(row['scope_rationale'])}",
-                  f"  - Suggested action: {plain(row['suggested_action'])}", ""]
+                  f"  - Suggested action: {plain(row['suggested_action'])}",
+                  (f"  - Follow-up issue: {link['url']}" if link.get("url")
+                   else f"  - Follow-up issue not created: {plain(link.get('reason', 'not requested'), 200)}"),
+                  ""]
     body = "\n".join(lines)
     require(len(body.encode()) <= 50_000, "Out-of-scope record too large")
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
@@ -1212,7 +1279,9 @@ def publish():
     require(len(history.encode()) <= 60_000, "Acceptance history too large")
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
-    publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []))
+    publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []),
+                         escalate_out_of_scope(p, claim_id, sha, base,
+                                               obj.get("out_of_scope", [])))
     print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
     clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
