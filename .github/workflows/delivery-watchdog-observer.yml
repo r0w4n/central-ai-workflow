@@ -1,0 +1,122 @@
+name: Delivery liveness observer (reusable)
+on:
+  workflow_call:
+    inputs:
+      approved_base:
+        description: Approved base branch for the audited repository
+        type: string
+        required: true
+      watchdog_workflow:
+        description: Workflow name whose successful runs are the watchdog heartbeat
+        type: string
+        default: delivery-watchdog.yml
+      reconciler_workflow:
+        description: Workflow name whose successful runs are the reconciler heartbeat
+        type: string
+        default: reconcile-review.yml
+      watchdog_stale_seconds:
+        description: Watchdog heartbeat age that counts as missed
+        type: number
+        default: 5400
+      reconciler_stale_seconds:
+        description: Reconciler heartbeat age that counts as missed
+        type: number
+        default: 1200
+permissions:
+  contents: read
+  actions: read
+  issues: write
+concurrency:
+  group: delivery-watchdog-observer-${{ github.repository }}
+  cancel-in-progress: false
+  queue: single
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      # This observer runs on a separate schedule from the watchdog. It can
+      # detect a missed watchdog/reconciler heartbeat, but a scheduler-level
+      # outage affecting both still needs an external monitor (see runbook).
+      - name: Check watchdog and reconciler heartbeats
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          WATCHDOG_WORKFLOW: ${{ inputs.watchdog_workflow }}
+          RECONCILER_WORKFLOW: ${{ inputs.reconciler_workflow }}
+          WATCHDOG_STALE: ${{ inputs.watchdog_stale_seconds }}
+          RECONCILER_STALE: ${{ inputs.reconciler_stale_seconds }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          thresholds="{\"watchdog_heartbeat_seconds\": ${WATCHDOG_STALE}, \"reconciler_heartbeat_seconds\": ${RECONCILER_STALE}}"
+          set +e
+          python3 automation/scripts/adversarial-review/watchdog.py self-check \
+            --thresholds "$thresholds" > "$RUNNER_TEMP/heartbeat.json"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/heartbeat.json"
+          exit "$status"
+      - name: Raise an actionable heartbeat alert
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Delivery watchdog heartbeat missed or unknown"
+          states="$(python3 - "$RUNNER_TEMP/heartbeat.json" <<'PY'
+          import json
+          import sys
+          try:
+              report = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              print("- heartbeat report unavailable")
+          else:
+              for name, beat in sorted((report.get("heartbeat") or {}).items()):
+                  age = beat.get("age_seconds")
+                  print(f"- {name}: {beat.get('state')} "
+                        f"({'unknown age' if age is None else str(age) + 's old'}, "
+                        f"threshold {beat.get('threshold_seconds')}s)")
+          PY
+          )"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "$title in:title" --json number,title \
+            --jq '[.[] | select(.title | startswith("Delivery watchdog heartbeat"))][0].number // empty')"
+          body="The independent delivery observer could not confirm a healthy heartbeat at Central SHA \`${CENTRAL_SHA}\`.
+
+          ${states}
+
+          - Observer run: ${RUN_URL}
+          - Inspect the watchdog and reconciler schedules, then run the watchdog manually if needed.
+          - Do not assume an empty backlog: an unknown heartbeat is not health."
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+      - name: Close the alert when the heartbeat is healthy
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Delivery watchdog heartbeat missed or unknown"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "$title in:title" --json number,title \
+            --jq '[.[] | select(.title | startswith("Delivery watchdog heartbeat"))][0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" \
+              --body "Heartbeat healthy again at Central SHA \`${CENTRAL_SHA}\`. Observer run: ${RUN_URL}"
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --reason completed
+          fi

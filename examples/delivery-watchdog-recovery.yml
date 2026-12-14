@@ -1,0 +1,29 @@
+# Owner-initiated, bounded recovery. This is deliberately not on a schedule:
+# the audit report is the default, and a write pass is an explicit decision.
+name: Delivery liveness recovery
+on:
+  workflow_dispatch:
+    inputs:
+      max_writes:
+        description: Maximum writes (1-10)
+        default: '3'
+      dispatch_workflow:
+        description: Existing recovery workflow to request (optional)
+        default: ''
+permissions: {}
+jobs:
+  recover:
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-recovery.yml@main
+    with:
+      approved_base: ${{ github.event.repository.default_branch }}
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["CI"]'
+      max_writes: ${{ fromJSON(inputs.max_writes) }}
+      dispatch_workflow: ${{ inputs.dispatch_workflow }}

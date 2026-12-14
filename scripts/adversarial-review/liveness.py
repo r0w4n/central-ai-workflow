@@ -16,6 +16,7 @@ THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
     "work_idle_seconds": 15 * 60,
     "reconciler_heartbeat_seconds": 20 * 60,
+    "watchdog_heartbeat_seconds": 90 * 60,
     "surface_stall_seconds": 60 * 60,
 }
 STATES = ("completed", "held", "in_flight", "waiting", "unacknowledged",
@@ -38,8 +39,8 @@ RECOVERY = re.compile(r"<!-- central-ai-chain-recovery run=")
 ESCALATION = re.compile(r"<!-- central-ai-chain-recovery-escalated ")
 REMEDIATION = re.compile(r"<!-- central-ai-remediation ")
 REVISION = re.compile(r"<!-- central-ai-revision ")
-OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=([^ ]+) state=([a-z-]+) -->")
-OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=([^ ]+) -->")
+OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state=([a-z-]+) -->")
+OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
                     REMEDIATION, REVISION)
@@ -413,7 +414,8 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               now, command["created_at"], progress,
                               blocker(kind, failure_detail(run), [run.get("html_url")]),
                               "Owner: inspect the failed run and correct the input or policy, then retry.",
-                              owner="owner", evidence=evidence + [run.get("html_url")])
+                              owner="owner", eligible=eligible,
+                              evidence=evidence + [run.get("html_url")])
         return obligation(obligation_id, "command", repository, pr["number"], "orphaned",
                           now, command["created_at"], progress,
                           blocker(kind, failure_detail(run), [run.get("html_url")]),
@@ -439,7 +441,7 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               now, command["created_at"], progress,
                               blocker("unknown", "Stall exceeded the surface threshold", evidence),
                               "Owner: inspect the delivery report and decide whether to resume or close.",
-                              owner="owner", evidence=evidence)
+                              owner="owner", eligible=eligible, evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], "stalled",
                           now, command["created_at"], progress,
                           blocker("unknown", "No meaningful progress within the idle threshold", evidence),
@@ -655,7 +657,7 @@ def audit(observation, thresholds=None, mode="audit"):
     beats = observation.get("heartbeat") or {}
     heartbeat = {
         "watchdog": heartbeat_state(now, beats.get("watchdog_last_success"),
-                                    effective["reconciler_heartbeat_seconds"]),
+                                    effective["watchdog_heartbeat_seconds"]),
         "reconciler": heartbeat_state(now, beats.get("reconciler_last_success"),
                                       effective["reconciler_heartbeat_seconds"]),
     }

@@ -8,6 +8,7 @@ issue; ``recover-plan`` only renders the bounded plan for review.
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,27 @@ def workflow_jobs(pages):
         elif isinstance(page, list):
             rows.extend(row for row in page if isinstance(row, dict))
     return rows
+
+
+def read_heartbeat(pages, endpoint):
+    heartbeat = {}
+    for name, key, workflow in (
+            ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
+            ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
+        try:
+            runs = workflow_runs(pages(
+                f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1"))
+            heartbeat[key] = runs[0].get("updated_at") if runs else None
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            heartbeat[key] = None
+    return heartbeat
+
+
+def collect_heartbeat(pages=None):
+    """Heartbeat evidence only: bounded and safe to run from the observer."""
+    pages = pages or review.pages
+    repository = os.environ["GITHUB_REPOSITORY"]
+    return read_heartbeat(pages, "repos/" + repository)
 
 
 def env_json(name, default):
@@ -176,16 +198,7 @@ def collect(limit=50, api=None, pages=None):
             if not issue.get("pull_request")]
     except (ValueError, OSError, review.subprocess.SubprocessError):
         unknowns.append("ai-task issue discovery unavailable")
-    heartbeat = {}
-    for name, key, workflow in (
-            ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
-            ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
-        try:
-            runs = workflow_runs(pages(
-                f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1"))
-            heartbeat[key] = runs[0].get("updated_at") if runs else None
-        except (ValueError, OSError, review.subprocess.SubprocessError):
-            heartbeat[key] = None
+    heartbeat = read_heartbeat(pages, endpoint)
     return {"repository": repository, "owner": owner, "automation_author": automation,
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
@@ -195,11 +208,100 @@ def collect(limit=50, api=None, pages=None):
 WRITE_CAP = 3
 
 
+def load_registry(registry, root="."):
+    """Resolve a consumer registry to report entries without network access.
+
+    Registry: {"schema": 1, "consumers": [{"repository": "owner/name",
+    "report": "relative/or/absolute.json"}]}. A missing or unreadable report is
+    an unknown for that consumer, never an omitted or healthy one.
+    """
+    if not isinstance(registry, dict) or not isinstance(registry.get("consumers"), list):
+        raise ValueError("Registry must contain a consumers list")
+    entries, seen = [], set()
+    for consumer in registry["consumers"]:
+        if not isinstance(consumer, dict):
+            raise ValueError("Registry consumer must be an object")
+        repository, path = consumer.get("repository"), consumer.get("report")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository or ""):
+            raise ValueError("Registry consumer repository is invalid")
+        if repository in seen:
+            raise ValueError("Duplicate registry consumer: " + repository)
+        if not isinstance(path, str) or not path:
+            raise ValueError("Registry consumer report path is invalid")
+        seen.add(repository)
+        resolved = Path(path) if Path(path).is_absolute() else Path(root, path)
+        try:
+            report = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            report = None
+        entries.append({"repository": repository, "report": report})
+    return entries
+
+
+def aggregate_reports(entries):
+    """One cross-consumer view; a missing report stays visible and unhealthy."""
+    rows, obligations, unknowns = [], [], []
+    for entry in entries:
+        repository, report = entry.get("repository"), entry.get("report")
+        if not isinstance(report, dict):
+            rows.append({"repository": repository, "healthy": False, "degraded": True,
+                         "actionable": 0, "obligations": 0, "heartbeat": {}})
+            unknowns.append({"repository": repository, "unknown": "report unavailable"})
+            continue
+        mismatched = report.get("repository") != repository
+        if mismatched:
+            unknowns.append({"repository": repository,
+                             "unknown": f"report belongs to {report.get('repository')}"})
+        summary = report.get("summary") or {}
+        rows.append({"repository": repository,
+                     "healthy": bool(summary.get("healthy")) and not mismatched,
+                     "degraded": bool(summary.get("degraded")) or mismatched,
+                     "actionable": int(summary.get("actionable") or 0),
+                     "obligations": int(summary.get("obligations") or 0),
+                     "heartbeat": {name: beat.get("state") for name, beat
+                                   in (report.get("heartbeat") or {}).items()}})
+        for row in report.get("obligations") or []:
+            obligations.append({**row, "repository": row.get("repository") or repository})
+        for unknown in report.get("unknowns") or []:
+            unknowns.append({"repository": repository, "unknown": unknown})
+    rows.sort(key=lambda row: row["repository"])
+    return {"schema": 1,
+            "generated_at": max((entry["report"].get("generated_at") for entry in entries
+                                 if isinstance(entry.get("report"), dict)
+                                 and entry["report"].get("generated_at")), default=None),
+            "repositories": rows,
+            "summary": {"repositories": len(rows),
+                        "healthy": sum(1 for row in rows if row["healthy"]),
+                        "degraded": [row["repository"] for row in rows if row["degraded"]],
+                        "actionable": sum(row["actionable"] for row in rows)},
+            "obligations": sorted(obligations, key=lambda row: row["id"]),
+            "unknowns": unknowns}
+
+
+def render_aggregate_markdown(aggregate):
+    lines = ["# Cross-consumer delivery liveness", "",
+             f"Generated: `{aggregate['generated_at']}`", "",
+             "| Repository | Healthy | Degraded | Actionable | Obligations | Heartbeat |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    for row in aggregate["repositories"]:
+        beat = ", ".join(f"{name}={state}" for name, state in sorted(row["heartbeat"].items()))
+        lines.append(f"| {row['repository']} | {'yes' if row['healthy'] else 'no'} "
+                     f"| {'yes' if row['degraded'] else 'no'} | {row['actionable']} "
+                     f"| {row['obligations']} | {beat or 'unknown'} |")
+    lines += ["", f"Repositories: {aggregate['summary']['repositories']}, "
+              f"healthy: {aggregate['summary']['healthy']}, "
+              f"actionable obligations: {aggregate['summary']['actionable']}."]
+    if aggregate["unknowns"]:
+        lines += ["", "## Unknowns", ""]
+        lines += [f"- {row['repository']}: {row['unknown']}" for row in aggregate["unknowns"]]
+    return "\n".join(lines) + "\n"
+
+
 def recovery_plan(report):
     """Bounded, idempotent actions for the authorised recovery pass."""
     plan = []
     for row in report["obligations"]:
-        if row["state"] not in liveness.ACTIONABLE or row["state"] == "escalated":
+        if row["state"] not in liveness.ACTIONABLE:
             continue
         if row["kind"] == "command" and not row["eligible"]:
             action = "acknowledge-terminal-outcome"
@@ -211,11 +313,13 @@ def recovery_plan(report):
                      "repository": row["repository"], "number": row["number"],
                      "owner": row["owner"], "state": row["state"],
                      "next_action": row["next_action"], "evidence": row["evidence"],
-                     "idempotency_key": row["id"]})
+                     "blocker": row["blocker"], "idempotency_key": row["id"]})
     return sorted(plan, key=lambda row: row["obligation"])
 
 
 def outcome_body(row, state):
+    if "-->" in row["obligation"] or "\n" in row["obligation"]:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
     heading = ("AI command not executed" if state == "rejected"
                else "AI delivery obligation: owner attention required")
     lines = [f"<!-- central-ai-obligation-outcome obligation={row['obligation']} state={state} -->",
@@ -224,6 +328,9 @@ def outcome_body(row, state):
              f"- Obligation: `{row['obligation']}`",
              f"- Owner: {row['owner']}",
              f"- State observed: {row['state']}"]
+    detail = (row.get("blocker") or {}).get("detail")
+    if detail:
+        lines.insert(3, f"- Blocker: {detail}")
     links = [link for link in row.get("evidence") or [] if str(link).startswith("https://")]
     if links:
         lines += ["", "Evidence:"] + [f"- {link}" for link in links[:5]]
@@ -231,10 +338,22 @@ def outcome_body(row, state):
     return "\n".join(lines)
 
 
-def existing_outcome(comments, obligation):
+TERMINAL_OUTCOME_STATES = frozenset(("rejected", "held", "escalated", "completed"))
+
+
+def existing_outcome(comments, obligation, intended=None):
+    """A terminal record, or the exact record about to be written, is enough.
+
+    Non-terminal acknowledgements never suppress a later terminal outcome or a
+    recovery dispatch.
+    """
     for comment in comments or []:
-        match = liveness.OUTCOME.match(liveness.marker(comment))
-        if match and match[1] == obligation:
+        first = liveness.marker(comment)
+        match = liveness.OUTCOME.match(first) or liveness.OBLIGATION_ESCALATION.match(first)
+        if not (match and match[1] == obligation):
+            continue
+        state = match[2] if match.re is liveness.OUTCOME else "escalated"
+        if state in TERMINAL_OUTCOME_STATES or state == intended:
             return True
     return False
 
@@ -246,18 +365,24 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
     has no writer, and a duplicate scan is provably a no-op. The caller owns
     repository scoping and trusted credentials.
     """
+    max_actions = min(max_actions, 10)
     done = []
     for row in plan:
         if len(done) >= max_actions:
             break
-        if existing_outcome(read_comments(row), row["obligation"]):
-            continue
-        if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
-            outcome = dispatch(row)
-        else:
-            state = "rejected" if row["action"] == "acknowledge-terminal-outcome" else "escalated"
-            write(row, outcome_body(row, state))
-            outcome = f"wrote-{state}"
+        state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
+                 else "escalated")
+        intended = None if row["action"] == "reconcile-existing-recovery" else state
+        try:
+            if existing_outcome(read_comments(row), row["obligation"], intended):
+                continue
+            if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
+                outcome = dispatch(row)
+            else:
+                write(row, outcome_body(row, state))
+                outcome = f"wrote-{state}"
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            outcome = "failed: " + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "result": outcome})
     return done
@@ -273,9 +398,10 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             raise ValueError("Recovery target is outside this repository")
         key = (row["repository"], row["number"])
         if key not in cache:
-            cache[key] = [c for page in review.pages(
-                f"repos/{row['repository']}/issues/{row['number']}/comments?per_page=100")
-                for c in page]
+            cache[key] = liveness.trusted_comments(
+                [c for page in review.pages(
+                    f"repos/{row['repository']}/issues/{row['number']}/comments?per_page=100")
+                 for c in page], row["repository"], row["number"])
         return cache[key]
 
     def write(row, body):
@@ -286,13 +412,22 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
 
     dispatch = None
     if dispatch_workflow:
+        dispatched = set()
+
         def dispatch(row):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", dispatch_workflow):
+                raise ValueError("Invalid dispatch workflow")
+            if dispatch_workflow in dispatched:
+                return "deduplicated-this-run"
             if row["repository"] != repository:
                 raise ValueError("Recovery target is outside this repository")
             runs = workflow_runs(review.pages(
                 f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
                 return "deduplicated-active"
+            # Record intent before the POST: an ambiguous response must not
+            # cause a second dispatch later in the same run.
+            dispatched.add(dispatch_workflow)
             review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
             return "dispatched"
@@ -302,7 +437,8 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="audit",
-                        choices=("audit", "heartbeat", "self-check", "recover-plan", "recover"))
+                        choices=("audit", "heartbeat", "self-check", "recover-plan",
+                                 "recover", "aggregate"))
     parser.add_argument("--input", help="Replay a captured observation JSON instead of live reads")
     parser.add_argument("--output", help="Write the JSON report here")
     parser.add_argument("--markdown", help="Write the Markdown report here")
@@ -315,6 +451,9 @@ def main(argv=None):
     parser.add_argument("--max-writes", type=int, default=WRITE_CAP)
     parser.add_argument("--dispatch-workflow", default="",
                         help="recover: existing workflow to request for eligible orphaned work")
+    parser.add_argument("--registry", help="aggregate: consumer registry JSON file")
+    parser.add_argument("--registry-root", default=".",
+                        help="aggregate: root for relative report paths")
     args = parser.parse_args(argv)
     thresholds = json.loads(args.thresholds)
     if args.mode == "heartbeat":
@@ -328,13 +467,30 @@ def main(argv=None):
         return 0
     if args.mode == "recover" and args.input:
         raise ValueError("Recovery requires live observations")
-    if args.input:
+    if args.mode == "aggregate":
+        if not args.registry:
+            raise ValueError("Aggregate requires a registry")
+        aggregate = aggregate_reports(load_registry(
+            json.loads(Path(args.registry).read_text(encoding="utf-8")), args.registry_root))
+        text = json.dumps(aggregate, indent=2, sort_keys=True)
+        print(text)
+        if args.output:
+            Path(args.output).write_text(text + "\n", encoding="utf-8")
+        if args.markdown:
+            Path(args.markdown).write_text(render_aggregate_markdown(aggregate), encoding="utf-8")
+        return 0
+    if args.mode == "self-check" and not args.input:
+        observation = {"repository": os.environ.get("GITHUB_REPOSITORY"),
+                       "now": liveness.iso(datetime.now(timezone.utc)),
+                       "heartbeat": collect_heartbeat()}
+    elif args.input:
         observation = json.loads(Path(args.input).read_text(encoding="utf-8"))
         if not observation.get("now"):
             raise ValueError("Replayed observation must include now")
     else:
         observation = collect(args.limit)
-    mode = "recover-plan" if args.mode in ("recover-plan", "recover") else "audit"
+    mode = ("recover" if args.mode == "recover" and args.confirm
+            else "recover-plan" if args.mode in ("recover-plan", "recover") else "audit")
     report = liveness.audit(observation, thresholds, mode=mode)
     if args.mode in ("recover-plan", "recover"):
         report["recovery_plan"] = recovery_plan(report)

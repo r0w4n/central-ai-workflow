@@ -114,7 +114,11 @@ composite review caller. Install **one** of them, not both, and keep the same
 display name if you switch. Optional extras: `examples/custom-environment-opencode-ai-task.yml`
 shows a caller with `setup: true` and a local setup action, and
 `examples/generic-graphify.yml` installs the standalone Graphify indexing
-workflow.
+workflow. Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
+is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is
+the separately scheduled heartbeat observer (it opens one alert issue), and
+`examples/delivery-watchdog-recovery.yml` is the owner-dispatched bounded
+recovery pass. See [delivery-liveness.md](delivery-liveness.md).
 
 ```sh
 base=https://raw.githubusercontent.com/r0w4n/central-ai-workflow/main/examples
