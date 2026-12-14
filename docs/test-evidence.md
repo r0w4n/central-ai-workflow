@@ -80,10 +80,24 @@ The corrected downloads have distinct timestamps and hashes matching their
 runs. This is recorded because it is exactly the kind of attribution error the
 contract must not hide.
 
+## Running with the reliability baseline
+
+```sh
+python3 scripts/reliability-baseline.py --repo OWNER/REPO \
+  --since 2026-12-13 --until 2026-12-14 \
+  --test-results artifacts/pr-1 --test-results artifacts/pr-2 \
+  --output baseline.json
+```
+
+The Markdown report adds a ranked failing-test table, shared-failure counts,
+unknown inputs and truncation warnings. The JSON report carries the full
+contract under `test_evidence`. Artifact directories are local downloads; the
+script never fetches or executes test code.
+
 ## Remaining work (#174)
 
-- Integrate the contract into `reliability-baseline.py`/`compare-ai-delivery.py`
-  for ranked failure tables, trends and confidence denominators.
+- Extend `compare-ai-delivery.py` trends and confidence denominators from the
+  same contract.
 - Attribute retry runner time and remediation agent time/usage to verified
   failures without double counting; report unattributed time separately.
 - Separate merged and in-flight cohorts with date windows and coverage limits.

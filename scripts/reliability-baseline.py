@@ -26,6 +26,10 @@ SPEC = importlib.util.spec_from_file_location(
     "compare_delivery", ROOT / "scripts/compare-ai-delivery.py")
 compare = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(compare)
+TEST_SPEC = importlib.util.spec_from_file_location(
+    "hosted_test_results", ROOT / "scripts/test-results.py")
+test_results = importlib.util.module_from_spec(TEST_SPEC)
+TEST_SPEC.loader.exec_module(test_results)
 
 BOT = {"login": "github-actions[bot]", "type": "Bot"}
 CLAIM = re.compile(r"^<!-- central-ai-advisory-review comment=([1-9][0-9]*) -->$")
@@ -272,6 +276,29 @@ def markdown(report):
               f"- AI-system: {p['ai_system_runner_minutes']} min",
               f"- Control-plane share: {p['control_plane_share']}",
               "- Workflow names are classified by regex; durations are wall-clock runner minutes, not billing.", ""]
+    evidence = report.get("test_evidence")
+    if evidence:
+        s = evidence["summary"]
+        lines += ["## Test-level evidence", "",
+                  f"- Artifact inputs: {len(evidence['inputs'])}; test identities: {s['tests']}; "
+                  f"failing checks: {s['failing_checks']}",
+                  f"- Failure-to-pass candidates: {s['failure_to_pass']}; "
+                  f"unknown inputs: {len(evidence['unknowns'])}"]
+        if evidence["truncated"]:
+            lines.append("- Evidence was truncated at the contract bounds.")
+        ranked = sorted(
+            (row for row in evidence["tests"]
+             if row["final"] == "failed" or row["classification"] == "failure-to-pass"),
+            key=lambda row: (-row["failing_prs"], -row["affected_prs"], row["test"]))[:15]
+        if ranked:
+            lines += ["", "| Test | Project | PRs failing | PRs seen | Classification |",
+                      "| --- | --- | ---: | ---: | --- |"]
+            lines += [f"| `{row['test']}` | {row['project']} | {row['failing_prs']} | "
+                      f"{row['affected_prs']} | {row['classification']} |" for row in ranked]
+        else:
+            lines.append("- No failing test identities in the supplied evidence.")
+        lines += ["- A shared failure is a suspicion of a common cause, not proof; "
+                  "list-reporter evidence carries no revision identity.", ""]
     lines += ["## Unknowns", *[f"- {k}: {v}" for k, v in report["unknown"].items()],
               "", "Source: GitHub REST API reads plus trusted PR comment markers. "
               "Single-commit merges are a proxy, not proof of first-pass success.",
@@ -319,6 +346,8 @@ def main():
     parser.add_argument("--limit-issues", type=int, default=100)
     parser.add_argument("--ai-workflow-regex", default=AI_WORKFLOW.pattern)
     parser.add_argument("--output", help="Write JSON here; Markdown goes to stdout")
+    parser.add_argument("--test-results", action="append", default=[], metavar="DIR",
+                        help="Hosted test-evidence artifact directory; repeatable, its name is the label")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
         parser.error("Expected owner/repository")
@@ -329,6 +358,8 @@ def main():
                             re.compile(args.ai_workflow_regex), args.limit_issues)
     report = summarise(records, runs, re.compile(args.ai_workflow_regex),
                        args.since, args.until, args.repo)
+    if args.test_results:
+        report["test_evidence"] = test_results.collect(args.test_results)
     print(markdown(report))
     if args.output:
         Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

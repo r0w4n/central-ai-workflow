@@ -120,6 +120,29 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
         self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
 
+    def test_test_evidence_is_optional_and_ranked(self):
+        report = baseline.summarise([], [], baseline.AI_WORKFLOW,
+                                    "2026-12-01", "2026-12-02", "r0w4n/example")
+        self.assertNotIn("Test-level evidence", baseline.markdown(report))
+        report["test_evidence"] = {
+            "inputs": [{"path": "x", "kind": "playwright-list", "bytes": 1, "records": 2}],
+            "tests": [
+                {"test": "tests/e2e/a.spec.ts::shared", "project": "desktop-chrome",
+                 "failing_prs": 4, "affected_prs": 4,
+                 "classification": "shared-failure", "final": "failed"},
+                {"test": "tests/e2e/b.spec.ts::ok", "project": "desktop-chrome",
+                 "failing_prs": 0, "affected_prs": 1,
+                 "classification": "passed-first-attempt", "final": "passed"},
+            ],
+            "summary": {"tests": 2, "failing_checks": 1, "failure_to_pass": 0},
+            "unknowns": [], "truncated": False,
+        }
+        text = baseline.markdown(report)
+        self.assertIn("Test-level evidence", text)
+        self.assertIn("tests/e2e/a.spec.ts::shared", text)
+        self.assertNotIn("tests/e2e/b.spec.ts::ok", text)
+        self.assertIn("suspicion", text)
+
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))
         self.assertEqual(baseline.percentile([4], 0.95), 4)
