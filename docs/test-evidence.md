@@ -1,0 +1,90 @@
+# Test-level evidence contract
+
+`scripts/test-results.py` normalises hosted test evidence into one bounded,
+versioned JSON document. It is read-only and outside the merge-critical path.
+It exists so flakiness, shared failures and retry cost can be discussed from
+evidence rather than from check names.
+
+## Supported inputs
+
+Real consumer artifacts, read from local Actions artifact directories:
+
+| Input | Kind | Notes |
+| --- | --- | --- |
+| `quality-results/latest.json` | `qa-report` | Consumer QA check report (`schemaVersion: 1`): check name, label, status, mandatory flag, duration |
+| `quality-results/logs/*.log` | `playwright-list` | Playwright list-reporter lines: `✓/✘ [project] › path:line:col › test (duration)` |
+
+A JUnit or Playwright JSON reporter could be added later as another kind; the
+contract does not pretend to support a format that has not been observed.
+
+## Contract
+
+```json
+{
+  "schema": 1,
+  "inputs": [{"path": "...", "kind": "playwright-list", "bytes": 0, "records": 0}],
+  "tests": [{"test": "path::name", "project": "desktop-chrome", "attempts": 1,
+             "occurrences": 4, "labels": ["pr-1"], "first": "failed",
+             "final": "failed", "classification": "shared-failure",
+             "failing_prs": 4, "affected_prs": 4, "duration_ms": 0}],
+  "checks": [{"check": "browser", "label": "failed", "status": "failed",
+              "mandatory": true, "duration_ms": 0, "source": "..."}],
+  "summary": {"tests": 0, "failed_tests": 0, "failure_to_pass": 0, "checks": 0,
+              "failing_checks": 0, "classification": {}},
+  "unknowns": [{"path": "...", "reason": "no supported evidence found"}],
+  "truncated": false,
+  "limits": {"max_inputs": 200, "max_records": 20000, "max_input_bytes": 20000000},
+  "notes": ["..."]
+}
+```
+
+## Classification
+
+| Value | Meaning |
+| --- | --- |
+| `failure-to-pass` | Within one evidence label a test failed and then passed. The log does not prove whether this was an explicit retry or a rerun, so it is a flake candidate, not a verified flake. |
+| `shared-failure` | The same test failed in two or more labels with no pass. This is a **suspicion** of a common cause, never proof: matching signatures can be coincidental. Affected PRs stay visible. |
+| `persistent-failure` | The test failed in exactly one label with no later pass. |
+| `passed-after-retry` | Every attempt in the label passed but more than one attempt was recorded. |
+| `passed-first-attempt` | Exactly one passing attempt. |
+
+Missing artifacts produce an `unknowns` entry, never a zero or a pass. A
+repeated identical line is counted as the next attempt because the list format
+does not distinguish a retry from a duplicate report. Cross-revision
+comparability is unknown: the log carries no revision, so the caller labels
+each artifact directory (its name is the label) and must not compare different
+revisions as one flake rate.
+
+## Bounds and sanitisation
+
+At most 200 inputs, 20,000 records and 20 MB per input. Only normalised,
+printable test identities and fixed fields enter the contract; raw log lines,
+ANSI escapes and error text are never copied. Truncation is explicit.
+
+## Demonstration: the four-PR cold-start case
+
+Four Rudiment browser artifacts from 13 December 2026 (PRs #352, #386, #387,
+#390) were downloaded and labelled. The result:
+
+- 305 distinct test identities, 8 check records, 4 failing browser checks.
+- `tests/e2e/performance-correctness.spec.ts::cold-start scoring origin is
+  reconciled with the usable output clock` failed in all four labels:
+  `classification=shared-failure`, `affected_prs=4`, `failing_prs=4`.
+- No test was classified as a verified flake. The report does not claim a
+  common root cause; the issue's separate investigation established the shared
+  correction.
+
+During the demonstration, an artifact download initially fetched the same
+latest artifact three times because a shell loop did not split its run IDs.
+The corrected downloads have distinct timestamps and hashes matching their
+runs. This is recorded because it is exactly the kind of attribution error the
+contract must not hide.
+
+## Remaining work (#174)
+
+- Integrate the contract into `reliability-baseline.py`/`compare-ai-delivery.py`
+  for ranked failure tables, trends and confidence denominators.
+- Attribute retry runner time and remediation agent time/usage to verified
+  failures without double counting; report unattributed time separately.
+- Separate merged and in-flight cohorts with date windows and coverage limits.
+- Handle renamed tests, partial histories and expired artifacts in the report.

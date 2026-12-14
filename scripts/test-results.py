@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Normalise hosted test evidence into one bounded, versioned contract.
+
+Supported real inputs (read-only, from Actions artifacts):
+
+  quality-results/latest.json   Consumer QA check report (schemaVersion 1)
+  quality-results/logs/*.log    Playwright list-reporter output
+
+The contract records what the evidence actually says and marks the rest
+unknown. It never infers a pass from a missing artifact, never treats a check
+name as a test, and never copies raw log text or ANSI output.
+"""
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = 1
+MAX_INPUTS = 200
+MAX_RECORDS = 20_000
+MAX_INPUT_BYTES = 20_000_000
+MAX_TEXT = 300
+PLAYWRIGHT = re.compile(
+    r"^\s*(?P<mark>[✓✘×])\s+(?P<index>\d+)\s+\[(?P<project>[^\]]+)\]\s+›\s+"
+    r"(?P<file>[^\s:]+):(?P<line>\d+):(?P<column>\d+)\s+›\s+(?P<name>.+?)"
+    r"\s+\((?P<duration>[\d.]+)(?P<unit>ms|s|m)\)\s*$")
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def clean(value, limit=MAX_TEXT):
+    text = " ".join(ANSI.sub("", str(value or "")).split())
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
+
+
+def duration_ms(value, unit):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    factor = {"ms": 1, "s": 1000, "m": 60_000}[unit]
+    return int(number * factor)
+
+
+def parse_playwright(path, text):
+    """Flat records from Playwright's list reporter; attempts are per identity."""
+    records = []
+    attempts = Counter()
+    for line in text.splitlines():
+        match = PLAYWRIGHT.match(ANSI.sub("", line))
+        if not match:
+            continue
+        test = clean(match["file"]) + "::" + clean(match["name"])
+        key = (test, clean(match["project"]))
+        attempts[key] += 1
+        records.append({
+            "kind": "test", "test": test, "project": key[1],
+            "line": int(match["line"]),
+            "status": "failed" if match["mark"] in "✘×" else "passed",
+            "attempt": attempts[key],
+            "duration_ms": duration_ms(match["duration"], match["unit"]),
+            "source": str(path),
+        })
+    return records
+
+
+def parse_qa_report(path, text):
+    """Check-level records from the consumer QA report."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return []
+    if (not isinstance(doc, dict) or doc.get("schemaVersion") != 1
+            or not isinstance(doc.get("results"), list)):
+        return []
+    records = []
+    for row in doc["results"]:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            continue
+        records.append({
+            "kind": "check", "check": clean(row["name"]),
+            "label": clean(row.get("label")),
+            "status": clean(row.get("status")),
+            "mandatory": bool(row.get("mandatory")),
+            "duration_ms": row.get("durationMs") if type(row.get("durationMs")) is int else None,
+            "source": str(path),
+        })
+    return records
+
+
+def classify(rows):
+    by_label = {}
+    for row in rows:
+        by_label.setdefault(row["label"], []).append(row)
+    labels = sorted(by_label)
+    failure_to_pass, persistent = [], []
+    max_attempts = 0
+    for label in labels:
+        sequence = [row["status"] for row in sorted(by_label[label], key=lambda row: row["attempt"])]
+        max_attempts = max(max_attempts, len(sequence))
+        if any(before == "failed" and after == "passed"
+               for before, after in zip(sequence, sequence[1:])):
+            failure_to_pass.append(label)
+        elif sequence[-1] == "failed":
+            persistent.append(label)
+    if failure_to_pass:
+        kind = "failure-to-pass"
+    elif len(persistent) >= 2:
+        # Identical failure on unrelated labels is a suspicion, not proof of a
+        # common cause; the report keeps the affected PRs visible.
+        kind = "shared-failure"
+    elif persistent:
+        kind = "persistent-failure"
+    elif max_attempts == 1:
+        kind = "passed-first-attempt"
+    else:
+        kind = "passed-after-retry"
+    return {"test": rows[0]["test"], "project": rows[0]["project"],
+            "attempts": max_attempts, "occurrences": len(rows), "labels": labels,
+            "first": rows[0]["status"], "final": rows[-1]["status"],
+            "classification": kind,
+            "failing_prs": len(set(persistent) | set(failure_to_pass)),
+            "affected_prs": len(labels),
+            "duration_ms": sum(row["duration_ms"] or 0 for row in rows)}
+
+
+def aggregate(records):
+    grouped = {}
+    for row in records:
+        if row.get("kind") == "test":
+            grouped.setdefault((row["test"], row["project"]), []).append(row)
+    tests = []
+    for key in sorted(grouped):
+        rows = sorted(grouped[key], key=lambda row: (row["label"], row["attempt"]))
+        tests.append(classify(rows))
+    checks = [{key: row[key] for key in ("check", "label", "status", "mandatory",
+                                        "duration_ms", "source")}
+              for row in records if row.get("kind") == "check"]
+    counts = Counter(row["classification"] for row in tests)
+    return tests, checks, {
+        "tests": len(tests),
+        "classification": dict(sorted(counts.items())),
+        "checks": len(checks),
+        "failing_checks": sum(row["status"] == "failed" for row in checks),
+        "failed_tests": sum(row["final"] == "failed" for row in tests),
+        "failure_to_pass": counts.get("failure-to-pass", 0),
+    }
+
+
+def collect(directories):
+    inputs, records, unknowns = [], [], []
+    truncated = False
+    for entry in directories:
+        root = Path(entry)
+        label = clean(root.name)
+        if not root.is_dir():
+            unknowns.append({"path": str(root), "reason": "artifact directory is missing"})
+            continue
+        found = False
+        for path in sorted(root.rglob("*")):
+            if len(inputs) >= MAX_INPUTS:
+                truncated = True
+                break
+            if not path.is_file() or path.suffix not in (".json", ".log"):
+                continue
+            size = path.stat().st_size
+            if size > MAX_INPUT_BYTES:
+                unknowns.append({"path": str(path), "reason": "input exceeds the size bound"})
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if path.name == "latest.json" and path.parent.name == "quality-results":
+                rows = parse_qa_report(path, text)
+                kind = "qa-report"
+            elif path.suffix == ".log":
+                rows = parse_playwright(path, text)
+                kind = "playwright-list"
+            else:
+                continue
+            if not rows:
+                continue
+            found = True
+            for row in rows:
+                row["label"] = label
+            inputs.append({"path": str(path), "kind": kind, "bytes": size,
+                           "records": len(rows)})
+            records.extend(rows)
+            if len(records) > MAX_RECORDS:
+                records = records[:MAX_RECORDS]
+                truncated = True
+        if not found:
+            unknowns.append({"path": str(root), "reason": "no supported evidence found"})
+    tests, checks, summary = aggregate(records)
+    return {"schema": SCHEMA, "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "inputs": inputs, "tests": tests, "checks": checks, "summary": summary,
+            "unknowns": unknowns, "truncated": truncated,
+            "limits": {"max_inputs": MAX_INPUTS, "max_records": MAX_RECORDS,
+                       "max_input_bytes": MAX_INPUT_BYTES},
+            "notes": ["Playwright list output has no per-test revision or run identity; "
+                      "cross-revision comparability is unknown unless the caller labels inputs.",
+                      "A repeated identical line is counted as the next attempt; the log "
+                      "format does not distinguish a retry from a duplicate report."]}
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", action="append", default=[], required=True,
+                        metavar="DIR", help="artifact directory; its name is the evidence label")
+    parser.add_argument("--output", required=True, help="normalised contract JSON")
+    args = parser.parse_args(argv[1:])
+    report = collect(args.artifacts)
+    Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    summary = report["summary"]
+    print(f"test-results: tests={summary['tests']} failed={summary['failed_tests']} "
+          f"failure_to_pass={summary['failure_to_pass']} checks={summary['checks']} "
+          f"unknown={len(report['unknowns'])} truncated={str(report['truncated']).lower()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
