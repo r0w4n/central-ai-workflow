@@ -607,6 +607,65 @@ class RecoveryHardening(unittest.TestCase):
         self.assertTrue(done[0]["result"].startswith("failed:"))
         self.assertEqual(len(calls), 3)
 
+    def test_dispatch_uses_a_validated_workflow_name(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)],
+               runs=[run(1, 20, jobs=(("review", "failure"),))], created=40, updated=20)
+        report = liveness.audit(observation(prs=[p]))
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh") as write:
+            watchdog.recover_live(report, "reconcile-review.yml")
+        dispatched = [call for call in write.call_args_list if "dispatches" in call.args[0]]
+        self.assertEqual(len(dispatched), 1)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(report, "../../evil.yml")
+        self.assertEqual([call for call in write.call_args_list if "dispatches" in call.args[0]], [])
+        self.assertTrue(any(row["result"].startswith("failed:") for row in result))
+
+    def test_nonterminal_acknowledgement_does_not_block_terminal_outcome(self):
+        acknowledged = "<!-- central-ai-obligation-outcome obligation=x state=acknowledged -->"
+        escalated = "<!-- central-ai-obligation-outcome obligation=x state=escalated -->"
+        self.assertFalse(watchdog.existing_outcome([comment(1, acknowledged, 0)], "x", "escalated"))
+        self.assertFalse(watchdog.existing_outcome([comment(1, acknowledged, 0)], "x"))
+        self.assertTrue(watchdog.existing_outcome([comment(1, escalated, 0)], "x", "rejected"))
+        self.assertTrue(watchdog.existing_outcome([comment(1, escalated, 0)], "x"))
+
+    def test_comment_read_failure_is_per_obligation(self):
+        report = liveness.audit(observation(prs=[pr260()]))
+        seen, written = [], []
+
+        def read(row):
+            seen.append(row["obligation"])
+            if len(seen) == 1:
+                raise OSError("rate limited")
+            return []
+
+        done = watchdog.execute_recovery(
+            watchdog.recovery_plan(report), read,
+            lambda row, body: written.append(row["obligation"]))
+        self.assertEqual(len(done), 3)
+        self.assertTrue(done[0]["result"].startswith("failed:"))
+        self.assertEqual(len(written), 2)
+
+    def test_durable_escalation_keeps_ineligibility(self):
+        marker = comment(90, f"<!-- central-ai-obligation-escalated "
+                             f"obligation=command:{REPO}:260:{COMMAND_ID} -->", 20)
+        p = pr(comments=[command(minutes_ago=40), marker], created=40, updated=20)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertFalse(row["eligible"])
+
     def test_surface_escalation_is_planned_with_its_blocker(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(minutes_ago=90)],
