@@ -40,6 +40,17 @@ def workflow_runs(pages):
     return rows
 
 
+def workflow_jobs(pages):
+    """Flatten the jobs envelope (``jobs``), tolerating lists."""
+    rows = []
+    for page in pages or []:
+        if isinstance(page, dict):
+            rows.extend(page.get("jobs") or [])
+        elif isinstance(page, list):
+            rows.extend(row for row in page if isinstance(row, dict))
+    return rows
+
+
 def env_json(name, default):
     raw = os.environ.get(name)
     return json.loads(raw) if raw else default
@@ -111,12 +122,19 @@ def collect(limit=50, api=None, pages=None):
                                            if isinstance(r, dict)})]
         # Job conclusions are not part of the runs envelope; a bounded read is
         # required to see all-skipped successes. Unavailable detail is unknown.
-        for run_row in row["runs"][:10]:
+        newest = sorted(row["runs"], key=lambda r: liveness.run_time(r)
+                        or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        for run_row in newest[:10]:
             if run_row.get("jobs") is not None or not run_row.get("id"):
                 continue
             try:
-                run_row["jobs"] = flatten_pages(pages(
-                    f"{endpoint}/actions/runs/{run_row['id']}/jobs?per_page=100"))
+                job_pages = pages(
+                    f"{endpoint}/actions/runs/{run_row['id']}/jobs?per_page=100")
+                run_row["jobs"] = workflow_jobs(job_pages)
+                total = max((page.get("total_count") or 0 for page in job_pages
+                             if isinstance(page, dict)), default=0)
+                if total > len(run_row["jobs"]):
+                    unknowns.append(f"job detail truncated for run {run_row['id']}")
             except (ValueError, OSError, review.subprocess.SubprocessError):
                 unknowns.append(f"jobs unavailable for run {run_row['id']}")
         if len(row["runs"]) > 10:
@@ -127,6 +145,11 @@ def collect(limit=50, api=None, pages=None):
         except (ValueError, OSError, review.subprocess.SubprocessError):
             unknowns.append(f"reviews unavailable for PR #{number}")
         if head:
+            try:
+                commit = api(f"{endpoint}/commits/{head}")
+                row["head_committed_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date")
+            except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"head commit date unavailable for PR #{number}")
             try:
                 row["checks"] = flatten_pages(pages(
                     f"{endpoint}/commits/{head}/check-runs?per_page=100&filter=latest"))

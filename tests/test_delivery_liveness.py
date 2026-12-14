@@ -273,9 +273,13 @@ class IdentityAndEvidence(unittest.TestCase):
                               "state=weird -->", 20)
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(1, 30), outcome], created=40, updated=20)
-        row = rows(liveness.audit(observation(prs=[p])))[obligation_id]
+        report = liveness.audit(observation(prs=[p]))
+        row = rows(report)[obligation_id]
         self.assertEqual(row["state"], "unknown")
         self.assertEqual(row["owner"], "owner")
+        self.assertTrue(report["summary"]["degraded"])
+        self.assertFalse(report["summary"]["healthy"])
+        self.assertIn(obligation_id, liveness.render_markdown(report))
 
     def test_escalation_is_obligation_scoped(self):
         other = comment(90, f"<!-- central-ai-obligation-escalated "
@@ -289,10 +293,13 @@ class IdentityAndEvidence(unittest.TestCase):
     def test_edited_command_is_visible_but_not_executed(self):
         edited = {**command(minutes_ago=10), "updated_at": at(2)}
         p = pr(comments=[edited], created=10, updated=2)
-        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        report = liveness.audit(observation(prs=[p]))
+        row = rows(report)[f"command:{REPO}:260:{COMMAND_ID}"]
         self.assertEqual(row["state"], "unknown")
         self.assertEqual(row["owner"], "owner")
         self.assertIn("edited", row["blocker"]["detail"])
+        self.assertTrue(report["summary"]["degraded"])
+        self.assertFalse(report["summary"]["healthy"])
 
     def test_stale_assessment_cannot_hold_the_current_snapshot(self):
         stale = assessment_comments("manual_required", head="9" * 40)
@@ -402,6 +409,9 @@ class DegradedObservations(unittest.TestCase):
     def test_flatten_pages_handles_pagination_and_empty_pages(self):
         self.assertEqual(watchdog.flatten_pages([[{"a": 1}], None, [{"b": 2}], []]),
                          [{"a": 1}, {"b": 2}])
+        self.assertEqual(watchdog.workflow_jobs(
+            [{"total_count": 2, "jobs": [{"name": "a"}]}, {"total_count": 2, "jobs": [{"name": "b"}]}]),
+            [{"name": "a"}, {"name": "b"}])
 
 
 class Heartbeats(unittest.TestCase):
@@ -451,6 +461,8 @@ class Collector(unittest.TestCase):
             if "/actions/runs?" in endpoint:
                 row = {k: v for k, v in run(5, 8).items() if k != "jobs"}
                 return {"total_count": 1, "workflow_runs": [row]}
+            if "/commits/" in endpoint:
+                return {"commit": {"committer": {"date": at(20)}}}
             raise AssertionError(endpoint)
 
         def pages(endpoint):
@@ -461,7 +473,8 @@ class Collector(unittest.TestCase):
             if "/check-runs" in endpoint:
                 raise ValueError("checks unavailable")
             if "/actions/runs/5/jobs" in endpoint:
-                return [[{"name": "review", "conclusion": "skipped"}]]
+                return [{"total_count": 1,
+                         "jobs": [{"name": "review", "conclusion": "skipped"}]}]
             if "/pulls/260/reviews" in endpoint:
                 return [[{"id": 9, "state": "APPROVED", "user": {"login": "r0w4n", "type": "User"}}]]
             if "/actions/workflows/" in endpoint:
@@ -479,6 +492,8 @@ class Collector(unittest.TestCase):
         self.assertEqual(observed["pull_requests"][0]["runs"][0]["jobs"][0]["conclusion"],
                          "skipped")
         self.assertEqual(observed["pull_requests"][0]["reviews"][0]["state"], "APPROVED")
+        self.assertTrue(liveness.run_skipped(observed["pull_requests"][0]["runs"][0]))
+        self.assertTrue(liveness.run_failed(observed["pull_requests"][0]["runs"][0]))
         self.assertIn("check runs unavailable for PR #260", observed["unknowns"])
         report = liveness.audit(observed)
         self.assertTrue(report["summary"]["degraded"])

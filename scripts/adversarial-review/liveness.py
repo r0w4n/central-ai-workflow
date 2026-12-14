@@ -43,7 +43,7 @@ OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obliga
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
                     REMEDIATION, REVISION)
-TERMINAL_OUTCOMES = {"acknowledged": "completed", "completed": "completed",
+TERMINAL_OUTCOMES = {"acknowledged": "in_flight", "completed": "completed",
                      "rejected": "held", "held": "held", "escalated": "escalated",
                      "recovered": "in_flight"}
 
@@ -337,7 +337,7 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
     repository = observation["repository"]
     obligation_id = f"command:{repository}:{pr['number']}:{command['comment_id']}"
     later = [row for row in owner_commands(pr, observation["owner"])
-             if row["comment_id"] and command["comment_id"]
+             if not row.get("edited") and row["comment_id"] and command["comment_id"]
              and row["comment_id"] > command["comment_id"]]
     evidence = [command["url"]]
     if not is_open(pr):
@@ -457,7 +457,8 @@ def project_checks(pr, observation, now, thresholds):
     if pr.get("checks_unavailable"):
         return rows  # The health report already carries this unknown.
     trusted_rows = trusted_comments(comments, repository, pr["number"])
-    first_seen = parse_time(pr.get("updated_at")) or now
+    first_seen = (parse_time(pr.get("head_committed_at"))
+                  or parse_time(pr.get("updated_at")) or now)
     for name in required:
         matching = [row for row in pr.get("checks") or []
                     if row.get("name") == name and row.get("head_sha") in (None, head)]
@@ -479,7 +480,8 @@ def project_checks(pr, observation, now, thresholds):
         evidence = [latest.get("html_url") or ""]
         if conclusion == "success":
             continue
-        active = remediation_active(trusted_rows, pr, now)
+        active = (bool((pr.get("base") or {}).get("repo"))
+                  and remediation_active(trusted_rows, pr, now))
         if active:
             state, detail = "in_flight", "CI remediation lifecycle is active"
             block, action = None, ""
@@ -565,7 +567,9 @@ def project_issues(observation, now, thresholds, prs):
         linked = [p for p in prs if is_open(p) and same_repo(p, observation)
                   and ((is_automation_pr(p, observation)
                         and (p.get("head") or {}).get("ref") == f"ai/issue-{number}")
-                       or reference.search(p.get("body") or ""))]
+                       or (user_login(p.get("user")) in (observation.get("owner"),
+                                                         observation.get("automation_author"))
+                           and reference.search(p.get("body") or "")))]
         created = parse_time(issue.get("created_at")) or parse_time(issue.get("updated_at")) or now
         progress = parse_time(issue.get("updated_at")) or created
         if linked:
@@ -627,16 +631,19 @@ def summary(obligations, unknowns):
     for row in obligations:
         by_state[row["state"]] = by_state.get(row["state"], 0) + 1
     actionable = [row for row in obligations if row["state"] in ACTIONABLE]
+    unknown = [row for row in obligations if row["state"] == "unknown"]
+    degraded = bool(unknowns) or bool(unknown)
     return {
         "obligations": len(obligations),
         "by_state": by_state,
         "actionable": len(actionable),
+        "unknown": len(unknown),
         "oldest_obligation_age_seconds": max(
             (row["age_seconds"] for row in obligations if row["age_seconds"] is not None), default=0),
         "oldest_actionable_age_seconds": max(
             (row["age_seconds"] for row in actionable if row["age_seconds"] is not None), default=0),
-        "degraded": bool(unknowns),
-        "healthy": not actionable and not unknowns,
+        "degraded": degraded,
+        "healthy": not actionable and not degraded,
     }
 
 
@@ -658,8 +665,13 @@ def audit(observation, thresholds=None, mode="audit"):
             unknowns.append(f"pull request observation {index} is not an object")
             continue
         missing = [key for key in ("number", "state") if row.get(key) in (None, "")]
-        missing += [f"{parent}.{child}" for parent, child in (("head", "sha"), ("base", "sha"))
-                    if not isinstance((row.get(parent) or {}).get(child), str)]
+        missing += [key for key in ("comments", "runs", "checks") if not isinstance(row.get(key), list)]
+        for parent, child in (("head", "sha"), ("base", "sha")):
+            value = row.get(parent)
+            if not isinstance(value, dict) or not isinstance(value.get(child), str):
+                missing.append(f"{parent}.{child}")
+        if not isinstance((row.get("base") or {}).get("repo"), dict):
+            missing.append("base.repo")
         if missing:
             unknowns.append(f"PR observation {index} is missing: {', '.join(missing)}")
     if not observation.get("required_checks"):
@@ -707,6 +719,13 @@ def render_markdown(report):
             detail = (row["blocker"] or {}).get("detail", "") if row["blocker"] else row["detail"]
             rows.append(f"| `{row['id']}` | {row['state']} | {row['age_seconds']}s | {row['owner']} "
                         f"| {sanitize_cell(detail)} | {sanitize_cell(row['next_action'])} |")
+    unknown = [row for row in report["obligations"] if row["state"] == "unknown"]
+    if unknown:
+        rows += ["", "## Unknown obligations (owner action)", "",
+                 "| Obligation | Age | Detail | Next action |",
+                 "| --- | --- | --- | --- |"]
+        rows += [f"| `{row['id']}` | {row['age_seconds']}s | {sanitize_cell(row['detail'])} "
+                 f"| {sanitize_cell(row['next_action'])} |" for row in unknown]
     if report["unknowns"]:
         rows += ["", "## Unknown / degraded observations", ""]
         rows += [f"- {row}" for row in report["unknowns"]]
