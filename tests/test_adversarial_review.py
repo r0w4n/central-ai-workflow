@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import textwrap
 import unittest
 import tempfile
@@ -465,6 +466,35 @@ class ReviewTests(unittest.TestCase):
                 review.validate_repair(json.dumps({**self.valid, "requirements": [before]}),
                                        json.dumps({**self.valid, "requirements": [after]}), ["a.py"])
 
+    def test_validate_local_exit_codes_distinguish_policy_from_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"changed_paths": ["a.py"], "head": "d" * 40}))
+            prior = root / "prior.json"
+            prior.write_text(json.dumps({"criteria": [{"id": "AC-" + "a" * 12}],
+                                         "finding_ids": [], "context": "e" * 64,
+                                         "policy": "c" * 40, "head": "d" * 40}))
+            candidate = root / "result.json"
+            candidate.write_text(json.dumps({
+                "verdict": "pass", "coverage": ["a.py"],
+                "requirements": [{"requirement": "Different", "source": "issue #3",
+                                  "status": "met", "evidence": "x", "correction": ""}],
+                "findings": [], "limitations": []}))
+            env = {**os.environ, "PRIOR_ASSESSMENTS": str(prior),
+                   "REVIEW_CONTEXT_DIGEST": "e" * 64, "CENTRAL_SHA": "c" * 40}
+            policy = subprocess.run(
+                [sys.executable, str(path), "validate-local", str(manifest), str(candidate)],
+                env=env, capture_output=True, text=True)
+            # A policy rejection is repairable, not an unexecutable validator.
+            self.assertEqual(policy.returncode, 1, policy.stderr)
+            self.assertIn("Review operation failed:", policy.stderr)
+            self.assertIn("omitted or reclassified", policy.stderr)
+            execution = subprocess.run(
+                [sys.executable, str(path), "validate-local", str(root / "missing.json"),
+                 str(candidate)], env=env, capture_output=True, text=True)
+            self.assertEqual(execution.returncode, 2, execution.stderr)
+
     def test_malformed_and_unknown_file(self):
         for value in ("not JSON", json.dumps({**self.valid, "coverage": ["b.py"]}),
                       json.dumps({**self.valid, "verdict": "unknown"})):
@@ -592,6 +622,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('Read .central-review/previous-result.json as the ORIGINAL rejected report', workflow)
         self.assertIn('never return an empty list merely because the field was absent', workflow)
         self.assertIn('Allowed prior identities', workflow)
+        self.assertIn('Keep only the first line of multiline output', workflow)
+        self.assertNotIn("*$'\\n'*) validation_error=''", workflow)
         self.assertIn('do not restart the full review', workflow)
         self.assertIn('[ "$((deadline - SECONDS))" -lt 60 ]', workflow)
         self.assertIn('echo "exit_code=$status" >> "$GITHUB_OUTPUT"', workflow)

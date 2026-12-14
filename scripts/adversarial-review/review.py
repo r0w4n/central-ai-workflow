@@ -1428,4 +1428,7 @@ if __name__ == "__main__":
         # Do not emit untrusted API/model content into Actions command logs.
         print("Review operation failed:", diagnostic(exc), file=sys.stderr)
         # Only an actual policy rejection may request a model schema repair.
-        sys.exit(2 if sys.argv[1] == "validate-local" and not isinstance(exc, ReviewPolicyError) else 1)
+        # Acceptance history is policy too: its rejection is repairable and
+        # must not be mistaken for an unexecutable validator.
+        policy = isinstance(exc, (ReviewPolicyError, assessments.AcceptancePolicyError))
+        sys.exit(2 if sys.argv[1] == "validate-local" and not policy else 1)
