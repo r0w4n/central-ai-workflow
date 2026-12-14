@@ -15,8 +15,10 @@ NOW = "2026-12-14T12:00:00Z"
 
 
 def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z",
-         state="OPEN", blocked_by=(), branch=False, pr=0, claim=False, attempts=0):
+         state="OPEN", blocked_by=(), branch=False, pr=0, claim=False, attempts=0,
+         assignees=()):
     return {"number": number, "title": title or f"Issue {number}", "labels": list(labels),
+            "assignees": list(assignees),
             "createdAt": created, "state": state, "blocked_by": list(blocked_by),
             "branch_exists": branch, "open_pr": pr, "active_claim": claim,
             "attempts": attempts}
@@ -71,6 +73,12 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(states(decision), {1: "in-progress", 2: "in-progress",
                                             3: "in-progress", 4: "exhausted",
                                             5: "not-authorised"})
+
+    def test_assignee_is_an_owner_hold(self):
+        decision = schedule.decide(backlog([
+            item(1, assignees=("r0w4n",)), item(2)]))
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(states(decision)[1], "assigned")
 
     def test_bounded_selection_is_ordered_and_reports_the_rest(self):
         decision = schedule.decide(backlog([

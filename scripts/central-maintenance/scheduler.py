@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Collect Central backlog state, select work and boundedly admit it (#237).
+
+The scheduler runs from protected Central ``main``. It reads authoritative
+GitHub state, delegates ordering to the pure policy in ``schedule.py`` and, only
+with ``--apply``, posts one admission claim and dispatches the self-hosted task
+workflow for the selected issue. Every write is bounded to one issue per run;
+the task workflow revalidates the live issue and the exact claim.
+
+No state is kept locally. Deduplication uses the existing AI branch/open pull
+request, the unexpired admission claim and a bounded attempt count for the
+current issue snapshot.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import admission  # noqa: E402
+import schedule  # noqa: E402
+
+TASK_WORKFLOW = "central-ai-task.yml"
+MAX_PAGES = 5
+
+QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, states: OPEN, labels: ["ai-task"], after: $cursor,
+           orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body state createdAt
+        labels(first: 30) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        blockedBy(first: 50) { nodes { number state } }
+      }
+    }
+  }
+}
+"""
+
+
+def gh(args, input_text=None):
+    return subprocess.run(["gh", *args], check=True, text=True, input=input_text,
+                          capture_output=True).stdout
+
+
+def gh_json(args, input_text=None, runner=None):
+    return json.loads((runner or gh)(args, input_text) or "null")
+
+
+def api_pages(path, runner):
+    value = gh_json(["api", "--paginate", "--slurp", path], runner=runner)
+    return [entry for page in value or [] for entry in page]
+
+
+def issue_nodes(repository, runner):
+    owner, name = repository.split("/", 1)
+    nodes, cursor = [], None
+    for _ in range(MAX_PAGES):
+        args = ["api", "graphql", "-f", f"query={QUERY}",
+                "-f", f"owner={owner}", "-f", f"name={name}"]
+        if cursor:
+            args += ["-f", f"cursor={cursor}"]
+        connection = gh_json(args, runner=runner)["data"]["repository"]["issues"]
+        nodes.extend(connection["nodes"])
+        if not connection["pageInfo"]["hasNextPage"]:
+            return nodes
+        cursor = connection["pageInfo"]["endCursor"]
+    raise ValueError(f"Backlog exceeds {MAX_PAGES * 100} open ai-task issues")
+
+
+def collect(repository, now, runner=gh):
+    nodes = issue_nodes(repository, runner)
+    branches = {entry["name"] for entry in
+                api_pages(f"repos/{repository}/branches?per_page=100", runner)}
+    pull_requests = {entry["headRefName"]: entry["number"] for entry in
+                     gh_json(["pr", "list", "--repo", repository, "--state", "open",
+                              "--limit", "100", "--json", "number,headRefName"],
+                             runner=runner)}
+    issues = []
+    for node in nodes:
+        comments = api_pages(
+            f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
+            runner)
+        claims = admission.claim_list(comments, repository, node["number"], now)
+        snapshot = admission.snapshot_sha256(node)
+        branch = f"ai/issue-{node['number']}"
+        issues.append({
+            "number": node["number"],
+            "title": node["title"],
+            "body": node["body"] or "",
+            "labels": [label["name"] for label in node["labels"]["nodes"]],
+            "assignees": [user["login"] for user in node["assignees"]["nodes"]],
+            "createdAt": node["createdAt"],
+            "state": node["state"],
+            "blocked_by": node["blockedBy"]["nodes"],
+            "branch_exists": branch in branches,
+            "open_pr": pull_requests.get(branch, 0),
+            "active_claim": any(claim["active"] for claim in claims),
+            "attempts": sum(1 for claim in claims
+                            if claim["snapshot_sha256"] == snapshot),
+        })
+    return {"repository": repository, "now": admission.format_time(now),
+            "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS},
+            "issues": issues}
+
+
+def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh):
+    payload = admission.make_payload(issue, repository, run_id, run_url, now,
+                                     ttl_minutes, issue["attempts"] + 1)
+    response = gh_json(
+        ["api", "--method", "POST",
+         f"repos/{repository}/issues/{issue['number']}/comments", "--input", "-"],
+        input_text=json.dumps({"body": admission.render(payload)}), runner=runner)
+    comment_id = response["id"]
+    try:
+        runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
+                "--ref", "main", "-f", "task_mode=implementation",
+                "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
+                "-f", f"admission_comment_id={comment_id}"], None)
+    except Exception:
+        runner(["api", "--method", "DELETE",
+                f"repos/{repository}/issues/comments/{comment_id}"], None)
+        raise
+    return comment_id
+
+
+def run(repository, now, apply=False, run_id=None, run_url=None,
+        ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh):
+    if apply and (not run_id or not run_url):
+        raise ValueError("run_id and run_url are required with apply")
+    backlog = collect(repository, now, runner)
+    decision = schedule.decide(backlog)
+    if apply:
+        by_number = {issue["number"]: issue for issue in backlog["issues"]}
+        for number in sorted(decision["selected"]):
+            admit(by_number[number], repository, now, run_id, run_url,
+                  ttl_minutes, runner)
+    return decision
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    command = parser.add_subparsers(dest="command", required=True).add_parser("run")
+    command.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    command.add_argument("--apply", action="store_true")
+    command.add_argument("--run-id", type=int)
+    command.add_argument("--run-url")
+    command.add_argument("--now")
+    command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
+    command.add_argument("--markdown", action="store_true")
+    args = parser.parse_args(argv)
+    now = (admission.parse_time(args.now) if args.now
+           else datetime.now(timezone.utc).replace(microsecond=0))
+    try:
+        decision = run(args.repository, now, args.apply, args.run_id,
+                       args.run_url, args.ttl_minutes)
+    except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
+        print(f"::error::Central maintenance scheduling failed: {exc}",
+              file=sys.stderr)
+        return 2
+    sys.stdout.write(schedule.markdown(decision) if args.markdown
+                     else json.dumps(decision, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

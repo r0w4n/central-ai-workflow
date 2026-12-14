@@ -96,6 +96,9 @@ def assess(issue, max_attempts):
         return "closed", "issue is closed"
     if "ai-task" not in labels(issue):
         return "not-authorised", "missing ai-task label"
+    assignees = issue.get("assignees") or []
+    if assignees:
+        return "assigned", "assigned to " + ", ".join(assignees)
     if issue["open_pr"]:
         return "in-progress", f"open AI pull request #{issue['open_pr']}"
     if issue["branch_exists"]:

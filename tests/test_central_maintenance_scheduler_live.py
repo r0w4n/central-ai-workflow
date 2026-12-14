@@ -1,0 +1,137 @@
+"""Live-state collection and bounded admission for Central maintenance (#237)."""
+import importlib.util
+import json
+import re
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "scheduler", ROOT / "scripts/central-maintenance/scheduler.py")
+scheduler = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(scheduler)
+
+REPO = "r0w4n/central-ai-workflow"
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+RUN_URL = f"https://github.com/{REPO}/actions/runs/99"
+
+
+def node(number, title=None, body="Details", labels=("ai-task",), blocked=(),
+         assignees=()):
+    return {"number": number, "title": title or f"[P2] Issue {number}",
+            "body": body, "state": "OPEN",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "labels": {"nodes": [{"name": name} for name in labels]},
+            "assignees": {"nodes": [{"login": login} for login in assignees]},
+            "blockedBy": {"nodes": [{"number": n, "state": s} for n, s in blocked]}}
+
+
+class FakeRunner:
+    def __init__(self, issues, branches=(), prs=(), comments=None,
+                 dispatch_error=False, always_more=False):
+        self.issues = issues
+        self.branches = list(branches)
+        self.prs = list(prs)
+        self.comments = comments or {}
+        self.dispatch_error = dispatch_error
+        self.always_more = always_more
+        self.calls = []
+
+    def __call__(self, args, input_text=None):
+        self.calls.append((list(args), input_text))
+        if args[:2] == ["api", "graphql"]:
+            return json.dumps({"data": {"repository": {"issues": {
+                "pageInfo": {"hasNextPage": self.always_more, "endCursor": "next"},
+                "nodes": self.issues}}}})
+        if args[0] == "api" and "--paginate" in args:
+            path = args[-1]
+            if "/branches" in path:
+                return json.dumps([self.branches])
+            match = re.search(r"/issues/(\d+)/comments", path)
+            assert match, path
+            return json.dumps([self.comments.get(int(match[1]), [])])
+        if args[:2] == ["pr", "list"]:
+            return json.dumps(self.prs)
+        if args[:3] == ["api", "--method", "POST"]:
+            return json.dumps({"id": 555})
+        if args[0] == "workflow":
+            if self.dispatch_error:
+                raise RuntimeError("dispatch failed")
+            return ""
+        if args[:3] == ["api", "--method", "DELETE"]:
+            return ""
+        raise AssertionError(f"unexpected call {args}")
+
+
+def claim_comment(issue, created=NOW - timedelta(hours=1)):
+    payload = scheduler.admission.make_payload(issue, REPO, 42, RUN_URL, created)
+    return {"id": 900 + issue["number"],
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/{issue['number']}",
+            "created_at": "2026-12-14T11:00:00Z",
+            "updated_at": "2026-12-14T11:00:00Z",
+            "body": scheduler.admission.render(payload)}
+
+
+class Scheduler(unittest.TestCase):
+    def test_collect_maps_branches_prs_claims_and_attempts(self):
+        runner = FakeRunner([node(1), node(2)], branches=[{"name": "ai/issue-1"}],
+                            prs=[{"headRefName": "ai/issue-1", "number": 9}],
+                            comments={1: [claim_comment(node(1))], 2: []})
+        backlog = scheduler.collect(REPO, NOW, runner)
+        first, second = backlog["issues"]
+        self.assertTrue(first["branch_exists"])
+        self.assertEqual(first["open_pr"], 9)
+        self.assertTrue(first["active_claim"])
+        self.assertEqual(first["attempts"], 1)
+        self.assertFalse(second["active_claim"])
+        self.assertEqual(second["attempts"], 0)
+
+    def test_run_selects_one_and_admits_it(self):
+        runner = FakeRunner([node(1, "[P2] optional"), node(2, "[P1] defect")])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        posts = [args for args, _ in runner.calls if args[:3] == ["api", "--method", "POST"]]
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("admission_comment_id=555", dispatches[0])
+
+    def test_in_progress_and_blocked_work_is_not_admitted(self):
+        exhausted = node(3, "[P0] exhausted")
+        runner = FakeRunner([
+            node(1, "[P0] has branch"),
+            node(2, "[P0] blocked", blocked=[(1, "OPEN")]),
+            exhausted,
+        ], branches=[{"name": "ai/issue-1"}],
+            comments={3: [claim_comment(exhausted, NOW - timedelta(hours=4)),
+                          claim_comment(exhausted, NOW - timedelta(hours=3)),
+                          claim_comment(exhausted, NOW - timedelta(hours=2))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        states = {item["number"]: item["state"] for item in decision["items"]}
+        self.assertEqual(states, {1: "in-progress", 2: "blocked", 3: "exhausted"})
+
+    def test_dispatch_failure_removes_the_claim(self):
+        runner = FakeRunner([node(1)], dispatch_error=True)
+        with self.assertRaises(RuntimeError):
+            scheduler.run(REPO, NOW, apply=True, run_id=99,
+                          run_url=RUN_URL, runner=runner)
+        deletes = [args for args, _ in runner.calls
+                   if args[:3] == ["api", "--method", "DELETE"]]
+        self.assertEqual(len(deletes), 1)
+        self.assertIn("comments/555", deletes[0][3])
+
+    def test_apply_requires_run_identity(self):
+        with self.assertRaisesRegex(ValueError, "run_id and run_url"):
+            scheduler.run(REPO, NOW, apply=True, runner=FakeRunner([]))
+
+    def test_collection_is_bounded(self):
+        with self.assertRaisesRegex(ValueError, "Backlog exceeds"):
+            scheduler.collect(REPO, NOW, FakeRunner([], always_more=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

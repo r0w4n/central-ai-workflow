@@ -175,6 +175,7 @@ def claim_list(comments, repository, number, now):
             "attempt": payload["attempt"],
             "created_at": payload["created_at"],
             "expires_at": payload["expires_at"],
+            "snapshot_sha256": payload["snapshot_sha256"],
             "active": parse_time(payload["expires_at"]) > now,
         })
     return sorted(claims, key=lambda item: (item["created_at"], item["id"]))
