@@ -84,10 +84,12 @@ contract must not hide.
 
 Each label reports how many distinct tests and failures it actually observed.
 A label with a shorter history is shown as partial; nothing is filled with
-zero. When the same project, file and line carry different test names across
-labels, they are listed as **rename candidates** but deliberately kept as
-separate identities: a line can legitimately host a different test later.
-Expired or absent artifacts remain unknown inputs, never empty results.
+zero. Labels are ordered chronologically when the QA report supplies
+`startedAt`; unknown times sort last and the per-label failure rate keeps its
+denominator explicit. When the same project, file and line carry different test
+names across labels, they are listed as **rename candidates** but deliberately
+kept as separate identities: a line can legitimately host a different test
+later. Expired or absent artifacts remain unknown inputs, never empty results.
 
 ## Running with the reliability baseline
 
