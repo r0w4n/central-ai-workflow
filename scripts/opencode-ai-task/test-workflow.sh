@@ -370,6 +370,12 @@ assert_in "$root/.github/workflows/delivery-watchdog-recovery.yml" "recovery ser
   'group: delivery-watchdog-writes-'
 assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer can write only its alert issue" \
   'issues: write'
+assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer creates alerts with an explicit repository" \
+  'gh issue create --repo'
+assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the watchdog heartbeat has its own threshold" \
+  'watchdog_heartbeat_seconds'
+assert_in "$root/examples/delivery-watchdog.yml" "the audit cadence matches its heartbeat threshold" \
+  "cron: '\*/30"
 assert_not_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer cannot write contents" \
   'contents: write'
 assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is preserved only on failure" \
