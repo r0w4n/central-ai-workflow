@@ -628,6 +628,11 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('.central-review/context.txt', workflow)
         self.assertIn('.central-review/ci-evidence.json', workflow)
         self.assertIn('actions: read', workflow)
+        # Follow-up issue creation is secondary: a missing Issues permission or
+        # a failed mint must not fail review publication.
+        self.assertIn('id: escalation-token', workflow)
+        self.assertIn('permission-issues: write', workflow)
+        self.assertRegex(workflow, r"id: escalation-token[\s\S]{0,400}continue-on-error: true")
         self.assertIn('NEVER execute tests', workflow)
         self.assertIn("Enumerate every original acceptance criterion", workflow)
         self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
