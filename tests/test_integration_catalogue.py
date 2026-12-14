@@ -35,13 +35,16 @@ class IntegrationCatalogue(unittest.TestCase):
 
     def test_passed_requires_candidate_and_evidence(self):
         doc = load()
-        doc["scenarios"][0]["status"] = "passed"
+        row = next(row for row in doc["scenarios"] if row["status"] == "untested")
+        row.pop("candidate_sha", None)
+        row.pop("evidence_links", None)
+        row["status"] = "passed"
         errors = catalogue.validate(doc)
         self.assertTrue(any("candidate_sha" in error for error in errors))
         self.assertTrue(any("evidence_links" in error for error in errors))
-        doc["scenarios"][0]["candidate_sha"] = "a" * 40
-        doc["scenarios"][0]["evidence_links"] = ["https://github.com/r0w4n/central-integration/actions/runs/1"]
-        doc["scenarios"][0]["status"] = "untested"
+        row["candidate_sha"] = "a" * 40
+        row["evidence_links"] = ["https://github.com/r0w4n/central-integration/actions/runs/1"]
+        row["status"] = "untested"
         self.assertEqual(catalogue.validate(doc), [])
 
     def test_blocked_requires_a_reason_and_github_evidence(self):
