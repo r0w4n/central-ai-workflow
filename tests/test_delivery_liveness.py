@@ -123,6 +123,20 @@ class ObligationDiscovery(unittest.TestCase):
              if row["obligation"] == f"command:{REPO}:260:{COMMAND_ID}"],
             ["acknowledge-terminal-outcome"])
 
+    def test_ai_task_issue_with_a_referenced_open_pr_is_in_flight(self):
+        issue = {"number": 221, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(5)}
+        linked = pr(number=226, login="r0w4n", user_type="User",
+                    body="Part of #221.", created=50, updated=10)
+        report = liveness.audit(observation(prs=[linked], issues=[issue]))
+        row = rows(report)["issue:r0w4n/Rudiment:221"]
+        self.assertEqual(row["state"], "in_flight")
+        unlinked = liveness.audit(observation(issues=[issue]))
+        self.assertEqual(rows(unlinked)["issue:r0w4n/Rudiment:221"]["state"], "waiting")
+        stale = {**issue, "updated_at": at(30)}
+        self.assertEqual(rows(liveness.audit(observation(issues=[stale])))[
+            "issue:r0w4n/Rudiment:221"]["state"], "stalled")
+
     def test_ordinary_unmanaged_work_is_not_an_ai_task(self):
         report = liveness.audit(observation(prs=[pr(login="someone", user_type="User")]))
         self.assertEqual(report["obligations"], [])

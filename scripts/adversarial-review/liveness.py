@@ -458,21 +458,29 @@ def project_ai_pr(pr, observation, now, thresholds, comments):
 def project_issues(observation, now, thresholds, prs):
     rows = []
     for issue in observation.get("issues") or []:
-        if issue.get("state") != "open" or "ai-task" not in labels_of(issue):
+        number = issue.get("number")
+        if issue.get("state") != "open" or "ai-task" not in labels_of(issue) \
+                or type(number) is not int:
             continue
-        obligation_id = f"issue:{observation['repository']}:{issue['number']}"
-        linked = [p for p in prs if (p.get("head") or {}).get("ref") == f"ai/issue-{issue['number']}"]
+        obligation_id = f"issue:{observation['repository']}:{number}"
+        # Any open PR that names the issue, not only the canonical ai/ branch,
+        # is evidence of work in progress. A reference is not an execution
+        # authorisation; it only keeps ordinary in-flight work out of alerts.
+        reference = re.compile(rf"(?<![0-9])#{number}(?![0-9])")
+        linked = [p for p in prs if (p.get("head") or {}).get("ref") == f"ai/issue-{number}"
+                  or reference.search(p.get("body") or "")]
         created = parse_time(issue.get("created_at")) or parse_time(issue.get("updated_at")) or now
+        progress = parse_time(issue.get("updated_at")) or created
         if any(is_open(p) for p in linked):
-            state, detail, action = "in_flight", "Linked AI PR is in progress", ""
-        elif seconds_between(now, created) > thresholds["work_idle_seconds"]:
+            state, detail, action = "in_flight", "An open PR references this issue", ""
+        elif seconds_between(now, progress) > thresholds["work_idle_seconds"]:
             state = "stalled"
             detail = "ai-task issue has no in-progress implementation"
             action = "Automation: start the implementation or escalate with the exact blocker."
         else:
             state, detail, action = "waiting", "Within intake threshold", ""
         rows.append(obligation(obligation_id, "issue", observation["repository"],
-                               issue["number"], state, now, created, created,
+                               number, state, now, created, progress,
                                blocker("unknown", detail) if state == "stalled" else None,
                                action, detail=detail))
     return rows
