@@ -181,6 +181,13 @@ class LifecycleStates(unittest.TestCase):
         self.assertEqual(row["state"], "unacknowledged")
         self.assertEqual(row["blocker"]["class"], "unknown")
 
+    def test_acknowledgement_is_independent_of_execution_eligibility(self):
+        p = pr(comments=[command(minutes_ago=10)], created=10, updated=10)
+        row = rows(liveness.audit(observation(prs=[p])))[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertEqual(row["state"], "unacknowledged")
+        self.assertFalse(row["eligible"])
+        self.assertIn("acknowledge", row["next_action"])
+
     def test_failed_startup_cancelled_and_all_skipped_are_orphaned(self):
         for failed in (run(1, 20, conclusion="startup_failure"),
                        run(1, 20, conclusion="cancelled"),
