@@ -1,0 +1,105 @@
+name: Central AI task
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
+      inputs.remediation_event == 'checks-passed' && !inputs.dry_run &&
+      format('Close AI CI remediation for PR #{0}', inputs.pr_number) ||
+      (github.event_name == 'issues' && format('AI task issue #{0}', github.event.issue.number)) ||
+      (github.event_name == 'issue_comment' && format('AI task PR #{0}', github.event.issue.number)) ||
+      'Central AI task' }}
+
+# Self-hosted Central maintenance entry point (#237). The reusable workflow is
+# resolved from this repository's default branch for every trigger below, so
+# the trusted orchestration revision is independent of the candidate checkout
+# the agent later works in.
+on:
+  # The owner explicitly authorises implementation by applying ai-task.
+  # Status changes are lifecycle reporting only and never start an agent.
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      task_mode:
+        description: Implementation, PR revision, or CI-failure remediation
+        required: true
+        default: implementation
+        type: choice
+        options: [implementation, revision, remediation]
+      issue_number:
+        description: Issue number (implementation mode)
+        required: false
+        type: string
+      pr_number:
+        description: Existing PR number (revision or remediation mode)
+        required: false
+        type: string
+      comment_id:
+        description: Feedback comment ID (revision retry)
+        required: false
+        type: string
+      remediation_event:
+        description: Remediation trigger outcome
+        required: false
+        default: checks-failed
+        type: choice
+        options: [checks-failed, checks-passed]
+      remediation_max_attempts:
+        description: Maximum remediation attempts per failure episode
+        required: false
+        default: '3'
+        type: string
+      remediation_run_id:
+        description: Caller CI run id that triggered remediation (diagnostics only)
+        required: false
+        type: string
+      conflict_head:
+        description: Exact PR head for a confirmed sync conflict
+        required: false
+        type: string
+      conflict_base:
+        description: Exact target head for a confirmed sync conflict
+        required: false
+        type: string
+      dry_run:
+        description: Run authorisation checks only
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  actions: write
+
+jobs:
+  ai-task:
+    # The reusable workflow owns classification and authorisation; this caller
+    # only routes events (an ai-task label, PR feedback comments and dispatch).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' &&
+       github.event.label.name == 'ai-task') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+    uses: ./.github/workflows/opencode-ai-task.yml
+    with:
+      task_mode: ${{ github.event_name == 'issue_comment' && 'revision' || inputs.task_mode || 'implementation' }}
+      issue_number: ${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}
+      pr_number: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr_number) }}
+      comment_id: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}
+      remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
+      remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
+      remediation_run_id: ${{ inputs.remediation_run_id || '' }}
+      conflict_head: ${{ inputs.conflict_head || '' }}
+      conflict_base: ${{ inputs.conflict_base || '' }}
+      caller_workflow: central-ai-task.yml
+      approved_base_branch: main
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      automation_pr_author: central-ai-publisher[bot]
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

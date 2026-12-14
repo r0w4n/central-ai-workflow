@@ -1,0 +1,26 @@
+name: Central AI liveness
+
+# Scheduled, read-only delivery-liveness audit for Central's own AI work (#237).
+# Reuses the commissioned watchdog programme (#221/#224) rather than adding a
+# competing monitor.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    uses: ./.github/workflows/delivery-watchdog.yml
+    with:
+      approved_base: main
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      # These are workflow display names, not check contexts.
+      watchdog_workflow: Central AI liveness
+      reconciler_workflow: Reconcile Central AI reviews

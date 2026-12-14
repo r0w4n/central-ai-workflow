@@ -1,0 +1,51 @@
+name: Reconcile Central AI reviews
+
+# Self-hosted missed-event recovery for Central's own AI pull requests (#237).
+# Installed alongside central-ai-review.yml; both must track the same central
+# main revision.
+on:
+  workflow_run:
+    # Mandatory CI workflow display names, plus the AI task caller whose
+    # close-episode run must wake reconciliation.
+    workflows: [OpenCode AI task tests, Adversarial review regression tests, Central AI task]
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+  # Required when the CI-remediation caller closes a green episode by calling
+  # this workflow directly (GitHub emits no workflow_run for that dispatch).
+  workflow_call:
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+permissions: {}
+jobs:
+  reconcile:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.name != 'Central AI task' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+       startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #'))
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: ./.github/workflows/reconcile-review.yml
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      review_router: central-ai-review.yml
+      handover_recovery: true
+      # Publish only for approved AI PRs; never make these globally required.
+      publish_native_statuses: true
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
