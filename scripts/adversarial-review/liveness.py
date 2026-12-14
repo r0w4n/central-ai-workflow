@@ -16,6 +16,7 @@ THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
     "work_idle_seconds": 15 * 60,
     "reconciler_heartbeat_seconds": 20 * 60,
+    "watchdog_heartbeat_seconds": 90 * 60,
     "surface_stall_seconds": 60 * 60,
 }
 STATES = ("completed", "held", "in_flight", "waiting", "unacknowledged",
@@ -657,7 +658,7 @@ def audit(observation, thresholds=None, mode="audit"):
     beats = observation.get("heartbeat") or {}
     heartbeat = {
         "watchdog": heartbeat_state(now, beats.get("watchdog_last_success"),
-                                    effective["reconciler_heartbeat_seconds"]),
+                                    effective["watchdog_heartbeat_seconds"]),
         "reconciler": heartbeat_state(now, beats.get("reconciler_last_success"),
                                       effective["reconciler_heartbeat_seconds"]),
     }

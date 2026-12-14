@@ -417,10 +417,16 @@ class DegradedObservations(unittest.TestCase):
 class Heartbeats(unittest.TestCase):
     def test_missed_and_healthy_heartbeats(self):
         report = liveness.audit(observation(heartbeat={
-            "watchdog_last_success": at(30), "reconciler_last_success": at(5)}))
+            "watchdog_last_success": at(120), "reconciler_last_success": at(5)}))
         self.assertEqual(report["heartbeat"]["watchdog"]["state"], "missed")
         self.assertEqual(report["heartbeat"]["reconciler"]["state"], "healthy")
         self.assertTrue(report["summary"]["degraded"])
+        # The watchdog cadence is slower than the reconciler, so it has its
+        # own threshold rather than sharing the 20-minute reconciler one.
+        healthy = liveness.audit(observation(heartbeat={
+            "watchdog_last_success": at(80), "reconciler_last_success": at(5)}))
+        self.assertEqual(healthy["heartbeat"]["watchdog"]["state"], "healthy")
+        self.assertEqual(healthy["heartbeat"]["watchdog"]["threshold_seconds"], 90 * 60)
 
     def test_unknown_heartbeat_is_not_health(self):
         report = liveness.audit(observation(heartbeat={}))
@@ -435,7 +441,7 @@ class Heartbeats(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     return watchdog.main(["self-check", "--input", str(path), *extra])
 
-        self.assertEqual(check({"watchdog_last_success": at(30),
+        self.assertEqual(check({"watchdog_last_success": at(120),
                                  "reconciler_last_success": at(5)}), 1)
         self.assertEqual(check({}), 2)
         self.assertEqual(check({}, ("--allow-unknown",)), 0)
@@ -568,6 +574,67 @@ class Recovery(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 watchdog.main(["audit", "--input", str(path)])
             write.assert_not_called()
+
+
+class Aggregation(unittest.TestCase):
+    @staticmethod
+    def report(repository, obligations=(), unknowns=(), heartbeat=None):
+        actionable = sum(1 for state in obligations if state in liveness.ACTIONABLE)
+        return {"schema": 1, "repository": repository, "generated_at": at(0),
+                "summary": {"obligations": len(obligations), "actionable": actionable,
+                            "degraded": bool(unknowns), "healthy": not obligations and not unknowns},
+                "heartbeat": heartbeat or {"watchdog": {"state": "healthy"},
+                                           "reconciler": {"state": "healthy"}},
+                "obligations": [{"id": f"{repository}:{index}", "repository": repository,
+                                 "state": state} for index, state in enumerate(obligations)],
+                "unknowns": list(unknowns)}
+
+    def test_registry_aggregates_and_keeps_missing_reports_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a.json").write_text(json.dumps(self.report("r0w4n/a", ["orphaned"])))
+            Path(root, "b.json").write_text(json.dumps(self.report("r0w4n/b", unknowns=["rate limited"])))
+            registry = {"consumers": [{"repository": "r0w4n/a", "report": "a.json"},
+                                      {"repository": "r0w4n/b", "report": "b.json"},
+                                      {"repository": "r0w4n/c", "report": "missing.json"}]}
+            merged = watchdog.aggregate_reports(watchdog.load_registry(registry, root))
+        self.assertEqual(merged["summary"]["repositories"], 3)
+        self.assertEqual(merged["summary"]["healthy"], 0)
+        self.assertEqual(sorted(merged["summary"]["degraded"]), ["r0w4n/b", "r0w4n/c"])
+        self.assertEqual(merged["summary"]["actionable"], 1)
+        self.assertTrue(any(row["repository"] == "r0w4n/c" and row["unknown"] == "report unavailable"
+                            for row in merged["unknowns"]))
+        self.assertIn("Cross-consumer delivery liveness",
+                      watchdog.render_aggregate_markdown(merged))
+
+    def test_registry_rejects_duplicates_and_invalid_entries(self):
+        for registry in (
+                {"consumers": [{"repository": "r0w4n/a", "report": "a.json"},
+                               {"repository": "r0w4n/a", "report": "b.json"}]},
+                {"consumers": [{"repository": "bad", "report": "a.json"}]},
+                {"consumers": [{"repository": "r0w4n/a", "report": ""}]},
+                {"consumers": ["not-an-object"]},
+                {}):
+            with self.subTest(registry=registry), self.assertRaises(ValueError):
+                watchdog.load_registry(registry)
+
+    def test_mismatched_report_repository_is_unknown(self):
+        merged = watchdog.aggregate_reports(
+            [{"repository": "r0w4n/a", "report": self.report("r0w4n/z")}])
+        self.assertTrue(any("report belongs to r0w4n/z" in row["unknown"]
+                            for row in merged["unknowns"]))
+
+    def test_heartbeat_only_collection_is_bounded(self):
+        def pages(endpoint):
+            if "delivery-watchdog" in endpoint:
+                return [{"workflow_runs": [{"updated_at": at(5)}]}]
+            if "reconcile-review" in endpoint:
+                return [{"workflow_runs": []}]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            beat = watchdog.collect_heartbeat(pages=pages)
+        self.assertEqual(beat["watchdog_last_success"], at(5))
+        self.assertIsNone(beat["reconciler_last_success"])
 
 
 class RecoveryHardening(unittest.TestCase):

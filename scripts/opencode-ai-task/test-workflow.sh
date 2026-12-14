@@ -357,6 +357,27 @@ assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports m
   'stage: merge'
 assert_in "$root/.github/workflows/adversarial-review.yml" "the review worker reconciles its execution" \
   'Reconcile independent review worker execution'
+# --- Delivery liveness watchdog ------------------------------------------------
+for wf in delivery-watchdog.yml delivery-watchdog-recovery.yml delivery-watchdog-observer.yml; do
+  assert_not_in "$root/.github/workflows/$wf" "$wf never trusts PR event payloads" \
+    'pull_request_target|github\.event\.pull_request'
+done
+assert_in "$root/.github/workflows/delivery-watchdog.yml" "the audit workflow is read-only" \
+  'issues: read'
+assert_in "$root/.github/workflows/delivery-watchdog-recovery.yml" "recovery requires explicit confirmation" \
+  '--confirm'
+assert_in "$root/.github/workflows/delivery-watchdog-recovery.yml" "recovery serialises writes per repository" \
+  'group: delivery-watchdog-writes-'
+assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer can write only its alert issue" \
+  'issues: write'
+assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer creates alerts with an explicit repository" \
+  'gh issue create --repo'
+assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the watchdog heartbeat has its own threshold" \
+  'watchdog_heartbeat_seconds'
+assert_in "$root/examples/delivery-watchdog.yml" "the audit cadence matches its heartbeat threshold" \
+  "cron: '\*/30"
+assert_not_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer cannot write contents" \
+  'contents: write'
 assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is preserved only on failure" \
   'if: failure\(\)'
 assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is short-lived" \

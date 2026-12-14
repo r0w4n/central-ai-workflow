@@ -374,13 +374,41 @@ class Lifecycle(unittest.TestCase):
             (root / "other").write_text("y\n")
             git("commit", "-qam", "unrelated")
             second = git("rev-parse", "HEAD")
+            # Issue #213: unrelated edits in the SAME file, outside the
+            # conflicting section and line shifts, must not change identity.
+            (root / "f").write_text("a\nupstream\nc\nunrelated trailing\n")
+            git("commit", "-qam", "unrelated same-file append")
+            same_file = git("rev-parse", "HEAD")
+            (root / "f").write_text("shifted\na\nupstream\nc\nunrelated trailing\n")
+            git("commit", "-qam", "unrelated same-file line shift")
+            shifted = git("rev-parse", "HEAD")
             (root / "f").write_text("a\nupstream changed\nc\n")
             git("commit", "-qam", "touches conflict")
             third = git("rev-parse", "HEAD")
             one = sync.pinned_conflict_identity(tmp, head, first, env)
             self.assertRegex(one, r"^[0-9a-f]{64}$")
             self.assertEqual(one, sync.pinned_conflict_identity(tmp, head, second, env))
+            self.assertEqual(one, sync.pinned_conflict_identity(tmp, head, same_file, env))
+            self.assertEqual(one, sync.pinned_conflict_identity(tmp, head, shifted, env))
             self.assertNotEqual(one, sync.pinned_conflict_identity(tmp, head, third, env))
+
+    def test_conflict_section_identity_is_structural_and_conservative(self):
+        first = b"<<<<<<< a\nleft\n=======\nright\n>>>>>>> b\n"
+        relabelled = b"<<<<<<< other\nleft\n=======\nright\n>>>>>>> label\nclean context\n"
+        self.assertEqual(sync.conflict_identity_content(first),
+                         sync.conflict_identity_content(relabelled))
+        self.assertNotEqual(sync.conflict_identity_content(first),
+                            sync.conflict_identity_content(first.replace(b"right", b"changed")))
+        two = first + b"middle\n" + first
+        self.assertNotEqual(sync.conflict_identity_content(first),
+                            sync.conflict_identity_content(two))
+        self.assertNotEqual(sync.conflict_identity_content(two),
+                            sync.conflict_identity_content(first + b"middle\n" + first.replace(b"left", b"L")))
+        # Ambiguous, unterminated and binary content fall back to full content.
+        for blob in (b"<<<<<<< a\nleft\n", b"\x00<<<<<<< a\nleft\n=======\nright\n>>>>>>> b\n",
+                     b"<<<<<<< a\nleft\n=======\nright\n=======\nmore\n>>>>>>> b\n"):
+            self.assertIsNone(sync.conflict_sections(blob))
+            self.assertTrue(sync.conflict_identity_content(blob).startswith(b"unparsed\0"))
 
     def test_clean_merge_uses_exact_head_and_verifies_parents(self):
         clean = {**PR, "mergeable": True, "mergeable_state": "clean"}

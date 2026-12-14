@@ -73,7 +73,8 @@ Defaults (validated, not service guarantees), overridable per caller:
 | --- | --- | --- |
 | Unacknowledged owner command | 5 min | Automation, else owner |
 | Idle admitted work / failed CI without a decision / green CI without review | 15 min | Automation |
-| Missed reconciler or watchdog heartbeat | 20 min | On-call owner / external observer |
+| Missed reconciler heartbeat | 20 min | On-call owner / external observer |
+| Missed watchdog heartbeat | 90 min (30 min cadence) | On-call owner / external monitor |
 | Unresolved stall surfaced as escalation | 60 min | Owner |
 
 Automation owns recovery and escalation while `owner="automation"`. Owner
@@ -183,6 +184,47 @@ and carries the obligation id as its idempotency key. Recovery never pushes
 code, approves a review, changes a check or merges. A failing or rate-limited
 write is reported and does not abort the audit.
 
+## Cross-consumer registry
+
+`watchdog.py aggregate --registry registry.json` combines per-consumer reports
+into one view without network access. The registry is data, not a Central
+allowlist:
+
+```json
+{"schema": 1, "consumers": [
+  {"repository": "owner/one", "report": "reports/one.json"},
+  {"repository": "owner/two", "report": "reports/two.json"}]}
+```
+
+Relative report paths resolve from `--registry-root`. A consumer with a
+missing or unreadable report appears as degraded and unhealthy with an
+explicit unknown; it is never omitted or assumed healthy. Duplicate consumers
+and invalid entries are rejected. Each report's own repository is checked
+against its registry entry.
+
+## Deployment
+
+Three independent reusable workflows, each with a caller in `examples/`:
+
+| Workflow | Trigger | Permissions |
+| --- | --- | --- |
+| `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
+| `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
+| `delivery-watchdog-recovery.yml` | Owner `workflow_dispatch` only | Issues/PRs/actions write, serialised |
+
+The audit caller never receives write permission. The recovery caller is
+deliberately not scheduled: a write pass is an explicit owner decision, and
+its workflow concurrency group serialises writes per repository. The observer
+runs on a different schedule and opens or updates exactly one actionable issue
+when a heartbeat is missed or unknown.
+
+**What is not guaranteed:** both the watchdog and the observer run on GitHub's
+scheduler. If that scheduler is out, neither can detect it. Configure an
+external monitor (for example an uptime service or GitHub status webhook) on
+the repository's Actions page or the observer issue, or accept that
+scheduler-level outages are detected only when GitHub recovers. This is an
+explicit residual gap, not a claim of end-to-end monitoring.
+
 ## Operational runbook
 
 1. **Identify an orphan.** Open the latest watchdog report or run
@@ -198,10 +240,19 @@ write is reported and does not abort the audit.
    evidence, next action and owner in the PR/issue and on the health report.
 5. **Verify recovery.** A new run or durable outcome with a later timestamp
    clears the finding; the same failure repeat does not reset the clock.
-6. **Watchdog outage.** A missed watchdog heartbeat is detected by the
-   independent self-check observer (slice 3). Without an external observer,
-   scheduler-level outage detection is explicitly not guaranteed.
+6. **Watchdog outage.** The observer workflow checks the watchdog and
+   reconciler heartbeats on a separate schedule and raises one alert issue.
+   Check that issue first; then inspect the Actions schedules and run the
+   watchdog manually. An unknown heartbeat is not health.
+7. **Cross-consumer view.** Collect each consumer's report artifact and run
+   `aggregate --registry ...`. A degraded row names the consumer and reason;
+   missing reports are never silently dropped.
+8. **Recovery.** Run the recovery caller manually with `max_writes` and an
+   optional existing dispatch workflow. It writes at most the cap and never
+   merges. Re-run the audit afterwards and confirm the obligations moved to a
+   durable outcome with a later timestamp.
 
-Rollout: audit-only first, review the report against known PRs, then enable
-recovery routing per consumer. Rollback is disabling the scheduled caller;
-the watchdog holds no state and never writes in audit mode.
+Rollout: audit-only first for at least one week, compare with known PRs and
+owner commands, then enable the observer, then use recovery manually before
+considering any schedule. Rollback is disabling the caller; the watchdog holds
+no state of its own and audit mode has no write path.
