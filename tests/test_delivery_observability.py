@@ -148,6 +148,32 @@ class ReportTests(unittest.TestCase):
                          (2, 1, 1, 1))
         self.assertEqual(row["calls_per_valid_result"], 2.0)
         self.assertEqual(row["observed_seconds"], 30.0)
+        self.assertEqual(row["denominator"], 2)
+        self.assertTrue(row["small_sample"])
+        self.assertIsNotNone(row["confidence_95"])
+        self.assertEqual(row["undated_attempts"], 1)
+        self.assertEqual(len(row["trend"]), 1)
+
+    def test_wilson_interval_is_bounded(self):
+        self.assertIsNone(compare.wilson(0, 0))
+        self.assertEqual(compare.wilson(0, 10)[0], 0.0)
+        self.assertEqual(compare.wilson(10, 10)[1], 1.0)
+        low, high = compare.wilson(5, 10)
+        self.assertLessEqual(low, high)
+        self.assertTrue(0 <= low <= 1 and 0 <= high <= 1)
+
+    def test_review_attempt_trend_is_chronological_when_dated(self):
+        log = "\n".join([
+            "2026-01-01T00:00:02Z CENTRAL_REVIEW_ATTEMPT schema=1 attempt=1 "
+            "model=m repair=false outcome=invalid",
+            "2026-01-01T00:00:01Z CENTRAL_REVIEW_ATTEMPT schema=1 attempt=2 "
+            "model=m repair=true outcome=valid",
+            "CENTRAL_REVIEW_ATTEMPT schema=1 attempt=3 model=m repair=true outcome=valid",
+        ])
+        rows = compare.parse_review_attempts(log)
+        group = compare.review_validity(rows, [])["m"]
+        self.assertEqual([row["attempt"] for row in group["trend"]], [2, 1])
+        self.assertEqual(group["undated_attempts"], 1)
 
     def test_missing_jobs_prevent_claiming_complete_totals(self):
         o = observe.Observer("implementation", 1)
