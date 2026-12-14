@@ -5,9 +5,6 @@ run-name: >-
       format('Close AI CI remediation for PR #{0}', inputs.pr_number) ||
       (github.event_name == 'issues' && format('AI task issue #{0}', github.event.issue.number)) ||
       (github.event_name == 'issue_comment' && format('AI task PR #{0}', github.event.issue.number)) ||
-      (inputs.task_mode == 'revision' && inputs.pr_number != '' && format('AI task PR #{0}', inputs.pr_number)) ||
-      (inputs.task_mode == 'remediation' && inputs.pr_number != '' && format('AI task PR #{0}', inputs.pr_number)) ||
-      (inputs.issue_number != '' && format('AI task issue #{0}', inputs.issue_number)) ||
       'OpenCode AI task' }}
 
 on:
