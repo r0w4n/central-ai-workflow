@@ -1033,11 +1033,7 @@ def publish():
         decision, work = "escalate", {}
         rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
     if decision == "revise" and previous:
-        requested = {r["criterion_id"] for r in work["requirements"]}
-        work["prior_attempts"] = [{"assessment_record_id": previous["id"], "head": previous["head"],
-                                   "criteria": [{"criterion_id": r["id"], "status": r["status"],
-                                                 "correction": r["correction"][:500]}
-                                                for r in previous["criteria"] if r["id"] in requested][:10]}]
+        work["prior_attempts"] = handoff_history(previous, work)
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
     require(same_snapshot(pr(), sha, base), "Review changed before acceptance publication")
@@ -1180,6 +1176,20 @@ def chain_decision(obj, expected_paths, round_number):
             and all(c["status"] in ("met", "advisory", "manual_required") for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}
+
+
+def handoff_history(previous, work):
+    """Bounded historical context for the criteria requested in this handoff.
+
+    Every canonical prior status is preserved (a previously met criterion may
+    now regress to unmet); the verifier maps each row back to a current
+    actionable requirement, so history never authorises work on its own.
+    """
+    requested = {r["criterion_id"] for r in work["requirements"]}
+    return [{"assessment_record_id": previous["id"], "head": previous["head"],
+             "criteria": [{"criterion_id": r["id"], "status": r["status"],
+                           "correction": r["correction"][:500]}
+                          for r in previous["criteria"] if r["id"] in requested][:10]}]
 
 
 def criterion_id(criterion):

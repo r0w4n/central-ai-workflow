@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from assessments import STATUSES as ASSESSMENT_STATUSES
 from recovery_policy import verify_origin
 
 def require(ok):
@@ -54,6 +55,7 @@ def verify(p, c, event, env, live_origin=None):
     obj = json.loads(payload)
     require(isinstance(obj, dict) and set(obj) in ({"findings", "requirements"},
             {"findings", "requirements", "prior_attempts"}))
+    historical = []
     if "prior_attempts" in obj:
         require(isinstance(obj["prior_attempts"], list) and len(obj["prior_attempts"]) <= 2)
         for attempt_record in obj["prior_attempts"]:
@@ -64,13 +66,18 @@ def verify(p, c, event, env, live_origin=None):
                     re.fullmatch(r"[0-9a-f]{40}", attempt_record["head"]) and
                     isinstance(attempt_record["criteria"], list) and len(attempt_record["criteria"]) <= 60)
             for row in attempt_record["criteria"]:
+                # History is context, not an authorisation: accept every
+                # canonical assessment status, then map each row to the
+                # current actionable requirement that justifies this handoff.
                 require(isinstance(row, dict) and set(row) == {"criterion_id", "status", "correction"} and
                         re.fullmatch(r"AC-[0-9a-f]{12}", row["criterion_id"]) and
-                        row["status"] in ("unmet", "unverified") and
+                        row["status"] in ASSESSMENT_STATUSES and
                         isinstance(row["correction"], str) and len(row["correction"]) <= 2000)
+                historical.append(row["criterion_id"])
     findings, requirements = obj["findings"], obj["requirements"]
     require(isinstance(findings, list) and isinstance(requirements, list) and
             len(findings) <= 30 and len(requirements) <= 60 and bool(findings or requirements))
+    actionable = set()
     for f in findings:
         require(isinstance(f, dict) and set(f) == {"severity", "priority", "path", "line", "evidence", "impact", "correction"} and
                 (f["priority"], f["severity"]) in (("P0", "critical"), ("P1", "high"),
@@ -91,6 +98,8 @@ def verify(p, c, event, env, live_origin=None):
             stable = "AC-" + hashlib.sha256((c["source"].strip().casefold() + "\0" +
                 " ".join(c["requirement"].split()).casefold()).encode()).hexdigest()[:12]
             require(c["criterion_id"] == stable)
+            actionable.add(stable)
+    require(set(historical) <= actionable)
 
 if __name__ == "__main__":
     try:

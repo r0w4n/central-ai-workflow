@@ -17,6 +17,8 @@ def load(name, file):
 review = load("chain_review", "scripts/adversarial-review/review.py")
 gate = load("handoff_gate", "scripts/opencode-ai-task/verify-review-handoff.py")
 HEAD, BASE = "a" * 40, "b" * 40
+CTX, POLICY, TREE = "e" * 64, "c" * 40, "d" * 40
+ISSUE_URL = "https://api.github.com/repos/r0w4n/example/issues/42"
 FINDING = {"severity": "high", "path": "a.py", "line": 1, "evidence": "bad",
            "impact": "failure", "correction": "fix"}
 CRITERION = {"requirement": "feature", "source": "issue #3", "status": "met",
@@ -194,6 +196,86 @@ class ChainTests(unittest.TestCase):
             gate.verify(p, {**c, "body": marker + "\n" + json.dumps(scoped)}, event, env)
         with self.assertRaises(ValueError):
             gate.verify(p, c, command_event, command_env, {**origin, "body": "cancel", "updated_at": "b"})
+
+    def test_handoff_history_is_canonical_and_bound_to_actionable_requirements(self):
+        statuses = ("met", "unmet", "unverified", "advisory", "manual_required",
+                    review.CLARIFICATION_STATUS)
+        prior_rows = [{**CRITERION, "requirement": f"criterion {status}", "status": status,
+                       "correction": "address it" if status in ("unmet", "manual_required") else ""}
+                      for status in statuses]
+        prior_obj = {"verdict": "changes_required", "coverage": ["a.py"],
+                     "requirements": prior_rows, "findings": [], "limitations": []}
+        body = review.assessments.record(prior_obj, "7", HEAD, BASE, CTX, POLICY, TREE, {})
+        previous = review.assessments.parse(
+            {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "issue_url": ISSUE_URL, "created_at": "a", "updated_at": "a"}, ISSUE_URL)
+        self.assertIsNotNone(previous)
+        current_rows = []
+        for row in prior_rows:
+            status = "unverified" if row["status"] == "unverified" else "unmet"
+            evidence = (f"Assessment changed: {row['status']} is now {status}."
+                        if status != row["status"] else row["evidence"])
+            current_rows.append({**row, "status": status, "evidence": evidence,
+                                 "correction": "implement the requirement"})
+        current_rows.append({**CRITERION, "requirement": "new requirement", "status": "unmet",
+                             "correction": "implement the new requirement",
+                             "evidence": "not implemented"})
+        current = review.result(json.dumps(
+            {"verdict": "pass", "coverage": ["a.py"], "requirements": current_rows,
+             "findings": [], "limitations": []}), ["a.py"])
+        review.assessments.transition(previous, current, CTX, POLICY)
+        decision, work = review.chain_decision(current, ["a.py"], 1)
+        self.assertEqual(decision, "revise")
+        work["prior_attempts"] = review.handoff_history(previous, work)
+        history = work["prior_attempts"][0]["criteria"]
+        self.assertEqual({row["status"] for row in history}, set(statuses))
+        historical = {row["criterion_id"] for row in history}
+        fresh = next(r for r in work["requirements"] if r["criterion_id"] not in historical)
+        self.assertEqual({r["status"] for r in work["requirements"]}, {"unmet", "unverified"})
+
+        env = {"PR_NUMBER": "42", "COMMENT_ID": "5", "AUTO_REVIEW_ROUND": "1",
+               "REPOSITORY": "r0w4n/example", "APPROVED_BASE_BRANCH": "main",
+               "EXPECTED_PR_AUTHOR": "central-ai-publisher[bot]", "REQUIRED_AUTHOR": "r0w4n",
+               "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "pull_request_target"}
+        p = {"number": 42, "state": "open", "merged": False,
+             "base": {"ref": "main", "sha": BASE},
+             "head": {"ref": "ai/issue-3", "repo": {"full_name": env["REPOSITORY"]}, "sha": HEAD},
+             "user": {"login": env["EXPECTED_PR_AUTHOR"]}}
+        event = {"action": "opened", "number": 42, "pull_request": {"user": p["user"]}}
+        marker = f"<!-- central-ai-chain-handoff run=10 attempt=1 round=1 head={HEAD} base={BASE} -->"
+        c = {"id": 5, "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "issue_url": ISSUE_URL, "created_at": "a", "updated_at": "a", "body": ""}
+
+        def verify(payload, **changed):
+            gate.verify(p, {**c, "body": marker + "\n" + json.dumps(payload), **changed}, event, env)
+
+        verify(work)
+        verify({"findings": [], "requirements": [fresh]})
+        verify({"findings": [{**FINDING, "priority": "P1"}], "requirements": []})
+        for payload in (
+                {**work, "prior_attempts": [{**work["prior_attempts"][0],
+                    "criteria": [{**history[0], "criterion_id": "AC-" + "0" * 12}]}]},
+                {**work, "prior_attempts": [{**work["prior_attempts"][0],
+                    "criteria": [{**history[0], "status": "resolved"}]}]},
+                {"findings": [{**FINDING, "priority": "P1"}], "requirements": [],
+                 "prior_attempts": work["prior_attempts"]},
+                {**work, "requirements": [{**work["requirements"][0], "status": "manual_required"}],
+                 "prior_attempts": [{**work["prior_attempts"][0],
+                     "criteria": [{**history[0], "criterion_id": work["requirements"][0]["criterion_id"]}]}]},
+                {**work, "requirements": [{**work["requirements"][0], "status": "unverified",
+                    "correction": "", "evidence_gap": work["requirements"][0]["evidence"],
+                    "proposed_correction": ""}],
+                 "prior_attempts": [{**work["prior_attempts"][0],
+                     "criteria": [{**history[0], "criterion_id": work["requirements"][0]["criterion_id"]}]}]}):
+            with self.assertRaises(ValueError):
+                verify(payload)
+        stale = copy.deepcopy(p)
+        stale["head"]["sha"] = "c" * 40
+        with self.assertRaises(ValueError):
+            gate.verify(stale, {**c, "body": marker + "\n" + json.dumps(work)}, event, env)
+        for changed in ({"updated_at": "b"}, {"user": {"login": "r0w4n", "type": "User"}}):
+            with self.assertRaises(ValueError):
+                verify(work, **changed)
 
     def test_workflow_has_fixed_dag_and_separate_merge_gate(self):
         workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
