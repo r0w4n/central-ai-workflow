@@ -192,28 +192,117 @@ def collect(limit=50, api=None, pages=None):
             "heartbeat": heartbeat, "unknowns": unknowns}
 
 
+WRITE_CAP = 3
+
+
 def recovery_plan(report):
-    """Bounded, idempotent actions for a later authorised writer. Never executed here."""
+    """Bounded, idempotent actions for the authorised recovery pass."""
     plan = []
     for row in report["obligations"]:
-        if row["state"] not in liveness.ACTIONABLE:
+        if row["state"] not in liveness.ACTIONABLE or row["state"] == "escalated":
             continue
         if row["kind"] == "command" and not row["eligible"]:
             action = "acknowledge-terminal-outcome"
-        elif row["state"] == "escalated":
-            action = "refresh-escalation"
+        elif row["kind"] in ("command", "pr") and row["eligible"]:
+            action = "reconcile-existing-recovery"
         else:
-            action = "escalate-or-reconcile"
-        plan.append({"obligation": row["id"], "action": action,
-                     "owner": row["owner"], "idempotency_key": row["id"],
-                     "next_action": row["next_action"]})
+            action = "escalate"
+        plan.append({"obligation": row["id"], "action": action, "kind": row["kind"],
+                     "repository": row["repository"], "number": row["number"],
+                     "owner": row["owner"], "state": row["state"],
+                     "next_action": row["next_action"], "evidence": row["evidence"],
+                     "idempotency_key": row["id"]})
     return sorted(plan, key=lambda row: row["obligation"])
+
+
+def outcome_body(row, state):
+    heading = ("AI command not executed" if state == "rejected"
+               else "AI delivery obligation: owner attention required")
+    lines = [f"<!-- central-ai-obligation-outcome obligation={row['obligation']} state={state} -->",
+             f"### {heading}", "",
+             row["next_action"] or "Inspect the delivery watchdog health report.", "",
+             f"- Obligation: `{row['obligation']}`",
+             f"- Owner: {row['owner']}",
+             f"- State observed: {row['state']}"]
+    links = [link for link in row.get("evidence") or [] if str(link).startswith("https://")]
+    if links:
+        lines += ["", "Evidence:"] + [f"- {link}" for link in links[:5]]
+    lines += ["", "This durable record is idempotent and changes no code, check or merge state."]
+    return "\n".join(lines)
+
+
+def existing_outcome(comments, obligation):
+    for comment in comments or []:
+        match = liveness.OUTCOME.match(liveness.marker(comment))
+        if match and match[1] == obligation:
+            return True
+    return False
+
+
+def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRITE_CAP):
+    """Execute at most ``max_actions`` idempotent actions.
+
+    ``read_comments``, ``write`` and ``dispatch`` are injected: the audit path
+    has no writer, and a duplicate scan is provably a no-op. The caller owns
+    repository scoping and trusted credentials.
+    """
+    done = []
+    for row in plan:
+        if len(done) >= max_actions:
+            break
+        if existing_outcome(read_comments(row), row["obligation"]):
+            continue
+        if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
+            outcome = dispatch(row)
+        else:
+            state = "rejected" if row["action"] == "acknowledge-terminal-outcome" else "escalated"
+            write(row, outcome_body(row, state))
+            outcome = f"wrote-{state}"
+        done.append({"obligation": row["obligation"], "action": row["action"],
+                     "result": outcome})
+    return done
+
+
+def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
+    """Perform the bounded plan against this repository with trusted credentials."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    cache = {}
+
+    def read_comments(row):
+        if row["repository"] != repository:
+            raise ValueError("Recovery target is outside this repository")
+        key = (row["repository"], row["number"])
+        if key not in cache:
+            cache[key] = [c for page in review.pages(
+                f"repos/{row['repository']}/issues/{row['number']}/comments?per_page=100")
+                for c in page]
+        return cache[key]
+
+    def write(row, body):
+        if row["repository"] != repository or type(row["number"]) is not int or row["number"] <= 0:
+            raise ValueError("Recovery target is outside this repository")
+        review.gh(f"repos/{row['repository']}/issues/{row['number']}/comments",
+                  "-X", "POST", "-f", "body=" + body)
+
+    dispatch = None
+    if dispatch_workflow:
+        def dispatch(row):
+            if row["repository"] != repository:
+                raise ValueError("Recovery target is outside this repository")
+            runs = workflow_runs(review.pages(
+                f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
+            if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+                return "deduplicated-active"
+            review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
+                      "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
+            return "dispatched"
+    return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="audit",
-                        choices=("audit", "heartbeat", "self-check", "recover-plan"))
+                        choices=("audit", "heartbeat", "self-check", "recover-plan", "recover"))
     parser.add_argument("--input", help="Replay a captured observation JSON instead of live reads")
     parser.add_argument("--output", help="Write the JSON report here")
     parser.add_argument("--markdown", help="Write the Markdown report here")
@@ -221,6 +310,11 @@ def main(argv=None):
     parser.add_argument("--thresholds", default="{}")
     parser.add_argument("--allow-unknown", action="store_true",
                         help="self-check: warn instead of failing when a heartbeat is unknown")
+    parser.add_argument("--confirm", action="store_true",
+                        help="recover: perform the bounded writes instead of only reporting")
+    parser.add_argument("--max-writes", type=int, default=WRITE_CAP)
+    parser.add_argument("--dispatch-workflow", default="",
+                        help="recover: existing workflow to request for eligible orphaned work")
     args = parser.parse_args(argv)
     thresholds = json.loads(args.thresholds)
     if args.mode == "heartbeat":
@@ -232,16 +326,23 @@ def main(argv=None):
         if args.output:
             Path(args.output).write_text(text + "\n", encoding="utf-8")
         return 0
+    if args.mode == "recover" and args.input:
+        raise ValueError("Recovery requires live observations")
     if args.input:
         observation = json.loads(Path(args.input).read_text(encoding="utf-8"))
         if not observation.get("now"):
             raise ValueError("Replayed observation must include now")
     else:
         observation = collect(args.limit)
-    report = liveness.audit(observation, thresholds,
-                            mode="recover-plan" if args.mode == "recover-plan" else "audit")
-    if args.mode == "recover-plan":
+    mode = "recover-plan" if args.mode in ("recover-plan", "recover") else "audit"
+    report = liveness.audit(observation, thresholds, mode=mode)
+    if args.mode in ("recover-plan", "recover"):
         report["recovery_plan"] = recovery_plan(report)
+    if args.mode == "recover" and args.confirm:
+        if not 0 < args.max_writes <= 10:
+            raise ValueError("max-writes must be between 1 and 10")
+        report["recovery_result"] = recover_live(
+            report, args.dispatch_workflow, args.max_writes)
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:

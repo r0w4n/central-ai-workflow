@@ -500,6 +500,76 @@ class Collector(unittest.TestCase):
         self.assertFalse(report["summary"]["healthy"])
 
 
+class Recovery(unittest.TestCase):
+    def test_recovery_writes_once_and_is_idempotent(self):
+        report = liveness.audit(observation(prs=[pr260()]))
+        comments = []
+
+        def write(row, body):
+            comments.append(comment(1000 + len(comments), body, 0))
+
+        plan = watchdog.recovery_plan(report)
+        self.assertEqual(len(plan), 3)
+        self.assertEqual(len(watchdog.execute_recovery(plan, lambda row: comments, write)), 3)
+        self.assertEqual(watchdog.execute_recovery(plan, lambda row: comments, write), [])
+        self.assertEqual(len(comments), 3)
+
+    def test_recovery_is_capped(self):
+        report = liveness.audit(observation(prs=[pr260()]))
+        done = watchdog.execute_recovery(watchdog.recovery_plan(report), lambda row: [],
+                                         lambda row, body: None, max_actions=1)
+        self.assertEqual(len(done), 1)
+
+    def test_recovery_dispatch_is_deduplicated(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)],
+               runs=[run(1, 20, jobs=(("review", "failure"),))], created=40, updated=20)
+        report = liveness.audit(observation(prs=[p]))
+        plan = [row for row in watchdog.recovery_plan(report)
+                if row["action"] == "reconcile-existing-recovery"]
+        self.assertTrue(plan)
+        runs, dispatched = [], []
+
+        def dispatch(row):
+            if any(r["status"] in liveness.ACTIVE_RUN for r in runs):
+                return "deduplicated-active"
+            dispatched.append(row["obligation"])
+            runs.append({"status": "queued"})
+            return "dispatched"
+
+        def execute():
+            return watchdog.execute_recovery(plan, lambda row: [], lambda row, body: None,
+                                             dispatch)[0]["result"]
+
+        self.assertEqual(execute(), "dispatched")
+        self.assertEqual(execute(), "deduplicated-active")
+        self.assertEqual(execute(), "deduplicated-active")
+        self.assertEqual(len(dispatched), 1)
+
+    def test_recover_requires_live_observations_and_confirmation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "obs.json")
+            path.write_text(json.dumps(observation()))
+            with self.assertRaisesRegex(ValueError, "live observations"):
+                watchdog.main(["recover", "--input", str(path), "--confirm"])
+        with patch.object(watchdog, "collect", return_value=observation()), \
+             patch.object(watchdog, "recover_live", return_value=[]) as recover:
+            with contextlib.redirect_stdout(io.StringIO()):
+                watchdog.main(["recover"])
+                recover.assert_not_called()
+                watchdog.main(["recover", "--confirm"])
+                recover.assert_called_once()
+
+    def test_audit_has_no_write_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "obs.json")
+            path.write_text(json.dumps(observation(prs=[pr260()])))
+            with patch.object(watchdog.review, "gh") as write, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                watchdog.main(["audit", "--input", str(path)])
+            write.assert_not_called()
+
+
 class ReportShape(unittest.TestCase):
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))
