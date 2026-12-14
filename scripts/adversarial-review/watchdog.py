@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Collect authoritative delivery evidence and run the independent liveness audit.
+
+Read-only in this slice: the watchdog never dispatches work, merges or writes.
+Recovery routing and durable acknowledgements belong to the follow-up child
+issue; ``recover-plan`` only renders the bounded plan for review.
+"""
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import liveness
+import review
+
+
+def flatten_pages(pages):
+    """Normalise ``gh api --paginate --slurp`` output, ignoring empty pages."""
+    rows = []
+    for page in pages or []:
+        if page is None:
+            continue
+        if isinstance(page, list):
+            rows.extend(page)
+        else:
+            rows.append(page)
+    return rows
+
+
+def workflow_runs(pages):
+    """Flatten the actions-runs envelope (``workflow_runs``), tolerating lists."""
+    rows = []
+    for page in pages or []:
+        if isinstance(page, dict):
+            rows.extend(page.get("workflow_runs") or [])
+        elif isinstance(page, list):
+            rows.extend(row for row in page if isinstance(row, dict))
+    return rows
+
+
+def env_json(name, default):
+    raw = os.environ.get(name)
+    return json.loads(raw) if raw else default
+
+
+def collect(limit=50, api=None, pages=None):
+    """Build one observation snapshot from authoritative GitHub reads.
+
+    ``fetch``/``api``/``pages`` are injectable for deterministic tests; the
+    production defaults are the trusted reads already used by the review stack.
+    """
+    api = api or review.api
+    pages = pages or review.pages
+    repository = os.environ["GITHUB_REPOSITORY"]
+    endpoint = "repos/" + repository
+    base = os.environ.get("APPROVED_BASE", "main")
+    owner = os.environ.get("OWNER", review.OWNER)
+    automation = os.environ.get("AUTOMATION_PR_AUTHOR", "central-ai-publisher[bot]")
+    required = env_json("REQUIRED_CHECKS", [])
+    now = datetime.now(timezone.utc)
+    unknowns = []
+    base_tip = None
+    try:
+        base_tip = api(f"{endpoint}/git/ref/heads/{base}")["object"]["sha"]
+    except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("approved base tip unavailable")
+    try:
+        prs = flatten_pages(pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100"))[:limit]
+    except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+        raise ValueError("Pull request discovery failed: " + review.diagnostic(exc))
+    if len(prs) >= limit:
+        unknowns.append(f"pull request discovery truncated at {limit}")
+    recent_runs = []
+    try:
+        recent_runs = workflow_runs(pages(
+            f"{endpoint}/actions/runs?per_page=100&exclude_pull_requests=false"))
+    except (ValueError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("workflow run index unavailable")
+    runs_by_id = {str(run.get("id")): run for run in recent_runs}
+    observed = []
+    for pr in prs:
+        number = pr.get("number")
+        head = (pr.get("head") or {}).get("sha")
+        row = {**pr, "comments": [], "runs": [], "checks": []}
+        try:
+            row["comments"] = flatten_pages(pages(
+                f"{endpoint}/issues/{number}/comments?per_page=100"))
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            unknowns.append(f"comments unavailable for PR #{number}")
+        trusted = liveness.trusted_comments(row["comments"], repository, number)
+        linked = liveness.linked_run_ids(trusted)
+        for run_id in sorted(linked, key=int)[:20]:
+            if run_id in runs_by_id:
+                row["runs"].append(runs_by_id[run_id])
+                continue
+            try:
+                row["runs"].append(api(f"{endpoint}/actions/runs/{run_id}"))
+            except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"run {run_id} unavailable for PR #{number}")
+        row["runs"] += [run for run in recent_runs
+                        if run not in row["runs"]
+                        and (run.get("head_sha") == head
+                             or number in {r.get("number") for r in run.get("pull_requests") or []
+                                           if isinstance(r, dict)})]
+        if head:
+            try:
+                row["checks"] = flatten_pages(pages(
+                    f"{endpoint}/commits/{head}/check-runs?per_page=100&filter=latest"))
+                if row["checks"] and isinstance(row["checks"][0], dict) and "check_runs" in row["checks"][0]:
+                    row["checks"] = [check for page in row["checks"] for check in page["check_runs"]]
+            except (ValueError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"check runs unavailable for PR #{number}")
+        match = liveness.AI_BRANCH.fullmatch((pr.get("head") or {}).get("ref") or "")
+        if match:
+            try:
+                row["linked_issue"] = api(f"{endpoint}/issues/{match[1]}")
+            except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"linked issue unavailable for PR #{number}")
+        if base_tip and (pr.get("base") or {}).get("sha") != base_tip:
+            row["behind_base"] = True
+        if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
+            row["conflict"] = True
+        observed.append(row)
+    issues = []
+    try:
+        issues = [issue for issue in flatten_pages(pages(
+            f"{endpoint}/issues?labels=ai-task&state=open&per_page=100"))
+            if not issue.get("pull_request")]
+    except (ValueError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("ai-task issue discovery unavailable")
+    heartbeat = {}
+    for name, key, workflow in (
+            ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
+            ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
+        try:
+            runs = workflow_runs(pages(
+                f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1"))
+            heartbeat[key] = runs[0].get("updated_at") if runs else None
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            heartbeat[key] = None
+    return {"repository": repository, "owner": owner, "automation_author": automation,
+            "approved_base": base, "base_tip": base_tip, "required_checks": required,
+            "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
+            "heartbeat": heartbeat, "unknowns": unknowns}
+
+
+def recovery_plan(report):
+    """Bounded, idempotent actions for a later authorised writer. Never executed here."""
+    plan = []
+    for row in report["obligations"]:
+        if row["state"] not in liveness.ACTIONABLE:
+            continue
+        if row["kind"] == "command" and not row["eligible"]:
+            action = "acknowledge-terminal-outcome"
+        elif row["state"] == "escalated":
+            action = "refresh-escalation"
+        else:
+            action = "escalate-or-reconcile"
+        plan.append({"obligation": row["id"], "action": action,
+                     "owner": row["owner"], "idempotency_key": row["id"],
+                     "next_action": row["next_action"]})
+    return sorted(plan, key=lambda row: row["obligation"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", default="audit",
+                        choices=("audit", "heartbeat", "self-check", "recover-plan"))
+    parser.add_argument("--input", help="Replay a captured observation JSON instead of live reads")
+    parser.add_argument("--output", help="Write the JSON report here")
+    parser.add_argument("--markdown", help="Write the Markdown report here")
+    parser.add_argument("--limit", type=int, default=50)
+    parser.add_argument("--thresholds", default="{}")
+    parser.add_argument("--allow-unknown", action="store_true",
+                        help="self-check: warn instead of failing when a heartbeat is unknown")
+    args = parser.parse_args(argv)
+    thresholds = json.loads(args.thresholds)
+    observation = (json.loads(Path(args.input).read_text(encoding="utf-8"))
+                   if args.input else collect(args.limit))
+    if args.mode == "heartbeat":
+        payload = {"component": "delivery-watchdog", "status": "success",
+                   "at": liveness.iso(datetime.now(timezone.utc)),
+                   "run": os.environ.get("GITHUB_RUN_ID")}
+        text = json.dumps(payload, indent=2, sort_keys=True)
+        print(text)
+        if args.output:
+            Path(args.output).write_text(text + "\n", encoding="utf-8")
+        return 0
+    report = liveness.audit(observation, thresholds,
+                            mode="recover-plan" if args.mode == "recover-plan" else "audit")
+    if args.mode == "recover-plan":
+        report["recovery_plan"] = recovery_plan(report)
+    text = json.dumps(report, indent=2, sort_keys=True)
+    print(text)
+    if args.output:
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    if args.markdown:
+        Path(args.markdown).write_text(liveness.render_markdown(report), encoding="utf-8")
+    if args.mode == "self-check":
+        states = {name: beat["state"] for name, beat in report["heartbeat"].items()}
+        if "missed" in states.values():
+            print("Heartbeat missed: " + json.dumps(states), file=sys.stderr)
+            return 1
+        if "unknown" in states.values() and not args.allow_unknown:
+            print("Heartbeat unknown (not evidence of health): " + json.dumps(states), file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as exc:
+        print("Delivery watchdog failed:", review.diagnostic(exc), file=sys.stderr)
+        sys.exit(1)
