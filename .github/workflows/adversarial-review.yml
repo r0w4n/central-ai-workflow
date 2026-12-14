@@ -415,9 +415,10 @@ jobs:
               validation_status=$?
             fi
             # The validator emits static, sanitized diagnostics, never model text.
-            # Reject unexpected multiline output rather than replaying a traceback.
+            # Keep only the first line of multiline output, then accept it only
+            # if it is the safe diagnostic prefix; never replay a traceback.
+            validation_error="${validation_error%%$'\n'*}"
             case "$validation_error" in
-              *$'\n'*) validation_error='' ;;
               "Review operation failed: "*) ;;
               *) validation_error='' ;;
             esac
