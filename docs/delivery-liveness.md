@@ -160,6 +160,28 @@ without performing it. `heartbeat` emits the current watchdog beat.
 `self-check` exits 1 on a missed heartbeat and 2 on an unknown one unless
 `--allow-unknown` is set; unknown is explicitly not evidence of health.
 
+## Bounded recovery
+
+`recover` is the only mode with a write path, and it requires live observations
+(never a replayed file) plus `--confirm`. Without confirmation it is a plan.
+With confirmation it executes at most `--max-writes` actions (default 3, hard
+maximum 10):
+
+- Post one durable outcome record for an ineligible or orphaned owner command
+  (`central-ai-obligation-outcome`), so the command is no longer silent.
+- Post one escalation record for other actionable obligations that cannot be
+  reconciled (`central-ai-obligation-escalated`).
+- Optionally request an existing recovery workflow (`--dispatch-workflow`) for
+  eligible orphaned review work. Dispatch is skipped while that workflow has an
+  active run, so duplicate scans cannot create a retry storm; the workflow then
+  revalidates provenance, holds, approvals and checks under its own policy.
+
+Every write is re-checked against the live comment list immediately before it
+is posted, must target the audited repository and a positive PR/issue number,
+and carries the obligation id as its idempotency key. Recovery never pushes
+code, approves a review, changes a check or merges. A failing or rate-limited
+write is reported and does not abort the audit.
+
 ## Operational runbook
 
 1. **Identify an orphan.** Open the latest watchdog report or run
