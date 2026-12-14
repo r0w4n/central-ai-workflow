@@ -25,7 +25,7 @@ an equal delivery outcome; a graph build alone is not evidence of value.
 | Complexity metadata (`ai-task-config complexity`) | Keep | Every complexity currently selects the same approved model. Removing the parsed contract would break existing issues; make it meaningful only with a deliberate model-policy change and migration. |
 | Legacy caller inputs (for example `draft`) | Keep | Existing consumer callers still pass them. Removal requires a deprecation window and coordinated caller updates. |
 | Central Graphify opt-in | Keep, off by default | Reversible capability with documented cost; no rollout. |
-| Self-hosting bootstrap (#58/#63) | Reject | Central maintenance must remain independent of the automation being repaired. |
+| Self-hosting bootstrap (#58/#63) | Superseded by #237 | The owner authorised staged autonomous self-maintenance behind independently enforced release gates. #58/#63 remain historical evidence that self-hosting must not depend on the automation being repaired. See [central-maintenance.md](central-maintenance.md). |
 
 ## Not done
 

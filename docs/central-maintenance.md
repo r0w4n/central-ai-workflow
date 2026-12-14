@@ -1,0 +1,174 @@
+# Central self-maintenance
+
+This document defines how Central AI Workflow maintains itself. It records the
+owner authorisation in [#237](https://github.com/r0w4n/central-ai-workflow/issues/237),
+the trust boundaries, the staged rollout, the one-time setup and the recovery
+path. It supersedes the earlier no-self-hosting decision recorded for
+[#58](https://github.com/r0w4n/central-ai-workflow/issues/58) in
+[automation-scope.md](automation-scope.md).
+
+## Authorisation and scope
+
+The product owner has authorised autonomous Central maintenance and protected
+automatic merging **after independently enforced release gates**. This changes
+the target policy, not the current protection of the bootstrap itself:
+
+- The bootstrap pull request is still an ordinary protected Central change and
+  requires owner approval.
+- Automatic merging stays disabled until the trust, review and recovery gates
+  have been demonstrated on hosted runs. The current callers pass
+  `auto_merge: false`.
+- Authorisation never permits bypassing branch protection, disabling checks,
+  broadening credentials, or letting candidate code approve or merge itself.
+
+## Trust model
+
+Central is both the consumer and the provider of its delivery automation. The
+separation that makes self-maintenance safe is between the **trusted
+orchestration revision** and the **candidate revision**:
+
+| Concern | Trusted side | Candidate side |
+| --- | --- | --- |
+| Workflow and scripts | Default branch `main`, resolved by GitHub as `job.workflow_sha` | The `ai/issue-N` branch checked out for the agent |
+| Trigger events | `issues`, `issue_comment`, `workflow_run`, `schedule`, `push`, `workflow_dispatch` - all run default-branch workflow code | Never `pull_request`/`pull_request_target` for an AI caller |
+| Credentials | Authorisation, publication and merge jobs only | The agent workspace never receives a merge or release credential |
+| Merge decision | Separate trusted gate after exact-head CI, independent review and native protection | No agent can approve its own work or merge |
+
+Self-hosted callers reference reusable workflows with local paths
+(`./.github/workflows/...`). Because every trigger that starts an AI caller runs
+from the default branch, the reusable workflow is always the trusted `main`
+revision. The agent then works in a separate checkout of the candidate branch.
+Static tests in `tests/test_central_maintenance.py` reject a caller that adds a
+candidate-ref trigger, a remote mutable reference, inherited secrets or
+`auto_merge: true` during the bootstrap.
+
+## Installed callers
+
+The first bootstrap slice installs the same caller set documented for a
+consumer in [onboarding.md](onboarding.md), with Central-specific filenames:
+
+| Central caller | Reusable workflow | Purpose |
+| --- | --- | --- |
+| `central-ai-task.yml` | `opencode-ai-task.yml` | Issue implementation, PR revision and CI remediation |
+| `central-ai-review.yml` | `bounded-review.yml` (+ advisory `adversarial-review.yml`) | Bounded independent review and revision chain |
+| `central-ai-reconciliation.yml` | `reconcile-review.yml` | Missed-event recovery and native statuses |
+| `central-ai-branch-sync.yml` | `sync-ready-prs.yml` | Base synchronisation and conflict handoff |
+| `central-ai-ci-remediation.yml` | `ci-remediation.yml`, `opencode-ai-task.yml`, `reconcile-review.yml` | CI-failure routing and green-episode closure |
+
+The callers deliberately use different filenames from the reusable workflows
+they call. `caller_workflow` and `review_router` inputs point at the central
+caller names, not the reusable workflow names.
+
+## Required checks
+
+Every caller that declares check names uses the same list, and it must equal the
+contexts required by the `Protect main - central workflow` ruleset:
+
+```json
+["review-policy", "OpenCode AI task security regression tests"]
+```
+
+`review-policy` runs the Python regression suite; `OpenCode AI task security
+regression tests` runs the shell/actionlint suite. A change to either workflow
+display name or job name requires updating the ruleset **and** all three
+callers in one reviewed change; the static test catches caller drift, not a
+stale ruleset.
+
+## Staged rollout
+
+| Stage | Deliverable | Gate to the next stage |
+| --- | --- | --- |
+| 1 (this slice) | Self-hosted delivery callers, review-only; no autonomous merge | Hosted issue -> draft PR -> CI -> independent review -> handover on a real Central issue |
+| 2 | Backlog admission and bounded scheduler: claim exactly once, prioritise defects and dependencies, deduplicate against open issues/PRs | Deterministic selection and fault-injection tests; no duplicate or invented work across restarts |
+| 3 | Independently enforced release validation and known-good promotion/recovery | A defective candidate cannot weaken its own gates; hosted recovery from an isolated environment |
+| 4 | Liveness integration, evidence-backed maintenance admission and autonomous merge | Full hosted maintenance cycles across multiple issues; owner veto preserved |
+
+Until stage 4 is validated, the owner still merges Central AI pull requests.
+That residual manual step is an unmet acceptance criterion of #237, not a
+claimed autonomous capability.
+
+## One-time setup (authorised maintainer)
+
+These are repository settings, not code:
+
+1. **GitHub App.** Install the publication App on this repository with
+   Contents (read/write), Pull requests (read/write), Issues (read/write) and
+   Actions (read/write), then add `APP_ID` and `APP_PRIVATE_KEY` as repository
+   secrets. `OPENCODE_GO_API_KEY` is already present. The App bot login used by
+   the callers is `central-ai-publisher[bot]`; substitute it consistently if a
+   different App is installed.
+2. **Actions settings.** Confirm Actions are enabled and the repository's
+   default `GITHUB_TOKEN` permission is least privilege. The App token, not the
+   default token, performs publication and merge writes.
+3. **Labels.** `ai-task` authorises implementation and `ai-no-merge` is the
+   owner hold. Only the owner applies `ai-task` to an issue in this bootstrap.
+4. **Protection.** Keep the `main` ruleset: pull request required, strict
+   required checks, no force push or deletion, squash merge. Do not add an App
+   bypass. Native auto-merge capability is not required while the trusted merge
+   gate is used.
+5. **Hosted trial.** Use a small owner-authored issue, inspect the exact head
+   and base, check-run names, review acceptance record and handover. A green
+   Actions run alone is not evidence of delivery.
+
+## Operating model
+
+During stage 1, the owner interaction is: author or select an issue, apply
+`ai-task` once, and respond to an explicit review or product question. Central
+creates the draft PR, implements, validates, reviews and hands over. The owner
+merges under protection.
+
+The target after stage 4 is that Central owns routine backlog management:
+discover eligible issues, deduplicate, prioritise outages and reliability
+defects, claim exactly once, and advance after completion or a recorded blocked
+disposition. Explicit holds, vetoes and product decisions remain the owner's.
+
+## Holds, veto and failure handling
+
+- `ai-no-merge` on the issue or PR is a live hold; remove it only when delivery
+  is intended.
+- A draft PR, outstanding human change request, stale review, moved base or
+  unresolved conflict keeps the PR unmerged.
+- Repeated identical failures are bounded and escalated with evidence rather
+  than retried forever.
+- Invalid, missing, stale or forged evidence fails closed.
+
+## Recovery and rollback
+
+The bootstrap has no dedicated recovery workflow yet; stage 3 adds a
+known-good promotion path. Current recovery is deliberately ordinary:
+
+1. **Stop the loop:** disable the affected caller workflow (`gh workflow
+   disable <caller>`) or apply `ai-no-merge` / close the PR. Workflows on `main`
+   remain the trusted revision.
+2. **Inspect:** read the delivery status, the review claim and acceptance
+   record, check runs on the exact head, and the linked issue timeline. The
+   delivery watchdog reports orphaned or stalled obligations.
+3. **Resume safely:** fix the reviewed input, synchronise the branch, or post a
+   new owner command. Do not replay a coding handoff or bypass checks.
+4. **Roll back:** revert the offending Central change through a reviewed PR.
+   Consumers that pin an immutable Central SHA are unaffected until they
+   update. Never force-push `main`.
+5. **Recover the automation itself:** if the merged automation is defective,
+   dispatch the known-good revision explicitly (`gh workflow run <caller>
+   --ref <known-good-tag-or-branch>`) only after verifying that ref, or use an
+   independently operated maintainer. Stage 3 must automate this without
+   depending on the candidate release functioning.
+
+## Observability
+
+Each work item keeps its correlation identity (issue/PR number, exact head and
+base, workflow run), current state, significant transitions, review and test
+evidence, elapsed time, bounded recovery attempts, next action and terminal
+reason. The existing delivery status, review handover and liveness watchdog
+provide this evidence; this bootstrap adds no second state store.
+
+## Known limitations at this stage
+
+- No hosted Central issue has yet been processed by these callers.
+- The App secrets and installation may be absent; the callers fail closed
+  until the owner completes setup.
+- `auto_merge` remains false and the owner still merges.
+- Backlog scheduling, evidence-backed admission, release promotion/recovery
+  and liveness integration are later stages.
+- The two existing test workflows are the only Central CI; there is no hosted
+  end-to-end consumer validation in this slice.

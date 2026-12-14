@@ -1,0 +1,144 @@
+"""Static invariants for Central's self-hosted maintenance callers (#237).
+
+These are deterministic policy tests. They do not prove a hosted lifecycle;
+they reject configurations that would let candidate code become the trusted
+orchestration revision, enable unattended merge before validation, or drift
+from the repository's required check names.
+"""
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+CALLERS = sorted(WORKFLOWS.glob("central-ai-*.yml"))
+AUTOMATION_AUTHOR = "central-ai-publisher[bot]"
+# Must equal the ruleset's required check contexts on main.
+REQUIRED_CHECKS = ["review-policy", "OpenCode AI task security regression tests"]
+EXPECTED_CALLERS = {
+    "central-ai-task.yml",
+    "central-ai-review.yml",
+    "central-ai-reconciliation.yml",
+    "central-ai-branch-sync.yml",
+    "central-ai-ci-remediation.yml",
+}
+
+
+def read(path):
+    return Path(path).read_text()
+
+
+def workflow_name(text):
+    match = re.search(r"^name:\s*(.+)$", text, re.M)
+    return match[1].strip() if match else None
+
+
+def declared(text, key):
+    values = re.findall(rf"^\s+{re.escape(key)}:\s*(.+)$", text, re.M)
+    return [value.strip().strip("'\"") for value in values]
+
+
+def triggers(text):
+    names = set()
+    inside = False
+    for line in text.splitlines():
+        if re.match(r"^on:\s*$", line):
+            inside = True
+            continue
+        if inside and line and not line.startswith(" "):
+            break
+        if inside:
+            match = re.match(r"^  ([a-z_]+):", line)
+            if match:
+                names.add(match[1])
+    return names
+
+
+def workflow_run_names(text):
+    names = []
+    for value in declared(text, "workflows"):
+        if value.startswith("[") and value.endswith("]"):
+            names.extend(item.strip().strip("'\"")
+                         for item in value[1:-1].split(",") if item.strip())
+    return names
+
+
+def required_checks(text):
+    for value in re.findall(r"^\s+required_checks:\s*'(.*)'\s*$", text, re.M):
+        return json.loads(value)
+    return None
+
+
+class CentralSelfMaintenanceCallers(unittest.TestCase):
+    def test_the_expected_caller_set_exists(self):
+        self.assertEqual({path.name for path in CALLERS}, EXPECTED_CALLERS)
+
+    def test_callers_never_trigger_on_candidate_pull_request_events(self):
+        # A pull_request/pull_request_target trigger would resolve the reusable
+        # workflow from the candidate ref instead of trusted main.
+        for caller in CALLERS:
+            with self.subTest(caller=caller.name):
+                found = triggers(read(caller))
+                self.assertTrue(found)
+                self.assertNotIn("pull_request", found)
+                self.assertNotIn("pull_request_target", found)
+
+    def test_reusable_workflows_are_local_and_exist(self):
+        for caller in CALLERS:
+            with self.subTest(caller=caller.name):
+                uses = re.findall(r"^    uses:\s*(\S+)$", read(caller), re.M)
+                self.assertTrue(uses)
+                for reference in uses:
+                    match = re.fullmatch(
+                        r"\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)", reference)
+                    self.assertIsNotNone(
+                        match, f"unexpected reusable workflow reference {reference}")
+                    self.assertTrue((WORKFLOWS / match[1]).exists(), match[1])
+
+    def test_bootstrap_never_enables_auto_merge(self):
+        # Enabling this requires a separate reviewed change with hosted
+        # evidence that the release gates cannot be weakened by the candidate.
+        for caller in CALLERS:
+            with self.subTest(caller=caller.name):
+                self.assertNotIn("true", declared(read(caller), "auto_merge"))
+
+    def test_required_checks_agree_and_are_produced_centrally(self):
+        declared_sets = {}
+        for caller in CALLERS:
+            checks = required_checks(read(caller))
+            if checks is not None:
+                declared_sets[caller.name] = checks
+        self.assertEqual(len(declared_sets), 3)
+        for name, checks in declared_sets.items():
+            with self.subTest(caller=name):
+                self.assertEqual(checks, REQUIRED_CHECKS)
+        corpus = "\n".join(read(path) for path in WORKFLOWS.glob("*.yml"))
+        for check in REQUIRED_CHECKS:
+            self.assertIn(check, corpus)
+
+    def test_automation_author_is_consistent(self):
+        authors = {value for caller in CALLERS
+                   for value in declared(read(caller), "automation_pr_author")}
+        self.assertEqual(authors, {AUTOMATION_AUTHOR})
+
+    def test_referenced_workflow_names_exist(self):
+        display_names = {workflow_name(read(path)) for path in WORKFLOWS.glob("*.yml")}
+        file_names = {path.name for path in WORKFLOWS.glob("*.yml")}
+        self.assertIsNotNone(display_names - {None})
+        for caller in CALLERS:
+            text = read(caller)
+            with self.subTest(caller=caller.name):
+                for name in workflow_run_names(text):
+                    self.assertIn(name, display_names, name)
+                for name in declared(text, "caller_workflow") + declared(text, "review_router"):
+                    self.assertIn(name, file_names, name)
+
+    def test_callers_do_not_inherit_secrets(self):
+        for caller in CALLERS:
+            with self.subTest(caller=caller.name):
+                self.assertNotIn("secrets: inherit", read(caller))
+
+
+if __name__ == "__main__":
+    unittest.main()

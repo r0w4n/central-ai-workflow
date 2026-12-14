@@ -43,3 +43,7 @@ For a quick rollback, pin all related consumer callers to the previous reviewed
 central commit SHA in one PR. Tags are optional human-readable anchors only;
 never treat a mutable tag as an immutable release. Reverting central `main`
 through a reviewed PR is the alternative, never a force push.
+
+Central's own self-hosted callers follow the staged rollout in
+[central-maintenance.md](central-maintenance.md). Do not enable `auto_merge` for
+them without its hosted gate and recovery evidence.

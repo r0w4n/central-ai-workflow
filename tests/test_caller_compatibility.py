@@ -84,5 +84,54 @@ jobs:
                           "\n".join(compat.check(ROOT, path)))
 
 
+    def test_central_callers_match_local_interfaces(self):
+        callers = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        self.assertTrue(callers)
+        problems = [problem for caller in callers
+                    for problem in compat.check(ROOT, caller)]
+        self.assertEqual(problems, [])
+
+    def test_local_reference_outside_central_workflows_is_ignored(self):
+        caller = """name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    uses: ./.github/workflows/bounded-review.yml
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".github/workflows/caller.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text(caller)
+            self.assertEqual(compat.check(ROOT, path), [])
+
+    def test_local_reference_resolves_against_central_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github/workflows"
+            workflows.mkdir(parents=True)
+            target = workflows / "target.yml"
+            target.write_text("""on:
+  workflow_call:
+    inputs:
+      x:
+        required: true
+""")
+            caller = workflows / "caller.yml"
+            caller.write_text("""name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    uses: ./.github/workflows/target.yml
+    with:
+      x: value
+""")
+            self.assertEqual(compat.check(root, caller), [])
+            target.unlink()
+            self.assertIn("unknown reusable workflow target.yml",
+                          "\n".join(compat.check(root, caller)))
+
+
 if __name__ == "__main__":
     unittest.main()

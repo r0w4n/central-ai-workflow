@@ -18,6 +18,8 @@ from pathlib import Path
 
 CENTRAL = re.compile(
     r"^r0w4n/central-ai-workflow/\.github/workflows/([A-Za-z0-9_.-]+\.yml)@(\S+)$")
+# A reusable workflow in the same repository is referenced as a local path.
+LOCAL = re.compile(r"^\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)$")
 LEVEL = {"none": 0, "read": 1, "write": 2}
 SHA = re.compile(r"[0-9a-f]{40}")
 NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
@@ -176,15 +178,25 @@ def check(central_root, caller):
     problems = []
     job_outputs = {}
     for job in job_blocks(lines, jobs_index):
-        match = CENTRAL.fullmatch(job["uses"] or "")
-        if not match:
+        uses = job["uses"] or ""
+        match = CENTRAL.fullmatch(uses)
+        local = LOCAL.fullmatch(uses)
+        if local:
+            # Local references only mean Central's own reusable workflow when
+            # the caller itself is a Central workflow. In a consumer checkout
+            # the same path would resolve to the consumer's file, so ignore it.
+            if Path(caller).resolve().parent != (root / ".github/workflows").resolve():
+                continue
+            target = root / ".github/workflows" / local[1]
+        elif match:
+            reference = match[2]
+            if reference != "main" and not SHA.fullmatch(reference):
+                problems.append(f"{caller}::{job['name']}: central ref must be protected main or a full commit SHA, got {reference}")
+            target = root / ".github/workflows" / match[1]
+        else:
             continue
-        reference = match[2]
-        if reference != "main" and not SHA.fullmatch(reference):
-            problems.append(f"{caller}::{job['name']}: central ref must be protected main or a full commit SHA, got {reference}")
-        target = root / ".github/workflows" / match[1]
         if not target.exists():
-            problems.append(f"{caller}::{job['name']}: unknown reusable workflow {match[1]}")
+            problems.append(f"{caller}::{job['name']}: unknown reusable workflow {target.name}")
             continue
         interface = call_interface(target)
         job_outputs[job["name"]] = interface["outputs"]
