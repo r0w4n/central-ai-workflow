@@ -361,9 +361,10 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                               "unacknowledged", now, command["created_at"], command["created_at"],
                               blocker("unknown", "No workflow run or durable acknowledgement", evidence),
                               "Automation: acknowledge the command and start or reject it explicitly.",
-                              evidence=evidence)
+                              eligible=eligible, evidence=evidence)
         return obligation(obligation_id, "command", repository, pr["number"], "waiting",
-                          now, command["created_at"], command["created_at"], evidence=evidence,
+                          now, command["created_at"], command["created_at"],
+                          eligible=eligible, evidence=evidence,
                           detail="Within command acknowledgement threshold")
     if idle > thresholds["work_idle_seconds"]:
         return obligation(obligation_id, "command", repository, pr["number"], "stalled",
