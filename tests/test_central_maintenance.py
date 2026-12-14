@@ -22,7 +22,11 @@ EXPECTED_CALLERS = {
     "central-ai-reconciliation.yml",
     "central-ai-branch-sync.yml",
     "central-ai-ci-remediation.yml",
+    "central-ai-scheduler.yml",
 }
+# Callers that delegate to a Central reusable workflow. The scheduler runs
+# Central's own pure selection and admission scripts instead.
+REUSABLE_CALLERS = EXPECTED_CALLERS - {"central-ai-scheduler.yml"}
 
 
 def read(path):
@@ -85,7 +89,8 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
                 self.assertNotIn("pull_request_target", found)
 
     def test_reusable_workflows_are_local_and_exist(self):
-        for caller in CALLERS:
+        for name in sorted(REUSABLE_CALLERS):
+            caller = WORKFLOWS / name
             with self.subTest(caller=caller.name):
                 uses = re.findall(r"^    uses:\s*(\S+)$", read(caller), re.M)
                 self.assertTrue(uses)

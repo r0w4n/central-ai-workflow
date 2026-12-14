@@ -135,6 +135,27 @@ scenario="rejected: trusted resume is not accepted for a non-dispatch trigger"
 GATE_SENDER='github-actions[bot]' GATE_TRUSTED_RESUME=true \
   GATE_AUTOMATION_ACTOR='github-actions[bot]' run_gate deny
 
+# --- Trusted admission dispatch (Central self-maintenance, #237) ----------------
+scenario="allowed: admitted dispatch by the automation with a verified claim"
+GATE_TRIGGER=dispatch GATE_ISSUE_STATUS_CATEGORY=backlog GATE_SENDER='github-actions[bot]' \
+  GATE_ADMISSION_VERIFIED=true GATE_AUTOMATION_ACTOR='github-actions[bot]' \
+  GATE_HAS_AI_LABEL=true run_gate allow
+
+scenario="rejected: admitted dispatch without the live ai-task label"
+GATE_TRIGGER=dispatch GATE_SENDER='github-actions[bot]' \
+  GATE_ADMISSION_VERIFIED=true GATE_AUTOMATION_ACTOR='github-actions[bot]' \
+  GATE_HAS_AI_LABEL=false run_gate deny
+
+scenario="rejected: admission claim from an unapproved actor"
+GATE_TRIGGER=dispatch GATE_SENDER=someone-else \
+  GATE_ADMISSION_VERIFIED=true GATE_AUTOMATION_ACTOR='github-actions[bot]' \
+  GATE_HAS_AI_LABEL=true run_gate deny
+
+scenario="rejected: admission is not accepted for a non-dispatch trigger"
+GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_SENDER='github-actions[bot]' \
+  GATE_ADMISSION_VERIFIED=true GATE_AUTOMATION_ACTOR='github-actions[bot]' \
+  GATE_HAS_AI_LABEL=true run_gate deny
+
 # Label-based implementation: verify the event and current label independently.
 scenario="allowed: authorised user adds ai-task label"
 GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=true run_gate allow

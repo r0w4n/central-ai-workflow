@@ -1,0 +1,64 @@
+name: Central AI backlog scheduler
+
+# Self-hosted backlog ownership for Central (#237). Selection is deterministic
+# (scripts/central-maintenance/schedule.py); admission binds the live issue
+# snapshot and is revalidated by the task workflow before any agent starts.
+# Scheduled and event-driven runs stay disabled until the owner sets the
+# CENTRAL_MAINTENANCE_ENABLED repository variable; a manual dispatch works
+# immediately and defaults to a dry run.
+on:
+  schedule:
+    # Bounded reconciliation; normal advancement is event driven.
+    - cron: '*/15 * * * *'
+  workflow_run:
+    # Advance the backlog after a task or review finishes.
+    workflows: [Central AI task, Central AI review]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report the decision without admitting or dispatching work
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: central-ai-scheduler
+  cancel-in-progress: false
+  queue: single
+
+jobs:
+  schedule:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || vars.CENTRAL_MAINTENANCE_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Check out trusted Central automation
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select and admit the next authorised item
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = true ]; then
+            python3 scripts/central-maintenance/scheduler.py run --markdown | tee -a "${GITHUB_STEP_SUMMARY}"
+          else
+            python3 scripts/central-maintenance/scheduler.py run --markdown --apply \
+              --run-id "${RUN_ID}" --run-url "${RUN_URL}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          fi
