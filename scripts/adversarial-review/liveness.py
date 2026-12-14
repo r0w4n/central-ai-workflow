@@ -15,7 +15,7 @@ from recovery_policy import remediation_active
 THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
     "work_idle_seconds": 15 * 60,
-    "reconciler_heartbeat_seconds": 20 * 60,
+    "reconciler_heartbeat_seconds": 65 * 60,
     "watchdog_heartbeat_seconds": 90 * 60,
     "surface_stall_seconds": 60 * 60,
 }

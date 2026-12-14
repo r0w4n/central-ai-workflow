@@ -376,6 +376,12 @@ assert_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the watchdog
   'watchdog_heartbeat_seconds'
 assert_in "$root/examples/delivery-watchdog.yml" "the audit cadence matches its heartbeat threshold" \
   "cron: '\*/30"
+assert_not_in "$root/examples/delivery-watchdog-observer.yml" "the observer example passes only declared inputs" \
+  'stale_seconds: 1200'
+assert_in "$root/examples/delivery-watchdog-observer.yml" "the observer thresholds exceed their cadences" \
+  'reconciler_stale_seconds: 3900'
+assert_in "$root/.github/workflows/delivery-watchdog.yml" "the audit workflow accepts caller heartbeat names" \
+  'reconciler_workflow:'
 assert_not_in "$root/.github/workflows/delivery-watchdog-observer.yml" "the observer cannot write contents" \
   'contents: write'
 assert_in "$root/.github/workflows/adversarial-review.yml" "rejected review output is preserved only on failure" \

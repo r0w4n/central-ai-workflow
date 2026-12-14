@@ -73,7 +73,7 @@ Defaults (validated, not service guarantees), overridable per caller:
 | --- | --- | --- |
 | Unacknowledged owner command | 5 min | Automation, else owner |
 | Idle admitted work / failed CI without a decision / green CI without review | 15 min | Automation |
-| Missed reconciler heartbeat | 20 min | On-call owner / external observer |
+| Missed reconciler heartbeat | 65 min (hourly sweep default; tighten for event-driven callers) | On-call owner / external observer |
 | Missed watchdog heartbeat | 90 min (30 min cadence) | On-call owner / external monitor |
 | Unresolved stall surfaced as escalation | 60 min | Owner |
 
@@ -210,7 +210,7 @@ Three independent reusable workflows, each with a caller in `examples/`:
 | --- | --- | --- |
 | `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
-| `delivery-watchdog-recovery.yml` | Owner `workflow_dispatch` only | Issues/PRs/actions write, serialised |
+| `delivery-watchdog-recovery.yml` | Owner `workflow_dispatch` only | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
 
 The audit caller never receives write permission. The recovery caller is
 deliberately not scheduled: a write pass is an explicit owner decision, and
