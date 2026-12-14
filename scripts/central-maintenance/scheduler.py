@@ -111,7 +111,8 @@ def collect(repository, now, runner=gh):
             "issues": issues}
 
 
-def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh):
+def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
+          delivery_ref="main"):
     payload = admission.make_payload(issue, repository, run_id, run_url, now,
                                      ttl_minutes, issue["attempts"] + 1)
     response = gh_json(
@@ -121,7 +122,7 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh):
     comment_id = response["id"]
     try:
         runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
-                "--ref", "main", "-f", "task_mode=implementation",
+                "--ref", delivery_ref, "-f", "task_mode=implementation",
                 "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
                 "-f", f"admission_comment_id={comment_id}"], None)
     except Exception:
@@ -132,7 +133,7 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh):
 
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
-        ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh):
+        ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main"):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
     backlog = collect(repository, now, runner)
@@ -141,7 +142,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
         for number in sorted(decision["selected"]):
             admit(by_number[number], repository, now, run_id, run_url,
-                  ttl_minutes, runner)
+                  ttl_minutes, runner, delivery_ref)
     return decision
 
 
@@ -160,7 +161,8 @@ def main(argv=None):
            else datetime.now(timezone.utc).replace(microsecond=0))
     try:
         decision = run(args.repository, now, args.apply, args.run_id,
-                       args.run_url, args.ttl_minutes)
+                       args.run_url, args.ttl_minutes,
+                       delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"))
     except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)

@@ -99,6 +99,14 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(len(dispatches), 1)
         self.assertIn("admission_comment_id=555", dispatches[0])
 
+    def test_recovery_dispatches_at_the_executed_known_good_ref(self):
+        runner = FakeRunner([node(1)])
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner, delivery_ref="known-good/2026-12-14")
+        dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
+        self.assertEqual(dispatch[dispatch.index("--ref") + 1],
+                         "known-good/2026-12-14")
+
     def test_in_progress_and_blocked_work_is_not_admitted(self):
         exhausted = node(3, "[P0] exhausted")
         runner = FakeRunner([
