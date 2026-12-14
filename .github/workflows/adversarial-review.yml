@@ -315,8 +315,18 @@ jobs:
           genuinely subjective requirement. Never describe an ordinary
           engineering gap as manual_required. Separate independently
           testable subcriteria so no clause can disappear across review rounds.
+          Report a concrete defect discovered outside this task's authorised
+          scope in out_of_scope, never as a normal finding and never by editing
+          unrelated code. Only P0-P2 (critical/high/medium) are eligible; P3 is
+          not. repository must be the current repository and paths must be exact
+          repository-relative paths the pull request did not change. Give
+          concrete evidence, impact, why it is out of scope and a suggested
+          action. At most five. This does not authorise a code change or an
+          issue: the trusted workflow records it for owner triage. Never use it
+          to defer a PR-introduced regression, an unmet acceptance criterion or
+          anything required by this review's merge policy.
           Return exactly one JSON object, no markdown or surrounding text:
-          {"verdict":"pass|changes_required|incomplete","coverage":["exact changed path"],"requirements":[{"requirement":"specific acceptance criterion","source":"issue or comment ID/URL","status":"met|unmet|unverified|advisory|manual_required|owner_clarification_required","evidence":"specific evidence or reason verification is unavailable","correction":"actionable fix if unmet; one concrete question if owner clarification; optional follow-up if advisory; otherwise empty","prior_id":"optional exact prior AC- ID when retaining rewritten text"}],"findings":[{"severity":"critical|high|medium|low","path":"exact changed path","line":1,"evidence":"specific code evidence","impact":"concrete impact","correction":"actionable fix","prior_id":"optional exact prior F- ID when retaining a finding"}],"limitations":[]}
+          {"verdict":"pass|changes_required|incomplete","coverage":["exact changed path"],"requirements":[{"requirement":"specific acceptance criterion","source":"issue or comment ID/URL","status":"met|unmet|unverified|advisory|manual_required|owner_clarification_required","evidence":"specific evidence or reason verification is unavailable","correction":"actionable fix if unmet; one concrete question if owner clarification; optional follow-up if advisory; otherwise empty","prior_id":"optional exact prior AC- ID when retaining rewritten text"}],"findings":[{"severity":"critical|high|medium|low","path":"exact changed path","line":1,"evidence":"specific code evidence","impact":"concrete impact","correction":"actionable fix","prior_id":"optional exact prior F- ID when retaining a finding"}],"limitations":[],"out_of_scope":[{"title":"bounded defect title","severity":"critical|high|medium","repository":"owner/name","paths":["exact unchanged path"],"evidence":"concrete evidence or reproduction","impact":"why it matters","scope_rationale":"why it is outside this task","suggested_action":"investigate or fix separately"}]}
           The trusted validator derives the actionable verdict from your evidence.
           Use pass when functional requirements are met, other requirements are
           explicitly advisory or owner-declared manual_required, no owner

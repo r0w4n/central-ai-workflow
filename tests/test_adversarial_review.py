@@ -252,6 +252,62 @@ class ReviewTests(unittest.TestCase):
         for model in sorted(models):
             self.assertIn(model + "#high", workflow, model)
 
+    def test_out_of_scope_contract_is_structured_and_never_defers_changed_paths(self):
+        base = {"title": "Unrelated cache never expires", "severity": "high",
+                "repository": "r0w4n/example", "paths": ["src/cache.py"],
+                "evidence": "src/cache.py:10 stores entries without a TTL",
+                "impact": "Memory grows without bound",
+                "scope_rationale": "Not touched by this task",
+                "suggested_action": "Add eviction and a regression test"}
+        payload = {**self.valid, "out_of_scope": [base]}
+        accepted = review.result(json.dumps(payload), ["a.py"], repository="r0w4n/example")
+        self.assertEqual(accepted["out_of_scope"], [base])
+        for change in ({"repository": "other/example"}, {"paths": ["a.py"]},
+                       {"severity": "low"}, {"title": "short"},
+                       {"paths": ["../escape"]}, {"extra": "no"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                review.result(json.dumps({**payload, "out_of_scope": [{**base, **change}]}),
+                              ["a.py"], repository="r0w4n/example")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            review.result(json.dumps({**payload, "out_of_scope": [base, dict(base)]}),
+                          ["a.py"], repository="r0w4n/example")
+        many = [{**base, "title": f"Distinct unrelated defect {i}"} for i in range(6)]
+        with self.assertRaises(ValueError):
+            review.result(json.dumps({**payload, "out_of_scope": many}),
+                          ["a.py"], repository="r0w4n/example")
+
+    def test_repair_must_preserve_out_of_scope_reports(self):
+        row = {"title": "Unrelated cache never expires", "severity": "medium",
+               "repository": "r0w4n/example", "paths": ["src/cache.py"],
+               "evidence": "no TTL", "impact": "unbounded memory",
+               "scope_rationale": "outside the task", "suggested_action": "evict"}
+        old = {**self.valid, "out_of_scope": [row]}
+        with self.assertRaisesRegex(ValueError, "preserve prior out_of_scope"):
+            review.validate_repair(json.dumps(old), json.dumps(self.valid), ["a.py"])
+
+    def test_out_of_scope_record_is_deduplicated_by_fingerprint(self):
+        row = {"title": "Unrelated cache never expires", "severity": "medium",
+               "repository": "r0w4n/example", "paths": ["src/cache.py"],
+               "evidence": "no TTL", "impact": "unbounded memory",
+               "scope_rationale": "outside the task", "suggested_action": "evict"}
+        ident = review.out_of_scope_fingerprint(row)
+        marker = (f"<!-- central-ai-out-of-scope v=1 head={'a' * 40} base={'b' * 40} "
+                  f"claim=7 fingerprints={ident} -->\nold")
+        existing = {"id": 5, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                    "body": marker}
+        with patch.dict(os.environ, self.env), \
+                patch.object(review, "pages", return_value=[[existing]]), \
+                patch.object(review, "gh") as write:
+            review.publish_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+            write.assert_not_called()
+        with patch.dict(os.environ, self.env), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "gh") as write:
+            review.publish_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
+            self.assertEqual(write.call_count, 1)
+            self.assertIn(ident, write.call_args.args[-1])
+
     def test_discussion_and_context_digest(self):
         owner = {"login": "r0w4n", "type": "User"}
         bot = {"login": "github-actions[bot]", "type": "Bot"}
