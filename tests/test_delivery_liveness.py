@@ -459,7 +459,7 @@ class Collector(unittest.TestCase):
             if endpoint.endswith("/issues/362"):
                 return {"number": 362, "labels": [], "state": "open"}
             if "/actions/runs?" in endpoint:
-                row = {k: v for k, v in run(5, 8).items() if k != "jobs"}
+                row = {k: v for k, v in run(5, 8, conclusion="success").items() if k != "jobs"}
                 return {"total_count": 1, "workflow_runs": [row]}
             if "/commits/" in endpoint:
                 return {"commit": {"committer": {"date": at(20)}}}
