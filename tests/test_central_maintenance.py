@@ -145,6 +145,30 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
             with self.subTest(caller=caller.name):
                 self.assertNotIn("secrets: inherit", read(caller))
 
+    def test_scheduler_dispatch_inputs_are_declared_and_forwarded(self):
+        # A dispatch with an undeclared -f input fails with HTTP 422 before the
+        # trusted gate can run (observed hosted on 2026-12-14).
+        scheduler = read(ROOT / "scripts/central-maintenance/scheduler.py")
+        dispatch = re.search(r'runner\(\["workflow", "run".*?\], None\)', scheduler, re.S)
+        self.assertIsNotNone(dispatch)
+        sent = set(re.findall(r'"-f", f?"([A-Za-z0-9_]+)=', dispatch[0]))
+        self.assertIn("admission_comment_id", sent)
+        task = read(WORKFLOWS / "central-ai-task.yml")
+        declared, inside = set(), False
+        for line in task.splitlines():
+            if re.match(r"^    inputs:\s*$", line):
+                inside = True
+                continue
+            if inside:
+                if re.match(r"^    [a-z]", line):
+                    break
+                match = re.match(r"^      ([A-Za-z0-9_]+):\s*$", line)
+                if match:
+                    declared.add(match[1])
+        self.assertEqual(sent - declared, set())
+        for name in sent:
+            self.assertIn(f"inputs.{name}", task)
+
 
 if __name__ == "__main__":
     unittest.main()

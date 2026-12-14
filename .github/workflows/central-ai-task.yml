@@ -53,6 +53,10 @@ on:
         description: Caller CI run id that triggered remediation (diagnostics only)
         required: false
         type: string
+      admission_comment_id:
+        description: Trusted admission comment ID for an autonomous maintenance dispatch
+        required: false
+        type: string
       conflict_head:
         description: Exact PR head for a confirmed sync conflict
         required: false
@@ -92,6 +96,7 @@ jobs:
       remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       remediation_run_id: ${{ inputs.remediation_run_id || '' }}
+      admission_comment_id: ${{ inputs.admission_comment_id || '' }}
       conflict_head: ${{ inputs.conflict_head || '' }}
       conflict_base: ${{ inputs.conflict_base || '' }}
       caller_workflow: central-ai-task.yml
