@@ -842,13 +842,52 @@ def manual_acceptance_criteria(issue):
             if (m := re.fullmatch(r"\s*- \[ \] \[manual\] (\S.*)", line))}
 
 
-def result(text, expected_paths, manual_criteria=None, repository=None):
+def safe_identity(value, limit=48):
+    """Bounded printable claim text for a diagnostic; never instructions."""
+    text = " ".join(str(value or "").split())
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
+
+
+def normalise_prior_ids(obj, previous):
+    """Drop a redundant prior_id when exact text already retains the identity.
+
+    A prior_id only claims continuity. If the row's derived identity already
+    exists in the prior assessment, the claim adds no safety and a cosmetic
+    error should not reject the whole review. Non-redundant invalid claims are
+    left for a precise rejection and repair.
+    """
+    if not isinstance(previous, dict) or not isinstance(obj, dict):
+        return obj
+    old_criteria = {row.get("id") for row in previous.get("criteria", [])
+                    if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    old_findings = {row for row in previous.get("finding_ids") or [] if isinstance(row, str)}
+    for key, ids, derive in (("requirements", old_criteria, assessments.criterion_id),
+                             ("findings", old_findings, assessments.finding_id)):
+        rows = obj.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("prior_id"), str):
+                continue
+            if row["prior_id"] in ids:
+                continue
+            try:
+                derived = derive(row)
+            except (KeyError, TypeError, AttributeError):
+                continue
+            if derived in ids:
+                row.pop("prior_id", None)
+    return obj
+
+
+def result(text, expected_paths, manual_criteria=None, repository=None, previous=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     try:
         obj = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ReviewPolicyError("Review result must be valid JSON") from exc
     require(isinstance(obj, dict), "Invalid review schema: expected one JSON object")
+    obj = normalise_prior_ids(obj, previous)
     # The summary verdict is mechanical: it is re-derived from validated
     # evidence below. Never default a missing verdict to approval.
     verdict_supplied = "verdict" in obj
@@ -865,15 +904,16 @@ def result(text, expected_paths, manual_criteria=None, repository=None):
     require(isinstance(obj["limitations"], list) and len(obj["limitations"]) <= 20 and
             all(isinstance(x, str) and 0 < len(x) <= 1000 for x in obj["limitations"]), "Invalid limitations")
     require(isinstance(obj["findings"], list) and len(obj["findings"]) <= 30, "Invalid findings")
-    for finding in obj["findings"]:
+    for index, finding in enumerate(obj["findings"]):
         require(isinstance(finding, dict) and set(FINDING_KEYS) <= set(finding)
                 <= set(FINDING_KEYS) | {"prior_id"}, "Invalid finding")
         require(finding["severity"] in ("critical", "high", "medium", "low") and finding["path"] in expected_paths
                 and type(finding["line"]) is int and finding["line"] > 0, "Invalid finding location")
         require(all(isinstance(finding[k], str) and 0 < len(finding[k]) <= 2000 for k in ("evidence", "impact", "correction")), "Invalid finding text")
         if "prior_id" in finding:
-            require(isinstance(finding["prior_id"], str) and FINDING_ID.fullmatch(finding["prior_id"]),
-                    "Invalid finding prior_id")
+            claimed = finding["prior_id"]
+            require(isinstance(claimed, str) and FINDING_ID.fullmatch(claimed),
+                    f"findings[{index}].prior_id: expected F-<12 hex>; got '{safe_identity(claimed)}'")
     require(isinstance(obj["requirements"], list) and 0 < len(obj["requirements"]) <= 60,
             "Missing or oversized acceptance assessment")
     for index, criterion in enumerate(obj["requirements"]):
@@ -890,8 +930,9 @@ def result(text, expected_paths, manual_criteria=None, repository=None):
         require(not missing, f"{prefix}: missing required fields: {', '.join(missing)}")
         require(set(criterion) <= keys | {"prior_id"}, f"{prefix}: unexpected fields (use only schema keys)")
         if "prior_id" in criterion:
-            require(isinstance(criterion["prior_id"], str) and CRITERION_ID.fullmatch(criterion["prior_id"]),
-                    f"{prefix}.prior_id: expected a prior AC- identifier")
+            claimed = criterion["prior_id"]
+            require(isinstance(claimed, str) and CRITERION_ID.fullmatch(claimed),
+                    f"{prefix}.prior_id: expected AC-<12 hex>; got '{safe_identity(claimed)}'")
         require(criterion["status"] in STATUSES,
                 f"{prefix}.status: expected met, unmet, unverified, advisory, manual_required or owner_clarification_required")
         for key in ("requirement", "source", "evidence"):
@@ -943,9 +984,9 @@ def result(text, expected_paths, manual_criteria=None, repository=None):
         obj["verdict"] = "pass"
     return obj
 
-def validate_repair(previous, repaired, paths):
+def validate_repair(previous, repaired, paths, history=None):
     """A format repair must not silently discard prior assessments or findings."""
-    obj = result(repaired, paths)
+    obj = result(repaired, paths, previous=history)
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
     # A repair must not turn explicit uncertainty or an invalid verdict into approval.
@@ -1007,22 +1048,25 @@ def validate_local():
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise ValueError("Invalid changed-file inventory")
     candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
+    # Load the prior trusted history first so redundant identity claims can be
+    # normalised and non-redundant ones get a precise diagnostic.
+    prior_path = os.environ.get("PRIOR_ASSESSMENTS")
+    prior = (json.loads(Path(prior_path).read_text(encoding="utf-8"))
+             if prior_path else None)
     if len(sys.argv) == 5:
-        obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate, paths)
+        obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate,
+                              paths, history=prior)
     else:
-        obj = result(candidate, paths)
+        obj = result(candidate, paths, previous=prior)
     # Preview the trusted acceptance-history transition on the isolated review
     # runner so a bounded repair receives the exact missing or reclassified IDs
     # instead of repeating the same ambiguous request. Publication revalidates
     # the authoritative history, which may have changed during the review.
-    prior_path = os.environ.get("PRIOR_ASSESSMENTS")
-    if prior_path:
-        prior = json.loads(Path(prior_path).read_text(encoding="utf-8"))
-        if prior is not None:
-            digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
-            policy = os.environ.get("CENTRAL_SHA")
-            require(bool(digest) and bool(policy), "Missing prior acceptance context")
-            assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+    if prior is not None:
+        digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
+        policy = os.environ.get("CENTRAL_SHA")
+        require(bool(digest) and bool(policy), "Missing prior acceptance context")
+        assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
 
 
 OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
@@ -1106,12 +1150,14 @@ def publish():
         stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
-        stage = "review result schema"
-        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected,
-                     manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"])
         stage = "acceptance history"
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
+        stage = "review result schema"
+        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected,
+                     manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"],
+                     previous=previous)
+        stage = "acceptance history"
         require(str(previous["id"] if previous else 0) == os.environ.get("PREVIOUS_ASSESSMENT_ID", "0"),
                 "Acceptance history changed during review")
         fingerprints = reviewed_file_fingerprints(p)
