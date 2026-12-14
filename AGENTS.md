@@ -97,13 +97,21 @@ workflow already implements them.
 ### Maintenance and release of the central workflow
 
 The central workflow is shared delivery infrastructure, not an ordinary consumer.
-Keep its maintenance and recovery independent of the automation being repaired:
-use Codex or another independently operated maintainer for central workflow
-changes rather than depending on a potentially broken workflow to repair itself.
-Use reviewed PRs, manual approval for central changes, protected central
-`main` or coordinated immutable release SHA pins, backward-compatible consumer
-interfaces, and a documented rollback path. Verify the immutable
-`job.workflow_sha` for each reusable workflow run.
+The owner has authorised staged autonomous Central maintenance and protected
+automatic merging after independently enforced release gates (#237, documented
+in `docs/central-maintenance.md`). This supersedes the earlier
+manual-approval/no-self-hosting policy, but it does not remove the protection on
+the bootstrap pull request itself: until those gates are demonstrated on hosted
+runs, Central changes still require owner approval.
+
+For the initial bootstrap, keep maintenance and recovery independent of the
+automation being repaired: use Codex or another independently operated
+maintainer rather than depending on a potentially broken workflow to repair
+itself. Use reviewed PRs, protected central `main` or coordinated immutable
+release SHA pins, backward-compatible consumer interfaces, and a documented
+rollback path. Verify the immutable `job.workflow_sha` for each reusable
+workflow run. Candidate code must never become the trusted orchestration
+revision, approve itself, access release credentials or weaken its own gates.
 Require regression tests for new transitions and their failure/recovery cases,
 and hosted end-to-end validation in an isolated consumer for changes affecting
 event delivery, permissions, concurrency, branch protection or publication
@@ -144,8 +152,9 @@ Apply this architectural test before adding functionality:
 4. Preserve central security boundaries: least-privilege jobs, credential
    isolation, immutable `job.workflow_sha` execution, restricted artifacts,
    trusted fresh-runner validation and publication, and guarded merge policy.
-   Central changes require manual approval; consumer merges require explicit
-   authorisation and native repository protections.
+   Central changes require independent release validation and, until the
+   autonomous release gate is proven, manual approval; consumer merges require
+   explicit authorisation and native repository protections.
 5. Treat consumer setup and the agent workspace as untrusted for later steps on
    the same runner. Never expose publication credentials there or rely on
    step-scoped environment variables as an isolation boundary. Consumer cache

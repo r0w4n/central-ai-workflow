@@ -1,0 +1,92 @@
+name: Central AI CI remediation
+
+# Self-hosted CI-failure routing for Central's own AI pull requests (#237).
+# The consumer (this repository) owns the trigger list and check names; the
+# reusable workflow owns provenance, bounded quiescence and dispatch.
+on:
+  workflow_run:
+    # The workflow DISPLAY names that produce Central's required check contexts.
+    workflows: [OpenCode AI task tests, Adversarial review regression tests]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Recover an existing AI pull request by evaluating its current head
+        required: true
+        type: string
+      dry_run:
+        description: Evaluate and report without dispatching remediation
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: central-ai-ci-remediation-${{ github.event.workflow_run.head_branch || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  route:
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+      checks: read
+    uses: ./.github/workflows/ci-remediation.yml
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      caller_workflow: central-ai-task.yml
+      remediation_max_attempts: '3'
+      pr_number: ${{ inputs.pr_number }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+  # Required handover: a green episode must wake bounded review. The gate still
+  # owns episode reconciliation and the ready-for-review decision.
+  close_green_episode:
+    needs: route
+    if: needs.route.outputs.green_pr != ''
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      checks: read
+    uses: ./.github/workflows/opencode-ai-task.yml
+    with:
+      task_mode: remediation
+      pr_number: ${{ needs.route.outputs.green_pr }}
+      remediation_event: checks-passed
+      remediation_run_id: ${{ format('{0}', github.event.workflow_run.id) }}
+      caller_workflow: central-ai-task.yml
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base_branch: main
+      setup: false
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  reconcile_after_remediation:
+    # GitHub does not emit workflow_run for the bot-dispatched close run.
+    needs: close_green_episode
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: ./.github/workflows/reconcile-review.yml
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      review_router: central-ai-review.yml
+      handover_recovery: true
+      publish_native_statuses: true
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
