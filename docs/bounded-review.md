@@ -12,7 +12,21 @@ Opt in by using `.github/workflows/bounded-review.yml` from an approved base-bra
 
 This feature deliberately does not claim that successful CI or an AI review proves correctness. Keep the existing repository rulesets and required checks.
 
+## Out-of-scope findings
+
+The independent reviewer may report up to five structured P0-P2 defects that are
+outside the authorised task in the optional `out_of_scope` array: title,
+severity, repository, exact paths, evidence, impact, scope rationale and
+suggested action. Only the current repository is eligible, and a path the pull
+request changed is rejected, so a possible PR-introduced regression cannot be
+deferred as out of scope. The trusted publisher records fresh findings once in a
+deduplicated PR comment keyed by stable fingerprints. It creates no issue and
+grants the reviewer no issue-creation authority; owner triage decides any
+follow-up.
+
 ## Acceptance-history continuity
+
+Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding.
 
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding. The identity is first derived from the attributed source and exact requirement text (or finding path and impact). A later review that faithfully clarifies wording, splits a criterion or refines a finding claims the prior identity with `prior_id` instead of silently minting a new one. Every prior identity must be accounted for exactly once: retained by exact text, claimed by `prior_id`, or, for findings, explicitly resolved with `Finding resolved: F-...` and evidence. A changed criterion text requires a `Criterion updated:` reason; a changed status or finding severity requires `Assessment changed:`. The trusted validator rejects missing, duplicate or unsupported claims and names the affected IDs. The reviewer's bounded repair pass runs the same transition preview before publication, so it can correct an omission rather than repeat it; publication still revalidates the authoritative history and rejects a history that changed during review. Records remain readable across the v1 (content-derived only) and v2 (stable identity plus derived identity) formats.
 

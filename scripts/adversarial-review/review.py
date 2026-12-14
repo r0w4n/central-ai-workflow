@@ -26,6 +26,55 @@ REQUIREMENT_KEYS = ("requirement", "source", "status", "evidence", "correction")
 FINDING_KEYS = ("severity", "path", "line", "evidence", "impact", "correction")
 CRITERION_ID = re.compile(r"AC-[0-9a-f]{12}")
 FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
+OUT_OF_SCOPE_KEYS = {"title", "severity", "repository", "paths", "evidence",
+                    "impact", "scope_rationale", "suggested_action"}
+OUT_OF_SCOPE_SEVERITIES = ("critical", "high", "medium")  # P0-P2 only
+MAX_OUT_OF_SCOPE = 5
+
+
+def safe_path(path):
+    return (isinstance(path, str) and bool(path) and "\\" not in path
+            and not any(ord(ch) < 32 for ch in path)
+            and not path.startswith("/")
+            and all(part not in ("", ".", "..") for part in path.split("/"))
+            and not any(ch in path for ch in "*?[]"))
+
+
+def out_of_scope_fingerprint(row):
+    key = "\0".join([row["repository"], *sorted(row["paths"]),
+                     " ".join(row["title"].split()).casefold(),
+                     " ".join(row["impact"].split()).casefold()])
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def validate_out_of_scope(rows, expected_paths, repository):
+    """Structured P0-P2 reports outside the authorised task, not a deferral."""
+    require(isinstance(rows, list) and len(rows) <= MAX_OUT_OF_SCOPE,
+            "Invalid out-of-scope findings")
+    require(not rows or bool(repository), "Out-of-scope findings need the current repository")
+    seen = set()
+    for index, row in enumerate(rows):
+        prefix = f"out_of_scope[{index}]"
+        require(isinstance(row, dict) and set(row) == OUT_OF_SCOPE_KEYS,
+                f"{prefix}: use exactly the contract fields")
+        require(row["severity"] in OUT_OF_SCOPE_SEVERITIES,
+                f"{prefix}.severity: only P0-P2 (critical, high, medium) are eligible")
+        require(isinstance(row["repository"], str) and row["repository"] == repository,
+                f"{prefix}.repository: only the current repository is eligible")
+        require(isinstance(row["title"], str) and 10 <= len(row["title"]) <= 120,
+                f"{prefix}.title: expected 10-120 characters")
+        require(isinstance(row["paths"], list) and 0 < len(row["paths"]) <= 10
+                and all(safe_path(path) for path in row["paths"])
+                and len(set(row["paths"])) == len(row["paths"]),
+                f"{prefix}.paths: exact repository-relative paths required")
+        require(not set(row["paths"]) & set(expected_paths),
+                f"{prefix}.paths: a changed path cannot be deferred as out of scope")
+        for key in ("evidence", "impact", "scope_rationale", "suggested_action"):
+            require(isinstance(row[key], str) and 0 < len(row[key]) <= 2000,
+                    f"{prefix}.{key}: expected 1-2000 characters")
+        ident = out_of_scope_fingerprint(row)
+        require(ident not in seen, f"{prefix}: duplicate finding")
+        seen.add(ident)
 # Context is a bounded advisory input; source code is read from the local checkout.
 MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
@@ -793,7 +842,7 @@ def manual_acceptance_criteria(issue):
             if (m := re.fullmatch(r"\s*- \[ \] \[manual\] (\S.*)", line))}
 
 
-def result(text, expected_paths, manual_criteria=None):
+def result(text, expected_paths, manual_criteria=None, repository=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     try:
         obj = json.loads(text)
@@ -804,8 +853,8 @@ def result(text, expected_paths, manual_criteria=None):
     # evidence below. Never default a missing verdict to approval.
     verdict_supplied = "verdict" in obj
     obj.setdefault("verdict", "incomplete")
-    keys = {"verdict", "coverage", "requirements", "findings", "limitations"}
-    missing = sorted(keys - set(obj))
+    keys = {"verdict", "coverage", "requirements", "findings", "limitations", "out_of_scope"}
+    missing = sorted(keys - set(obj) - {"out_of_scope"})
     unexpected = len(set(obj) - keys)
     require(not missing and not unexpected,
             "Invalid review schema: missing " + (", ".join(missing) or "none") +
@@ -875,6 +924,9 @@ def result(text, expected_paths, manual_criteria=None):
     if manual_criteria is not None:
         require(not ({c["requirement"] for c in clarification_rows} & manual_criteria),
                 "Explicit manual criterion must use manual_required")
+    validate_out_of_scope(obj.get("out_of_scope", []), expected_paths,
+                          repository if repository is not None
+                          else os.environ.get("GITHUB_REPOSITORY", ""))
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     clarification = bool(clarification_rows)
@@ -943,6 +995,9 @@ def validate_repair(previous, repaired, paths):
     for key in ("coverage", "limitations"):
         require(isinstance(old.get(key), list) and old[key] == obj[key],
                 f"Repair must preserve prior {key}")
+    require(isinstance(old.get("out_of_scope", []), list)
+            and old.get("out_of_scope", []) == obj.get("out_of_scope", []),
+            "Repair must preserve prior out_of_scope")
     return obj
 
 
@@ -968,6 +1023,46 @@ def validate_local():
             policy = os.environ.get("CENTRAL_SHA")
             require(bool(digest) and bool(policy), "Missing prior acceptance context")
             assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+
+
+OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
+
+
+def publish_out_of_scope(p, claim_id, sha, base, rows):
+    """One deduplicated trusted record of structured out-of-scope findings.
+
+    This slice grants no issue-creation authority; the owner triages the record.
+    """
+    if not rows:
+        return
+    existing = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                for c in page
+                if bot_comment(c) and (c.get("body") or "").startswith(OUT_OF_SCOPE_MARKER)]
+    recorded = set()
+    for c in existing:
+        for value in re.findall(r"fingerprints=([0-9a-f,]+)",
+                                (c.get("body") or "").split("\n", 1)[0]):
+            recorded.update(part for part in value.split(",") if part)
+    fresh = [row for row in rows if out_of_scope_fingerprint(row) not in recorded]
+    if not fresh:
+        return
+    fingerprints = ",".join(sorted(out_of_scope_fingerprint(row) for row in fresh))
+    lines = [f"<!-- central-ai-out-of-scope v=1 head={sha} base={base} claim={claim_id} "
+             f"fingerprints={fingerprints} -->",
+             "### Out-of-scope findings recorded for owner triage", "",
+             "The independent review validated these as outside the current task. "
+             "No code was changed and no issue was created automatically.", ""]
+    for row in fresh:
+        lines += [f"- **{row['severity'].upper()}** {plain(row['title'], 120)}",
+                  f"  - Repository: `{plain(row['repository'], 120)}`",
+                  "  - Paths: " + ", ".join(f"`{plain(path, 200)}`" for path in row["paths"]),
+                  f"  - Evidence: {plain(row['evidence'])}",
+                  f"  - Impact: {plain(row['impact'])}",
+                  f"  - Why out of scope: {plain(row['scope_rationale'])}",
+                  f"  - Suggested action: {plain(row['suggested_action'])}", ""]
+    body = "\n".join(lines)
+    require(len(body.encode()) <= 50_000, "Out-of-scope record too large")
+    gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
 
 
 def publish():
@@ -1012,7 +1107,8 @@ def publish():
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
         stage = "review result schema"
-        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected, manual_acceptance_criteria(issue))
+        obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected,
+                     manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"])
         stage = "acceptance history"
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
@@ -1070,6 +1166,7 @@ def publish():
     require(len(history.encode()) <= 60_000, "Acceptance history too large")
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
+    publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []))
     print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
     clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
