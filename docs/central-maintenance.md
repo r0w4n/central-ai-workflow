@@ -122,6 +122,36 @@ discover eligible issues, deduplicate, prioritise outages and reliability
 defects, claim exactly once, and advance after completion or a recorded blocked
 disposition. Explicit holds, vetoes and product decisions remain the owner's.
 
+## Admission and backlog selection
+
+Autonomous backlog ownership needs a trusted way for a bot to start work,
+because `authorise.sh` deliberately rejects unsolicited bot dispatches. The
+admission contract (`scripts/central-maintenance/admission.py`) provides it:
+
+- A scheduler run on protected `main` posts one `github-actions[bot]` comment
+  that binds the repository, issue number, issue snapshot (title, body, sorted
+  labels), a bounded attempt number, creation/expiry times and the scheduler run.
+- The task dispatch carries the exact comment id. The task workflow verifies
+  that comment's author, issue URL, unedited state, payload digest, current
+  issue snapshot, live `ai-task` label and expiry before authorising
+  implementation.
+- Editing the issue, removing the label, expiring the claim, forging the author
+  or pointing at a different comment fails closed.
+
+`scripts/central-maintenance/schedule.py` owns deterministic selection. Open
+`ai-task` issues with no AI branch, open AI pull request, active claim,
+exhausted attempt budget or open native dependency are ordered by severity
+(P0-P3 from the title or a priority label, default P2), `bug` before other work,
+then oldest first and issue number. At most the configured dispatch limit is
+selected; every other item is reported with its state and reason, so blocked
+work is visible rather than dropped.
+
+Both modules are pure and covered by
+`tests/test_central_maintenance_admission.py` and
+`tests/test_central_maintenance_scheduler.py`. Wiring the scheduler workflow
+and the task-authorisation input is a follow-up reviewed change; no bot
+dispatch is enabled by this contract alone.
+
 ## Holds, veto and failure handling
 
 - `ai-no-merge` on the issue or PR is a live hold; remove it only when delivery
