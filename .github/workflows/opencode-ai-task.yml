@@ -105,6 +105,11 @@ on:
         required: false
         default: false
         type: boolean
+      qa_registration_paths:
+        description: JSON list of exact declarative QA manifest paths that remediation may extend additively
+        required: false
+        default: '[]'
+        type: string
       draft:
         description: Deprecated compatibility input; initial pull requests always start in draft
         required: false
@@ -1469,6 +1474,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SCOPE_WORK: ${{ runner.temp }}/validate-work
+          QA_REGISTRATION_PATHS: ${{ inputs.qa_registration_paths }}
         run: |
           set -euo pipefail
           rc=0
@@ -1579,6 +1585,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SCOPE_WORK: ${{ runner.temp }}/publish-work
+          QA_REGISTRATION_PATHS: ${{ inputs.qa_registration_paths }}
         run: |
           set -euo pipefail
           rc=0

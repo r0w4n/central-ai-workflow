@@ -48,6 +48,32 @@ claimed PRs without a verifiable implementation baseline must have explicit
 frozen allowed paths or receive owner attention. Pre-claim legacy PRs require
 owner attention. Initial implementation and manual revision policy are unchanged.
 
+### Declarative QA registration extension
+
+A remediation may need to register a test that the task itself added in a
+consumer QA manifest. This is not a blanket exception for protected or unrelated
+paths. A consumer may declare exact manifest paths with the
+`qa_registration_paths` caller input (JSON list of exact repository-relative
+paths, default empty). Each declared manifest must be a declarative JSON
+document:
+
+```json
+{"version": 1, "tests": ["tests/e2e/a.spec.ts"]}
+```
+
+Central reads the manifest from the exact Git objects at the start of
+remediation and at the candidate, never from the working tree and never by
+executing consumer code. Existing entries must be preserved in order; only
+appended entries are permitted. Every added entry must be an existing file in
+the exact candidate tree and a path the task already changed or was authorised
+to change. Removals, reordering, metadata changes, malformed documents,
+unassociated tests, and mixed registration-plus-weakening edits are rejected.
+The manifest path is removed from the out-of-scope set only after that
+validation; every other out-of-scope path remains blocked. A consumer whose QA
+manifest is executable JavaScript must expose an equivalent declarative
+manifest or obtain owner follow-up; migrating a specific consumer is separate
+work.
+
 ## One authoritative agent loop per pull request
 
 - An independent review claim that is in progress owns the PR; CI remediation waits for its verdict.

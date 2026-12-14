@@ -1,5 +1,6 @@
 """Regression coverage for trusted automatic remediation scope."""
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -175,6 +176,108 @@ class RemediationScopeTests(unittest.TestCase):
         self.assertIn("needs.validate.outputs.scope_blocked != 'true'", workflow)
         self.assertIn("needs.publish.outputs.scope_blocked != 'true'", workflow)
         self.assertIn("Remediation disposition: unrelated or unproven", workflow)
+
+
+    def qa_fixture(self, root):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+        def write(path, value):
+            file = Path(root) / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(value)
+
+        def commit(message):
+            git("add", ".")
+            git("commit", "-m", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-b", "main")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "test")
+        write("qa/tests.json", json.dumps({"version": 1, "tests": ["tests/a.spec.ts"]}))
+        write("tests/a.spec.ts", "a")
+        write("app.py", "base")
+        commit("base")
+        git("checkout", "-b", "ai/issue-7")
+        write("app.py", "original")
+        write("tests/e2e/new.spec.ts", "new")
+        original = commit("original implementation")
+        write("app.py", "remediated")
+        write("qa/tests.json", json.dumps(
+            {"version": 1, "tests": ["tests/a.spec.ts", "tests/e2e/new.spec.ts"]}))
+        candidate = commit("remediation registration")
+        return git, original, candidate
+
+    def qa(self, root, original, candidate, associated=None):
+        return {"paths": {"qa/tests.json"}, "root": root, "candidate": candidate,
+                "registration_base": original,
+                "associated": associated or {"tests/e2e/new.spec.ts"}}
+
+    def test_declared_qa_registration_extends_scope_additively(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, original, candidate = self.qa_fixture(root)
+            scope.enforce_scope(
+                {"body": "Repair application behaviour"},
+                {"app.py", "tests/e2e/new.spec.ts"}, {"app.py", "qa/tests.json"},
+                self.qa(root, original, candidate))
+
+    def test_qa_registration_rejects_weakening_mixed_and_unsafe_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            git, original, _ = self.qa_fixture(root)
+
+            def publish(value):
+                Path(root, "qa/tests.json").write_text(
+                    value if isinstance(value, str) else json.dumps(value))
+                git("add", ".")
+                git("commit", "-m", "manifest change")
+                return git("rev-parse", "HEAD")
+
+            cases = [
+                ({"version": 1, "tests": ["tests/a.spec.ts"]},
+                 {"tests/e2e/new.spec.ts"}, "without adding"),
+                ({"version": 1, "tests": ["tests/e2e/new.spec.ts", "tests/a.spec.ts"]},
+                 {"tests/e2e/new.spec.ts"}, "preserve"),
+                ({"version": 1, "tests": ["tests/a.spec.ts", "tests/e2e/new.spec.ts"],
+                  "skip": ["tests/a.spec.ts"]},
+                 {"tests/e2e/new.spec.ts"}, "declarative"),
+                ("not json", {"tests/e2e/new.spec.ts"}, "JSON"),
+                ({"version": 2, "tests": ["tests/a.spec.ts", "tests/e2e/new.spec.ts"]},
+                 {"tests/e2e/new.spec.ts"}, "declarative"),
+                ({"version": 1, "tests": ["tests/a.spec.ts", "tests/other.spec.ts"]},
+                 {"tests/e2e/new.spec.ts"}, "unassociated"),
+                ({"version": 1, "tests": ["tests/a.spec.ts", "tests/missing.spec.ts"]},
+                 {"tests/e2e/new.spec.ts", "tests/missing.spec.ts"}, "not a file"),
+            ]
+            for value, associated, message in cases:
+                with self.subTest(value=value):
+                    head = publish(value)
+                    with self.assertRaisesRegex(scope.ScopeViolation, message):
+                        scope.enforce_scope(
+                            {"body": "Repair"}, {"app.py", "tests/e2e/new.spec.ts"},
+                            {"app.py", "qa/tests.json"}, self.qa(root, original, head, associated))
+
+    def test_undeclared_manifest_remains_blocked(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, original, candidate = self.qa_fixture(root)
+            with self.assertRaises(scope.ScopeViolation):
+                scope.enforce_scope({"body": "Repair"},
+                                    {"app.py", "tests/e2e/new.spec.ts"},
+                                    {"app.py", "qa/tests.json"})
+
+    def test_qa_registration_configuration_is_strict(self):
+        self.assertEqual(scope.qa_paths('["qa/tests.json"]'), {"qa/tests.json"})
+        self.assertEqual(scope.qa_paths(""), set())
+        for value in ('["../escape"]', '["qa/*"]', '["qa/tests.json","qa/tests.json"]',
+                      '"qa/tests.json"', '[1]', 'not json'):
+            with self.subTest(value=value), self.assertRaises(scope.ScopeViolation):
+                scope.qa_paths(value)
+
+    def test_workflow_declares_qa_registration_extension(self):
+        workflow = (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+        self.assertIn("qa_registration_paths:", workflow)
+        self.assertEqual(
+            workflow.count("QA_REGISTRATION_PATHS: ${{ inputs.qa_registration_paths }}"), 2)
 
 
 if __name__ == "__main__":
