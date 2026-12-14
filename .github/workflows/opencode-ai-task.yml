@@ -1723,6 +1723,7 @@ jobs:
           MODEL: ${{ needs.authorise.outputs.model }}
           MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+          DELIVERY_NEXT: ${{ steps.publish_result.outputs.scope_blocked == 'true' && 'correct the scope rejection or obtain owner authorisation, then retry' || steps.publish_result.outputs.isolated_checkpoint_head != '' && 'inspect the isolated checkpoint before requesting further work' || 'inspect the failed job and retry after correcting the cause' }}
         with:
           mode: reconcile
           stage: ${{ needs.authorise.outputs.task_mode == 'remediation' && 'ci-remediation' || needs.authorise.outputs.task_mode }}
@@ -2158,6 +2159,7 @@ jobs:
           MODEL: ${{ needs.authorise.outputs.model }}
           MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
+          DELIVERY_NEXT: ${{ needs.publish.outputs.scope_blocked == 'true' && 'correct the scope rejection or obtain owner authorisation, then retry' || needs.publish.outputs.isolated_checkpoint_head != '' && 'inspect the isolated checkpoint before requesting further work' || 'inspect the failed job and retry after correcting the cause' }}
         with:
           mode: reconcile
           stage: ${{ needs.authorise.outputs.task_mode == 'remediation' && 'ci-remediation' || needs.authorise.outputs.task_mode }}
