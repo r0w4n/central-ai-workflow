@@ -214,7 +214,7 @@ Admission without a per-item owner label:
 - The daily admission budget and per-snapshot attempt budget bound the loop.
 
 Admissions are also capped across issues per rolling day
-(`CENTRAL_MAX_ADMISSIONS_PER_DAY`, default 3 in the scheduler caller), so a
+(`CENTRAL_MAX_ADMISSIONS_PER_DAY`; the scheduler caller sets 6 during commissioning and restores 3 for routine operation), so a
 large backlog cannot burn model budget without bound. When the cap is reached,
 every otherwise-eligible item is reported as `budget` instead of being silently
 skipped or retried.
