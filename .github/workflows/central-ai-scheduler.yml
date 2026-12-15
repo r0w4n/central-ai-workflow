@@ -18,6 +18,11 @@ on:
     # Scheduled triggers have not fired in this repository (no schedule events
     # ever recorded), so every default-branch change is also a bounded wake-up.
     branches: [main]
+  issues:
+    # Backlog changes are wake-ups: a new or reopened authorised issue, a hold
+    # released by a label change, or a closed dependency. The scheduler still
+    # revalidates live state and skips in-progress items.
+    types: [opened, labeled, reopened, closed]
   workflow_dispatch:
     inputs:
       dry_run:
