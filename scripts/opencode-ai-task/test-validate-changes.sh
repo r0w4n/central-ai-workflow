@@ -202,7 +202,8 @@ run_validate "$tmp/intermediate-art" "$TRUSTED" ai/issue-5 --inspect-protected-p
 check_reject "reverted intermediate scope escape rejected" "outside its explicit allowlist"
 
 proposal_fixture proposal-mode
-git -C "$TRUSTED" update-index --chmod=+x .github/workflows/recovery.yml
+chmod +x "$TRUSTED/.github/workflows/recovery.yml"
+git -C "$TRUSTED" add .github/workflows/recovery.yml
 git -C "$TRUSTED" commit -qm "change executable mode"
 git -C "$TRUSTED" revert --no-edit HEAD >/dev/null
 make_artifact "$tmp/mode-art" "$TRUSTED"
