@@ -1854,6 +1854,9 @@ jobs:
       REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
       REMEDIATION_EVENT: ${{ inputs.remediation_event }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
+      # A known-good recovery run must dispatch its successors at the same
+      # validated tag; every other run keeps the approved base branch.
+      EXECUTION_REF: ${{ startsWith(github.ref, 'refs/tags/known-good/') && github.ref_name || inputs.approved_base_branch || github.event.repository.default_branch }}
     steps:
       - name: Check out trusted central automation
         uses: actions/checkout@v7
@@ -2016,7 +2019,7 @@ jobs:
             echo "::warning::No caller_workflow input; cannot dispatch a remediation retry automatically."
             exit 0
           fi
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" --arg head "${EXPECTED_CONFLICT_HEAD}" --arg base "${EXPECTED_CONFLICT_BASE}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,conflict_head:$head,conflict_base:$base,dry_run:"false"}}' |
+          jq -n --arg ref "${EXECUTION_REF}" --arg pr "${PR_NUMBER}" --arg event "${REMEDIATION_EVENT}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" --arg run "${REMEDIATION_RUN_ID}" --arg head "${EXPECTED_CONFLICT_HEAD}" --arg base "${EXPECTED_CONFLICT_BASE}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:$event,remediation_max_attempts:$max,remediation_run_id:$run,conflict_head:$head,conflict_base:$base,dry_run:"false"}}' |
             gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
           echo "::notice::Dispatched remediation retry for PR #${PR_NUMBER}."
       - name: Download no-change revision report
@@ -2063,7 +2066,7 @@ jobs:
           set -euo pipefail
           # The remediation gate independently verifies a dirty, authorised
           # PR and enforces the existing per-episode attempt limit.
-          jq -n --arg ref "${DEFAULT_BRANCH}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
+          jq -n --arg ref "${EXECUTION_REF}" --arg pr "${PR_NUMBER}" --arg max "${REMEDIATION_MAX_ATTEMPTS}" '{ref:$ref,inputs:{task_mode:"remediation",pr_number:$pr,remediation_event:"checks-failed",remediation_max_attempts:$max,dry_run:"false"}}' |
             gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input -
       - name: Reconcile incomplete implementation
         id: reconcile_implementation
@@ -2125,7 +2128,7 @@ jobs:
             blocked_reason="caller_workflow is not configured, so automatic continuation cannot be dispatched"
           fi
           if [ -z "${blocked_reason}" ]; then
-            payload="$(jq -n --arg ref "${DEFAULT_BRANCH}" --arg issue "${ISSUE_NUMBER}" \
+            payload="$(jq -n --arg ref "${EXECUTION_REF}" --arg issue "${ISSUE_NUMBER}" \
               '{ref:$ref,inputs:{task_mode:"implementation",issue_number:$issue,dry_run:"false"}}')"
             if gh api -X POST "repos/${REPOSITORY}/actions/workflows/${CALLER_WORKFLOW}/dispatches" --input - <<<"${payload}"; then
               echo "resume_dispatched=true" >>"${GITHUB_OUTPUT}"
