@@ -97,26 +97,27 @@ workflow already implements them.
 ### Maintenance and release of the central workflow
 
 The central workflow is shared delivery infrastructure, not an ordinary consumer.
-The owner has authorised staged autonomous Central maintenance and protected
-automatic merging after independently enforced release gates (#237, documented
-in `docs/central-maintenance.md`). This supersedes the earlier
-manual-approval/no-self-hosting policy, but it does not remove the protection on
-the bootstrap pull request itself: until those gates are demonstrated on hosted
-runs, Central changes still require owner approval.
+Central now maintains itself through hosted automation: a trusted scheduler admits
+prioritised owner-authored work and validated evidence-backed work, applies the
+authorisation marker, claims exactly once and dispatches the existing agent,
+review and merge stack. Automatic merge runs only behind the trusted merge gate,
+which revalidates the exact head and base, independent review, mandatory checks,
+native protection and owner approval for any change to the maintenance trust
+boundary (see `docs/central-maintenance.md`).
 
-For the initial bootstrap, keep maintenance and recovery independent of the
-automation being repaired: use Codex or another independently operated
-maintainer rather than depending on a potentially broken workflow to repair
-itself. Use reviewed PRs, protected central `main` or coordinated immutable
-release SHA pins, backward-compatible consumer interfaces, and a documented
-rollback path. Verify the immutable `job.workflow_sha` for each reusable
-workflow run. Candidate code must never become the trusted orchestration
-revision, approve itself, access release credentials or weaken its own gates.
-Require regression tests for new transitions and their failure/recovery cases,
-and hosted end-to-end validation in an isolated consumer for changes affecting
-event delivery, permissions, concurrency, branch protection or publication
-before enabling them broadly. Never trade away security or correctness to
-reduce owner interaction.
+The owner retains product and priority decisions, approval of trust-boundary
+changes, promotion of a known-good release, credential or repository-policy
+changes, and any explicit hold or veto (`ai-no-merge`, an assignee hold, or a
+draft). Known-good recovery executes a pinned, protected tag independently of
+the candidate release (`docs/release-recovery.md`). Evidence, including hosted
+runs and unmet criteria, is recorded in `docs/central-maintenance-evidence.md`;
+never claim a capability without it.
+
+Keep `main` protected, use reviewed PRs or the trusted gate, verify the
+immutable `job.workflow_sha` for each reusable workflow run, and never trade
+away security or correctness to reduce owner interaction. Candidate code must
+never become the trusted orchestration revision, approve itself, access release
+credentials or weaken its own gates.
 
 Assess proposed changes by whether they reduce routine owner interventions,
 improve successful unattended delivery and feature accuracy, reduce stuck PRs
