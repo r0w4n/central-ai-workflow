@@ -41,6 +41,11 @@ REMEDIATION = re.compile(r"<!-- central-ai-remediation ")
 REVISION = re.compile(r"<!-- central-ai-revision ")
 OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state=([a-z-]+) -->")
 OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
+# Durable dispatch intent. It is written before the POST so an uncertain API
+# response or a restarted runner cannot cause a second dispatch, and it records
+# the bounded attempt number. A run created after it is dispatch evidence; it is
+# not proof that the obligation recovered.
+DISPATCH = re.compile(r"<!-- central-ai-obligation-dispatch obligation=(.+?) workflow=([A-Za-z0-9_.-]+) attempt=([1-9][0-9]*) -->")
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
                     REMEDIATION, REVISION)

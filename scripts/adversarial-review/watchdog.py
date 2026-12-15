@@ -213,6 +213,42 @@ def collect(limit=50, api=None, pages=None):
 
 
 WRITE_CAP = 3
+# A dispatch is an at-most-once request, not a verified recovery. Durable
+# intent comments bound retries across restarts and ambiguous API responses.
+MAX_DISPATCH_ATTEMPTS = 3
+DISPATCH_GRACE_SECONDS = 15 * 60
+
+
+def dispatch_records(comments, obligation, workflow):
+    """Trusted durable dispatch intents for one obligation and workflow."""
+    rows = []
+    for comment in comments or []:
+        match = liveness.DISPATCH.fullmatch(liveness.marker(comment))
+        if match and match[1] == obligation and match[2] == workflow:
+            rows.append({"attempt": int(match[3]), "comment": comment})
+    return sorted(rows, key=lambda row: row["comment"].get("id") or 0)
+
+
+def seconds_since(now, stamp):
+    return max(0, int((now - stamp).total_seconds())) if stamp else 0
+
+
+def dispatch_body(row, workflow, attempt):
+    obligation = row["obligation"]
+    if "-->" in obligation or "\n" in obligation:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
+    return "\n".join([
+        f"<!-- central-ai-obligation-dispatch obligation={obligation} "
+        f"workflow={workflow} attempt={attempt} -->",
+        "### AI recovery dispatch requested",
+        "",
+        f"- Obligation: `{obligation}`",
+        f"- Workflow: `{workflow}`",
+        f"- Attempt: {attempt} of {MAX_DISPATCH_ATTEMPTS}",
+        "",
+        "This records dispatch intent before the request. It is not proof that "
+        "the obligation recovered; the next audit verifies the outcome.",
+    ])
 
 
 def load_registry(registry, root="."):
@@ -428,16 +464,39 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 return "deduplicated-this-run"
             if row["repository"] != repository:
                 raise ValueError("Recovery target is outside this repository")
+            comments = read_comments(row)
+            records = dispatch_records(comments, row["obligation"], dispatch_workflow)
+            attempts = max((record["attempt"] for record in records), default=0)
             runs = workflow_runs(review.pages(
                 f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
                 return "deduplicated-active"
-            # Record intent before the POST: an ambiguous response must not
-            # cause a second dispatch later in the same run.
+            now = datetime.now(timezone.utc)
+            if records:
+                latest = liveness.comment_time(records[-1]["comment"])
+                delivered = [run for run in runs
+                             if latest and (liveness.parse_time(run.get("created_at"))
+                                            or liveness.run_time(run) or now) >= latest]
+                age = seconds_since(now, latest)
+                if delivered:
+                    # A run exists, so the request was delivered. A completed
+                    # run that did not resolve the obligation has spent this
+                    # attempt; a recent one still gets its grace period.
+                    if age < DISPATCH_GRACE_SECONDS or any(
+                            run.get("status") in liveness.ACTIVE_RUN for run in delivered):
+                        return "dispatch-observed"
+                elif age < DISPATCH_GRACE_SECONDS:
+                    return "deduplicated-pending"
+            if attempts >= MAX_DISPATCH_ATTEMPTS:
+                return "dispatch-exhausted"
+            # Record intent before the POST: an ambiguous response, a lost run
+            # or a restarted runner must not create an unbounded retry loop.
             dispatched.add(dispatch_workflow)
+            attempt = attempts + 1
+            write(row, dispatch_body(row, dispatch_workflow, attempt))
             review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
-            return "dispatched"
+            return f"dispatched-attempt-{attempt}"
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 

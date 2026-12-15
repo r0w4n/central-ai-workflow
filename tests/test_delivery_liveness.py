@@ -752,6 +752,102 @@ class RecoveryHardening(unittest.TestCase):
         self.assertIn("surface threshold", body)
 
 
+class DurableDispatch(unittest.TestCase):
+    """Dispatch intent survives restarts and stays bounded; a run is not recovery."""
+
+    OBLIGATION = f"command:{REPO}:260:{COMMAND_ID}"
+
+    @staticmethod
+    def recent(minutes_ago=0):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+                ).isoformat().replace("+00:00", "Z")
+
+    def intent(self, attempt, minutes_ago):
+        stamp = self.recent(minutes_ago)
+        return {"id": 500 + attempt, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "issue_url": f"https://api.github.com/repos/{REPO}/issues/260",
+                "body": f"<!-- central-ai-obligation-dispatch obligation={self.OBLIGATION} "
+                        f"workflow=reconcile-review.yml attempt={attempt} -->",
+                "created_at": stamp, "updated_at": stamp,
+                "html_url": f"https://github.com/{REPO}/pull/260#issuecomment-{500 + attempt}"}
+
+    def report(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)],
+               runs=[run(1, 20, jobs=(("review", "failure"),))], created=40, updated=20)
+        return liveness.audit(observation(prs=[p]))
+
+    def live(self, comments, runs, dispatch_fails=False):
+        posted = []
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [list(comments)]
+            if "/runs?" in endpoint:
+                return [{"workflow_runs": list(runs)}]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint.endswith("/comments"):
+                body = next(arg[5:] for arg in args if arg.startswith("body="))
+                posted.append(body)
+                stamp = self.recent()
+                comments.append({"id": 1000 + len(comments),
+                                 "user": {"login": "github-actions[bot]", "type": "Bot"},
+                                 "issue_url": f"https://api.github.com/repos/{REPO}/issues/260",
+                                 "body": body, "created_at": stamp, "updated_at": stamp,
+                                 "html_url": "https://github.com/comment"})
+                return
+            if endpoint.endswith("/dispatches"):
+                posted.append("dispatch")
+                if dispatch_fails:
+                    raise OSError("ambiguous response")
+                return
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            return watchdog.recover_live(self.report(), "reconcile-review.yml"), posted
+
+    def outcomes(self, result):
+        return [row["result"] for row in result if row["obligation"] == self.OBLIGATION]
+
+    def target_intents(self, posted):
+        return [body for body in posted if isinstance(body, str)
+                and f"obligation={self.OBLIGATION} " in body]
+
+    def test_restart_reuses_durable_intent_instead_of_dispatching_again(self):
+        comments, runs = [], []
+        first, _ = self.live(comments, runs)
+        self.assertEqual(self.outcomes(first), ["dispatched-attempt-1"])
+        second, posted = self.live(comments, runs)
+        self.assertEqual(self.outcomes(second), ["deduplicated-pending"])
+        self.assertEqual(self.target_intents(posted), [])
+
+    def test_lost_dispatch_is_retried_after_grace_and_then_bounded(self):
+        result, posted = self.live([self.intent(1, 30)], [])
+        self.assertEqual(self.outcomes(result), ["dispatched-attempt-2"])
+        self.assertIn("dispatch", posted)
+        result, posted = self.live([self.intent(3, 30)], [])
+        self.assertEqual(self.outcomes(result), ["dispatch-exhausted"])
+        self.assertEqual(self.target_intents(posted), [])
+
+    def test_a_delivered_run_is_observed_not_claimed_as_recovery(self):
+        delivered = {"id": 77, "status": "completed", "created_at": self.recent(1)}
+        result, posted = self.live([self.intent(1, 2)], [delivered])
+        self.assertEqual(self.outcomes(result), ["dispatch-observed"])
+        self.assertEqual(self.target_intents(posted), [])
+
+    def test_uncertain_write_is_not_repeated_within_grace(self):
+        comments, runs = [], []
+        result, _ = self.live(comments, runs, dispatch_fails=True)
+        self.assertTrue(self.outcomes(result)[0].startswith("failed:"))
+        restart, posted = self.live(comments, runs)
+        self.assertEqual(self.outcomes(restart), ["deduplicated-pending"])
+        self.assertEqual(self.target_intents(posted), [])
+
+
 class ReportShape(unittest.TestCase):
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))

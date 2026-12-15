@@ -178,6 +178,25 @@ maximum 10):
   active run, so duplicate scans cannot create a retry storm; the workflow then
   revalidates provenance, holds, approvals and checks under its own policy.
 
+A dispatch is an at-most-once request, not a verified recovery. Before the POST
+the recovery pass posts a trusted durable intent record
+(`central-ai-obligation-dispatch`) with the obligation identity, workflow and
+attempt number. On a later run or a restarted runner that record is read back:
+
+- an active run of the requested workflow is `deduplicated-active`;
+- a run created after the intent is `dispatch-observed`; it proves delivery,
+  not resolution, and the next audit verifies the outcome;
+- an intent without a run is `deduplicated-pending` during a 15-minute grace
+  period, so an uncertain API response cannot immediately duplicate the POST;
+- after the grace period a lost dispatch may be retried, up to three durable
+  attempts per obligation and workflow, then `dispatch-exhausted`.
+
+The intent is written before the POST and is never rewritten, so a crash
+between the write and the request leaves a conservative, bounded record rather
+than an unbounded retry loop. Attempts are per obligation, and the existing
+per-run and active-run deduplication still apply, so there are no competing
+decision policies or duplicate workers.
+
 Every write is re-checked against the live comment list immediately before it
 is posted, must target the audited repository and a positive PR/issue number,
 and carries the obligation id as its idempotency key. Recovery never pushes
