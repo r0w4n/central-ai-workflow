@@ -22,6 +22,16 @@ the known-good recovery path is in [release-recovery.md](release-recovery.md).
 | [49423463238](https://github.com/r0w4n/central-ai-workflow/actions/runs/49423463238) | Admission dispatch with an owner-authored (non-automation) claim rejected; no branch or PR created |
 | [49485929787](https://github.com/r0w4n/central-ai-workflow/actions/runs/49485929787) | Implementation on #253: App-authored draft PR [#254](https://github.com/r0w4n/central-ai-workflow/pull/254) opened |
 | [49486429637](https://github.com/r0w4n/central-ai-workflow/actions/runs/49486429637) | Bounded independent review of #254: passed and marked ready for human review; automatic merge job skipped because `auto_merge` is false |
+| [49491998626](https://github.com/r0w4n/central-ai-workflow/actions/runs/49491998626) | Scheduler run admitted #228 through the trusted admission path and dispatched task run [49492026881](https://github.com/r0w4n/central-ai-workflow/actions/runs/49492026881) |
+| [49492026881](https://github.com/r0w4n/central-ai-workflow/actions/runs/49492026881) | Implementation on #228: App-authored draft PR [#262](https://github.com/r0w4n/central-ai-workflow/pull/262) (`ai/issue-228`) opened |
+| [49495620052](https://github.com/r0w4n/central-ai-workflow/actions/runs/49495620052) | Bounded independent review of #262: two independent reviews and two bounded revisions, then escalated to a human for unmet criterion `AC-eb2174403b49` (hosted lifecycle evidence); no merge performed |
+
+The #262 chain is fail-closed evidence: an incomplete candidate was not
+merged, and the chain reported the escalation instead of claiming success. The
+escalation is an **unmet acceptance criterion** (required hosted lifecycle
+evidence is missing), not a **code defect** (a fault in the implementation).
+The two need different follow-up: a criterion needs the missing evidence,
+whereas a defect needs a code correction.
 
 ## Main acceptance criteria
 
@@ -42,7 +52,7 @@ the known-good recovery path is in [release-recovery.md](release-recovery.md).
 | --- | --- | --- |
 | With three eligible items (a dependency and a higher-priority defect), the scheduler chooses correctly, claims exactly once and advances after completion or bounded failure without an owner label, assignment or prompt | Local: `test_central_maintenance_scheduler.py` (priority, bug tie-break, FIFO, dependency release, in-progress/exhausted/assigned skips, bounded multi-select), `test_central_maintenance_scheduler_live.py` (collector, one claim + one dispatch, dispatch-failure cleanup, bounded pages). Hosted: run 49421824279 (selection only). Exactly-once claim and advancement not hosted | PARTIAL |
 | Verified consumer failure produces one deduplicated issue, trusted admission, prioritisation, implementation, validation, release and outcome measurement without the owner; duplicates, restart and empty backlog stay safe | Deduplication and bounded selection are implemented and tested; admission of bot-reported issues is not enabled | UNMET |
-| Unattended hosted maintenance cycle across multiple issues demonstrated; remaining manual steps reported as unmet | No hosted maintenance cycle yet; this document reports them as unmet | UNMET |
+| Unattended hosted maintenance cycle across multiple issues demonstrated; remaining manual steps reported as unmet | Scheduler run 49491998626 admitted #228 through the trusted admission path and dispatched task run 49492026881, which published App-authored draft PR [#262](https://github.com/r0w4n/central-ai-workflow/pull/262) (`ai/issue-228`); bounded review run 49495620052 performed two independent reviews and two bounded revisions, then escalated to a human for unmet criterion `AC-eb2174403b49` (hosted lifecycle evidence) with no automatic merge. Scheduler admission and dispatch are proven; multi-item advancement and autonomous merge are unproven | PARTIAL |
 
 ## Required owner setup / external dependencies
 
