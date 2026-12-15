@@ -86,6 +86,13 @@ class ClaimTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "status is no longer valid"):
                 issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
 
+    def test_verified_admission_replaces_the_owner_status_gate(self):
+        self.live["status"] = {"category": "backlog"}
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "status is no longer valid"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "dispatch")
+            self.assertEqual(issue_contract.claim(REPO, NUMBER, "r0w4n", "admitted")[0], 11)
+
     def test_invalid_payload_and_marker_fail_closed(self):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             claim_id, checksum, _ = issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
