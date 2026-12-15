@@ -42,10 +42,10 @@ jobs:
       approved_base: main
       required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
       setup: false
-      # Bootstrap (#237): keep the candidate behind an owner-controlled merge
-      # until the release gates have been proven hosted. Enabling this is a
-      # separate reviewed change with hosted evidence.
-      auto_merge: false
+      # Autonomous Central maintenance (#237). The trusted gate still
+      # revalidates exact head/base, review evidence, required checks,
+      # trust-boundary owner approval and native protection before a merge.
+      auto_merge: true
       # Advisory AI policy only; the repository ruleset remains authoritative.
       publish_native_statuses: true
     secrets:

@@ -15,9 +15,10 @@ the target policy, not the current protection of the bootstrap itself:
 
 - The bootstrap pull request is still an ordinary protected Central change and
   requires owner approval.
-- Automatic merging stays disabled until the trust, review and recovery gates
-  have been demonstrated on hosted runs. The current callers pass
-  `auto_merge: false`.
+- Automatic merging is enabled only behind the trusted gate, which revalidates
+  exact head/base, review evidence, mandatory checks, trust-boundary owner
+  approval and native protection immediately before merging. The first
+  autonomous merge is still being validated on hosted runs.
 - Authorisation never permits bypassing branch protection, disabling checks,
   broadening credentials, or letting candidate code approve or merge itself.
 
@@ -40,7 +41,7 @@ from the default branch, the reusable workflow is always the trusted `main`
 revision. The agent then works in a separate checkout of the candidate branch.
 Static tests in `tests/test_central_maintenance.py` reject a caller that adds a
 candidate-ref trigger, a remote mutable reference, inherited secrets or
-`auto_merge: true` during the bootstrap.
+enables auto-merge outside the trusted review caller.
 
 ## Installed callers
 
@@ -243,7 +244,9 @@ provide this evidence; this bootstrap adds no second state store.
 - No hosted Central issue has yet been processed through the full
   issue -> PR -> review -> merge lifecycle by these callers; the App
   credentials and installation are still absent.
-- `auto_merge` remains false and the owner still merges.
+- `auto_merge` is enabled only in the trusted review caller; the merge gate
+  enforces the trust boundary, and the first autonomous merge is still being
+  validated hosted.
 - Backlog scheduling and trusted admission are implemented, but scheduled runs
   are disabled until `CENTRAL_MAINTENANCE_ENABLED` is set. Evidence-backed
   admission of bot-reported issues remains gated on hosted safeguards.

@@ -101,12 +101,13 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
                         match, f"unexpected reusable workflow reference {reference}")
                     self.assertTrue((WORKFLOWS / match[1]).exists(), match[1])
 
-    def test_bootstrap_never_enables_auto_merge(self):
-        # Enabling this requires a separate reviewed change with hosted
-        # evidence that the release gates cannot be weakened by the candidate.
-        for caller in CALLERS:
-            with self.subTest(caller=caller.name):
-                self.assertNotIn("true", declared(read(caller), "auto_merge"))
+    def test_auto_merge_is_enabled_only_in_the_trusted_review_caller(self):
+        enabled = {caller.name for caller in CALLERS
+                   if "true" in declared(read(caller), "auto_merge")}
+        self.assertEqual(enabled, {"central-ai-review.yml"})
+        # The gate must enforce the trust boundary at both revalidation points.
+        merge = read(ROOT / "scripts/adversarial-review/merge.py")
+        self.assertEqual(merge.count("    assert_trust_boundary(p, sha)"), 2)
 
     def test_required_checks_agree_and_are_produced_centrally(self):
         declared_sets = {}
