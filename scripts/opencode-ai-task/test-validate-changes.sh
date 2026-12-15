@@ -59,7 +59,7 @@ run_validate() { # $1 = artifact dir; $2 = trusted repo; $3 = branch (default ai
   ARTIFACT_DIR="$1" TRUSTED_REPO="$2" BASE_SHA="$BASE_SHA" \
     BRANCH="${3:-ai/issue-5}" ISSUE_NUMBER=5 \
     WORK_DIR="$tmp/work" VALIDATED_OUT="${VALIDATED_OUT:-}" \
-    bash "$validate" >"$tmp/stdout" 2>"$tmp/stderr" && rc=0 || rc=$?
+    bash "$validate" "${@:4}" >"$tmp/stdout" 2>"$tmp/stderr" && rc=0 || rc=$?
 }
 
 # make_meta DIR
@@ -134,6 +134,34 @@ make_artifact "$tmp/art2" "$TRUSTED"
 run_validate "$tmp/art2" "$TRUSTED"
 check_reject "change under .github/ is rejected" "protected paths"
 
+# --- protected proposals: inspection cannot authorise publication ------------
+TRUSTED="$tmp/proposal"
+BASE_SHA="$(make_trusted_repo "$TRUSTED")"
+(
+  cd "$TRUSTED"
+  mkdir -p .github/workflows
+  printf 'name: original\n' >.github/workflows/recovery.yml
+  git add .github/workflows/recovery.yml
+  git commit -qm "trusted workflow"
+)
+BASE_SHA="$(git -C "$TRUSTED" rev-parse HEAD)"
+agent_commit "$TRUSTED" ".github/workflows/recovery.yml" "name: candidate"
+make_artifact "$tmp/proposal-art" "$TRUSTED"
+run_validate "$tmp/proposal-art" "$TRUSTED"
+check_reject "ordinary publication rejects the proposal" "protected paths"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_accept "explicit offline inspection accepts a scoped workflow modification"
+VALIDATED_OUT="$tmp/proposal-output" run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "proposal inspection cannot export a publishable artifact" "cannot export"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/other.yml
+check_reject "unlisted path rejected" "outside its explicit allowlist"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal '.github/workflows/*.yml'
+check_reject "wildcard scope rejected" "exact workflow filename"
+agent_commit "$TRUSTED" ".github/workflows/new.yml" "name: new"
+make_artifact "$tmp/proposal-new" "$TRUSTED"
+run_validate "$tmp/proposal-new" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml .github/workflows/new.yml
+check_reject "new workflow cannot be accepted for inspection" "only modify existing"
+ 
 # --- attack 3: changes to .githooks/ must be rejected -------------------------
 TRUSTED="$tmp/trusted3"
 BASE_SHA="$(make_trusted_repo "$TRUSTED")"

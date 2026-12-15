@@ -47,6 +47,27 @@ COMMENT_ID="${COMMENT_ID:-0}"
 
 fail() { echo "::error::$1" >&2; exit 1; }
 
+# Inspection is an explicit maintainer-only CLI path, never artifact metadata
+# or an environment switch. The normal validate/publish callers pass no args.
+# It cannot produce a publication artifact and cannot be used for checkpoints,
+# conflict reconstruction or remediation. Its success is NOT release approval.
+INSPECT_PROPOSAL=false
+PROPOSAL_PATHS=()
+if [ "$#" -ne 0 ]; then
+  [ "$1" = "--inspect-protected-proposal" ] || fail "unknown validation option"
+  shift
+  [ "$#" -gt 0 ] || fail "explicit proposal path allowlist is required"
+  [ -z "$VALIDATED_OUT" ] || fail "proposal inspection cannot export a publication artifact"
+  [ "$TASK_MODE" != remediation ] || fail "proposal inspection does not authorise remediation"
+  [ "${PR_KIND:-ai}" = ai ] || fail "proposal inspection requires an AI task"
+  [ -z "${RESUME_CHECKPOINT_SHA:-}" ] || fail "proposal inspection cannot resume checkpoints"
+  for path in "$@"; do
+    [[ "$path" =~ ^\.github/workflows/[a-zA-Z0-9_-]+\.ya?ml$ ]] || fail "proposal path must be an exact workflow filename"
+    PROPOSAL_PATHS+=("$path")
+  done
+  INSPECT_PROPOSAL=true
+fi
+
 require_numeric "${ISSUE_NUMBER}" || fail "issue number is not numeric"
 case "${TASK_MODE}" in implementation|revision|remediation) ;; *) fail "invalid task mode" ;; esac
 require_numeric "${PR_NUMBER}" || fail "PR number is not numeric"
@@ -113,6 +134,11 @@ if [ "${META_COUNT}" = 0 ]; then
   fi
 else
   [ -d "${ARTIFACT_DIR}/patches" ] || fail "patches directory missing"
+fi
+
+if [ "$INSPECT_PROPOSAL" = true ]; then
+  [ "$PATCH_BASE" = "$BASE_SHA" ] || fail "proposal inspection cannot reconstruct conflicts"
+  [ "$META_COUNT" != 0 ] || fail "proposal inspection requires explicit changes"
 fi
 
 # --- 3. patch text pre-scan ----------------------------------------------------
@@ -189,9 +215,35 @@ if [ "$PATCH_BASE" != "$BASE_SHA" ]; then
   fi
 fi
 
-PROTECTED="$(git -C "${WORK_DIR}" diff --name-only "${DIFF_BASE}..${BRANCH}" -- \
-  .github/ .githooks/ scripts/opencode-ai-task/ scripts/delivery-report/ || true)"
-if [ -n "${PROTECTED}" ]; then
+# Disable rename detection so both sides of a rename remain in scope.
+# Do not ignore a failed git diff in a security check.
+PROTECTED="$(git -C "${WORK_DIR}" diff --no-renames --name-only "${DIFF_BASE}..${BRANCH}" -- \
+  .github/ .githooks/ scripts/opencode-ai-task/ scripts/delivery-report/)" ||
+  fail "could not inspect protected paths"
+if [ "$INSPECT_PROPOSAL" = true ]; then
+  [ -n "$PROTECTED" ] || fail "proposal contains no protected workflow change"
+  # Only modifications to explicitly named existing, regular non-executable
+  # workflow files are accepted. Examine each commit, not just the net diff.
+  # NUL-separated paths prevent newline, quoting and rename ambiguities.
+  scope_file="$(mktemp)"
+  trap 'rm -f "$scope_file"' EXIT
+  for commit in $(git -C "$WORK_DIR" rev-list "$PATCH_BASE..$BRANCH"); do
+    git -C "$WORK_DIR" diff-tree --no-commit-id -r --no-renames --name-status -z "${commit}^" "$commit" >"$scope_file" ||
+      fail "could not inspect proposal commit"
+    while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+      allowed=false
+      for permitted in "${PROPOSAL_PATHS[@]}"; do
+        if [ "$path" = "$permitted" ]; then allowed=true; break; fi
+      done
+      [ "$allowed" = true ] || fail "proposal changes a path outside its explicit allowlist"
+      [ "$status" = M ] || fail "proposal can only modify existing workflow files"
+      old_mode="$(git -C "$WORK_DIR" ls-tree "${commit}^" -- "$path" | cut -d ' ' -f 1)"
+      new_mode="$(git -C "$WORK_DIR" ls-tree "$commit" -- "$path" | cut -d ' ' -f 1)"
+      [ "$old_mode" = 100644 ] && [ "$new_mode" = 100644 ] ||
+        fail "proposal workflow must remain a regular non-executable file"
+    done <"$scope_file"
+  done
+elif [ -n "${PROTECTED}" ]; then
   echo "::error::The implementation modifies protected CI, hook or automation security paths:" >&2
   echo "${PROTECTED}" >&2
   fail "protected paths were modified"
@@ -234,5 +286,9 @@ if [ -n "${VALIDATED_OUT}" ]; then
   fi
 fi
 
-echo "Validation passed: ${APPLIED_COUNT} commit(s), clean tree, no protected paths, no symlinks/submodules."
+if [ "$INSPECT_PROPOSAL" = true ]; then
+  echo "Inspection only: candidate tree $(git -C "$WORK_DIR" rev-parse HEAD^{tree}); base $BASE_SHA; issue $ISSUE_NUMBER. No publication artifact or release approval."
+else
+  echo "Validation passed: ${APPLIED_COUNT} commit(s), clean tree, no protected paths, no symlinks/submodules."
+fi
 
