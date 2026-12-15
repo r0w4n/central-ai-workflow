@@ -38,6 +38,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the known-good release authority
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
@@ -72,12 +73,40 @@ jobs:
             echo "::error::${WORKFLOW} does not exist at ${KNOWN_GOOD_REF}"
             exit 1
           }
+          echo "ref_sha=${REF_SHA}" >>"${GITHUB_OUTPUT}" 
       - name: Dispatch the known-good scheduler
         env:
           GH_TOKEN: ${{ github.token }}
           KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
+          REF_SHA: ${{ steps.verify.outputs.ref_sha }}
         run: |
           set -euo pipefail
           gh workflow run central-ai-scheduler.yml \
             --repo "${GITHUB_REPOSITORY}" --ref "${KNOWN_GOOD_REF}" \
             -f dry_run=false
+          # A dispatch request is not a started recovery. The known-good
+          # revision may itself be defective (for example unable to execute at
+          # a tag), so observe the run it created and fail closed when it does
+          # not execute.
+          row=""
+          for _ in $(seq 1 18); do
+            sleep 5
+            row="$(gh run list --repo "${GITHUB_REPOSITORY}" \
+              --workflow central-ai-scheduler.yml --limit 10 \
+              --json databaseId,headSha,status,conclusion,url \
+              --jq "[.[] | select(.headSha == \"${REF_SHA}\")][0] // empty")"
+            if [ -n "${row}" ]; then
+              status="$(jq -r '.status' <<<"${row}")"
+              conclusion="$(jq -r '.conclusion // ""' <<<"${row}")"
+              if [ "${status}" = completed ]; then
+                if [ "${conclusion}" = success ]; then
+                  echo "Known-good scheduler executed: $(jq -r '.url' <<<"${row}")"
+                  exit 0
+                fi
+                echo "::error::Known-good scheduler did not execute (${conclusion}): $(jq -r '.url' <<<"${row}")"
+                exit 1
+              fi
+            fi
+          done
+          echo "::error::Known-good scheduler did not start within 90 seconds"
+          exit 1
