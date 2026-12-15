@@ -505,9 +505,11 @@ class Assessments(unittest.TestCase):
                     review.validate_local()
             rejected = Path(root, "rejected.json")
             rejected.write_text(candidate.read_text())
-            repaired = result({**criterion("Something else",
-                                           evidence="Criterion updated: this is the same requirement, clarified."),
-                               "prior_id": stable})
+            repaired = result({**criterion(
+                "Something else",
+                evidence=f"{FILE}:12 exercises Something else Criterion updated: "
+                         "this is the same requirement, clarified."),
+                "prior_id": stable})
             candidate.write_text(json.dumps(repaired))
             argv_repair = ["review.py", "validate-local", str(manifest), str(candidate), str(rejected)]
             with patch.object(sys, "argv", argv_repair), patch.dict(os.environ, env):
