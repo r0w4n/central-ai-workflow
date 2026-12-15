@@ -26,15 +26,16 @@ import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
 MAX_PAGES = 5
+OWNER = os.environ.get("AUTHORISED_USER", "r0w4n")
 
 QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    issues(first: 100, states: OPEN, labels: ["ai-task"], after: $cursor,
+    issues(first: 100, states: OPEN, after: $cursor,
            orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title body state createdAt
+        number title body state createdAt author { login }
         labels(first: 30) { nodes { name } }
         assignees(first: 10) { nodes { login } }
         blockedBy(first: 50) { nodes { number state } }
@@ -75,7 +76,23 @@ def issue_nodes(repository, runner):
     raise ValueError(f"Backlog exceeds {MAX_PAGES * 100} open ai-task issues")
 
 
-def collect(repository, now, runner=gh, max_admissions_per_day=3):
+def authorisation(issue, owner):
+    """Explicit trusted policy that admits an issue without an owner label.
+
+    Owner-authored, open issues with an explicit P0-P3 marker are authorised.
+    Trusted evidence-backed policies are added separately and must validate
+    their provenance before returning a policy name.
+    """
+    if (issue.get("state") or "").lower() != "open":
+        return None
+    if (issue.get("author") or "").lower() != (owner or "").lower():
+        return None
+    if not schedule.has_priority(issue):
+        return None
+    return "owner-priority"
+
+
+def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
@@ -86,6 +103,12 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3):
     issues, recent_admissions = [], 0
     cutoff = now - timedelta(days=1)
     for node in nodes:
+        node_labels = [label["name"] for label in node["labels"]["nodes"]]
+        policy = authorisation({**node, "labels": node_labels,
+                                "author": node["author"]["login"]}, owner)
+        if "ai-task" not in node_labels and policy is None:
+            # Not an admitted work item: spend no further API reads on it.
+            continue
         comments = api_pages(
             f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
             runner)
@@ -99,7 +122,11 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3):
             "number": node["number"],
             "title": node["title"],
             "body": node["body"] or "",
-            "labels": [label["name"] for label in node["labels"]["nodes"]],
+            "labels": node_labels,
+            "author": node["author"]["login"],
+            "ai_label": "ai-task" in node_labels,
+            "authorisation": policy,
+            "policy_authorised": "ai-task" in node_labels or policy is not None,
             "assignees": [user["login"] for user in node["assignees"]["nodes"]],
             "createdAt": node["createdAt"],
             "state": node["state"],
@@ -119,8 +146,20 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3):
 
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
           delivery_ref="main"):
+    attempts = issue["attempts"]
+    if not issue.get("ai_label"):
+        # The marker is bookkeeping for the rest of the stack. The dispatched
+        # run is authorised by the admission claim, not by this label event: a
+        # bot-applied label is refused by the authorisation gate.
+        runner(["api", "--method", "POST",
+                f"repos/{repository}/issues/{issue['number']}/labels",
+                "-f", "labels[]=ai-task"], None)
+        issue = gh_json(["api", f"repos/{repository}/issues/{issue['number']}"],
+                        runner=runner)
+        if "ai-task" not in admission.issue_snapshot(issue)["labels"]:
+            raise ValueError("ai-task label was not applied")
     payload = admission.make_payload(issue, repository, run_id, run_url, now,
-                                     ttl_minutes, issue["attempts"] + 1)
+                                     ttl_minutes, attempts + 1)
     response = gh_json(
         ["api", "--method", "POST",
          f"repos/{repository}/issues/{issue['number']}/comments", "--input", "-"],
@@ -140,10 +179,10 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
-        max_admissions_per_day=3):
+        max_admissions_per_day=3, owner=OWNER):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
-    backlog = collect(repository, now, runner, max_admissions_per_day)
+    backlog = collect(repository, now, runner, max_admissions_per_day, owner)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}

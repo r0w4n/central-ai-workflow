@@ -18,10 +18,11 @@ RUN_URL = f"https://github.com/{REPO}/actions/runs/99"
 
 
 def node(number, title=None, body="Details", labels=("ai-task",), blocked=(),
-         assignees=()):
+         assignees=(), author="r0w4n"):
     return {"number": number, "title": title or f"[P2] Issue {number}",
             "body": body, "state": "OPEN",
             "createdAt": "2026-12-01T00:00:00Z",
+            "author": {"login": author},
             "labels": {"nodes": [{"name": name} for name in labels]},
             "assignees": {"nodes": [{"login": login} for login in assignees]},
             "blockedBy": {"nodes": [{"number": n, "state": s} for n, s in blocked]}}
@@ -36,6 +37,8 @@ class FakeRunner:
         self.comments = comments or {}
         self.dispatch_error = dispatch_error
         self.always_more = always_more
+        self.label_applied = False
+        self.label_posts = []
         self.calls = []
 
     def __call__(self, args, input_text=None):
@@ -53,6 +56,10 @@ class FakeRunner:
             return json.dumps([self.comments.get(int(match[1]), [])])
         if args[:2] == ["pr", "list"]:
             return json.dumps(self.prs)
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/labels"):
+            self.label_posts.append(args[3])
+            self.label_applied = True
+            return "{}"
         if args[:3] == ["api", "--method", "POST"]:
             return json.dumps({"id": 555})
         if args[0] == "workflow":
@@ -61,6 +68,15 @@ class FakeRunner:
             return ""
         if args[:3] == ["api", "--method", "DELETE"]:
             return ""
+        if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/[0-9]+", args[1]):
+            number = int(args[1].rsplit("/", 1)[1])
+            source = next(entry for entry in self.issues if entry["number"] == number)
+            names = [label["name"] for label in source["labels"]["nodes"]]
+            if self.label_applied and "ai-task" not in names:
+                names.append("ai-task")
+            return json.dumps({"number": number, "title": source["title"],
+                               "body": source["body"], "state": "open",
+                               "labels": [{"name": name} for name in names]})
         raise AssertionError(f"unexpected call {args}")
 
 
@@ -147,6 +163,24 @@ class Scheduler(unittest.TestCase):
         backlog = scheduler.collect(REPO, NOW, runner, max_admissions_per_day=2)
         self.assertEqual(backlog["recent_admissions"], 1)
         self.assertEqual(backlog["limits"]["max_admissions_per_day"], 2)
+
+
+    def test_owner_prioritised_issue_is_admitted_without_a_label(self):
+        runner = FakeRunner([node(1, "[P1] fix", labels=())])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(len(runner.label_posts), 1)
+        dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
+        self.assertIn("admission_comment_id=555", dispatch)
+
+    def test_unprioritised_or_foreign_issues_are_not_admitted(self):
+        runner = FakeRunner([node(1, "plain", labels=()),
+                             node(2, "[P1] bot", labels=(),
+                                  author="github-actions[bot]")])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(runner.label_posts, [])
 
 
 if __name__ == "__main__":

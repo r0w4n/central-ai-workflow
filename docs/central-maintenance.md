@@ -191,6 +191,20 @@ resets the budget while reusing the same unchanged snapshot cannot retry
 forever. A failed dispatch deletes its claim and fails the run visibly instead
 of leaving authority behind.
 
+Admission without a per-item owner label:
+
+- An open issue authored by the authorised owner with an explicit P0-P3 marker
+  (title `[P0]`-`[P3]` or a `P0`-`P3` / `priority: pN` label) is admitted by an
+  explicit policy. Foreign-authored issues and issues without a priority marker
+  are not.
+- The scheduler applies the `ai-task` marker itself before claiming. The
+  bot-authored label event is refused by the authorisation gate; the dispatched
+  run is authorised by the admission claim, so this is bookkeeping, not
+  duplicate work.
+- Assigned issues, open dependencies, existing AI branches or pull requests,
+  active claims and exhausted attempts still hold or skip an item.
+- The daily admission budget and per-snapshot attempt budget bound the loop.
+
 Admissions are also capped across issues per rolling day
 (`CENTRAL_MAX_ADMISSIONS_PER_DAY`, default 3 in the scheduler caller), so a
 large backlog cannot burn model budget without bound. When the cap is reached,
