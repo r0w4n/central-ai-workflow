@@ -14,6 +14,7 @@ current issue snapshot.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,17 @@ import schedule  # noqa: E402
 TASK_WORKFLOW = "central-ai-task.yml"
 MAX_PAGES = 5
 OWNER = os.environ.get("AUTHORISED_USER", "r0w4n")
+TRUSTED_EVIDENCE_AUTHOR = "github-actions[bot]"
+EVIDENCE_MARKER = re.compile(
+    r"^<!-- central-ai-maintenance-evidence v=1 fingerprint=([0-9a-f]{64}) source=delivery-watchdog -->$")
+EVIDENCE_AUDIT_RUN = re.compile(
+    r"^- Evidence run: https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)$", re.M)
+EVIDENCE_DISCOVERY_RUN = re.compile(
+    r"^- Discovery run: https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)$", re.M)
+EVIDENCE_TITLE = re.compile(r"^\[(P[0-2])\] ")
+LIVENESS_WORKFLOW = "Central AI liveness"
+DISCOVERY_WORKFLOW = "Central AI maintenance discovery"
+DISCOVERY_WINDOW = timedelta(minutes=15)
 
 QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
@@ -92,6 +104,47 @@ def authorisation(issue, owner):
     return "owner-priority"
 
 
+def evidence_authorisation(issue, repository, runner=gh):
+    """Admit a bot-authored discovery issue only when its recorded runs prove it.
+
+    Authority requires a trusted maintenance-evidence marker, a P0-P2 title,
+    links to successful default-branch runs of the liveness audit and of the
+    discovery workflow in this repository, and creation inside the discovery
+    run's execution window. Issue text alone never suffices.
+    """
+    if (issue.get("author") or "").lower() != TRUSTED_EVIDENCE_AUTHOR:
+        return None
+    if not EVIDENCE_TITLE.match(issue.get("title") or ""):
+        return None
+    body = issue.get("body") or ""
+    if not any(EVIDENCE_MARKER.match(line) for line in body.splitlines()):
+        return None
+    audit = EVIDENCE_AUDIT_RUN.search(body)
+    discovery = EVIDENCE_DISCOVERY_RUN.search(body)
+    if not audit or not discovery:
+        return None
+    if (audit[1].lower() != repository.lower()
+            or discovery[1].lower() != repository.lower()):
+        return None
+    runs = {}
+    for match, name in ((audit, LIVENESS_WORKFLOW), (discovery, DISCOVERY_WORKFLOW)):
+        run = gh_json(
+            ["api", f"repos/{repository}/actions/runs/{match[2]}"], runner=runner)
+        if (run.get("name") != name or run.get("conclusion") != "success"
+                or run.get("head_branch") != "main"):
+            return None
+        runs[name] = run
+    try:
+        created = admission.parse_time(issue.get("createdAt"))
+        started = admission.parse_time(runs[DISCOVERY_WORKFLOW].get("created_at"))
+        finished = admission.parse_time(runs[DISCOVERY_WORKFLOW].get("updated_at"))
+    except ValueError:
+        return None
+    if not started <= created <= finished + DISCOVERY_WINDOW:
+        return None
+    return "trusted-evidence"
+
+
 def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
@@ -104,8 +157,15 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
     cutoff = now - timedelta(days=1)
     for node in nodes:
         node_labels = [label["name"] for label in node["labels"]["nodes"]]
+        node_author = node["author"]["login"]
         policy = authorisation({**node, "labels": node_labels,
-                                "author": node["author"]["login"]}, owner)
+                                "author": node_author}, owner)
+        if policy is None and "ai-task" not in node_labels \
+                and (node_author or "").lower() == TRUSTED_EVIDENCE_AUTHOR:
+            policy = evidence_authorisation(
+                {"author": node_author, "title": node["title"],
+                 "body": node["body"], "createdAt": node["createdAt"]},
+                repository, runner)
         if "ai-task" not in node_labels and policy is None:
             # Not an admitted work item: spend no further API reads on it.
             continue
