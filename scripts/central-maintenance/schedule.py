@@ -65,6 +65,20 @@ def priority(issue):
     return DEFAULT_PRIORITY
 
 
+def has_priority(issue):
+    """True when the issue carries an explicit P0-P3 marker."""
+    return bool(PRIORITY_TITLE.search(issue.get("title") or "") or
+                any(PRIORITY_LABEL.match(label) for label in labels(issue)))
+
+
+def authorised(issue):
+    """Explicit admission policy result, or the legacy ai-task marker."""
+    explicit = issue.get("policy_authorised")
+    if explicit is not None:
+        return explicit is True
+    return "ai-task" in labels(issue)
+
+
 def validate(issue):
     require(type(issue.get("number")) is int and issue["number"] > 0,
             "Invalid issue number")
@@ -83,6 +97,9 @@ def validate(issue):
         require(type(blocker.get("number")) is int and
                 blocker.get("state") in ("OPEN", "CLOSED", "open", "closed"),
                 f"#{issue['number']}: invalid dependency")
+    if "policy_authorised" in issue:
+        require(issue["policy_authorised"] in (True, False),
+                f"#{issue['number']}: invalid policy_authorised")
 
 
 def assess(issue, max_attempts):
@@ -94,8 +111,8 @@ def assess(issue, max_attempts):
         if (blocker.get("state") or "").lower() == "open")
     if state != "open":
         return "closed", "issue is closed"
-    if "ai-task" not in labels(issue):
-        return "not-authorised", "missing ai-task label"
+    if not authorised(issue):
+        return "not-authorised", "no trusted authorisation"
     assignees = issue.get("assignees") or []
     if assignees:
         return "assigned", "assigned to " + ", ".join(assignees)

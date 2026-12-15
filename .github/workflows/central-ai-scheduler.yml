@@ -66,6 +66,7 @@ jobs:
       - name: Select and admit the next authorised item
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTHORISED_USER: r0w4n
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

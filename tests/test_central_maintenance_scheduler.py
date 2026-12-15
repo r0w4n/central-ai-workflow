@@ -16,12 +16,15 @@ NOW = "2026-12-14T12:00:00Z"
 
 def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z",
          state="OPEN", blocked_by=(), branch=False, pr=0, claim=False, attempts=0,
-         assignees=()):
-    return {"number": number, "title": title or f"Issue {number}", "labels": list(labels),
-            "assignees": list(assignees),
-            "createdAt": created, "state": state, "blocked_by": list(blocked_by),
-            "branch_exists": branch, "open_pr": pr, "active_claim": claim,
-            "attempts": attempts}
+         assignees=(), policy=None):
+    entry = {"number": number, "title": title or f"Issue {number}", "labels": list(labels),
+             "assignees": list(assignees),
+             "createdAt": created, "state": state, "blocked_by": list(blocked_by),
+             "branch_exists": branch, "open_pr": pr, "active_claim": claim,
+             "attempts": attempts}
+    if policy is not None:
+        entry["policy_authorised"] = policy
+    return entry
 
 
 def backlog(issues, max_dispatch=1, max_attempts=3):
@@ -67,12 +70,22 @@ class BacklogSelection(unittest.TestCase):
     def test_in_progress_and_exhausted_items_are_skipped(self):
         decision = schedule.decide(backlog([
             item(1, branch=True), item(2, pr=9), item(3, claim=True),
-            item(4, attempts=3), item(5, labels=("bug",)),
+            item(4, attempts=3), item(5, "unprioritised", labels=("bug",)),
         ], max_attempts=3))
         self.assertEqual(decision["selected"], [])
         self.assertEqual(states(decision), {1: "in-progress", 2: "in-progress",
                                             3: "in-progress", 4: "exhausted",
                                             5: "not-authorised"})
+
+    def test_trusted_admission_policy_is_honoured_without_a_label(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P1] owner work", labels=("bug",), policy=True)]))
+        self.assertEqual(decision["selected"], [1])
+
+    def test_unprioritised_policy_issue_needs_an_explicit_marker(self):
+        self.assertFalse(schedule.has_priority(item(1, "plain", labels=())))
+        self.assertTrue(schedule.has_priority(item(2, "[P0] urgent")))
+        self.assertTrue(schedule.has_priority(item(3, "x", labels=("ai-task", "p2"))))
 
     def test_assignee_is_an_owner_hold(self):
         decision = schedule.decide(backlog([
