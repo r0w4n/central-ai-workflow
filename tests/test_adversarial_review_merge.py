@@ -634,6 +634,12 @@ class MergeGateTests(unittest.TestCase):
         real = merge.trust_patterns()
         for path in (".github/workflows/central-ai-task.yml",
                      "scripts/opencode-ai-task/authorise.sh",
+                     "scripts/opencode-ai-task/validate-changes.sh",
+                     "scripts/opencode-ai-task/export-changes.sh",
+                     "scripts/opencode-ai-task/apply-validated.sh",
+                     "scripts/opencode-ai-task/publish-pr.sh",
+                     "scripts/opencode-ai-task/lib.sh",
+                     ".github/maintenance-trust-paths.txt",
                      "scripts/adversarial-review/merge.py",
                      "scripts/central-maintenance/admission.py"):
             self.assertTrue(any(merge.fnmatchcase(path, pattern) for pattern in real),

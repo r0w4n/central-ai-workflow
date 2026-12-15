@@ -25,3 +25,18 @@ must bind scope to trusted repository and issue identities and provide
 independently enforced inert proposal transport, exact-head approval and
 safe hosted execution before enabling any protected workflow publication.
 The existing trusted release/approval path remains mandatory.
+
+## Independent review corrections
+
+The normal validator, its shared helper, exporter, validated-artifact
+application and publication scripts are listed in the Central trusted
+merge gate and CODEOWNERS. This does not change GitHub repository rulesets;
+CODEOWNERS enforcement for native merges remains a separate owner decision.
+The offline inspection mode is a structural check, not an authorisation
+or semantic security verdict. An allowlisted candidate may contain unsafe
+workflow semantics, and must not execute or publish on this basis. Any
+future hosted route must independently bind repository, frozen issue
+contract, base, candidate tree and scope to trusted authorisation, apply
+credential-free policy validation and require exact-revision approval where
+appropriate before executable publication. Independent hosted proof remains
+mandatory. No hosted caller is enabled here.

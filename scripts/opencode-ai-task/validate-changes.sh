@@ -218,7 +218,7 @@ fi
 # Disable rename detection so both sides of a rename remain in scope.
 # Do not ignore a failed git diff in a security check.
 PROTECTED="$(git -C "${WORK_DIR}" diff --no-renames --name-only "${DIFF_BASE}..${BRANCH}" -- \
-  .github/ .githooks/ scripts/opencode-ai-task/ scripts/delivery-report/)" ||
+  .github .githooks scripts/opencode-ai-task scripts/delivery-report)" ||
   fail "could not inspect protected paths"
 if [ "$INSPECT_PROPOSAL" = true ]; then
   [ -n "$PROTECTED" ] || fail "proposal contains no protected workflow change"
