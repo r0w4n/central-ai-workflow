@@ -20,12 +20,14 @@ the known-good recovery path is in [release-recovery.md](release-recovery.md).
 | [49422010456](https://github.com/r0w4n/central-ai-workflow/actions/runs/49422010456) | First liveness audit: reported both heartbeats unavailable (config bug, fixed in #249) |
 | [49422620157](https://github.com/r0w4n/central-ai-workflow/actions/runs/49422620157) | Liveness audit after #249: reconciler and watchdog heartbeats healthy |
 | [49423463238](https://github.com/r0w4n/central-ai-workflow/actions/runs/49423463238) | Admission dispatch with an owner-authored (non-automation) claim rejected; no branch or PR created |
+| [49485929787](https://github.com/r0w4n/central-ai-workflow/actions/runs/49485929787) | Implementation on #253: App-authored draft PR [#254](https://github.com/r0w4n/central-ai-workflow/pull/254) opened |
+| [49486429637](https://github.com/r0w4n/central-ai-workflow/actions/runs/49486429637) | Bounded independent review of #254: passed and marked ready for human review; automatic merge job skipped because `auto_merge` is false |
 
 ## Main acceptance criteria
 
 | Criterion | Evidence | Status |
 | --- | --- | --- |
-| Owner-authorised issue picked up, implemented on an isolated branch, independently reviewed, tested and merged without routine intervention | Self-hosted callers (#238), admission and scheduler (#247), recovery (#248); no hosted issue-to-merge lifecycle yet (needs App credentials) | UNMET |
+| Owner-authorised issue picked up, implemented on an isolated branch, independently reviewed, tested and merged without routine intervention | Self-hosted callers (#238), admission and scheduler (#247), recovery (#248). Hosted lifecycle for #253: implementation run 49485929787 produced App-authored draft PR [#254](https://github.com/r0w4n/central-ai-workflow/pull/254); bounded review run 49486429637 passed and handed over ready for human review; merge eligibility reported only `Human acceptance or explicit auto-merge opt-in required`; the owner squash-merged #254 as `ec8ccb4` and #253 closed natively. The merge was a manual owner acceptance, not autonomous merging | PARTIAL |
 | A subsequent authorised issue uses the released system | Same; requires the first lifecycle | UNMET |
 | Defective candidate cannot merge/promote or weaken its own validation; missing, stale, forged or untrusted evidence rejected | Local: `test_central_maintenance.py` (no candidate-ref triggers, no inherited secrets, no `auto_merge`), `test_central_maintenance_admission.py` (forged author, edited, tampered, expired, changed issue, wrong id), `test_central_maintenance_release.py` (moved tag, pin mismatch, non-ancestor), `test-authorise.sh` (admitted/foreign/non-dispatch). Hosted: run 49423463238. Hosted promotion proof missing | PARTIAL |
 | Simulated defective release or failed worker detected and recovered through the known-good path; retries/concurrent events/restarts do not duplicate or loop; hosted recovery demonstrated | `central-ai-recovery.yml` + `release.py` (#248), `scheduler.py` claim/dedupe tests. No hosted recovery run | PARTIAL |
