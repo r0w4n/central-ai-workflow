@@ -86,7 +86,10 @@ incident on the linked issue. The marker is:
 ```
 
 Repeated events or reconciliation reuse that marker instead of opening another
-incident. Only markers written by the trusted automation App are accepted, so a
+incident. The record is written once on a stable anchor issue (the lowest
+delivered issue number) and names every issue the deployment delivered, so one
+failed deployment that completes several merged issues cannot open one incident
+per issue. Only markers written by the trusted automation App are accepted, so a
 forged comment cannot suppress a real P0. A verified recovery posts the
 matching resolution marker
 
@@ -112,34 +115,38 @@ and Central's separately authorised known-good infrastructure recovery
   existing closure and recovery paths are unchanged.
 - The pure policy is covered by `tests/test_deployment.py` (lineage, stale
   success, failure, supersession, concurrent attempts, duplicate events,
-  cancellation, recovery, incident deduplication, scoped hold, preemption and
-  merge-only compatibility). Merge-gate integration is covered by
-  `tests/test_adversarial_review_merge.py`.
+  cancellation, recovery, incident deduplication, delivered-issue aggregation,
+  scoped hold, preemption and merge-only compatibility). Merge-gate integration
+  is covered by `tests/test_adversarial_review_merge.py`.
 
 ## Unverified criteria
 
 These are explicitly not claimed:
 
-- No hosted test on an isolated consumer has run yet (successful deploy, stale
+- No hosted test on an isolated consumer has run (successful deploy, stale
   success, failure, concurrent/superseding deploys, duplicate events,
   cancellation and recovery). Local deterministic tests do not substitute for
-  it.
-- Multi-issue aggregation is supported and tested in the pure evaluator. The
-  merge integration evaluates the issue whose merge is being completed, and the
-  scheduled scan reconciles issues one at a time (now including prematurely
-  keyword-closed issues), so several issues delivered by one deployment close
-  independently rather than in a single transaction.
-- Scheduler-driven hold release, incident issue creation and P0 preemption are
-  specified as pure decisions but are not yet wired into a caller workflow.
-- The reusable caller workflows in this snapshot do not yet expose a
-  `completion_policy` input or set `COMPLETION_POLICY`, so a consumer cannot
-  select `deployment-required` in production delivery/recovery until that
-  plumbing lands. The merge gate already reads the variable when it is set.
-  Those workflows are protected maintenance paths, so the plumbing needs an
-  owner-approved trust-boundary change rather than an AI-authored edit.
-- Multi-issue incident deduplication is per linked issue: the marker is stable
-  across issues, but the scan is scoped to the issue being completed.
+  it, and this revision environment has no isolated consumer, deployment
+  credentials or hosted runner to produce that evidence.
+- The reusable caller workflows still do not expose a `completion_policy` input
+  or set `COMPLETION_POLICY`, so a consumer cannot select `deployment-required`
+  in production delivery/recovery until that plumbing lands. The merge gate
+  already reads the variable when it is set. Those workflows are protected
+  maintenance paths under `.github/`, which this agent revision is explicitly
+  not permitted to modify; the plumbing needs an owner-approved trust-boundary
+  change with its own workflow tests rather than an AI-authored edit.
+- Scheduler-driven hold release, incident issue creation and P0 preemption
+  remain pure decisions (`hold`, `affected_scope`, `prioritise`) without a
+  caller workflow. Wiring them requires the same protected `.github/` change
+  and a trusted remediation signal, so an ordinary merge hold could never
+  deadlock the fix-forward task that is meant to clear it.
+- One deployment's incident is now aggregated across the issues the scheduled
+  recovery knows about and is anchored once, but each issue is still closed by
+  its own reconciliation pass rather than in a single transaction. The merge
+  path knows only the completing issue, so its anchor can differ from a later
+  recovery batch.
 - Coordination with #239 (recovery) and #243 (lifecycle scenarios) remains
   open. The shared interface is the pure `deployment.py` evaluator: #239's
   known-good infrastructure recovery is independent of application fix-forward,
-  and #243's lifecycle scenarios can consume the same decisions.
+  and #243's lifecycle scenarios can consume the same decisions. No owner
+  agreement on a concrete interface change is recorded here.

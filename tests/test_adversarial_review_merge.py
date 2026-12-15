@@ -333,7 +333,9 @@ class MergeGateTests(unittest.TestCase):
                  patch.object(merge, "complete_issue", return_value="closed as completed") as close:
                 self.assertEqual(merge.recover_issue_closures(), 0)
                 if expected:
-                    close.assert_called_once_with(merged, 3, COMMIT, merge.issue_body_digest("spec"))
+                    close.assert_called_once_with(
+                        merged, 3, COMMIT, merge.issue_body_digest("spec"),
+                        [{"commit": COMMIT, "issue": 3}])
                 else:
                     close.assert_not_called()
 
@@ -359,7 +361,8 @@ class MergeGateTests(unittest.TestCase):
              patch.object(merge, "complete_issue", return_value="closed as completed") as close, \
              patch.object(merge, "merge_candidate") as remerge:
             self.assertEqual(merge.recover_issue_closures(), 0)
-            close.assert_called_once_with(merged, 3, COMMIT, digest)
+            close.assert_called_once_with(merged, 3, COMMIT, digest,
+                                          [{"commit": COMMIT, "issue": 3}])
             remerge.assert_not_called()
 
     def test_missing_issue_token_does_not_fall_back_to_merge_token(self):
@@ -797,6 +800,30 @@ class MergeGateTests(unittest.TestCase):
             self.assertTrue(merge.complete_issue(
                 PR, 3, COMMIT, merge.issue_body_digest("spec")).startswith("blocked"))
             comment.assert_called_once()
+
+    def test_multi_issue_failure_records_one_anchored_incident(self):
+        decision = {"state": "failed", "status": "blocked",
+                    "attempt": {"id": 7, "sha": "d" * 40, "environment": "production"},
+                    "incident": {"repository": None, "environment": "production",
+                                 "sha": "d" * 40, "deployment": 7, "status_id": 70,
+                                 "priority": "P0", "issues": [4]}}
+        with patch.object(review, "pages", return_value=[[]]), \
+             patch.object(merge, "issue_comment") as comment:
+            merge.record_deployment_state(4, decision, [3, 4])
+        endpoint, body = comment.call_args.args
+        self.assertEqual(endpoint, "repos/r0w4n/example/issues/3/comments")
+        self.assertIn("#3, #4", body)
+        self.assertEqual(body.count("central-ai-deployment-incident"), 1)
+        # The same anchored record is reused, never duplicated.
+        marker = {"id": 90, "created_at": "2026-12-06T20:00:00Z",
+                  "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                  "body": merge.deployment.incident_marker(
+                      {"repository": ENV["GITHUB_REPOSITORY"],
+                       "environment": "production", "sha": "d" * 40})}
+        with patch.object(review, "pages", return_value=[[marker]]), \
+             patch.object(merge, "issue_comment") as again:
+            merge.record_deployment_state(4, decision, [3, 4])
+            again.assert_not_called()
 
     def test_trust_boundary_requires_current_owner_approval(self):
         files = [[{"filename": ".github/workflows/central-ai-task.yml"},

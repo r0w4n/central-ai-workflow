@@ -217,6 +217,21 @@ def evaluate(policy, pending, records, ancestry=None):
             "reason": "No production deployment contains the delivered commit yet"}
 
 
+def delivered_issues(attempt, pending, ancestry=None):
+    """Every delivered issue a single deployment attempt contains.
+
+    A production deployment delivers all merged issues whose commits it
+    contains, so one failure must open one incident naming them all instead of
+    one incident per issue. An unknown attempt or unproven lineage yields no
+    extra issues: the caller always keeps the issue it evaluated.
+    """
+    commit = (attempt or {}).get("sha")
+    if not commit:
+        return []
+    return sorted({item["issue"] for item in pending
+                   if contains(ancestry, commit, item["commit"])})
+
+
 def incident_key(incident):
     require(isinstance(incident.get("repository"), str), "Incident has no repository")
     return (incident["repository"], incident["environment"], incident["sha"])

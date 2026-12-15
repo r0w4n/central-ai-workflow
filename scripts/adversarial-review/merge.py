@@ -443,15 +443,22 @@ def issue_comment(endpoint, body):
     return json.loads(result.stdout)
 
 
-def record_deployment_state(number, decision):
-    """Create one deduplicated P0 incident, or resolve it on verified recovery."""
-    endpoint = f"{policy.repo()}/issues/{number}"
+def record_deployment_state(number, decision, delivered=None):
+    """Create one deduplicated P0 incident, or resolve it on verified recovery.
+
+    The record is written once per failure on a stable anchor issue (the lowest
+    delivered issue number) and names every issue the deployment delivered, so
+    a deployment that completes several merged issues cannot open one incident
+    per issue. Recovery resolves the same anchor record.
+    """
+    issues = sorted({number, *(delivered or ())})
+    endpoint = f"{policy.repo()}/issues/{issues[0]}"
     comments = [c for page in policy.pages(endpoint + "/comments?per_page=100") for c in page]
     trusted = [c for c in comments if trusted_automation_comment(c)]
     incidents = deployment.unresolved_incidents(trusted)
     action = deployment.incident_action(decision, incidents, os.environ["GITHUB_REPOSITORY"])
     if action["action"] == "create":
-        incident = action["incident"]
+        incident = {**action["incident"], "issues": issues}
         issue_comment(endpoint + "/comments",
                       deployment.incident_marker(incident) +
                       "\n### P0 production deployment incident\n\n"
@@ -482,8 +489,13 @@ def delivery_body_digest(p, live_issue):
     return issue_body_digest(frozen["body"])
 
 
-def complete_issue(p, number, commit, body_digest):
-    """Only close the verified issue after a confirmed default-branch merge."""
+def complete_issue(p, number, commit, body_digest, delivered=()):
+    """Only close the verified issue after a confirmed default-branch merge.
+
+    ``delivered`` optionally lists other merged issues (``{"commit", "issue"}``)
+    so one deployment's incident is recorded once and names every issue it
+    delivered. It never changes this issue's own completion decision.
+    """
     current = policy.api(f"{policy.repo()}/pulls/{p['number']}")
     repository = policy.api(policy.repo())
     require(current.get("merged") is True and current.get("merge_commit_sha") == commit
@@ -507,8 +519,13 @@ def complete_issue(p, number, commit, body_digest):
         state = deployment.issue_state(completion, decision)
         if decision["state"] in ("failed", "complete"):
             # A failure opens (or reuses) one P0 incident; a verified success
-            # resolves it so normal delivery resumes after recovery.
-            record_deployment_state(number, decision)
+            # resolves it so normal delivery resumes after recovery. The record
+            # is anchored once and names every issue this deployment delivered.
+            batch = [item for item in delivered
+                     if (item.get("commit"), item.get("issue")) != (commit, number)]
+            affected = sorted({number, *deployment.delivered_issues(
+                decision.get("attempt"), batch, deployment_lineage)})
+            record_deployment_state(number, decision, affected)
         if state != "complete":
             if issue["state"] == "closed":
                 # A native closing keyword must not complete a
@@ -868,11 +885,17 @@ def recover_issue_closures():
     """Scheduled recovery of interrupted post-merge closure, using trusted reservations."""
     wanted = set(json.loads(os.environ.get("RECOVERY_PRS", "[]")))
     failed = False
-    for issue, p, digest in closure_candidates(policy.repo()):
+    rows = list(closure_candidates(policy.repo()))
+    # One deployment can deliver several merged issues; evaluate them as one
+    # batch so a failure or recovery writes a single anchored incident record.
+    delivered = [{"commit": p["merge_commit_sha"], "issue": issue["number"]}
+                 for issue, p, _ in rows]
+    for issue, p, digest in rows:
         if wanted and p["number"] not in wanted:
             continue
         try:
-            status = complete_issue(p, issue["number"], p["merge_commit_sha"], digest)
+            status = complete_issue(p, issue["number"], p["merge_commit_sha"], digest,
+                                    delivered)
             print(f"Issue #{issue['number']}: {status} after PR #{p['number']}")
         except ClosureCapabilityUnavailable as exc:
             report_capability(p, str(exc))

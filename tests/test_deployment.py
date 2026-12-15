@@ -229,6 +229,17 @@ class IncidentTests(unittest.TestCase):
         self.assertTrue(by_issue[9]["held"])
         self.assertFalse(by_issue[8]["held"])
 
+    def test_one_deployment_aggregates_every_delivered_issue(self):
+        attempt = {"sha": C, "environment": "production"}
+        pending = [{"commit": A, "issue": 3}, {"commit": B, "issue": 4},
+                   {"commit": D, "issue": 5}]
+        self.assertEqual(
+            deployment.delivered_issues(attempt, pending, ancestry({C: {A, B}})),
+            [3, 4])
+        # An unknown attempt or unproven lineage never aggregates optimistically.
+        self.assertEqual(deployment.delivered_issues(None, pending), [])
+        self.assertEqual(deployment.delivered_issues(attempt, pending), [])
+
 
 class LifecycleTests(unittest.TestCase):
     def test_merge_only_consumer_is_unchanged(self):
