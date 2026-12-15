@@ -115,6 +115,33 @@ class BacklogSelection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedule.decide(document)
 
+    def test_daily_admission_budget_stops_runaway_work(self):
+        decision = schedule.decide({
+            "repository": REPO, "now": NOW,
+            "limits": {"max_dispatch": 1, "max_attempts": 3,
+                       "max_admissions_per_day": 2},
+            "recent_admissions": 2, "issues": [item(1)]})
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(states(decision)[1], "budget")
+        self.assertEqual(decision["admissions_last_day"], 2)
+        self.assertEqual(decision["max_admissions_per_day"], 2)
+
+    def test_daily_admission_budget_allows_work_below_the_cap(self):
+        decision = schedule.decide({
+            "repository": REPO, "now": NOW,
+            "limits": {"max_dispatch": 1, "max_attempts": 3,
+                       "max_admissions_per_day": 2},
+            "recent_admissions": 1, "issues": [item(1)]})
+        self.assertEqual(decision["selected"], [1])
+
+    def test_invalid_admission_budget_fails_closed(self):
+        for recent, cap in ((-1, 3), (0, 0), (0, 21), ("1", 3)):
+            document = backlog([item(1)])
+            document["limits"]["max_admissions_per_day"] = cap
+            document["recent_admissions"] = recent
+            with self.assertRaises(ValueError):
+                schedule.decide(document)
+
     def test_markdown_names_the_selected_work(self):
         decision = schedule.decide(backlog([
             item(7, "fix", labels=("ai-task", "P1"))]))

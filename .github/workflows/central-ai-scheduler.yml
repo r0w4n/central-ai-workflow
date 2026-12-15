@@ -54,6 +54,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          CENTRAL_MAX_ADMISSIONS_PER_DAY: '3'
         run: |
           set -euo pipefail
           if [ "${DRY_RUN}" = true ]; then

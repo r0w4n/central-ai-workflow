@@ -16,7 +16,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -75,7 +75,7 @@ def issue_nodes(repository, runner):
     raise ValueError(f"Backlog exceeds {MAX_PAGES * 100} open ai-task issues")
 
 
-def collect(repository, now, runner=gh):
+def collect(repository, now, runner=gh, max_admissions_per_day=3):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
@@ -83,12 +83,16 @@ def collect(repository, now, runner=gh):
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
                               "--limit", "100", "--json", "number,headRefName"],
                              runner=runner)}
-    issues = []
+    issues, recent_admissions = [], 0
+    cutoff = now - timedelta(days=1)
     for node in nodes:
         comments = api_pages(
             f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
             runner)
         claims = admission.claim_list(comments, repository, node["number"], now)
+        recent_admissions += sum(
+            1 for claim in claims
+            if admission.parse_time(claim["created_at"]) >= cutoff)
         snapshot = admission.snapshot_sha256(node)
         branch = f"ai/issue-{node['number']}"
         issues.append({
@@ -107,7 +111,9 @@ def collect(repository, now, runner=gh):
                             if claim["snapshot_sha256"] == snapshot),
         })
     return {"repository": repository, "now": admission.format_time(now),
-            "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS},
+            "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
+                       "max_admissions_per_day": max_admissions_per_day},
+            "recent_admissions": recent_admissions,
             "issues": issues}
 
 
@@ -133,10 +139,11 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
-        ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main"):
+        ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
+        max_admissions_per_day=3):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
-    backlog = collect(repository, now, runner)
+    backlog = collect(repository, now, runner, max_admissions_per_day)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -155,6 +162,8 @@ def main(argv=None):
     command.add_argument("--run-url")
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
+    command.add_argument("--max-admissions-per-day", type=int,
+                         default=int(os.environ.get("CENTRAL_MAX_ADMISSIONS_PER_DAY", "3")))
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
@@ -162,7 +171,8 @@ def main(argv=None):
     try:
         decision = run(args.repository, now, args.apply, args.run_id,
                        args.run_url, args.ttl_minutes,
-                       delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"))
+                       delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
+                       max_admissions_per_day=args.max_admissions_per_day)
     except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)

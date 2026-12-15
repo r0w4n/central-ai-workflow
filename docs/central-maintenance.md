@@ -171,6 +171,12 @@ resets the budget while reusing the same unchanged snapshot cannot retry
 forever. A failed dispatch deletes its claim and fails the run visibly instead
 of leaving authority behind.
 
+Admissions are also capped across issues per rolling day
+(`CENTRAL_MAX_ADMISSIONS_PER_DAY`, default 3 in the scheduler caller), so a
+large backlog cannot burn model budget without bound. When the cap is reached,
+every otherwise-eligible item is reported as `budget` instead of being silently
+skipped or retried.
+
 ## Holds, veto and failure handling
 
 - `ai-no-merge` on the issue or PR is a live merge hold; remove it only when
