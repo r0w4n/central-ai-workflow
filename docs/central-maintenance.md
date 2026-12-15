@@ -241,16 +241,17 @@ reason. The existing delivery status, review handover and liveness watchdog
 provide this evidence; this bootstrap adds no second state store.
 
 ## Known limitations at this stage
-- No hosted Central issue has yet been processed through the full
-  issue -> PR -> review -> merge lifecycle by these callers; the App
-  credentials and installation are still absent.
+- The first fully unattended merge (#263 -> PR #264, `d552d89`) has completed, but
+  multi-item scheduler-driven sequencing has not: scheduled runs are still
+  disabled until `CENTRAL_MAINTENANCE_ENABLED` is set, and admission still
+  requires the existing `ai-task` marker.
 - `auto_merge` is enabled only in the trusted review caller; the merge gate
-  enforces the trust boundary, and the first autonomous merge is still being
-  validated hosted.
-- Backlog scheduling and trusted admission are implemented, but scheduled runs
-  are disabled until `CENTRAL_MAINTENANCE_ENABLED` is set. Evidence-backed
-  admission of bot-reported issues remains gated on hosted safeguards.
-- Hosted end-to-end consumer validation and hosted recovery evidence are
+  enforces the trust boundary and owner approval for protected paths.
+- A scheduler-driven candidate that misses an acceptance criterion is
+  escalated, not merged (#228/PR #262), which leaves the owner a disposition.
+- Evidence-backed admission of bot-reported consumer failures remains gated
+  on the hosted safeguards.
+- Hosted end-to-end consumer validation and hosted known-good recovery are
   missing; local tests do not substitute for them.
 
 Per-criterion evidence and status live in
