@@ -259,6 +259,9 @@ git switch -c next-change
 
 ## 13. Troubleshooting
 
+For escalation, recovery and owner controls beyond the checks below, use the
+[operations runbook](central-maintenance.md#operations-runbook).
+
 | Symptom | Check |
 | --- | --- |
 | Workflow does not appear | File on the default branch, valid `on:`, Actions enabled, `gh workflow list` |
