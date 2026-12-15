@@ -171,5 +171,21 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
             self.assertIn(f"inputs.{name}", task)
 
 
+    def test_known_good_execution_is_pin_verified(self):
+        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        self.assertIn("startsWith(github.ref, 'refs/tags/known-good/')", scheduler)
+        self.assertIn("PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}", scheduler)
+        self.assertIn('[ "${GITHUB_SHA}" = "${PINNED_SHA}" ]', scheduler)
+
+    def test_known_good_ref_is_propagated_to_successors(self):
+        reusable = read(WORKFLOWS / "opencode-ai-task.yml")
+        self.assertIn("EXECUTION_REF:", reusable)
+        self.assertEqual(reusable.count('--arg ref "${EXECUTION_REF}"'), 3)
+        checkout = read(ROOT / "scripts/opencode-ai-task/verify-trusted-checkout.sh")
+        self.assertIn("@refs/tags/known-good/*", checkout)
+        review = read(WORKFLOWS / "central-ai-review.yml")
+        self.assertIn("startsWith(github.ref, 'refs/tags/known-good/')", review)
+
+
 if __name__ == "__main__":
     unittest.main()
