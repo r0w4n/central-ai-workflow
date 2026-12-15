@@ -57,6 +57,13 @@ the same owner operation.
 ## What this proves, and what it does not
 
 Proven locally: the pin/tag/ancestry policy is unit tested and the workflow is
-statically linted. Not yet proven: a hosted recovery run. Do not claim hosted
-recovery until a real dispatch at a known-good tag has run the full scheduler and
-task path and its evidence is recorded on #237.
+statically linted.
+
+Hosted on 2026-12-15: `known-good/2026-12-15` was created at `75b6007`, the
+`CENTRAL_KNOWN_GOOD_SHA` pin set to the same commit, a tag ruleset created, and
+recovery run 49502632395 verified the authority and dispatched the scheduler at
+the tag. The dispatched scheduler run 49502676619 **skipped** because the
+scheduler job only runs from the default branch. The known-good execution path
+is therefore not yet end to end: ref propagation through the scheduler, task and
+review callers still needs a reviewed change, and hosted recovery must be
+demonstrated again after it. Do not claim hosted recovery until then.
