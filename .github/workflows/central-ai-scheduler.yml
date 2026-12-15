@@ -32,7 +32,8 @@ concurrency:
 jobs:
   schedule:
     if: >-
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/known-good/'))) &&
       (github.event_name == 'workflow_dispatch' || vars.CENTRAL_MAINTENANCE_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -48,6 +49,20 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           fetch-depth: 1
+      - name: Verify the known-good execution ref
+        if: startsWith(github.ref, 'refs/tags/known-good/')
+        env:
+          PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::unexpected execution SHA"
+            exit 1
+          }
+          [ "${GITHUB_SHA}" = "${PINNED_SHA}" ] || {
+            echo "::error::known-good tag commit does not match CENTRAL_KNOWN_GOOD_SHA"
+            exit 1
+          }
       - name: Select and admit the next authorised item
         env:
           GH_TOKEN: ${{ github.token }}
