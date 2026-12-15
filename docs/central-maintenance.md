@@ -219,6 +219,18 @@ large backlog cannot burn model budget without bound. When the cap is reached,
 every otherwise-eligible item is reported as `budget` instead of being silently
 skipped or retried.
 
+## Release review policy
+
+Central self-maintenance uses the stricter release policy authorised by #237 and
+audited in #241: actionable in-scope P0-P2 findings block revision and release,
+and P3 findings must be assessed with a recorded disposition. Ordinary consumer
+deliveries keep the #78 default where only P0/P1 findings and essential unmet
+criteria block; P2/P3 findings stay advisory. `config/release-policy.conf` names
+the Central repository, so the policy is selected by trusted repository identity
+rather than a candidate-controlled input. The trusted merge and status paths
+re-apply the policy to the immutable acceptance record. See
+[bounded-review.md](bounded-review.md#release-review-policy).
+
 ## Holds, veto and failure handling
 
 - `ai-no-merge` on the issue or PR is a live merge hold; remove it only when

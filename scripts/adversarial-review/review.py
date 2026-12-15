@@ -825,6 +825,12 @@ def authorise():
         require(same_snapshot(pr(), sha, base), "PR changed while collecting review context")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
+        # The isolated reviewer stages only .py files, so carry the trusted
+        # policy alongside them. It is a copy of the pinned Central checkout,
+        # never candidate content, and lets validate-local select the same
+        # policy as publication.
+        (out / assessments.POLICY_FILENAME).write_text(
+            assessments.policy_config().read_text(encoding="utf-8"), encoding="utf-8")
         (out / "context.json").write_text(json.dumps(context, ensure_ascii=False))
         (out / "context.txt").write_text(readable_context(context), encoding="utf-8")
         (out / "ci-evidence.json").write_text(json.dumps(ci, indent=2), encoding="utf-8")
@@ -908,7 +914,7 @@ def normalise_prior_ids(obj, previous):
     return obj
 
 
-def result(text, expected_paths, manual_criteria=None, repository=None, previous=None):
+def result(text, expected_paths, manual_criteria=None, repository=None, previous=None, mode=None):
     require(len(text.encode()) <= MAX_RESULT, "Review output too large")
     try:
         obj = json.loads(text)
@@ -999,7 +1005,7 @@ def result(text, expected_paths, manual_criteria=None, repository=None, previous
     unmet = any(c["status"] == "unmet" for c in obj["requirements"])
     unverified = any(c["status"] == "unverified" for c in obj["requirements"])
     clarification = bool(clarification_rows)
-    blocking = any(f["severity"] in ("critical", "high") for f in obj["findings"])
+    blocking = bool(assessments.blocking_findings(obj["findings"], mode))
     # Derive the actionable verdict from validated evidence. Never promote
     # explicit model uncertainty or an unsupported defect claim to a pass.
     # Malformed evidence still fails validation above.
@@ -1068,7 +1074,7 @@ def merge_repair(previous, repaired):
     return merged
 
 
-def validate_repair(previous, repaired, paths, history=None):
+def validate_repair(previous, repaired, paths, history=None, mode=None):
     """A format repair must not silently discard prior assessments or findings."""
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
@@ -1077,7 +1083,7 @@ def validate_repair(previous, repaired, paths, history=None):
     except json.JSONDecodeError as exc:
         raise ReviewPolicyError("Review result must be valid JSON") from exc
     obj = result(json.dumps(merge_repair(old, candidate), separators=(",", ":")),
-                 paths, previous=history)
+                 paths, previous=history, mode=mode)
     # A repair must not turn explicit uncertainty or an invalid verdict into approval.
     require(old.get("verdict") == "pass" or obj["verdict"] != "pass",
             "Repair cannot promote a prior non-pass verdict")
@@ -1137,6 +1143,7 @@ def validate_local():
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise ValueError("Invalid changed-file inventory")
     candidate = Path(sys.argv[3]).read_text(encoding="utf-8")
+    mode = assessments.review_policy()
     # Load the prior trusted history first so redundant identity claims can be
     # normalised and non-redundant ones get a precise diagnostic.
     prior_path = os.environ.get("PRIOR_ASSESSMENTS")
@@ -1144,9 +1151,9 @@ def validate_local():
              if prior_path else None)
     if len(sys.argv) == 5:
         obj = validate_repair(Path(sys.argv[4]).read_text(encoding="utf-8"), candidate,
-                              paths, history=prior)
+                              paths, history=prior, mode=mode)
     else:
-        obj = result(candidate, paths, previous=prior)
+        obj = result(candidate, paths, previous=prior, mode=mode)
     # Preview the trusted acceptance-history transition on the isolated review
     # runner so a bounded repair receives the exact missing or reclassified IDs
     # instead of repeating the same ambiguous request. Publication revalidates
@@ -1267,6 +1274,7 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
+    mode = assessments.review_policy()
     require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
@@ -1311,7 +1319,7 @@ def publish():
         stage = "review result schema"
         obj = result(Path(os.environ["REVIEW_RESULT"]).read_text(), expected,
                      manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"],
-                     previous=previous)
+                     previous=previous, mode=mode)
         stage = "acceptance history"
         require(str(previous["id"] if previous else 0) == os.environ.get("PREVIOUS_ASSESSMENT_ID", "0"),
                 "Acceptance history changed during review")
@@ -1334,18 +1342,19 @@ def publish():
                   f"Source: {criterion['source']}", f"Evidence: {criterion['evidence']}"]
         if criterion["correction"]:
             lines.append(f"Correction: {criterion['correction']}")
+    blocking = {f["severity"] for f in assessments.blocking_findings(obj["findings"], mode)}
     for f in obj["findings"]:
         priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}[f["severity"]]
-        lines += ["", f"{priority} ({f['severity'].upper()}{' — ADVISORY' if priority in ('P2', 'P3') else ' — BLOCKING'}): {f['path']}:{f['line']}",
+        lines += ["", f"{priority} ({f['severity'].upper()}{' — BLOCKING' if f['severity'] in blocking else ' — ADVISORY'}): {f['path']}:{f['line']}",
                   f"Evidence: {f['evidence']}", f"Impact: {f['impact']}", f"Correction: {f['correction']}"]
     if not obj["findings"]:
         lines += ["", "No findings reported."]
     for limitation in obj["limitations"]:
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
-    decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
+    decision, work = chain_decision(obj, expected, auto_round(), mode) if auto_round() else ("", {})
     if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
-            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"]):
+            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], mode):
         decision, work = "escalate", {}
         rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
     if decision == "revise" and previous:
@@ -1444,7 +1453,8 @@ def publish_revalidated(p, cid, claim_id, sha, base):
            "limitations": previous["limitations"]}
     require(set(obj["coverage"]) == set(fingerprints), "Reviewed file inventory changed")
     manual = bool(manual_acceptance_criteria(issue))
-    result(json.dumps(obj), list(fingerprints), manual_acceptance_criteria(issue))
+    result(json.dumps(obj), list(fingerprints), manual_acceptance_criteria(issue),
+           mode=assessments.review_policy())
     record = assessments.record(obj, claim_id, sha, base, digest, os.environ["CENTRAL_SHA"],
                                 tree, fingerprints, mode="incremental",
                                 counts={"retained": len(obj["requirements"]), "reassessed": 0, "invalidated": 0},
@@ -1471,11 +1481,11 @@ def publish_revalidated(p, cid, claim_id, sha, base):
         output.write("decision=ready\n")
 
 
-def chain_decision(obj, expected_paths, round_number):
+def chain_decision(obj, expected_paths, round_number, mode=None):
     require(round_number in (1, 2, 3), "Invalid round")
     priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
     findings = [{**{key: f[key] for key in FINDING_KEYS}, "priority": priority[f["severity"]]}
-                for f in obj["findings"] if f["severity"] in ("critical", "high")]
+                for f in assessments.blocking_findings(obj["findings"], mode)]
     findings.sort(key=lambda f: int(f["priority"][1]))
     unmet = [{**{key: c[key] for key in REQUIREMENT_KEYS}, "criterion_id": criterion_id(c), "priority": "P1"}
              for c in obj["requirements"] if c["status"] == "unmet"]

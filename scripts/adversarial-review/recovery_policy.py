@@ -217,7 +217,8 @@ def assessment_state(p, comments, record, current_policy, *, historical=False):
     endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
     latest = (assessments.latest(comments, endpoint, claim=record["claim"]) if historical
               else assessments.latest(comments, endpoint))
-    return assessments.passing_state(latest, record, current_policy)
+    return assessments.passing_state(latest, record, current_policy,
+                                     assessments.review_policy())
 
 
 def verify_origin(p, event, env, reservation):

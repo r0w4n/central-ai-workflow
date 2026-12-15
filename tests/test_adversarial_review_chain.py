@@ -44,6 +44,65 @@ class ChainTests(unittest.TestCase):
         self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1"])
         self.assertEqual(review.chain_decision(RESULT, ["a.py"], 1), ("ready", {}))
 
+    def test_central_release_policy_blocks_p2_but_keeps_p3_advisory(self):
+        central = review.assessments.CENTRAL_RELEASE_POLICY
+        consumer = review.assessments.CONSUMER_POLICY
+        mixed = {**RESULT, "findings": [{**FINDING, "severity": severity} for severity in
+                 ("low", "medium", "high", "critical")]}
+        accepted = review.result(json.dumps(mixed), ["a.py"], mode=central)
+        self.assertEqual(accepted["verdict"], "changes_required")
+        for round_number in (1, 2):
+            decision, work = review.chain_decision(accepted, ["a.py"], round_number, central)
+            self.assertEqual(decision, "revise")
+            self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1", "P2"])
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 3, central), ("escalate", {}))
+        # A Central candidate with a blocking P2 can never be handed over.
+        p2_only = {**RESULT, "findings": [{**FINDING, "severity": "medium"}]}
+        self.assertEqual(review.result(json.dumps(p2_only), ["a.py"], mode=central)["verdict"],
+                         "changes_required")
+        # P3 is assessed and recorded but remains advisory.
+        p3_only = {**RESULT, "findings": [{**FINDING, "severity": "low"}]}
+        self.assertEqual(review.chain_decision(
+            review.result(json.dumps(p3_only), ["a.py"], mode=central), ["a.py"], 1, central),
+            ("ready", {}))
+        for severity in ("medium", "low"):
+            obj = {**RESULT, "findings": [{**FINDING, "severity": severity}]}
+            accepted = review.result(json.dumps(obj), ["a.py"], mode=consumer)
+            self.assertEqual(accepted, obj)
+            for round_number in (1, 2, 3):
+                self.assertEqual(review.chain_decision(accepted, ["a.py"], round_number, consumer),
+                                 ("ready", {}))
+
+    def test_essential_criteria_are_not_bypassed_by_policy_mode(self):
+        essential = {**CRITERION, "status": "unmet", "correction": "implement the requirement"}
+        for mode in (review.assessments.CONSUMER_POLICY, review.assessments.CENTRAL_RELEASE_POLICY):
+            obj = review.result(json.dumps({**RESULT, "requirements": [essential]}), ["a.py"],
+                                mode=mode)
+            decision, work = review.chain_decision(obj, ["a.py"], 1, mode)
+            self.assertEqual(decision, "revise")
+            self.assertEqual(work["requirements"][0]["priority"], "P1")
+            # Incomplete evidence stays terminal in both modes.
+            self.assertEqual(review.chain_decision(
+                {**RESULT, "coverage": []}, ["a.py"], 1, mode), ("escalate", {}))
+
+    def test_candidate_cannot_substitute_the_release_policy(self):
+        # Only the trusted repository identity selects a policy. An arbitrary
+        # environment value, including one a candidate might try to set, has
+        # no effect in either direction.
+        for repository, expected in (
+                ("r0w4n/example", review.assessments.CONSUMER_POLICY),
+                ("r0w4n/central-ai-workflow", review.assessments.CENTRAL_RELEASE_POLICY)):
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": repository,
+                                         "CENTRAL_REVIEW_POLICY": "forged"}):
+                self.assertEqual(review.assessments.review_policy(), expected)
+                # Pure policy helpers never read the environment themselves.
+                self.assertEqual(review.assessments.blocking_severities(),
+                                 ("critical", "high"))
+                self.assertEqual(review.assessments.blocking_severities(expected),
+                                 ("critical", "high", "medium")
+                                 if expected == review.assessments.CENTRAL_RELEASE_POLICY
+                                 else ("critical", "high"))
+
     def test_advisory_findings_and_diagnostic_gaps_do_not_trigger_revision(self):
         for severity in ("medium", "low"):
             obj = {**RESULT, "findings": [{**FINDING, "severity": severity}],
