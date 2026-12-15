@@ -1,0 +1,59 @@
+name: Central AI maintenance discovery
+
+# Turns a verified delivery-liveness report into deduplicated Central issues
+# (#237). It reuses the watchdog audit artifact; it does not re-detect problems.
+# Created issues carry no ai-task label: admission stays a separate decision.
+on:
+  workflow_run:
+    workflows: [Central AI liveness]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Liveness audit run id with a delivery-liveness artifact
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: central-ai-maintenance-discovery
+  cancel-in-progress: false
+  queue: single
+
+jobs:
+  discover:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - name: Check out trusted Central automation
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download the liveness report
+        uses: actions/download-artifact@v7
+        with:
+          name: delivery-liveness-${{ github.event.workflow_run.id || inputs.run_id }}-${{ github.event.workflow_run.run_attempt || '1' }}
+          run-id: ${{ github.event.workflow_run.id || inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: watchdog
+      - name: Record deduplicated maintenance issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.event.workflow_run.html_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, inputs.run_id) }}
+        run: |
+          set -euo pipefail
+          python3 scripts/central-maintenance/discover.py \
+            --report watchdog/report.json \
+            --run-url "${RUN_URL}" \
+            --apply
