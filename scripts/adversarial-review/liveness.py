@@ -7,7 +7,7 @@ visible blocked outcome is valid; silent abandonment is not.
 """
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import assessments
 from recovery_policy import remediation_active
@@ -22,6 +22,14 @@ THRESHOLDS = {
 STATES = ("completed", "held", "in_flight", "waiting", "unacknowledged",
           "orphaned", "stalled", "escalated", "unknown")
 ACTIONABLE = frozenset(("unacknowledged", "orphaned", "stalled", "escalated"))
+# The documented threshold whose crossing makes each state actionable. It is
+# used only to derive segment latencies from retained evidence; the instant a
+# person or agent actually first looked at a row is not persisted.
+ACTIONABLE_THRESHOLD = {"unacknowledged": "command_ack_seconds",
+                        "stalled": "work_idle_seconds",
+                        "escalated": "surface_stall_seconds"}
+RESOLVED_OUTCOMES = frozenset(("completed", "held", "rejected", "recovered"))
+FAILURE_DOMAINS = ("api", "scheduler", "queue", "evidence", "configuration", "other")
 COMMAND = re.compile(r"^/ai(?:\s+([a-z][a-z-]*))?(?:\s|$)")
 EXECUTABLE = frozenset(("review", "revise"))
 ACTIVE_RUN = frozenset(("queued", "in_progress", "waiting", "pending", "requested"))
@@ -237,7 +245,8 @@ def sanitize_cell(text):
 
 def obligation(obligation_id, kind, repository, number, state, now, created_at=None,
                progress_at=None, blocker=None, next_action="", owner="automation",
-               eligible=True, terminal=False, evidence=None, detail=""):
+               eligible=True, terminal=False, evidence=None, detail="",
+               dispatch_at=None, resolved_at=None):
     reference = progress_at or created_at
     return {
         "id": obligation_id,
@@ -252,11 +261,38 @@ def obligation(obligation_id, kind, repository, number, state, now, created_at=N
         "progress_at": iso(reference) if reference else None,
         "age_seconds": seconds_between(now, created_at) if created_at else None,
         "idle_seconds": seconds_between(now, reference) if reference else None,
+        "dispatch_at": iso(dispatch_at) if dispatch_at else None,
+        "resolved_at": iso(resolved_at) if resolved_at else None,
         "blocker": blocker,
         "next_action": next_action,
         "evidence": [e for e in (evidence or []) if e],
         "detail": detail,
     }
+
+
+def obligation_timeline(obligation_id, comments):
+    """Durable dispatch and resolution stamps for one obligation.
+
+    Only trusted bot markers are considered. A dispatch intent proves a request
+    was recorded, not that it recovered the obligation; a resolution requires a
+    terminal outcome that clears the finding.
+    """
+    dispatch_at = resolved_at = None
+    for comment in comments or []:
+        first = marker(comment)
+        stamp = comment_time(comment)
+        dispatch = DISPATCH.match(first)
+        if dispatch and dispatch[1] == obligation_id and stamp:
+            dispatch_at = stamp if dispatch_at is None else max(dispatch_at, stamp)
+            continue
+        outcome = OUTCOME.match(first) or OBLIGATION_ESCALATION.match(first)
+        if not outcome or outcome[1] != obligation_id or not stamp:
+            continue
+        state = outcome[2] if outcome.re is OUTCOME else "escalated"
+        if state in RESOLVED_OUTCOMES:
+            resolved_at = stamp if resolved_at is None else max(resolved_at, stamp)
+    return {"dispatch_at": iso(dispatch_at) if dispatch_at else None,
+            "resolved_at": iso(resolved_at) if resolved_at else None}
 
 
 def failure_detail(run):
@@ -620,6 +656,14 @@ def discover(observation, now, thresholds):
             continue
         seen.add(row["id"])
         unique.append(row)
+    comments_by_number = {
+        pr["number"]: trusted_comments(pr.get("comments") or [], observation["repository"],
+                                      pr["number"])
+        for pr in prs if type(pr.get("number")) is int}
+    for row in unique:
+        if row["kind"] == "issue":
+            continue
+        row.update(obligation_timeline(row["id"], comments_by_number.get(row["number"], [])))
     return sorted(unique, key=lambda row: row["id"])
 
 
@@ -632,6 +676,104 @@ def heartbeat_state(now, last_success, threshold):
     return {"state": "healthy" if age <= threshold else "missed",
             "last_success": iso(stamp), "age_seconds": age,
             "threshold_seconds": threshold}
+
+
+def classify_unknown(text):
+    """Separate a platform outage from incomplete evidence or configuration."""
+    lowered = str(text).lower()
+    if "heartbeat missed" in lowered:
+        return "scheduler"
+    if "required checks are not configured" in lowered:
+        return "configuration"
+    if "truncated" in lowered:
+        return "evidence"
+    if "heartbeat unavailable" in lowered:
+        return "api"
+    if any(word in lowered for word in ("unavailable", "rate limit", "failed")):
+        return "api"
+    if any(word in lowered for word in ("missing", "not an object", "invalid")):
+        return "evidence"
+    return "other"
+
+
+def failure_domains(unknowns, obligations):
+    """Report outages, incomplete evidence and legitimate queue waits apart.
+
+    GitHub is a shared failure domain: an API or scheduler outage is not a
+    backlog of unhealthy obligations, and a waiting obligation inside its
+    documented threshold is a queue wait, not a failure. None of them is health.
+    """
+    domains = {name: [] for name in FAILURE_DOMAINS}
+    for text in unknowns:
+        domains[classify_unknown(text)].append(str(text))
+    waiting = [row for row in obligations if row["state"] == "waiting"]
+    domains["queue"] = {
+        "waiting": len(waiting),
+        "oldest_waiting_age_seconds": max(
+            (row["age_seconds"] for row in waiting if row["age_seconds"] is not None), default=0),
+        "obligations": sorted(row["id"] for row in waiting),
+    }
+    return domains
+
+
+def percentile(values, fraction):
+    """Nearest-rank percentile: deterministic, no interpolation, small samples."""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    index = max(0, min(len(ordered) - 1, int(-(-len(ordered) * fraction // 1)) - 1))
+    return ordered[index]
+
+
+def latency_stats(values):
+    return {"samples": len(values), "p50_seconds": percentile(values, 0.5),
+            "p95_seconds": percentile(values, 0.95),
+            "oldest_outstanding_seconds": max(values, default=0)}
+
+
+def latency_summary(obligations, thresholds, now):
+    """Segment latencies from retained evidence.
+
+    ``threshold_to_detection`` is the age past the documented threshold at this
+    snapshot. Detection itself is not persisted, so ``detection_to_dispatch``
+    measures threshold crossing to the durable dispatch intent: an upper bound
+    on true detection-to-dispatch. ``dispatch_to_resolution`` uses the durable
+    intent and terminal outcome stamps. Scheduling cadence is not a recovery
+    guarantee, and a missing sample is unknown rather than zero.
+    """
+    threshold_to_detection, detection_to_dispatch, dispatch_to_resolution = [], [], []
+    outstanding_detection, outstanding_dispatch = [], []
+    for row in obligations:
+        progress = parse_time(row.get("progress_at")) or parse_time(row.get("created_at"))
+        dispatch = parse_time(row.get("dispatch_at"))
+        resolved = parse_time(row.get("resolved_at"))
+        threshold = thresholds.get(ACTIONABLE_THRESHOLD.get(row["state"], ""))
+        if row["state"] in ACTIONABLE and progress is not None:
+            threshold_at = progress + timedelta(seconds=threshold or 0)
+            lag = seconds_between(now, threshold_at)
+            threshold_to_detection.append(lag)
+            if dispatch is not None:
+                detection_to_dispatch.append(seconds_between(dispatch, threshold_at))
+            else:
+                outstanding_detection.append(lag)
+        if dispatch is not None:
+            if resolved is not None:
+                dispatch_to_resolution.append(seconds_between(resolved, dispatch))
+            else:
+                outstanding_dispatch.append(seconds_between(now, dispatch))
+    detection = latency_stats(threshold_to_detection)
+    detection["oldest_outstanding_seconds"] = max(outstanding_detection, default=0)
+    dispatch = latency_stats(detection_to_dispatch)
+    dispatched = latency_stats(dispatch_to_resolution)
+    dispatched["oldest_outstanding_seconds"] = max(outstanding_dispatch, default=0)
+    return {"threshold_to_detection": detection,
+            "detection_to_dispatch": dispatch,
+            "dispatch_to_resolution": dispatched,
+            "note": ("Detection time is not persisted; detection-to-dispatch is "
+                     "measured from the evidence-derived threshold crossing to the "
+                     "durable dispatch intent and is an upper bound. Missing "
+                     "samples are unknown, not zero, and cadence is not a "
+                     "recovery guarantee.")}
 
 
 def summary(obligations, unknowns):
@@ -697,6 +839,8 @@ def audit(observation, thresholds=None, mode="audit"):
         "thresholds": effective,
         "summary": summary(obligations, unknowns),
         "heartbeat": heartbeat,
+        "failure_domains": failure_domains(unknowns, obligations),
+        "latency": latency_summary(obligations, effective, now),
         "obligations": obligations,
         "unknowns": sorted(set(unknowns)),
     }
@@ -718,6 +862,29 @@ def render_markdown(report):
              f"- Degraded: {'yes' if s['degraded'] else 'no'}",
              "", "| State | Count |", "| --- | --- |"]
     rows += [f"| {state} | {count} |" for state, count in sorted(s["by_state"].items())]
+    domains = report.get("failure_domains") or {}
+    queue = domains.get("queue") or {}
+    rows += ["", "## Failure domains", "",
+             f"- Queue waits: {queue.get('waiting', 0)} "
+             f"(oldest {queue.get('oldest_waiting_age_seconds', 0)}s)",
+             f"- Scheduler outages: {len(domains.get('scheduler') or [])}",
+             f"- API outages: {len(domains.get('api') or [])}",
+             f"- Incomplete evidence: {len(domains.get('evidence') or [])}",
+             f"- Configuration gaps: {len(domains.get('configuration') or [])}"]
+    latency = report.get("latency") or {}
+    if latency:
+        rows += ["", "## Recovery latency (evidence-derived)", "",
+                 "| Segment | Samples | p50 | p95 | Oldest outstanding |",
+                 "| --- | --- | --- | --- | --- |"]
+        for name in ("threshold_to_detection", "detection_to_dispatch",
+                     "dispatch_to_resolution"):
+            segment = latency[name]
+            def show(value):
+                return "unknown" if value is None else f"{value}s"
+            rows.append(f"| {name} | {segment['samples']} | {show(segment['p50_seconds'])} "
+                        f"| {show(segment['p95_seconds'])} "
+                        f"| {segment['oldest_outstanding_seconds']}s |")
+        rows += ["", latency["note"]]
     actionable = [row for row in report["obligations"] if row["state"] in ACTIONABLE]
     if actionable:
         rows += ["", "## Actionable obligations", "",

@@ -695,7 +695,8 @@ class RecoveryHardening(unittest.TestCase):
 
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
-             patch.object(watchdog.review, "gh") as write:
+             patch.object(watchdog.review, "gh",
+                          return_value=json.dumps({"id": 1}).encode()) as write:
             watchdog.recover_live(report, "reconcile-review.yml")
         dispatched = [call for call in write.call_args_list if "dispatches" in call.args[0]]
         self.assertEqual(len(dispatched), 1)
@@ -739,6 +740,56 @@ class RecoveryHardening(unittest.TestCase):
         self.assertEqual(row["state"], "escalated")
         self.assertFalse(row["eligible"])
 
+    def test_every_obligation_kind_has_an_explicit_route(self):
+        automation = pr(number=362, head_ref="ai/issue-362",
+                        login="central-ai-publisher[bot]", comments=[],
+                        runs=[run(1, 80, conclusion="success")], created=90, updated=80)
+        issue = {"number": 43, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(60), "updated_at": at(60)}
+        report = liveness.audit(observation(prs=[pr260(), automation], issues=[issue]))
+        planned = {row["kind"]: row["action"] for row in watchdog.recovery_plan(report)}
+        self.assertEqual(planned, {
+            "command": "acknowledge-terminal-outcome",
+            "pr": "reconcile-existing-recovery",
+            "ci": "ci-remediation",
+            "sync": "sync-existing-recovery",
+            "issue": "escalate-issue-admission"})
+        self.assertEqual(watchdog.route_action({"kind": "other", "eligible": True}),
+                         "escalate")
+
+    def test_per_kind_dispatch_uses_its_authorised_workflow(self):
+        automation = pr(number=362, head_ref="ai/issue-362",
+                        login="central-ai-publisher[bot]", comments=[],
+                        runs=[run(1, 80, conclusion="success")], created=90, updated=80)
+        report = liveness.audit(observation(prs=[pr260(), automation]))
+        requested, written = [], []
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint.endswith("/comments"):
+                written.append(next(arg[5:] for arg in args if arg.startswith("body=")))
+                return json.dumps({"id": 500 + len(written)}).encode()
+            if endpoint.endswith("/dispatches"):
+                requested.append(endpoint)
+                return
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            watchdog.recover_live(report, max_actions=10, dispatch_workflows={
+                "pr": "reconcile-review.yml", "ci": "ci-remediation.yml",
+                "sync": "sync-ready-prs.yml"})
+        self.assertEqual(sorted(endpoint.split("/actions/workflows/")[1].split("/")[0]
+                                for endpoint in requested),
+                         ["ci-remediation.yml", "reconcile-review.yml", "sync-ready-prs.yml"])
+
     def test_surface_escalation_is_planned_with_its_blocker(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(minutes_ago=90)],
@@ -777,7 +828,8 @@ class DurableDispatch(unittest.TestCase):
                runs=[run(1, 20, jobs=(("review", "failure"),))], created=40, updated=20)
         return liveness.audit(observation(prs=[p]))
 
-    def live(self, comments, runs, dispatch_fails=False):
+    def live(self, comments, runs, dispatch_fails=False, dispatch_error="ambiguous response",
+             write_error=None):
         posted = []
 
         def pages(endpoint):
@@ -789,19 +841,22 @@ class DurableDispatch(unittest.TestCase):
 
         def gh(endpoint, *args):
             if endpoint.endswith("/comments"):
+                if write_error:
+                    raise OSError(write_error)
                 body = next(arg[5:] for arg in args if arg.startswith("body="))
                 posted.append(body)
                 stamp = self.recent()
-                comments.append({"id": 1000 + len(comments),
+                created = 1000 + len(comments)
+                comments.append({"id": created,
                                  "user": {"login": "github-actions[bot]", "type": "Bot"},
                                  "issue_url": f"https://api.github.com/repos/{REPO}/issues/260",
                                  "body": body, "created_at": stamp, "updated_at": stamp,
                                  "html_url": "https://github.com/comment"})
-                return
+                return json.dumps({"id": created}).encode()
             if endpoint.endswith("/dispatches"):
                 posted.append("dispatch")
                 if dispatch_fails:
-                    raise OSError("ambiguous response")
+                    raise OSError(dispatch_error)
                 return
             raise AssertionError(endpoint)
 
@@ -815,6 +870,7 @@ class DurableDispatch(unittest.TestCase):
 
     def target_intents(self, posted):
         return [body for body in posted if isinstance(body, str)
+                and "central-ai-obligation-dispatch" in body
                 and f"obligation={self.OBLIGATION} " in body]
 
     def test_restart_reuses_durable_intent_instead_of_dispatching_again(self):
@@ -847,8 +903,138 @@ class DurableDispatch(unittest.TestCase):
         self.assertEqual(self.outcomes(restart), ["deduplicated-pending"])
         self.assertEqual(self.target_intents(posted), [])
 
+    def test_exhausted_dispatch_leaves_a_durable_escalation(self):
+        result, posted = self.live([self.intent(3, 30)], [])
+        self.assertEqual(self.outcomes(result), ["dispatch-exhausted"])
+        self.assertTrue(any("central-ai-obligation-outcome" in body
+                            and "state=escalated" in body for body in posted))
+
+    def test_cancelled_delivered_run_is_observed_and_then_retried(self):
+        cancelled = {"id": 77, "status": "completed", "conclusion": "cancelled",
+                     "created_at": self.recent(1)}
+        result, posted = self.live([self.intent(1, 2)], [cancelled])
+        self.assertEqual(self.outcomes(result), ["dispatch-observed"])
+        self.assertEqual(self.target_intents(posted), [])
+        # After the grace period a cancelled delivery has spent its attempt.
+        result, posted = self.live([self.intent(1, 30)], [cancelled])
+        self.assertEqual(self.outcomes(result), ["dispatched-attempt-2"])
+        self.assertIn("dispatch", posted)
+
+    def test_intent_write_permission_failure_does_not_dispatch(self):
+        for message in ("HTTP 403: Resource not accessible", "HTTP 429: rate limited"):
+            with self.subTest(message=message):
+                result, posted = self.live([], [], write_error=message)
+                self.assertTrue(self.outcomes(result)[0].startswith("failed:"))
+                self.assertNotIn("dispatch", posted)
+
+    def test_dispatch_post_rate_limit_failure_is_bounded(self):
+        comments, runs = [], []
+        result, posted = self.live(comments, runs, dispatch_fails=True,
+                                   dispatch_error="HTTP 429: rate limited")
+        self.assertTrue(self.outcomes(result)[0].startswith("failed:"))
+        self.assertIn("dispatch", posted)
+        restart, posted = self.live(comments, runs)
+        self.assertEqual(self.outcomes(restart), ["deduplicated-pending"])
+        self.assertEqual(self.target_intents(posted), [])
+
+    def test_concurrent_passes_do_not_double_dispatch(self):
+        import threading
+        comments, runs = [], []
+        lock = threading.Lock()
+        barrier = threading.Barrier(2)
+        dispatches = []
+        outcomes = []
+        automation = pr(number=362, head_ref="ai/issue-362",
+                        login="central-ai-publisher[bot]", comments=[],
+                        runs=[run(1, 80, conclusion="success")], created=90, updated=80)
+        observed = observation(prs=[automation])
+        observed["required_checks"] = []
+        report = liveness.audit(observed)
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                with lock:
+                    snapshot = list(comments)
+                if not snapshot:
+                    # Both passes read the same empty state before either writes.
+                    barrier.wait(timeout=10)
+                return [snapshot]
+            if "/runs?" in endpoint:
+                return [{"workflow_runs": []}]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint.endswith("/comments"):
+                body = next(arg[5:] for arg in args if arg.startswith("body="))
+                with lock:
+                    created = 2000 + len(comments)
+                    stamp = self.recent()
+                    comments.append({"id": created,
+                                     "user": {"login": "github-actions[bot]", "type": "Bot"},
+                                     "issue_url": f"https://api.github.com/repos/{REPO}/issues/362",
+                                     "body": body, "created_at": stamp, "updated_at": stamp,
+                                     "html_url": "https://github.com/comment"})
+                if "central-ai-obligation-dispatch" in body:
+                    barrier.wait(timeout=10)
+                return json.dumps({"id": created}).encode()
+            if endpoint.endswith("/dispatches"):
+                with lock:
+                    dispatches.append(endpoint)
+                return
+            raise AssertionError(endpoint)
+
+        def worker():
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+                 patch.object(watchdog.review, "pages", side_effect=pages), \
+                 patch.object(watchdog.review, "gh", side_effect=gh):
+                outcomes.append(watchdog.recover_live(report, "reconcile-review.yml"))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertEqual(len(dispatches), 1)
+        pr_obligation = f"pr:{REPO}:362"
+        results = [row["result"] for outcome in outcomes for row in outcome
+                   if row["obligation"] == pr_obligation]
+        self.assertEqual(sorted(results), ["deduplicated-concurrent", "dispatched-attempt-1"])
+
 
 class ReportShape(unittest.TestCase):
+    def test_failure_domains_and_latency_segments_are_separate(self):
+        dispatch = comment(900, "<!-- central-ai-obligation-dispatch "
+                               f"obligation=command:{REPO}:260:{COMMAND_ID} "
+                               "workflow=reconcile-review.yml attempt=1 -->", 20)
+        resolved = comment(901, "<!-- central-ai-obligation-outcome "
+                                f"obligation=command:{REPO}:260:{COMMAND_ID} "
+                                "state=completed -->", 10)
+        busy = pr260()
+        busy["comments"] += [dispatch, resolved]
+        waiting = pr(number=261, comments=[comment(
+            7001, "/ai review", 1, login="r0w4n", user_type="User", number=261)],
+            created=2, updated=1)
+        report = liveness.audit(observation(
+            prs=[busy, waiting],
+            heartbeat={"watchdog_last_success": at(120), "reconciler_last_success": at(5)},
+            unknowns=["workflow run index unavailable",
+                      "pull request discovery truncated at 50",
+                      "required checks are not configured"]))
+        domains = report["failure_domains"]
+        self.assertIn("workflow run index unavailable", domains["api"])
+        self.assertTrue(any("truncated" in row for row in domains["evidence"]))
+        self.assertTrue(any("required checks" in row for row in domains["configuration"]))
+        self.assertTrue(any("watchdog heartbeat missed" in row for row in domains["scheduler"]))
+        self.assertGreaterEqual(domains["queue"]["waiting"], 1)
+        self.assertTrue(domains["queue"]["obligations"])
+        latency = report["latency"]
+        self.assertEqual(latency["dispatch_to_resolution"]["samples"], 1)
+        self.assertEqual(latency["dispatch_to_resolution"]["p50_seconds"], 600)
+        self.assertGreater(latency["threshold_to_detection"]["samples"], 0)
+        self.assertIn("upper bound", latency["note"])
+        self.assertIn("Failure domains", liveness.render_markdown(report))
+        self.assertIn("Recovery latency", liveness.render_markdown(report))
+
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))
         self.assertEqual(report["schema"], 1)
