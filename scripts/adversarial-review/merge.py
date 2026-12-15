@@ -589,6 +589,12 @@ def complete_deployment_issue(p, number, commit, body_digest, issue):
                               "GitHub closed the issue from the merge keyword; no verified "
                               "deployment exists yet, so it was reopened.")
         elif evidence["issues"].get(number) == "close":
+            # The issue may already be closed while an incident is still open
+            # (for example a native close followed by a verified deployment).
+            # Apply the same idempotent recovery plan so the incident closes and
+            # the hold is released exactly once.
+            if plan["actions"]:
+                apply_deployment_plan(plan, incidents, open_fix_forwards())
             return "already closed"
         else:
             return "already closed"

@@ -92,16 +92,35 @@ closes the incident, removes the hold and resumes ordinary delivery. An older
 success can never recover a newer failure. Delivered issues close exactly once
 with the deployment evidence, and the incident is closed as completed.
 
+The bounded fallback is the trusted reconciliation path:
+`central-ai-reconciliation.yml` runs `reconcile-review.yml` hourly on a
+schedule (`cron: '7 * * * *'`) and on `workflow_run`/`push` wake-ups, and
+`merge.py recover-issues` re-reads live deployment state for each verified
+merge. A trusted success is therefore acted on at the next event or within one
+scheduled sweep, without replaying an older success over a newer failure. The
+same path applies the incident/hold/recovery plan when the delivered issue is
+already closed, so a verified success still closes the incident and releases
+the hold exactly once.
+
 ## Validation status
 
 Deterministic regressions cover successful, stale, failed, superseded,
 duplicate, cancelled, multi-issue and multi-environment evidence, P0
 preemption, competing-fix suppression, hold/release (including work created
 after the incident), recovery ordering, native-close/reopen followed by a
-verified deployment, and merge-only compatibility. Hosted tests on an isolated
-consumer deployment
+verified deployment, recovery when the issue is already closed, and merge-only
+compatibility. Hosted tests on an isolated consumer deployment
 (success, stale success, failure, concurrent deployments, duplicate events,
 cancellation and recovery) have **not** been run in this workspace; they are
-required before claiming hosted behaviour. Caller wiring of
-`COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` is a consumer configuration step
-and is not part of this change.
+required before claiming hosted behaviour.
+
+Two items remain uncommissioned rather than verified:
+
+- Caller wiring of `COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` lives in the
+  consumer-facing reusable workflows under `.github/`. It is a consumer
+  configuration step and is not part of this change; until it is wired, every
+  hosted caller keeps the `merge` default.
+- Production rollout of deployment mode requires the independently enforced
+  release and recovery gates from #237 to be commissioned and verified. No such
+  hosted evidence exists in this change, so deployment mode is not claimed as
+  production-ready.

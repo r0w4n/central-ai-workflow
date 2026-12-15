@@ -307,6 +307,40 @@ class MergeGateTests(unittest.TestCase):
                 "closed as completed after verified deployment")
             plan.assert_called_once()
 
+    def test_already_closed_verified_deployment_still_recovers_the_incident(self):
+        closed_issue = {"number": 3, "state": "closed", "state_reason": "completed",
+                        "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        evidence = {"state": "satisfied", "issues": {3: "close"}, "close_issues": [3],
+                    "environments": {"production": {
+                        "state": "satisfied", "deployment": 12, "sha": COMMIT,
+                        "created_at": "2026-12-06T20:00:00Z"}}}
+        incidents = [{"key": "k", "state": "open", "deployment": 11,
+                      "environment": "production", "incident_issue": 90}]
+        deployments = [{"id": 11, "sha": BASE, "environment": "production",
+                        "created_at": "2026-12-06T19:30:00Z"},
+                       {"id": 12, "sha": COMMIT, "environment": "production",
+                        "created_at": "2026-12-06T20:00:00Z"}]
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, closed_issue]), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, deployments)), \
+             patch.object(merge, "open_incidents", return_value=incidents), \
+             patch.object(merge, "open_fix_forwards", return_value={}), \
+             patch.object(merge, "apply_deployment_plan") as plan, \
+             patch.object(merge, "patch_issue_closed") as close:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "already closed")
+            close.assert_not_called()
+            plan.assert_called_once()
+            applied = plan.call_args.args[0]
+            self.assertEqual([row["action"] for row in applied["actions"]],
+                             ["close-incident", "resume"])
+            self.assertEqual(applied["actions"][0]["issue"], 90)
+
     def test_failed_deployment_creates_no_closure_and_plans_recovery(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
