@@ -19,6 +19,17 @@ import assessments
 import issue_contract
 
 OWNER = "r0w4n"
+
+
+def trusted_issue_author(login):
+    """Automation identities whose admitted issues may enter delivery.
+
+    Authority still comes from the verified admission claim; this only decides
+    which non-owner authors can appear in it.
+    """
+    return (login or "").lower() in {
+        OWNER, (os.environ.get("AUTOMATION_PR_AUTHOR") or "").lower(),
+        "github-actions[bot]"}
 SHA = re.compile(r"[0-9a-f]{40}")
 # A subjective or ambiguous criterion has a valid structured outcome that is
 # neither a pass nor a coding instruction: one exact owner question.
@@ -156,13 +167,18 @@ def check_pr(p):
             re.search(r"Created automatically by OpenCode from issue #[0-9]+", p.get("body") or ""),
             "Missing Central provenance")
     issue = api(f"{repo()}/issues/{match[1]}")
-    require(issue["state"] == "open" and issue["user"]["login"].lower() == OWNER
-            and not issue.get("pull_request"),
-            "Linked issue is not active and authorised")
     claim = issue_contract.marker_from_pr(p.get("body"))
+    frozen = None
     if claim:
         frozen, _ = issue_contract.load(os.environ["GITHUB_REPOSITORY"], int(match[1]), *claim)
-        require(frozen["author"].lower() == OWNER, "Claimed issue author is not authorised")
+    admit_author = bool(frozen) and trusted_issue_author(issue["user"]["login"]) \
+        and frozen["author"].lower() == issue["user"]["login"].lower()
+    require(issue["state"] == "open" and not issue.get("pull_request")
+            and (issue["user"]["login"].lower() == OWNER or admit_author),
+            "Linked issue is not active and authorised")
+    if claim:
+        require(frozen["author"].lower() == OWNER or admit_author,
+                "Claimed issue author is not authorised")
         issue = {**issue, "title": frozen["title"], "body": frozen["body"],
                  "_claim_comments": frozen["comments"], "_claim_id": claim[0]}
     else:
