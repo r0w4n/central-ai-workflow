@@ -214,6 +214,43 @@ class ReviewTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 review.validate_repair(json.dumps(prior), json.dumps(changed), ["a.py"])
 
+    def test_repair_cannot_mutate_frozen_criterion_text_or_evidence(self):
+        stable = review.assessments.criterion_id(self.criterion)
+        history = {"context": "e" * 64, "policy": "c" * 40,
+                   "criteria": [{**self.criterion, "id": stable, "derived_id": stable,
+                                 "files": {}, "head_bound": True}],
+                   "findings": [], "finding_ids": []}
+        # A prior assessment exists, so the rejected report already explained a
+        # clarified criterion. A repair may not rewrite that frozen text again.
+        rejected_text = {**self.valid, "requirements": [{
+            **self.criterion, "requirement": "Clarified feature", "prior_id": stable,
+            "evidence": "a.py:1 implements clarified feature Criterion updated: clarified."}]}
+        changed_text = {**rejected_text, "requirements": [{
+            **rejected_text["requirements"][0], "requirement": "Different feature"}]}
+        with self.assertRaisesRegex(
+                ValueError, r"Repair changed existing requirements\[0\]\.requirement"):
+            review.validate_repair(json.dumps(rejected_text), json.dumps(changed_text),
+                                   ["a.py"], history=history)
+        # Evidence is frozen too: an arbitrary replacement is rejected.
+        rejected = {**self.valid, "requirements": [{
+            **self.criterion, "evidence": "a.py:1 implements feature in detail"}]}
+        changed_evidence = {**rejected, "requirements": [{
+            **rejected["requirements"][0], "evidence": "invented"}]}
+        with self.assertRaisesRegex(
+                ValueError, r"Repair changed existing requirements\[0\]\.evidence"):
+            review.validate_repair(json.dumps(rejected), json.dumps(changed_evidence),
+                                   ["a.py"], history=history)
+        # Appending the documented reason the transition asked for is the one
+        # permitted evidence edit, even when the row already claimed a prior ID.
+        explained = {**rejected, "requirements": [{
+            **rejected["requirements"][0],
+            "evidence": rejected["requirements"][0]["evidence"]
+                        + " Assessment changed: the earlier classification was wrong."}]}
+        self.assertEqual(
+            review.validate_repair(json.dumps(rejected), json.dumps(explained),
+                                   ["a.py"], history=history)["requirements"][0]["evidence"],
+            explained["requirements"][0]["evidence"])
+
     def test_repair_retry_cannot_launder_an_intermediate_change(self):
         # A second repair is still validated against the ORIGINAL candidate, so
         # drift introduced by the first repair can never become the baseline.

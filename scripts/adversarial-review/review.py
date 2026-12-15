@@ -1074,6 +1074,23 @@ def merge_repair(previous, repaired):
     return merged
 
 
+# A repair may only extend frozen evidence with the continuity reason the
+# trusted transition diagnostic asked for. The original evidence stays an exact
+# prefix, so the model cannot paraphrase or replace what it was told to retain.
+CONTINUITY_REASONS = {
+    "requirements": ("Criterion updated:", "Assessment changed:"),
+    "findings": ("Assessment changed:",),
+}
+
+
+def documented_evidence_extension(before, after, reasons=()):
+    """Whether evidence only appends a documented continuity reason."""
+    if not isinstance(before, str) or not isinstance(after, str) or not after.startswith(before):
+        return False
+    suffix = after[len(before):]
+    return any(reason in suffix for reason in reasons)
+
+
 def validate_repair(previous, repaired, paths, history=None, mode=None):
     """A format repair must not silently discard prior assessments or findings."""
     old = json.loads(previous)
@@ -1093,8 +1110,6 @@ def validate_repair(previous, repaired, paths, history=None, mode=None):
                 f"Repair must retain all prior {key}")
         for i, (before, after) in enumerate(zip(rows, obj[key])):
             require(isinstance(before, dict), f"Repair cannot verify prior {key}[{i}]")
-            claims_prior = (key in ("requirements", "findings") and "prior_id" in after
-                            and "prior_id" not in before)
             for field, value in before.items():
                 if field not in after:
                     require(field != "prior_id",
@@ -1119,12 +1134,23 @@ def validate_repair(previous, repaired, paths, history=None, mode=None):
                         bool(value.strip()) or (key == "requirements" and before.get("status") != "unmet"))
                 else:
                     valid = isinstance(value, str) and 0 < len(value) <= 2000
-                # Adding a prior identity is the one repair that may also append
-                # its required explanation to the existing evidence.
-                if claims_prior and field == "evidence":
+                # Evidence is frozen too, except that a repair may append the
+                # documented continuity reason a rejected transition asked for.
+                # This applies whether or not the row already claimed a prior
+                # identity; otherwise a missing 'Criterion updated:' reason
+                # could never be repaired.
+                if field == "evidence":
+                    if not valid or after[field] == value:
+                        continue
+                    require(documented_evidence_extension(value, after[field],
+                                                          CONTINUITY_REASONS[key]),
+                            f"Repair changed existing {key}[{i}].evidence; "
+                            "copy the original evidence byte-for-byte and append only a "
+                            "documented continuity reason")
                     continue
                 require(not valid or after[field] == value,
-                        f"Repair changed existing {key}[{i}].{field}")
+                        f"Repair changed existing {key}[{i}].{field}; "
+                        "restore the original value byte-for-byte")
             if key == "requirements" and before.get("status") not in STATUSES:
                 require(after["status"] not in ("met", "advisory", "manual_required", CLARIFICATION_STATUS),
                         f"Repair cannot resolve unknown requirements[{i}].status as met, advisory or clarification")
