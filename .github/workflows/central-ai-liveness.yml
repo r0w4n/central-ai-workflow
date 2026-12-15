@@ -6,6 +6,14 @@ name: Central AI liveness
 on:
   schedule:
     - cron: '*/30 * * * *'
+  # Schedule events are not delivered in this repository, so activity also
+  # wakes the read-only audit and keeps its heartbeat fresh. A quiet repository
+  # still needs an external monitor; that limitation is documented.
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [Central AI task, Central AI review]
+    types: [completed]
   workflow_dispatch:
 permissions: {}
 jobs:
