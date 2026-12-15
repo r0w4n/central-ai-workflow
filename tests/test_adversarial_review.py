@@ -206,8 +206,13 @@ class ReviewTests(unittest.TestCase):
             {k: v for k, v in self.criterion.items() if k != "correction"}]}
         self.assertEqual(review.validate_repair(json.dumps(prior), json.dumps(self.valid),
                                                 ["a.py"])["verdict"], "pass")
+        # A silently changed retained field is restored byte-for-byte.
+        repaired = review.validate_repair(
+            json.dumps(prior),
+            json.dumps({**self.valid, "requirements": [{**self.criterion, "evidence": "invented"}]}),
+            ["a.py"])
+        self.assertEqual(repaired["requirements"][0]["evidence"], self.criterion["evidence"])
         for changed in (
-            {**self.valid, "requirements": [{**self.criterion, "evidence": "invented"}]},
             {**self.valid, "requirements": [self.criterion, self.criterion]},
             {**self.valid, "coverage": []},
         ):
@@ -227,19 +232,18 @@ class ReviewTests(unittest.TestCase):
             "evidence": "a.py:1 implements clarified feature Criterion updated: clarified."}]}
         changed_text = {**rejected_text, "requirements": [{
             **rejected_text["requirements"][0], "requirement": "Different feature"}]}
-        with self.assertRaisesRegex(
-                ValueError, r"Repair changed existing requirements\[0\]\.requirement"):
-            review.validate_repair(json.dumps(rejected_text), json.dumps(changed_text),
-                                   ["a.py"], history=history)
-        # Evidence is frozen too: an arbitrary replacement is rejected.
+        restored = review.validate_repair(json.dumps(rejected_text), json.dumps(changed_text),
+                                           ["a.py"], history=history)
+        self.assertEqual(restored["requirements"][0]["requirement"], "Clarified feature")
+        # Evidence is frozen too: an arbitrary replacement is restored exactly.
         rejected = {**self.valid, "requirements": [{
             **self.criterion, "evidence": "a.py:1 implements feature in detail"}]}
         changed_evidence = {**rejected, "requirements": [{
             **rejected["requirements"][0], "evidence": "invented"}]}
-        with self.assertRaisesRegex(
-                ValueError, r"Repair changed existing requirements\[0\]\.evidence"):
-            review.validate_repair(json.dumps(rejected), json.dumps(changed_evidence),
-                                   ["a.py"], history=history)
+        restored = review.validate_repair(json.dumps(rejected), json.dumps(changed_evidence),
+                                          ["a.py"], history=history)
+        self.assertEqual(restored["requirements"][0]["evidence"],
+                         rejected["requirements"][0]["evidence"])
         # Appending the documented reason the transition asked for is the one
         # permitted evidence edit, even when the row already claimed a prior ID.
         explained = {**rejected, "requirements": [{
@@ -256,11 +260,11 @@ class ReviewTests(unittest.TestCase):
         # drift introduced by the first repair can never become the baseline.
         original = {**self.valid, "PRIVATE_UNTRUSTED_KEY": "ignored"}
         drifted = {**self.valid, "requirements": [{**self.criterion, "evidence": "invented"}]}
-        with self.assertRaises(ValueError):
-            review.validate_repair(json.dumps(original), json.dumps(drifted), ["a.py"])
-        with self.assertRaises(ValueError):
-            review.validate_repair(json.dumps(original),
-                                   json.dumps({**drifted, "limitations": []}), ["a.py"])
+        assembled = review.validate_repair(json.dumps(original), json.dumps(drifted), ["a.py"])
+        self.assertEqual(assembled["requirements"][0]["evidence"], self.criterion["evidence"])
+        assembled = review.validate_repair(json.dumps(original),
+                                           json.dumps({**drifted, "limitations": []}), ["a.py"])
+        self.assertEqual(assembled["requirements"][0]["evidence"], self.criterion["evidence"])
         self.assertEqual(review.validate_repair(
             json.dumps(original), json.dumps(self.valid), ["a.py"])["verdict"], "pass")
 
@@ -349,13 +353,18 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(
             review.validate_repair(json.dumps(old_findings), json.dumps(dropped_findings),
                                    ["a.py"])["findings"], old_findings["findings"])
-        # A changed retained field, an unrelated row or a reordered subset fails closed.
+        # Silently changed retained fields are restored deterministically.
         for repaired in (
                 {**dropped, "requirements": [{**self.criterion, "evidence": "invented"}]},
-                {**self.valid, "requirements": [{**self.criterion, "requirement": "Unrelated"}]},
-                {**self.valid, "requirements": [second, self.criterion]}):
-            with self.subTest(repaired=repaired), self.assertRaises(ValueError):
-                review.validate_repair(json.dumps(old), json.dumps(repaired), ["a.py"])
+                {**self.valid, "requirements": [{**self.criterion, "requirement": "Unrelated"}]}):
+            with self.subTest(repaired=repaired):
+                self.assertEqual(
+                    review.validate_repair(json.dumps(old), json.dumps(repaired),
+                                           ["a.py"])["requirements"], [self.criterion, second])
+        # A reordered subset is never guessed at and fails closed.
+        with self.assertRaises(ValueError):
+            review.validate_repair(json.dumps(old), json.dumps(
+                {**self.valid, "requirements": [second, self.criterion]}), ["a.py"])
 
     def test_out_of_scope_contract_is_structured_and_never_defers_changed_paths(self):
         base = {"title": "Unrelated cache never expires", "severity": "high",
