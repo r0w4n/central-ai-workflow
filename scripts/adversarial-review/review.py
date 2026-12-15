@@ -844,6 +844,8 @@ def authorise():
         selected = dict(line.split("=", 1) for line in selection.splitlines())
         require(selected["variant"] == "high", "Missing high reasoning variant")
         (out / "model.txt").write_text(selected["model"] + "#high")
+        if selected.get("fallback"):
+            (out / "fallback-model.txt").write_text(selected["fallback"] + "#high")
         (out / "issue.json").unlink()
         (out / "issue.md").unlink()
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
@@ -1091,6 +1093,66 @@ def documented_evidence_extension(before, after, reasons=()):
     return any(reason in suffix for reason in reasons)
 
 
+def assembly_aligned(key, old_rows, new_rows):
+    """Rows are aligned when each pair is the same row or a field mutation.
+
+    A pair whose identities cross-reference another row (a reorder or a
+    duplicate) makes deterministic assembly unsafe for the whole list.
+    """
+    old_ids = [repair_identity(key, row) for row in old_rows]
+    new_ids = [repair_identity(key, row) for row in new_rows]
+    if None in old_ids or None in new_ids:
+        return False
+    for before, after in zip(old_ids, new_ids):
+        if before == after:
+            continue
+        if after in old_ids or before in new_ids:
+            return False
+    return True
+
+
+def assemble_repair(previous, repaired):
+    """Deterministically retain immutable prior fields a repair changed silently.
+
+    A probabilistic repair may propose changes, but only justified ones survive
+    assembly: criterion text and source need an explicit ``Criterion updated:``
+    reason, and evidence may only be extended with a documented continuity
+    reason. Everything else is restored byte-for-byte from the rejected report
+    before the ordinary validator runs. Assembly never promotes a verdict: the
+    result must still pass every existing check.
+    """
+    if not isinstance(previous, dict) or not isinstance(repaired, dict):
+        return repaired, 0
+    assembled = copy.deepcopy(repaired)
+    restored = 0
+    for key in ("requirements", "findings"):
+        old_rows, new_rows = previous.get(key), assembled.get(key)
+        if not isinstance(old_rows, list) or not isinstance(new_rows, list):
+            continue
+        if not assembly_aligned(key, old_rows, new_rows):
+            # Reordered, duplicated or unrelated rows are never guessed at.
+            continue
+        reasons = CONTINUITY_REASONS[key]
+        for before, after in zip(old_rows, new_rows):
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            evidence = after.get("evidence")
+            documented = documented_evidence_extension(
+                before.get("evidence", ""), evidence, reasons)
+            text_documented = documented_evidence_extension(
+                before.get("evidence", ""), evidence, ("Criterion updated:",))
+            for field in ("requirement", "source"):
+                if (field in before and after.get(field) != before[field]
+                        and not text_documented):
+                    after[field] = before[field]
+                    restored += 1
+            if ("evidence" in before and evidence != before["evidence"]
+                    and not documented):
+                after["evidence"] = before["evidence"]
+                restored += 1
+    return assembled, restored
+
+
 def validate_repair(previous, repaired, paths, history=None, mode=None):
     """A format repair must not silently discard prior assessments or findings."""
     old = json.loads(previous)
@@ -1099,6 +1161,10 @@ def validate_repair(previous, repaired, paths, history=None, mode=None):
         candidate = json.loads(repaired)
     except json.JSONDecodeError as exc:
         raise ReviewPolicyError("Review result must be valid JSON") from exc
+    candidate, restored = assemble_repair(old, candidate)
+    if restored:
+        print(f"::notice::Repair assembly restored {restored} immutable field(s) "
+              "from the rejected report.")
     obj = result(json.dumps(merge_repair(old, candidate), separators=(",", ":")),
                  paths, previous=history, mode=mode)
     # A repair must not turn explicit uncertainty or an invalid verdict into approval.

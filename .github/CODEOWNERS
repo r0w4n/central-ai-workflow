@@ -8,6 +8,7 @@
 # Keep this list narrow: it is the authority boundary, not all automation code.
 
 /.github/CODEOWNERS @r0w4n
+/.github/maintenance-trust-paths.txt @r0w4n
 
 # Self-hosted callers and the reusable delivery stack that wires authority.
 /.github/workflows/central-ai-*.yml @r0w4n
@@ -25,8 +26,17 @@
 /scripts/opencode-ai-task/authorise.sh @r0w4n
 /scripts/opencode-ai-task/implementation-gate.sh @r0w4n
 /scripts/opencode-ai-task/verify-trusted-checkout.sh @r0w4n
+/scripts/opencode-ai-task/validate-changes.sh @r0w4n
+/scripts/opencode-ai-task/export-changes.sh @r0w4n
+/scripts/opencode-ai-task/apply-validated.sh @r0w4n
+/scripts/opencode-ai-task/publish-pr.sh @r0w4n
+/scripts/opencode-ai-task/lib.sh @r0w4n
 /scripts/adversarial-review/merge.py @r0w4n
 /scripts/adversarial-review/handover.py @r0w4n
 /scripts/adversarial-review/issue_contract.py @r0w4n
 /scripts/adversarial-review/recovery_policy.py @r0w4n
+/scripts/adversarial-review/review.py @r0w4n
+/scripts/adversarial-review/assessments.py @r0w4n
+/scripts/adversarial-review/status.py @r0w4n
+/config/release-policy.conf @r0w4n
 /scripts/central-maintenance/ @r0w4n

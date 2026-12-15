@@ -355,6 +355,8 @@ assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports r
   'stage: independent-review'
 assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports merge" \
   'stage: merge'
+assert_in "$root/.github/workflows/adversarial-review.yml" \
+  "the final fresh review can use the approved fallback model" "fallback-model.txt"
 assert_in "$root/.github/workflows/adversarial-review.yml" "the review worker reconciles its execution" \
   'Reconcile independent review worker execution'
 # --- Delivery liveness watchdog ------------------------------------------------

@@ -177,6 +177,13 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
         self.assertIn("PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}", scheduler)
         self.assertIn('[ "${GITHUB_SHA}" = "${PINNED_SHA}" ]', scheduler)
 
+    def test_scheduler_executes_the_revision_it_runs_at(self):
+        # A known-good recovery run must execute the pinned tag's scheduler
+        # scripts, never the default branch it is recovering from.
+        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        self.assertIn("ref: ${{ github.ref_name }}", scheduler)
+        self.assertNotIn("ref: ${{ github.event.repository.default_branch }}", scheduler)
+
     def test_known_good_ref_is_propagated_to_successors(self):
         reusable = read(WORKFLOWS / "opencode-ai-task.yml")
         self.assertIn("EXECUTION_REF:", reusable)
