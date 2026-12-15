@@ -97,8 +97,11 @@ if [ "$is_pull_request" = "true" ]; then
   deny_because "event belongs to a pull request, not a development issue"
 fi
 
-# The issue itself must have been created by the authorised user.
-if [ "$(lowercase "$issue_author")" != "$(lowercase "$required_author")" ]; then
+# The issue itself must have been created by the authorised user, unless a
+# verified admission claim already validated its provenance. The claim is
+# produced only by trusted Central automation from the live issue snapshot.
+if [ "$(lowercase "$issue_author")" != "$(lowercase "$required_author")" ] &&
+  [ "${admission_verified}" != true ]; then
   deny_because "issue author '${issue_author}' is not '${required_author}'"
 fi
 

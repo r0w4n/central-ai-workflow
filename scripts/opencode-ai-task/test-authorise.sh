@@ -156,6 +156,14 @@ GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_SENDER='github-actions[bot]' 
   GATE_ADMISSION_VERIFIED=true GATE_AUTOMATION_ACTOR='github-actions[bot]' \
   GATE_HAS_AI_LABEL=true run_gate deny
 
+scenario="allowed: admitted dispatch for a bot-authored issue"
+GATE_TRIGGER=dispatch GATE_ISSUE_AUTHOR='github-actions[bot]' \
+  GATE_SENDER='github-actions[bot]' GATE_ADMISSION_VERIFIED=true \
+  GATE_AUTOMATION_ACTOR='github-actions[bot]' GATE_HAS_AI_LABEL=true run_gate allow
+
+scenario="rejected: bot-authored issue without admission"
+GATE_TRIGGER=dispatch GATE_ISSUE_AUTHOR='github-actions[bot]' GATE_SENDER=r0w4n run_gate deny
+
 # Label-based implementation: verify the event and current label independently.
 scenario="allowed: authorised user adds ai-task label"
 GATE_TRIGGER=labeled GATE_EVENT_LABEL=ai-task GATE_HAS_AI_LABEL=true run_gate allow

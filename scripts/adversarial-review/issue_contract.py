@@ -130,7 +130,8 @@ def claim(repo, number, expected_author, trigger):
         return existing[0]["id"], checksum, value
     issue = api(path)
     require(issue.get("state") == "open" and not issue.get("pull_request")
-            and (issue.get("user") or {}).get("login", "").lower() == expected_author.lower(),
+            and (trigger == "admitted"
+                 or (issue.get("user") or {}).get("login", "").lower() == expected_author.lower()),
             "Issue is not open and owner-authored")
     labels = [x if isinstance(x, str) else x["name"] for x in issue.get("labels", [])]
     require("ai-task" in labels, "Issue is no longer an AI task at claim time")
