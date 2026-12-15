@@ -825,6 +825,12 @@ def authorise():
         require(same_snapshot(pr(), sha, base), "PR changed while collecting review context")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
+        # The isolated reviewer stages only .py files, so carry the trusted
+        # policy alongside them. It is a copy of the pinned Central checkout,
+        # never candidate content, and lets validate-local select the same
+        # policy as publication.
+        (out / assessments.POLICY_FILENAME).write_text(
+            assessments.policy_config().read_text(encoding="utf-8"), encoding="utf-8")
         (out / "context.json").write_text(json.dumps(context, ensure_ascii=False))
         (out / "context.txt").write_text(readable_context(context), encoding="utf-8")
         (out / "ci-evidence.json").write_text(json.dumps(ci, indent=2), encoding="utf-8")

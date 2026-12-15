@@ -26,9 +26,12 @@ The policy is selected from trusted run identity only: `config/release-policy.co
 names the Central repository, and the reviewed `GITHUB_REPOSITORY` must match it.
 A consumer run executes the same Central checkout but reviews a different
 repository, so it keeps the consumer default. Candidate code cannot set the
-repository identity, and no arbitrary environment value selects a policy. Pure
-review helpers default to the consumer policy; the production review and merge
-paths pass the selected policy explicitly. The trusted merge and status paths
+repository identity, and no arbitrary environment value selects a policy. The
+isolated reviewer stages only trusted `.py` files, so authorisation also stages
+this trusted policy file beside them; without it local validation would silently
+fall back to the consumer default while publication re-derived the Central
+policy. Pure review helpers default to the consumer policy; the production
+review and merge paths pass the selected policy explicitly. The trusted merge and status paths
 re-apply it to the recorded findings, so a passing claim produced under the
 consumer default cannot release a Central candidate with a blocking P2 or an
 undisposed P3.

@@ -34,14 +34,29 @@ POLICY_SEVERITIES = {
     CONSUMER_POLICY: ("critical", "high"),
     CENTRAL_RELEASE_POLICY: ("critical", "high", "medium"),
 }
-POLICY_CONFIG = Path(__file__).resolve().parents[2] / "config" / "release-policy.conf"
+POLICY_FILENAME = "release-policy.conf"
+# The trusted checkout keeps the policy under config/. The isolated reviewer
+# stages only the trusted scripts, so authorise copies the same file beside
+# them. Resolve that staged copy first; never read a policy from candidate code.
+POLICY_CONFIGS = (
+    Path(__file__).resolve().parent / POLICY_FILENAME,
+    Path(__file__).resolve().parents[2] / "config" / POLICY_FILENAME,
+)
+
+
+def policy_config():
+    """The trusted policy file for this layout, preferring the staged copy."""
+    for path in POLICY_CONFIGS:
+        if path.is_file():
+            return path
+    return POLICY_CONFIGS[-1]
 
 
 def central_repository(path=None):
     """The repository that owns the trusted Central workflow revision."""
     values = {}
     try:
-        text = (path or POLICY_CONFIG).read_text(encoding="utf-8")
+        text = (path or policy_config()).read_text(encoding="utf-8")
     except OSError:
         return ""
     for line in text.splitlines():

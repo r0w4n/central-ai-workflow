@@ -1,8 +1,11 @@
 """Consumer-independent acceptance-history and safe revalidation regressions."""
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import os
 from pathlib import Path
@@ -190,6 +193,67 @@ class Assessments(unittest.TestCase):
         self.assertFalse(assessments.no_actionable_progress(old, {**obj, "findings": []}, CTX, POLICY))
         self.assertFalse(assessments.no_actionable_progress(old, {**obj, "findings": [
             {**finding, "impact": "a different impact"}]}, CTX, POLICY))
+
+    def test_repeated_central_p2_finding_is_no_progress(self):
+        p2 = {**finding("medium"), "path": FILE}
+        obj = {**result(criterion("Advance")), "findings": [p2], "verdict": "changes_required"}
+        old = prior_with_findings(p2)
+        # P2 is advisory for a consumer, so it is not an actionable stall there.
+        self.assertFalse(assessments.no_actionable_progress(old, obj, CTX, POLICY))
+        # Central release policy blocks P2: an unchanged repeat escalates
+        # instead of spending another revision.
+        self.assertTrue(assessments.no_actionable_progress(
+            old, obj, CTX, POLICY, assessments.CENTRAL_RELEASE_POLICY))
+        self.assertFalse(assessments.no_actionable_progress(
+            old, {**obj, "findings": [{**p2, "impact": "a different impact"}]},
+            CTX, POLICY, assessments.CENTRAL_RELEASE_POLICY))
+
+    def test_staged_reviewer_selects_the_same_release_policy(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "scripts/adversarial-review"
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "review-input"
+            staged.mkdir()
+            for name in ("parse_events.py", "review.py", "recovery_policy.py",
+                         "assessments.py", "issue_contract.py"):
+                shutil.copyfile(source / name, staged / name)
+            manifest = staged / "manifest.json"
+            manifest.write_text(json.dumps({"changed_paths": [FILE], "head": HEAD}))
+            candidate = staged / "result.json"
+            candidate.write_text(json.dumps({**result(criterion("Advance")),
+                                             "findings": [finding("medium")]}))
+            script = textwrap.dedent(f"""
+                import sys
+                sys.path.insert(0, {str(staged)!r})
+                import assessments, review
+                seen = {{}}
+                original = review.result
+                def spy(*args, **kwargs):
+                    seen["mode"] = kwargs.get("mode")
+                    return original(*args, **kwargs)
+                review.result = spy
+                sys.argv = ["review.py", "validate-local", {str(manifest)!r}, {str(candidate)!r}]
+                review.validate_local()
+                print(assessments.review_policy())
+                print(seen["mode"])
+                print(original(open({str(candidate)!r}).read(), [{FILE!r}], mode=seen["mode"])["verdict"])
+            """)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("PRIOR_ASSESSMENTS", "REVIEW_CONTEXT_DIGEST", "CENTRAL_SHA")}
+            env["GITHUB_REPOSITORY"] = "r0w4n/central-ai-workflow"
+
+            def run():
+                return subprocess.check_output(
+                    [sys.executable, "-I", "-c", script], text=True, env=env).split()
+
+            # A .py-only staging cannot identify Central, so it must not claim
+            # the stricter release policy by accident.
+            self.assertEqual(run(), [assessments.CONSUMER_POLICY, assessments.CONSUMER_POLICY, "pass"])
+            # authorise stages the trusted policy with the scripts; the same
+            # isolated validate-local then applies the Central policy.
+            shutil.copyfile(root / "config/release-policy.conf", staged / "release-policy.conf")
+            self.assertEqual(run(), [assessments.CENTRAL_RELEASE_POLICY,
+                                     assessments.CENTRAL_RELEASE_POLICY, "changes_required"])
 
     def test_final_escalation_reason_is_specific(self):
         finding = {"severity": "high", "path": FILE, "line": 12, "evidence": "same evidence",
