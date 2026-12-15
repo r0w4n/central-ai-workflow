@@ -118,8 +118,15 @@ Two items remain uncommissioned rather than verified:
 
 - Caller wiring of `COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` lives in the
   consumer-facing reusable workflows under `.github/`. It is a consumer
-  configuration step and is not part of this change; until it is wired, every
-  hosted caller keeps the `merge` default.
+  configuration step and is not part of this change. The remaining wiring is:
+  - expose `completion_policy` and `completion_environments` inputs on the
+    reusable review/merge and reconciliation workflows, defaulting to `merge`;
+  - pass them as `COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` to every job that
+    runs `merge.py`: `closure-gate`, the merge and merge-recovery jobs, and the
+    `discover-issues`/`recover-issues` reconciliation jobs.
+
+  Until that lands, every hosted caller keeps the `merge` default and deployment
+  mode is unreachable in production.
 - Production rollout of deployment mode requires the independently enforced
   release and recovery gates from #237 to be commissioned and verified. No such
   hosted evidence exists in this change, so deployment mode is not claimed as
