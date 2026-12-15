@@ -844,6 +844,8 @@ def authorise():
         selected = dict(line.split("=", 1) for line in selection.splitlines())
         require(selected["variant"] == "high", "Missing high reasoning variant")
         (out / "model.txt").write_text(selected["model"] + "#high")
+        if selected.get("fallback"):
+            (out / "fallback-model.txt").write_text(selected["fallback"] + "#high")
         (out / "issue.json").unlink()
         (out / "issue.md").unlink()
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
