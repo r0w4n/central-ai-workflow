@@ -140,6 +140,14 @@ class Scheduler(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Backlog exceeds"):
             scheduler.collect(REPO, NOW, FakeRunner([], always_more=True))
 
+    def test_recent_admission_budget_is_counted_across_issues(self):
+        runner = FakeRunner([node(1), node(2)], comments={
+            1: [claim_comment(node(1), NOW - timedelta(hours=2))],
+            2: [claim_comment(node(2), NOW - timedelta(hours=30))]})
+        backlog = scheduler.collect(REPO, NOW, runner, max_admissions_per_day=2)
+        self.assertEqual(backlog["recent_admissions"], 1)
+        self.assertEqual(backlog["limits"]["max_admissions_per_day"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

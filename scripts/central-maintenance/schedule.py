@@ -121,10 +121,19 @@ def decide(backlog):
     limits = backlog.get("limits") or {}
     max_dispatch = limits.get("max_dispatch", 1)
     max_attempts = limits.get("max_attempts", 3)
+    max_admissions = limits.get("max_admissions_per_day")
+    recent_admissions = backlog.get("recent_admissions", 0)
     require(type(max_dispatch) is int and 1 <= max_dispatch <= 5,
             "max_dispatch must be between 1 and 5")
     require(type(max_attempts) is int and 1 <= max_attempts <= 10,
             "max_attempts must be between 1 and 10")
+    require(type(recent_admissions) is int and recent_admissions >= 0,
+            "recent_admissions must be a non-negative integer")
+    if max_admissions is not None:
+        require(type(max_admissions) is int and 1 <= max_admissions <= 20,
+                "max_admissions_per_day must be between 1 and 20")
+    budget_exhausted = (max_admissions is not None and
+                        recent_admissions >= max_admissions)
 
     items, seen = [], set()
     for issue in backlog.get("issues") or []:
@@ -133,6 +142,10 @@ def decide(backlog):
                 f"Duplicate issue #{issue['number']}")
         seen.add(issue["number"])
         state, reason = assess(issue, max_attempts)
+        if state == "eligible" and budget_exhausted:
+            state = "budget"
+            reason = (f"daily admission budget exhausted "
+                      f"({recent_admissions}/{max_admissions})")
         rank = priority(issue)
         items.append({
             "number": issue["number"],
@@ -160,6 +173,8 @@ def decide(backlog):
         "schema": 1,
         "repository": repository,
         "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "admissions_last_day": recent_admissions,
+        "max_admissions_per_day": max_admissions,
         "selected": [item["number"] for item in selected],
         "items": sorted(items, key=lambda item: item["number"]),
     }
