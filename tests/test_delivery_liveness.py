@@ -489,6 +489,8 @@ class Collector(unittest.TestCase):
                 return [pulls]
             if "/issues/260/comments" in endpoint:
                 return [[command(minutes_ago=10)]]
+            if "/issues/43/comments" in endpoint:
+                return [[comment(1, "issue note", 3, number=43)]]
             if "/check-runs" in endpoint:
                 raise ValueError("checks unavailable")
             if "/actions/runs/5/jobs" in endpoint:
@@ -507,6 +509,7 @@ class Collector(unittest.TestCase):
         self.assertEqual(observed["repository"], REPO)
         self.assertEqual(observed["base_tip"], BASE_TIP)
         self.assertEqual(observed["issues"][0]["number"], 43)
+        self.assertEqual(observed["issues"][0]["comments"][0]["body"], "issue note")
         self.assertEqual(observed["pull_requests"][0]["runs"][0]["id"], 5)
         self.assertEqual(observed["pull_requests"][0]["runs"][0]["jobs"][0]["conclusion"],
                          "skipped")
@@ -705,6 +708,7 @@ class RecoveryHardening(unittest.TestCase):
             raise AssertionError(endpoint)
 
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh") as write:
             watchdog.recover_live(report, "reconcile-review.yml")
@@ -856,17 +860,24 @@ class DispatchVerification(unittest.TestCase):
              patch.object(watchdog.review, "gh") as write:
             result = watchdog.recover_live(report, "reconcile-review.yml")
         self.assertEqual(result[0]["result"], "dispatched-verified:99")
-        write.assert_called_once()
+        endpoints = [call.args[0] for call in write.call_args_list]
+        self.assertEqual(sum("dispatches" in row for row in endpoints), 1)
+        # The durable intent is written before the POST.
+        comments = [call for call in write.call_args_list if "/comments" in call.args[0]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("central-ai-obligation-dispatch", comments[0].args[-1])
 
     def test_a_request_without_a_visible_run_is_unverified_not_recovered(self):
         report = liveness.audit(observation(prs=[eligible_pr()]))
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
              patch.object(watchdog.review, "pages",
                           side_effect=self.runs_pages([{"total_count": 0, "workflow_runs": []}])), \
              patch.object(watchdog.review, "gh") as write:
             result = watchdog.recover_live(report, "reconcile-review.yml")
         self.assertEqual(result[0]["result"], "dispatched-unverified")
-        write.assert_called_once()
+        endpoints = [call.args[0] for call in write.call_args_list]
+        self.assertEqual(sum("dispatches" in row for row in endpoints), 1)
 
     def test_an_ambiguous_dispatch_post_is_not_retried_in_the_same_run(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
@@ -882,6 +893,8 @@ class DispatchVerification(unittest.TestCase):
             if "dispatches" in endpoint:
                 posts.append(endpoint)
                 raise OSError("connection reset after POST")
+            if "/comments" in endpoint:
+                return None
             raise AssertionError(endpoint)
 
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
@@ -893,6 +906,35 @@ class DispatchVerification(unittest.TestCase):
         self.assertTrue(result[0]["result"].startswith("failed:"))
         self.assertTrue(any(row["result"] == "deduplicated-this-run" for row in result))
 
+    def test_a_durable_intent_prevents_a_second_post_after_a_restart(self):
+        report = liveness.audit(observation(prs=[eligible_pr()]))
+        plan = [row for row in watchdog.recovery_plan(report)
+                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
+        self.assertTrue(plan)
+        obligation = plan[0]["obligation"]
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        intent = comment(77, f"<!-- central-ai-obligation-dispatch obligation={obligation} "
+                             f"workflow=reconcile-review.yml state=requested "
+                             f"detected={now} attempt=1 -->", 0)
+        intent["created_at"] = intent["updated_at"] = now
+        p = eligible_pr() | {"comments": [command(minutes_ago=10), intent]}
+        report = liveness.audit(observation(prs=[p]))
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[command(minutes_ago=10), intent]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(report, "*=reconcile-review.yml")
+        self.assertFalse([call for call in write.call_args_list
+                          if "dispatches" in call.args[0]])
+        self.assertTrue(any(row["result"] == "deduplicated-durable" for row in result))
+
     def test_dispatch_targets_route_each_mechanism(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(minutes_ago=30)],
@@ -902,6 +944,7 @@ class DispatchVerification(unittest.TestCase):
                behind_base=True, created=40, updated=300)
         report = liveness.audit(observation(prs=[p]))
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
              patch.object(watchdog.review, "pages", side_effect=self.runs_pages(
                  [{"total_count": 0, "workflow_runs": []}])), \
              patch.object(watchdog.review, "gh") as write:
@@ -929,26 +972,55 @@ class RecoveryMetrics(unittest.TestCase):
             progress_at=NOW - timedelta(minutes=40))
 
     def test_the_three_stages_are_measured_separately(self):
-        records = {"command:x:1": {"dispatched_at": at(20), "resolved_at": at(5)}}
+        # The threshold was crossed 25 minutes ago; detection is a recorded
+        # event at 20, dispatch at 10 and resolution at 5.
+        records = {"command:x:1": {"detected_at": at(20), "dispatched_at": at(10),
+                                   "resolved_at": at(5)}}
         metrics = liveness.latency_metrics([self.stalled_row()],
                                            {**liveness.THRESHOLDS}, records)
-        self.assertEqual(metrics["stall_to_detection_seconds"]["p50"], 25 * 60)
-        self.assertEqual(metrics["detection_to_dispatch_seconds"]["p50"], 5 * 60)
-        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["p50"], 15 * 60)
+        self.assertEqual(metrics["stall_to_detection_seconds"]["p50"], 5 * 60)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["p50"], 10 * 60)
+        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["p50"], 5 * 60)
         self.assertEqual(metrics["unknown_stages"], [])
+
+    def test_detection_is_not_the_threshold_crossing(self):
+        # Without a detection record, detection->dispatch cannot borrow the
+        # stall wait; the outstanding time stays in stall->detection.
+        records = {"command:x:1": {"dispatched_at": at(10)}}
+        metrics = liveness.latency_metrics([self.stalled_row()],
+                                           {**liveness.THRESHOLDS}, records, now=NOW)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["observed"], 0)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["outstanding"], 0)
+        self.assertEqual(metrics["stall_to_detection_seconds"]["outstanding"], 1)
+
+    def test_resolved_rows_still_contribute_completed_samples(self):
+        resolved = liveness.obligation(
+            "command:x:2", "command", "x/y", 2, "completed", NOW,
+            created_at=NOW - timedelta(minutes=90),
+            progress_at=NOW - timedelta(minutes=60))
+        records = {"command:x:2": {"detected_at": at(40), "dispatched_at": at(30),
+                                   "resolved_at": at(10)},
+                   # A merged PR is no longer projected, but its record is
+                   # still completed evidence.
+                   "pr:x:9": {"detected_at": at(50), "dispatched_at": at(45),
+                              "resolved_at": at(5)}}
+        metrics = liveness.latency_metrics([resolved], {**liveness.THRESHOLDS}, records)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["observed"], 2)
+        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["observed"], 2)
 
     def test_oldest_outstanding_is_waiting_age_not_a_completed_sample(self):
         metrics = liveness.latency_metrics([self.stalled_row()],
                                            {**liveness.THRESHOLDS}, now=NOW)
-        dispatch = metrics["detection_to_dispatch_seconds"]
-        self.assertEqual(dispatch["observed"], 0)
-        self.assertEqual(dispatch["outstanding"], 1)
-        self.assertEqual(dispatch["oldest_outstanding_seconds"], 25 * 60)
+        detection = metrics["stall_to_detection_seconds"]
+        self.assertEqual(detection["observed"], 0)
+        self.assertEqual(detection["outstanding"], 1)
+        self.assertEqual(detection["oldest_outstanding_seconds"], 25 * 60)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["outstanding"], 0)
 
     def test_missing_dispatch_evidence_stays_unknown(self):
         metrics = liveness.latency_metrics([self.stalled_row()],
                                            {**liveness.THRESHOLDS})
-        self.assertEqual(metrics["stall_to_detection_seconds"]["observed"], 1)
+        self.assertEqual(metrics["stall_to_detection_seconds"]["observed"], 0)
         self.assertIsNone(metrics["detection_to_dispatch_seconds"]["p50"])
         self.assertIsNone(
             metrics["dispatch_to_resolution_seconds"]["oldest_outstanding_seconds"])
@@ -957,7 +1029,8 @@ class RecoveryMetrics(unittest.TestCase):
     def test_recovery_records_require_trusted_markers_and_stay_separate(self):
         obligation_id = f"command:{REPO}:260:{COMMAND_ID}"
         dispatch = comment(1, f"<!-- central-ai-obligation-dispatch obligation={obligation_id} "
-                              "workflow=reconcile-review.yml state=requested -->", 20)
+                              f"workflow=reconcile-review.yml state=requested "
+                              f"detected={at(30)} attempt=1 -->", 20)
         outcome = comment(2, f"<!-- central-ai-obligation-outcome "
                              f"obligation={obligation_id} state=escalated -->", 5)
         forged = comment(3, f"<!-- central-ai-obligation-dispatch obligation={obligation_id} "
@@ -965,9 +1038,27 @@ class RecoveryMetrics(unittest.TestCase):
                          login="attacker", user_type="User")
         record = liveness.recovery_records(
             {260: [dispatch, outcome, forged]}, REPO, numbers=[260])[obligation_id]
+        self.assertEqual(record["detected_at"], at(30))
         self.assertEqual(record["dispatched_at"], at(20))
+        self.assertEqual(record["dispatch_attempt"], 1)
         self.assertEqual(record["resolved_at"], at(5))
         self.assertNotEqual(record["dispatched_at"], record["resolved_at"])
+
+    def test_issue_obligation_records_come_from_issue_comments(self):
+        obligation_id = f"issue:{REPO}:303"
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60),
+                 "comments": [
+                     comment(1, f"<!-- central-ai-obligation-dispatch "
+                                f"obligation={obligation_id} workflow=implement.yml "
+                                f"state=requested detected={at(44)} attempt=1 -->",
+                             30, number=303),
+                     comment(2, f"<!-- central-ai-obligation-outcome "
+                                f"obligation={obligation_id} state=completed -->",
+                             10, number=303)]}
+        metrics = liveness.audit(observation(issues=[issue]))["metrics"]
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["observed"], 1)
+        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["observed"], 1)
 
     def test_queue_waits_and_outages_are_attributed_separately(self):
         p = pr(runs=[run(1, 1, status="queued", conclusion=None)])

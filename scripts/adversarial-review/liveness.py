@@ -59,9 +59,12 @@ OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state
 OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
 # A dispatch request is durable evidence that a mechanism was asked to run. It
 # is deliberately distinct from a verified recovery: only a later run or a
-# terminal outcome proves the request was honoured.
+# terminal outcome proves the request was honoured. ``detected`` records when
+# the obligation was first seen so detection and dispatch stay separate stages,
+# and ``attempt`` bounds retries after an uncertain POST across restarts.
 DISPATCH = re.compile(r"<!-- central-ai-obligation-dispatch obligation=(.+?) "
                       r"workflow=([A-Za-z0-9_.-]+) state=([a-z-]+)"
+                      r"(?: detected=(\S+))?(?: attempt=([0-9]+))?"
                       r"(?: run=([1-9][0-9]*))? -->")
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
@@ -686,19 +689,6 @@ def stall_threshold(row, thresholds):
     return thresholds["work_idle_seconds"]
 
 
-def detection_seconds(row, thresholds):
-    """Seconds past the configured threshold when the row became visible.
-
-    This is the only stage a schedule cadence bounds. Recovery dispatch and
-    verified resolution are measured separately because they depend on the
-    mechanism, queue and API, not on the cron interval.
-    """
-    idle = row.get("idle_seconds")
-    if idle is None:
-        return None
-    return max(0, idle - stall_threshold(row, thresholds))
-
-
 def recovery_records(comments_by_number, repository, numbers=None):
     """Durable dispatch and terminal-outcome times per obligation id.
 
@@ -722,6 +712,13 @@ def recovery_records(comments_by_number, repository, numbers=None):
                 if previous is None or stamp > previous:
                     record["dispatched_at"] = iso(stamp)
                     record["dispatch_state"] = match[3]
+                    record["dispatch_attempt"] = int(match[5]) if match[5] else None
+                    record["dispatch_run"] = match[6]
+                # Detection is the earliest evidence, dispatch the latest.
+                detected = parse_time(match[4])
+                earliest = parse_time(record.get("detected_at"))
+                if detected is not None and (earliest is None or detected < earliest):
+                    record["detected_at"] = iso(detected)
                 continue
             match = OUTCOME.match(first) or OBLIGATION_ESCALATION.match(first)
             if not match:
@@ -762,36 +759,58 @@ def latency_metrics(obligations, thresholds, records=None, now=None):
     """
     records = records or {}
     detection, to_dispatch, to_resolution = [], [], []
-    outstanding_dispatch, outstanding_resolution = [], []
+    outstanding_detection, outstanding_dispatch, outstanding_resolution = [], [], []
     for row in obligations:
-        if row["state"] not in ACTIONABLE:
-            # Waiting, held, in-flight and completed work has no stall clock.
-            continue
-        seen = detection_seconds(row, thresholds)
-        if seen is not None:
-            detection.append(seen)
+        # Completed, held and in-flight rows are not skipped: a durable record
+        # is still valid evidence of a finished stage, and dropping it would
+        # bias the distribution towards work that is still stuck.
+        record = records.get(row["id"]) or {}
         reference = parse_time(row.get("progress_at"))
         crossing = (reference + timedelta(seconds=stall_threshold(row, thresholds))
                     if reference is not None else None)
-        record = records.get(row["id"]) or {}
+        detected = parse_time(record.get("detected_at"))
         dispatched = parse_time(record.get("dispatched_at"))
+        resolved = parse_time(record.get("resolved_at"))
+        if detected is not None:
+            # Detection is a recorded event, not the threshold crossing.
+            if crossing is not None and detected >= crossing:
+                detection.append(int((detected - crossing).total_seconds()))
+        elif row["state"] in ACTIONABLE and crossing is not None and now is not None \
+                and now >= crossing:
+            # Still past the threshold with no recorded detection: the wait
+            # belongs to detection, not to a later stage.
+            outstanding_detection.append(int((now - crossing).total_seconds()))
+        if detected is not None:
+            if dispatched is not None and dispatched >= detected:
+                to_dispatch.append(int((dispatched - detected).total_seconds()))
+            elif dispatched is None and now is not None and now >= detected:
+                outstanding_dispatch.append(int((now - detected).total_seconds()))
         if dispatched is not None:
-            if crossing is not None and dispatched >= crossing:
-                to_dispatch.append(int((dispatched - crossing).total_seconds()))
-            resolved = parse_time(record.get("resolved_at"))
             if resolved is not None and resolved >= dispatched:
                 to_resolution.append(int((resolved - dispatched).total_seconds()))
-            elif now is not None and now >= dispatched:
+            elif resolved is None and now is not None and now >= dispatched:
                 outstanding_resolution.append(int((now - dispatched).total_seconds()))
-        elif crossing is not None and now is not None and now >= crossing:
-            outstanding_dispatch.append(int((now - crossing).total_seconds()))
-    metrics = {"stall_to_detection_seconds": stage_summary(detection, detection),
+    # A merged or closed PR is no longer projected, but its durable records are
+    # still completed evidence. Skipping them would hide resolved work.
+    projected = {row["id"] for row in obligations}
+    for obligation_id, record in records.items():
+        if obligation_id in projected:
+            continue
+        detected = parse_time(record.get("detected_at"))
+        dispatched = parse_time(record.get("dispatched_at"))
+        resolved = parse_time(record.get("resolved_at"))
+        if detected is not None and dispatched is not None and dispatched >= detected:
+            to_dispatch.append(int((dispatched - detected).total_seconds()))
+        if dispatched is not None and resolved is not None and resolved >= dispatched:
+            to_resolution.append(int((resolved - dispatched).total_seconds()))
+    metrics = {"stall_to_detection_seconds": stage_summary(detection, outstanding_detection),
                "detection_to_dispatch_seconds": stage_summary(to_dispatch,
                                                               outstanding_dispatch),
                "dispatch_to_resolution_seconds": stage_summary(to_resolution,
                                                                outstanding_resolution)}
     metrics["unknown_stages"] = [stage for stage in STAGES
-                                 if metrics[stage]["observed"] == 0]
+                                 if metrics[stage]["observed"] == 0
+                                 and metrics[stage]["outstanding"] == 0]
     metrics["note"] = ("Stages are measured separately. Scheduling cadence bounds "
                        "detection only; it is not a recovery-time guarantee.")
     return metrics
@@ -875,10 +894,13 @@ def audit(observation, thresholds=None, mode="audit"):
             unknowns.append(f"{name} heartbeat unavailable")
         elif beat["state"] == "missed":
             unknowns.append(f"{name} heartbeat missed by {beat['age_seconds'] - beat['threshold_seconds']}s")
-    comments_by_number = {
-        row["number"]: row.get("comments") or []
-        for row in observation.get("pull_requests") or []
-        if isinstance(row, dict) and type(row.get("number")) is int}
+    # Durable markers live on both pull requests and ai-task issues. An issue
+    # stranded before PR creation has no PR to carry its dispatch record.
+    comments_by_number = {}
+    for row in list(observation.get("pull_requests") or []) + list(
+            observation.get("issues") or []):
+        if isinstance(row, dict) and type(row.get("number")) is int:
+            comments_by_number.setdefault(row["number"], row.get("comments") or [])
     records = recovery_records(comments_by_number, observation.get("repository"),
                                numbers=comments_by_number)
     metrics = latency_metrics(obligations, effective, records, now=now)

@@ -195,17 +195,18 @@ maximum 10):
   `reconcile=reconcile-review.yml,sync=sync-ready-prs.yml`. Invalid or
   conflicting targets are reported per obligation and never dispatched.
 
-A dispatch is requested only when the target workflow has no active run. The
-intent is recorded in memory *before* the POST, so an ambiguous response or a
-timeout cannot cause a second request in the same run. After the POST the
-watchdog re-reads the bounded run list and reports `dispatched-verified:<run>`
-only when a new run is visible; otherwise it reports `dispatched-unverified`.
-A dispatch request is not a recovery: the next audit decides whether the
-obligation actually advanced. The run list is the durable evidence across a
-restart, so a restart cannot dispatch a second worker while the earlier run is
-visible and active. An ambiguous POST whose run is not yet visible is reported
-as unverified rather than retried blindly; the next audit resolves it from
-authoritative state. A completed run is a new attempt governed by the target
+A dispatch is requested only when the target workflow has no active run. Before
+the POST the watchdog writes a trusted intent record
+(`central-ai-obligation-dispatch`) on the exact issue/PR with the obligation id,
+workflow, first-detection time and attempt number. That record is the durable
+evidence a restarted process consults: while a request is recent and unresolved,
+or the attempt cap is reached, a restart returns `deduplicated-durable` instead
+of creating a second worker. A retry is allowed only after a bounded backoff and
+only up to the attempt cap, so retries stay bounded. After the POST the watchdog
+polls the bounded run list and reports `dispatched-verified:<run>` only when a
+new run is visible; otherwise it reports `dispatched-unverified`. A dispatch
+request is not a recovery: the next audit decides whether the obligation
+actually advanced. A completed run is a new attempt governed by the target
 mechanism's own bounded policy, not by the watchdog, so the watchdog adds no
 competing retry or livelock policy.
 
@@ -223,15 +224,18 @@ The report keeps three stages separate instead of collapsing them into one
 
 | Stage | Start | End | Bounded by |
 | --- | --- | --- | --- |
-| `stall_to_detection_seconds` | The configured stall/acknowledgement threshold | The audit observes the row | Scheduler cadence |
-| `detection_to_dispatch_seconds` | The threshold crossing | A durable dispatch record | Mechanism eligibility and queue |
+| `stall_to_detection_seconds` | The configured stall/acknowledgement threshold | A durable first-detection record | Scheduler cadence |
+| `detection_to_dispatch_seconds` | A durable first-detection record | A durable dispatch record | Mechanism eligibility and queue |
 | `dispatch_to_resolution_seconds` | A durable dispatch record | A later terminal outcome | Worker execution and API |
 
 Each stage reports `observed`, `p50`, `p95` and `oldest_outstanding_seconds`.
 A stage with no durable evidence is listed in `unknown_stages`; it is never
-reported as zero or healthy. A five-minute reconciliation cadence can only
-bound detection. It is not a five-minute recovery guarantee, and the report
-does not claim one.
+reported as zero or healthy. Detection is recorded, not inferred from the
+threshold crossing, so the first two stages never double-count the same wait.
+Resolved obligations still contribute their completed samples; a row is not
+dropped merely because it is no longer actionable. A five-minute reconciliation
+cadence can only bound detection. It is not a five-minute recovery guarantee,
+and the report does not claim one.
 
 `attribution` separates causes that need different responses:
 
@@ -247,6 +251,14 @@ a terminal outcome record proves the durable resolution. Untrusted comments are
 ignored. Actionable incidents that remain unresolved are recorded in GitHub
 issues by the observer, which is also the only notification channel; there is
 no local agent or second notifier.
+
+The watchdog does not auto-route any platform-defect class. A recurring defect
+surfaces as an unresolved obligation and an observer issue; it reaches the
+#237/#152 trusted issue-admission path only as an owner-authored issue with an
+explicit P0-P3 marker or as a trusted-evidence issue carrying the
+maintenance-evidence marker and run links (`docs/central-maintenance.md`). This
+reuses the existing scheduler and admission policy rather than duplicating it
+or the #228 livelock policy.
 
 ## Cross-consumer registry
 

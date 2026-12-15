@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -206,6 +207,18 @@ def collect(limit=50, api=None, pages=None):
             if not issue.get("pull_request")]
     except (ValueError, OSError, review.subprocess.SubprocessError):
         unknowns.append("ai-task issue discovery unavailable")
+    # Durable dispatch/outcome records for an issue stranded before PR creation
+    # live on the issue itself, so its comments are read by obligation identity.
+    for issue in issues:
+        number = issue.get("number")
+        issue["comments"] = []
+        if type(number) is not int:
+            continue
+        try:
+            issue["comments"] = flatten_pages(pages(
+                f"{endpoint}/issues/{number}/comments?per_page=100"))
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            unknowns.append(f"comments unavailable for issue #{number}")
     heartbeat = read_heartbeat(api, endpoint)
     return {"repository": repository, "owner": owner, "automation_author": automation,
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
@@ -222,7 +235,29 @@ RUN_PAGE_SIZE = 100
 LINKED_RUN_LIMIT = 20
 JOB_DETAIL_LIMIT = 10
 DISPATCH_RUN_PAGE_SIZE = 20
+# A durable intent record is written before the POST, so a restart cannot
+# duplicate a worker whose run is not yet visible. Retries stay bounded: one
+# more attempt only after the backoff window, up to the attempt cap.
+DISPATCH_VERIFY_ATTEMPTS = 3
+DISPATCH_VERIFY_DELAY_SECONDS = 5
+DISPATCH_MAX_ATTEMPTS = 3
+DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
+
+
+def dispatch_body(obligation, workflow, state, detected=None, attempt=None, run=None):
+    """Encode durable dispatch evidence; never instructions."""
+    if "-->" in obligation or "\n" in obligation:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
+    parts = [f"<!-- central-ai-obligation-dispatch obligation={obligation} "
+             f"workflow={workflow} state={state}"]
+    if detected:
+        parts.append(f" detected={detected}")
+    if attempt is not None:
+        parts.append(f" attempt={attempt}")
+    if run is not None:
+        parts.append(f" run={run}")
+    return "".join(parts) + " -->"
 
 
 def parse_dispatch_targets(value):
@@ -489,6 +524,27 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 raise ValueError("Invalid dispatch workflow")
             if row["repository"] != repository:
                 raise ValueError("Recovery target is outside this repository")
+            now = datetime.now(timezone.utc)
+            comments = read_comments(row)
+            record = liveness.recovery_records(
+                {row["number"]: comments}, repository,
+                numbers=[row["number"]]).get(row["obligation"]) or {}
+            if record.get("resolved_at") is not None:
+                # A terminal outcome closes the cycle; the next one starts fresh.
+                record = {}
+            detected = liveness.parse_time(record.get("detected_at"))
+            requested = liveness.parse_time(record.get("dispatched_at"))
+            attempt = record.get("dispatch_attempt") or 0
+            if requested is not None:
+                age = (now - requested).total_seconds()
+                if attempt >= DISPATCH_MAX_ATTEMPTS:
+                    return "dispatch-attempts-exhausted"
+                if age < DISPATCH_RETRY_AFTER_SECONDS:
+                    # A durable request already exists and no run has been
+                    # proven absent for long enough: never create a second
+                    # worker after a restart or an ambiguous POST.
+                    dispatched[workflow] = "durable"
+                    return "deduplicated-durable"
             if workflow in dispatched:
                 return "deduplicated-this-run"
             runs = workflow_runs(review.pages(
@@ -498,26 +554,31 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 dispatched[workflow] = "active"
                 return "deduplicated-active"
             seen = {str(run.get("id")) for run in runs if run.get("id") is not None}
-            # Record intent before the POST: an ambiguous response must not
-            # cause a second dispatch later in the same run. The run list,
-            # not this process, is the durable evidence after a restart.
+            # Record intent (with first detection) before the POST. This is the
+            # durable evidence a restarted process consults; the run list alone
+            # is not enough while a just-created run is still invisible.
+            write(row, dispatch_body(row["obligation"], workflow, "requested",
+                                     liveness.iso(detected or now), attempt + 1))
             dispatched[workflow] = "requested"
             review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
-            try:
-                after = workflow_runs(review.pages(
-                    f"repos/{row['repository']}/actions/workflows/{workflow}"
-                    f"/runs?per_page={DISPATCH_RUN_PAGE_SIZE}"))
-            except (ValueError, KeyError, TypeError, OSError,
-                    review.subprocess.SubprocessError):
-                return "dispatched-unverified"
-            fresh = [run for run in after if str(run.get("id")) not in seen]
-            if not fresh:
-                # The POST succeeded but no run is visible yet. This is a
-                # dispatch, not a verified recovery; the next audit decides.
-                return "dispatched-unverified"
-            dispatched[workflow] = "verified"
-            return f"dispatched-verified:{fresh[0].get('id')}"
+            for poll in range(DISPATCH_VERIFY_ATTEMPTS):
+                if poll and DISPATCH_VERIFY_DELAY_SECONDS:
+                    time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
+                try:
+                    after = workflow_runs(review.pages(
+                        f"repos/{row['repository']}/actions/workflows/{workflow}"
+                        f"/runs?per_page={DISPATCH_RUN_PAGE_SIZE}"))
+                except (ValueError, KeyError, TypeError, OSError,
+                        review.subprocess.SubprocessError):
+                    return "dispatched-unverified"
+                fresh = [run for run in after if str(run.get("id")) not in seen]
+                if fresh:
+                    dispatched[workflow] = "verified"
+                    return f"dispatched-verified:{fresh[0].get('id')}"
+            # The POST succeeded but no run is visible yet. This is a dispatch,
+            # not a verified recovery; the next audit decides.
+            return "dispatched-unverified"
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 
