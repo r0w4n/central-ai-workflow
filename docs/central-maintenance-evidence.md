@@ -9,6 +9,9 @@ its required evidence exists; implementation without validation is `PARTIAL`.
 Status: `MET` = satisfied, `PARTIAL` = implemented but required hosted evidence is
 missing, `UNMET` = not implemented.
 
+The maintenance policy is in [central-maintenance.md](central-maintenance.md);
+the known-good recovery path is in [release-recovery.md](release-recovery.md).
+
 ## Hosted runs
 
 | Run | What it shows |

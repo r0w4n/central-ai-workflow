@@ -3,7 +3,9 @@
 This is the known-good recovery path for Central AI Workflow (#237). It exists
 so a defective merged candidate cannot leave the automation unable to recover
 itself. It complements, and does not replace, the delivery callers and the
-scheduler.
+scheduler. The maintenance policy is in
+[central-maintenance.md](central-maintenance.md); per-criterion evidence is in
+[central-maintenance-evidence.md](central-maintenance-evidence.md).
 
 ## Authority model
 
