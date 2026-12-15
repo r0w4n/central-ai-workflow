@@ -75,6 +75,17 @@ display name or job name requires updating the ruleset **and** all three
 callers in one reviewed change; the static test catches caller drift, not a
 stale ruleset.
 
+## Trust-boundary protection
+
+Autonomous merge is only safe if a candidate cannot change the rules that
+authorise, admit, review, merge or recover it. `.github/CODEOWNERS` marks that
+narrow boundary (the gates, admission/selection code, merge and handover
+evidence, recovery authority and the callers that wire them) as owner-owned.
+With the main ruleset's **Require review from Code Owners** enabled, a change to
+those paths needs one owner approval; ordinary Central work still merges through
+the trusted gate. Enabling that ruleset option is a one-time owner setting, and
+the owner approval remains a deliberate residual for trust-boundary changes.
+
 ## Staged rollout
 
 | Stage | Deliverable | Gate to the next stage |
