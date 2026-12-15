@@ -1,0 +1,52 @@
+# #237 acceptance traceability
+
+This table maps every acceptance criterion of
+[#237](https://github.com/r0w4n/central-ai-workflow/issues/237) to its evidence.
+It distinguishes **local/simulated** evidence (unit and policy tests) from
+**hosted** evidence (real GitHub Actions runs). A criterion is `MET` only when
+its required evidence exists; implementation without validation is `PARTIAL`.
+
+Status: `MET` = satisfied, `PARTIAL` = implemented but required hosted evidence is
+missing, `UNMET` = not implemented.
+
+## Hosted runs
+
+| Run | What it shows |
+| --- | --- |
+| [49421824279](https://github.com/r0w4n/central-ai-workflow/actions/runs/49421824279) | Scheduler dry run on `main`: selected `#228 [P1] bug` ahead of `#237 [P1] enhancement` |
+| [49422010456](https://github.com/r0w4n/central-ai-workflow/actions/runs/49422010456) | First liveness audit: reported both heartbeats unavailable (config bug, fixed in #249) |
+| [49422620157](https://github.com/r0w4n/central-ai-workflow/actions/runs/49422620157) | Liveness audit after #249: reconciler and watchdog heartbeats healthy |
+| [49423463238](https://github.com/r0w4n/central-ai-workflow/actions/runs/49423463238) | Admission dispatch with an owner-authored (non-automation) claim rejected; no branch or PR created |
+
+## Main acceptance criteria
+
+| Criterion | Evidence | Status |
+| --- | --- | --- |
+| Owner-authorised issue picked up, implemented on an isolated branch, independently reviewed, tested and merged without routine intervention | Self-hosted callers (#238), admission and scheduler (#247), recovery (#248); no hosted issue-to-merge lifecycle yet (needs App credentials) | UNMET |
+| A subsequent authorised issue uses the released system | Same; requires the first lifecycle | UNMET |
+| Defective candidate cannot merge/promote or weaken its own validation; missing, stale, forged or untrusted evidence rejected | Local: `test_central_maintenance.py` (no candidate-ref triggers, no inherited secrets, no `auto_merge`), `test_central_maintenance_admission.py` (forged author, edited, tampered, expired, changed issue, wrong id), `test_central_maintenance_release.py` (moved tag, pin mismatch, non-ancestor), `test-authorise.sh` (admitted/foreign/non-dispatch). Hosted: run 49423463238. Hosted promotion proof missing | PARTIAL |
+| Simulated defective release or failed worker detected and recovered through the known-good path; retries/concurrent events/restarts do not duplicate or loop; hosted recovery demonstrated | `central-ai-recovery.yml` + `release.py` (#248), `scheduler.py` claim/dedupe tests. No hosted recovery run | PARTIAL |
+| Verified recurring consumer workflow defect produces one authorised, traceable Central issue eligible for the lifecycle; unverified/duplicate reports cannot trigger changes; existing watchdog reused | Watchdog/observer callers plus scheduler exist; evidence-backed admission of bot-reported issues is deliberately not enabled before hosted safeguards pass | UNMET |
+| Mandatory security, review, regression and consumer compatibility tests pass; deterministic fault-injection and hosted lifecycle tests; criterion-to-test traceability | Hosted: every PR check green on #238-#250. Local: 524 Python tests, `test-workflow.sh` 258, `test-implementation-gate.sh` 30, `test-authorise.sh` 36, actionlint 1.7.12, caller compatibility. Hosted lifecycle tests missing; this document is the traceability | PARTIAL |
+| Routine operation needs no owner code review, PR management or manual retry; escalations are explicit | `auto_merge` is false and the owner still merges. Escalation paths exist in the reusable stack | UNMET |
+| Operating model, one-time setup, rollback/recovery, limitations and follow-ups documented; existing consumer delivery not disrupted | `central-maintenance.md`, `release-recovery.md`; no caller interface removed, consumer compatibility checks pass | MET |
+
+## Additional acceptance criteria
+
+| Criterion | Evidence | Status |
+| --- | --- | --- |
+| With three eligible items (a dependency and a higher-priority defect), the scheduler chooses correctly, claims exactly once and advances after completion or bounded failure without an owner label, assignment or prompt | Local: `test_central_maintenance_scheduler.py` (priority, bug tie-break, FIFO, dependency release, in-progress/exhausted/assigned skips, bounded multi-select), `test_central_maintenance_scheduler_live.py` (collector, one claim + one dispatch, dispatch-failure cleanup, bounded pages). Hosted: run 49421824279 (selection only). Exactly-once claim and advancement not hosted | PARTIAL |
+| Verified consumer failure produces one deduplicated issue, trusted admission, prioritisation, implementation, validation, release and outcome measurement without the owner; duplicates, restart and empty backlog stay safe | Deduplication and bounded selection are implemented and tested; admission of bot-reported issues is not enabled | UNMET |
+| Unattended hosted maintenance cycle across multiple issues demonstrated; remaining manual steps reported as unmet | No hosted maintenance cycle yet; this document reports them as unmet | UNMET |
+
+## Required owner setup / external dependencies
+
+- `APP_ID` and `APP_PRIVATE_KEY` secrets plus the publication App installed on
+  this repository (AI branches and pull requests cannot be created without it).
+- `CENTRAL_MAINTENANCE_ENABLED` repository variable to enable scheduled
+  scheduling.
+- After hosted validation: a `known-good/*` tag ruleset and the
+  `CENTRAL_KNOWN_GOOD_SHA` repository variable.
+- `auto_merge` stays false until the hosted trust and release gates are proven.
+
+No criterion above is upgraded on the strength of local tests alone.
