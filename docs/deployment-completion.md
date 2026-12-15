@@ -67,6 +67,15 @@ itself a `reopened` timeline event, so deliberate reopens are distinguished
 from automation restores by the event actor: only a non-automation actor bars
 later verified closure.
 
+The scheduled reconciliation is the fallback when that restore was interrupted.
+For a deployment-required consumer it also scans recently closed issues (a
+bounded 30-day window), and re-evaluates only those whose latest post-merge
+closure was a native keyword/PR close (the `closed` timeline event records the
+merged commit). A closure written by the trusted gate records no commit and is
+treated as verified completion, so an old completed delivery is never reopened
+from aged-out deployment evidence. An issue closed prematurely is restored and
+stays open until a deployment containing its delivered commit succeeds.
+
 ## Incidents, holds and recovery
 
 On a verified production failure the merge gate posts **one** deduplicated P0
@@ -115,16 +124,22 @@ These are explicitly not claimed:
   success, failure, concurrent/superseding deploys, duplicate events,
   cancellation and recovery). Local deterministic tests do not substitute for
   it.
-- Multi-issue aggregation is supported and tested in the pure evaluator, but
-  the merge integration evaluates the issue whose merge is being completed;
-  the scheduled closure scan still iterates issues.
+- Multi-issue aggregation is supported and tested in the pure evaluator. The
+  merge integration evaluates the issue whose merge is being completed, and the
+  scheduled scan reconciles issues one at a time (now including prematurely
+  keyword-closed issues), so several issues delivered by one deployment close
+  independently rather than in a single transaction.
 - Scheduler-driven hold release, incident issue creation and P0 preemption are
   specified as pure decisions but are not yet wired into a caller workflow.
 - The reusable caller workflows in this snapshot do not yet expose a
   `completion_policy` input or set `COMPLETION_POLICY`, so a consumer cannot
   select `deployment-required` in production delivery/recovery until that
   plumbing lands. The merge gate already reads the variable when it is set.
+  Those workflows are protected maintenance paths, so the plumbing needs an
+  owner-approved trust-boundary change rather than an AI-authored edit.
 - Multi-issue incident deduplication is per linked issue: the marker is stable
   across issues, but the scan is scoped to the issue being completed.
 - Coordination with #239 (recovery) and #243 (lifecycle scenarios) remains
-  open.
+  open. The shared interface is the pure `deployment.py` evaluator: #239's
+  known-good infrastructure recovery is independent of application fix-forward,
+  and #243's lifecycle scenarios can consume the same decisions.

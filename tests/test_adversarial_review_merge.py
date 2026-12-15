@@ -719,6 +719,61 @@ class MergeGateTests(unittest.TestCase):
                 merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             close.assert_not_called()
 
+    def test_keyword_closed_issue_is_kept_in_reconciliation(self):
+        issue = {"number": 3, "state": "closed", "user": {"login": review.OWNER},
+                 "body": "spec", "closed_at": "2026-12-06T19:30:00Z"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_by": PR["user"], "merged_at": "2026-12-06T19:24:07Z"}
+        marker = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                  "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->\n"
+                          "Trusted merge gate reserved one native merge attempt.\n"
+                          f"<!-- central-ai-issue-close issue=3 body={merge.issue_body_digest('spec')} -->"}
+        keyword = {"event": "closed", "created_at": "2026-12-06T19:30:00Z", "commit_id": COMMIT}
+        gate = {"event": "closed", "created_at": "2026-12-06T19:30:00Z", "commit_id": None}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}'}
+        for events, expected in (([keyword], True), ([gate], False)):
+            with self.subTest(events=events), patch.dict(os.environ, policy), \
+                 patch.object(review, "api", side_effect=[{"default_branch": "main"}, merged]), \
+                 patch.object(review, "pages",
+                              side_effect=[[[]], [[issue]], [[PR]], [[marker]], [events]]):
+                self.assertEqual(
+                    [row[0]["number"] for row in merge.closure_candidates(
+                        "repos/r0w4n/example")], [3] if expected else [])
+        # Merge-only consumers never re-evaluate closed issues.
+        with patch.object(review, "api", return_value={"default_branch": "main"}), \
+             patch.object(review, "pages", return_value=[[]]) as pages:
+            self.assertEqual(list(merge.closure_candidates("repos/r0w4n/example")), [])
+        self.assertFalse(any("state=closed" in call.args[0] for call in pages.call_args_list))
+
+    def test_premature_keyword_closure_is_restored_before_verified_closure(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        dep = {"id": 7, "sha": "d" * 40, "environment": "production",
+               "created_at": "2026-12-06T20:00:00Z"}
+        status = {"id": 70, "state": "success", "created_at": "2026-12-06T20:01:00Z"}
+        ahead = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        behind = {"status": "behind", "merge_base_commit": {"sha": BASE}}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}'}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, closed, behind]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]]]), \
+             patch.object(merge, "patch_issue_reopened", return_value=issue) as restore:
+            result = merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
+            self.assertTrue(result.startswith("merged/awaiting-deployment"))
+            restore.assert_called_once_with("repos/r0w4n/example/issues/3")
+        with patch.dict(os.environ, {**policy, "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead, closed]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]], [[]], [[]]]), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")) as write:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
+            self.assertEqual(write.call_count, 1)
+
     def test_forged_incident_marker_does_not_suppress_the_p0(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,

@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
@@ -161,6 +161,24 @@ def trusted_automation_comment(comment):
     """Only the trusted automation App may assert incidents or recovery."""
     user = comment.get("user") or {}
     return user.get("type") == "Bot" and user.get("login") in automation_logins()
+
+
+def keyword_closed(events, merged_at):
+    """True when the latest post-merge close was a native keyword/PR close.
+
+    The trusted gate closes an issue with a direct state PATCH, which records
+    no commit. A closing keyword records the merged commit on the ``closed``
+    timeline event, so such a closure before verified delivery is premature and
+    must be reconciled even if the immediate restore was interrupted.
+    """
+    latest = None
+    for event in events:
+        if event.get("event") != "closed":
+            continue
+        if (event.get("created_at") or "") < (merged_at or ""):
+            continue
+        latest = event
+    return bool(latest and latest.get("commit_id"))
 
 
 def native_pr():
@@ -633,6 +651,11 @@ def report_declined(reason, detail):
 
 
 CLOSURE_BACKOFF_HOURS = 6
+# A native closing keyword can close a deployment-required issue between the
+# merge and the gate's restore. Reconciliation therefore also inspects recently
+# closed issues, bounded so an old, completed delivery is never re-evaluated
+# from aged-out deployment evidence.
+CLOSURE_RECONCILE_WINDOW = timedelta(days=30)
 
 
 def capability_marker(p):
@@ -765,11 +788,23 @@ def closure_candidates(endpoint, now=None):
     if repository["default_branch"] != os.environ["APPROVED_BASE"]:
         return
     issues = [i for page in policy.pages(endpoint + "/issues?state=open&labels=ai-task&per_page=100") for i in page]
+    if completion_policy()["mode"] == "deployment-required":
+        # A native closing keyword may have closed the issue before the gate
+        # could restore it (for example an interrupted post-merge step). Such
+        # issues must remain in the reconciliation set.
+        since = quote((now - CLOSURE_RECONCILE_WINDOW).strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+        issues.extend(i for page in policy.pages(
+            endpoint + f"/issues?state=closed&labels=ai-task&since={since}&per_page=100")
+            for i in page)
+    seen = set()
     for issue in issues:
         if issue.get("pull_request") or not policy.trusted_issue_author(
                 issue.get("user", {}).get("login", "")):
             continue
         number = issue["number"]
+        if number in seen:
+            continue
+        seen.add(number)
         owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
         head = quote(f"{owner}:ai/issue-{number}", safe="")
         prs = [p for page in policy.pages(endpoint + f"/pulls?state=closed&head={head}&per_page=100") for p in page]
@@ -804,11 +839,15 @@ def closure_candidates(endpoint, now=None):
                     break
             if digest is None:
                 continue
+            events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
             # Never override a deliberate reopening, even on a later scan. An
             # automation restore of a premature closing-keyword closure is not
             # a deliberate reopen.
-            events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
             if owner_reopened(events, p["merged_at"]):
+                continue
+            if issue.get("state") == "closed" and not keyword_closed(events, p["merged_at"]):
+                # A closure written by the trusted gate is verified completion,
+                # not a premature native keyword closure.
                 continue
             if closure_backoff_active(comments, p, now):
                 print(f"PR #{p['number']}: issue closure capability backoff active")
