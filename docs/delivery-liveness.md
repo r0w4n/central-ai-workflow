@@ -188,12 +188,21 @@ maximum 10):
   routed (`central-ai-obligation-outcome` with `state=escalated`; the legacy
   `central-ai-obligation-escalated` marker is still recognised).
 - Optionally request the existing authorised mechanism for an eligible
-  obligation (`--dispatch-workflow`). A bare workflow name keeps its
-  historical meaning (the review reconciler); `mechanism=workflow.yml` (or
-  `kind=workflow.yml`) routes one mechanism, `*=workflow.yml` is an explicit
-  wildcard, for example
-  `reconcile=reconcile-review.yml,sync=sync-ready-prs.yml`. Invalid or
-  conflicting targets are reported per obligation and never dispatched.
+  obligation (`--dispatch-workflow`). A bare workflow name routes the
+  `reconcile` mechanism; `mechanism=workflow.yml` (or `kind=workflow.yml`)
+  routes one mechanism and `*=workflow.yml` is an explicit wildcard, for
+  example
+  `reconcile=central-ai-reconciliation.yml,sync=central-ai-branch-sync.yml`.
+  Invalid or conflicting targets are reported per obligation and never
+  dispatched.
+
+The dispatch API only starts a workflow that declares `workflow_dispatch`, and
+the watchdog currently sends just the base `ref`, so the target must do its own
+discovery (as the reconciliation and branch-sync entry points do). Entry points
+that require obligation inputs (for example a task or CI-remediation workflow
+that needs an issue or pull request number) are not yet addressable by this
+route; naming them would start a run without the target or fail validation.
+Check the target's declared inputs before configuring a route.
 
 A dispatch is requested only when the target workflow has no active run. A pass
 that observes an actionable obligation but defers the dispatch (an active run,
@@ -312,14 +321,17 @@ of the audit code. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
-| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: bounded dispatch, with the durable intent kept on the issue because there is no PR yet | No: the recovery caller is owner-dispatched |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Bounded, but the implement entry point needs the issue number and the current dispatch sends only a ref, so this route is not yet usable; the durable intent still lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
 | Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
 | Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
 
 The blocker for all three is that `central-ai-liveness-recovery.yml` is
 `workflow_dispatch` only. Scheduling or event-triggering that caller is a
 repository-configuration change, and the five-minute reconciliation cadence is
-a caller decision that would only bound detection, not recovery. Until it is
+a caller decision that would only bound detection, not recovery. The
+stranded-issue route has a second blocker: the dispatch sends only a ref, while
+the implementation entry point needs the issue number, so even a scheduled
+caller could not yet re-drive that scenario end to end. Until both are
 configured, an actionable row is still escalated durably (the observer opens or
 updates one issue) instead of being silently dropped, and no hosted end-to-end
 evidence of automatic recovery can exist.

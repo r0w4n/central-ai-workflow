@@ -270,7 +270,7 @@ def dispatch_body(obligation, workflow, state, detected=None, attempt=None, run=
 def parse_dispatch_targets(value):
     """Resolve ``--dispatch-workflow`` to mechanism -> workflow.
 
-    A bare workflow name keeps the historical meaning (the review reconciler).
+    A bare workflow name routes the reconcile mechanism (historical default).
     ``mechanism=workflow.yml`` routes one mechanism, ``*=workflow.yml`` is an
     explicit wildcard, and an obligation ``kind=workflow.yml`` is accepted
     because kinds are the documented inventory. Invalid or conflicting entries
