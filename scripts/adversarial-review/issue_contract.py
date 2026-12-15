@@ -135,7 +135,9 @@ def claim(repo, number, expected_author, trigger):
     labels = [x if isinstance(x, str) else x["name"] for x in issue.get("labels", [])]
     require("ai-task" in labels, "Issue is no longer an AI task at claim time")
     status = (issue.get("status") or {}).get("category")
-    require(trigger == "labeled" or (trigger == "status_changed" and status == "planned")
+    # "admitted" is a dispatch whose trusted admission claim was verified against
+    # this exact issue snapshot; the owner status gate is replaced by that claim.
+    require(trigger in ("labeled", "admitted") or (trigger == "status_changed" and status == "planned")
             or (trigger == "dispatch" and status in ("planned", "started")),
             "Issue status is no longer valid for this trigger at claim time")
     snapshot_comments = [c for page in pages(path + "/comments?per_page=100") for c in page]

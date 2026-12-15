@@ -420,7 +420,9 @@ jobs:
             # never re-triggers implementation: the policy only accepts an
             # explicit Backlog -> planned move by the authorised human.
             if [ "${PROCEED}" = true ] && [ "${DRY_RUN}" != true ]; then
-              CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" "${GATE_TRIGGER}")"
+              CLAIM_TRIGGER="${GATE_TRIGGER}"
+              [ "${ADMISSION_VERIFIED}" = true ] && CLAIM_TRIGGER=admitted
+              CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" "${CLAIM_TRIGGER}")"
               CLAIM_ID="$(sed -n 's/^claim_id=//p' <<<"${CLAIM_OUT}")"
               CLAIM_SHA="$(sed -n 's/^claim_sha256=//p' <<<"${CLAIM_OUT}")"
               [[ "${CLAIM_ID}" =~ ^[1-9][0-9]*$ && "${CLAIM_SHA}" =~ ^[0-9a-f]{64}$ ]] || exit 1
