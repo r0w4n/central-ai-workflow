@@ -304,6 +304,26 @@ property of this document; no hosted scheduled-recovery evidence is claimed
 here. The observer runs on a different schedule and opens or updates exactly
 one actionable issue when a heartbeat is missed or unknown.
 
+### Automatic recovery per scenario
+
+The obligation inventory and routing are implemented in the watchdog, but
+whether recovery runs without an owner is a property of the caller trigger, not
+of the audit code. The three scenarios named by the acceptance criteria map as:
+
+| Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
+| --- | --- | --- | --- | --- |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: bounded dispatch, with the durable intent kept on the issue because there is no PR yet | No: the recovery caller is owner-dispatched |
+| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
+| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
+
+The blocker for all three is that `central-ai-liveness-recovery.yml` is
+`workflow_dispatch` only. Scheduling or event-triggering that caller is a
+repository-configuration change, and the five-minute reconciliation cadence is
+a caller decision that would only bound detection, not recovery. Until it is
+configured, an actionable row is still escalated durably (the observer opens or
+updates one issue) instead of being silently dropped, and no hosted end-to-end
+evidence of automatic recovery can exist.
+
 **What is not guaranteed:** both the watchdog and the observer run on GitHub's
 scheduler. If that scheduler is out, neither can detect it. Configure an
 external monitor (for example an uptime service or GitHub status webhook) on
