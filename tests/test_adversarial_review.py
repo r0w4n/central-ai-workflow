@@ -853,6 +853,18 @@ class ReviewTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     review.check_pr({**self.p, **bad})
 
+    def test_provenance_accepts_admitted_automation_issue(self):
+        bot = {**self.issue, "user": {"login": "github-actions[bot]"}}
+        frozen = {"author": "github-actions[bot]", "title": "t", "body": "b", "comments": []}
+        with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=bot), \
+             patch.object(review.issue_contract, "marker_from_pr", return_value=(11, "a" * 64)), \
+             patch.object(review.issue_contract, "load", return_value=(frozen, "a" * 64)):
+            self.assertEqual(review.check_pr(self.p)["_claim_id"], 11)
+        with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=bot), \
+             patch.object(review.issue_contract, "marker_from_pr", return_value=None):
+            with self.assertRaisesRegex(ValueError, "active and authorised"):
+                review.check_pr(self.p)
+
     def test_draft_is_eligible(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.issue):
             self.assertEqual(review.check_pr({**self.p, "draft": True}), self.issue)

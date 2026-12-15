@@ -238,6 +238,21 @@ class MergeGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "superseded"):
                     merge.verify_context(PR, {}, 1, HEAD, BASE, DIGEST, "51", "50")
 
+    def test_delivery_digest_accepts_admitted_automation_claim(self):
+        pr = {**PR, "body": PR["body"] + "<!-- central-ai-issue-claim id=11 sha256=" + "a" * 64 + " -->"}
+        issue = {"number": 3, "body": "live"}
+        for author in ("r0w4n", "github-actions[bot]"):
+            frozen = {"author": author, "title": "t", "body": "frozen", "comments": []}
+            with patch.object(merge.issue_contract, "marker_from_pr", return_value=(11, "a" * 64)), \
+                 patch.object(merge.issue_contract, "load", return_value=(frozen, "a" * 64)):
+                self.assertEqual(merge.delivery_body_digest(pr, issue),
+                                 merge.issue_body_digest("frozen"))
+        attacker = {"author": "attacker", "title": "t", "body": "frozen", "comments": []}
+        with patch.object(merge.issue_contract, "marker_from_pr", return_value=(11, "a" * 64)), \
+             patch.object(merge.issue_contract, "load", return_value=(attacker, "a" * 64)):
+            with self.assertRaisesRegex(ValueError, "not authorised"):
+                merge.delivery_body_digest(pr, issue)
+
     def test_close_only_verified_merged_issue(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT, "merged_at": "2026-12-06T19:24:07Z"}
@@ -281,6 +296,22 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reopened"):
                 merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             api.assert_not_called()
+
+    def test_close_accepts_admitted_automation_issue_author(self):
+        issue = {"number": 3, "state": "open",
+                 "user": {"login": "github-actions[bot]"}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, closed]), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")):
+            self.assertEqual(merge.complete_issue(PR, 3, COMMIT,
+                                                  merge.issue_body_digest("spec")),
+                             "closed as completed")
 
     def test_scheduled_closure_requires_trusted_matching_reservation(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
