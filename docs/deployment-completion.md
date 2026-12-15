@@ -52,7 +52,11 @@ Consequences:
 In deployment mode the merge commit uses `Related to #N` rather than a closing
 keyword. If GitHub still closes the issue natively from the pull-request body,
 Central reopens it only when the closing timeline event belongs to this merge
-and no verified deployment exists. A deliberate owner close is preserved.
+and no verified deployment exists. The reopen Central performs is recognised by
+its App identity, so it is not mistaken for a deliberate owner reopen: the
+bounded reconciliation scan can still close the issue after the deployment
+succeeds. A reopen by anyone else after the merge is preserved and stops
+automatic closure.
 
 The issue stays open with one deduplicated status comment:
 
@@ -70,10 +74,12 @@ fix.
 
 Central also creates one P0 fix-forward issue labelled `ai-task` and `bug` for
 that incident, then applies `ai-deployment-incident` to ordinary open AI task
-issues. The merge gate refuses an automatic merge while the pull request or its
-linked issue carries that label, and the scheduler reports labelled work as
-`held`. The fix-forward issue is not labelled, so incident remediation can
-progress while unrelated work waits.
+issues. The label is only a cache: the scheduler and the merge gate also re-read
+live open-incident state, so ordinary work created after the incident is held
+too, while the marked fix-forward issue remains eligible. Replaying an existing
+incident reapplies the hold. A merge is refused while an incident is open unless
+its linked issue is that remediation task. The scheduler reports held work as
+`held`.
 
 There is no automatic application rollback. Central's separately authorised
 known-good infrastructure recovery remains unchanged.
@@ -90,9 +96,12 @@ with the deployment evidence, and the incident is closed as completed.
 
 Deterministic regressions cover successful, stale, failed, superseded,
 duplicate, cancelled, multi-issue and multi-environment evidence, P0
-preemption, competing-fix suppression, hold/release, recovery ordering and
-merge-only compatibility. Hosted tests on an isolated consumer deployment
+preemption, competing-fix suppression, hold/release (including work created
+after the incident), recovery ordering, native-close/reopen followed by a
+verified deployment, and merge-only compatibility. Hosted tests on an isolated
+consumer deployment
 (success, stale success, failure, concurrent deployments, duplicate events,
 cancellation and recovery) have **not** been run in this workspace; they are
 required before claiming hosted behaviour. Caller wiring of
-`COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` is a consumer configuration step.
+`COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` is a consumer configuration step
+and is not part of this change.

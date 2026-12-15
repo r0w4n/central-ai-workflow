@@ -125,6 +125,7 @@ class MergeGateTests(unittest.TestCase):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}), \
+             patch.object(merge, "open_incidents", return_value=[]), \
              patch.object(merge, "native_pr") as native:
             for state in ("unstable", "dirty", "blocked", "unknown"):
                 candidate = {**PR, "mergeable": None, "mergeable_state": state}
@@ -138,7 +139,8 @@ class MergeGateTests(unittest.TestCase):
 
     def test_live_candidate(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
-             patch.object(review, "api", return_value={"object": {"sha": BASE}}):
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}), \
+             patch.object(merge, "open_incidents", return_value=[]):
             merge.assert_live_candidate(PR, HEAD, BASE)
             for change in ({"draft": True}, {"mergeable": None}, {"mergeable_state": "behind"},
                            {"labels": [{"name": "ai-no-merge"}]}, {"state": "closed"},
@@ -146,6 +148,7 @@ class MergeGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     merge.assert_live_candidate({**PR, **change}, HEAD, BASE)
         with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
+             patch.object(merge, "open_incidents", return_value=[]), \
              patch.object(review, "api", return_value={"object": {"sha": COMMIT}}):
             with self.assertRaises(ValueError):
                 merge.assert_live_candidate(PR, HEAD, BASE)
@@ -153,6 +156,7 @@ class MergeGateTests(unittest.TestCase):
     def test_linked_issue_merge_hold_and_missing_labels(self):
         with patch.object(review, "check_pr") as check, \
              patch.object(review, "assert_chain_origin"), \
+             patch.object(merge, "open_incidents", return_value=[]), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             for labels in ([], [{"name": "ai-task"}]):
                 check.return_value = {"labels": labels}
@@ -350,6 +354,86 @@ class MergeGateTests(unittest.TestCase):
                 PR, 3, COMMIT, merge.issue_body_digest("spec")), "merged; awaiting deployment")
             patch_state.assert_called_once_with("repos/r0w4n/example/issues/3", "open")
 
+    def test_central_reopen_is_not_a_deliberate_owner_reopen(self):
+        merged_at = "2026-12-06T19:24:07Z"
+        central = {"event": "reopened", "created_at": "2026-12-06T19:30:00Z",
+                   "actor": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"}}
+        owner = {"event": "reopened", "created_at": "2026-12-06T19:30:00Z",
+                 "actor": {"login": review.OWNER, "type": "User"}}
+        self.assertTrue(merge.central_reopen(central))
+        self.assertFalse(merge.central_reopen(owner))
+        self.assertFalse(merge.central_reopen({"event": "reopened"}))
+        self.assertFalse(merge.deliberate_reopen([central], merged_at))
+        self.assertTrue(merge.deliberate_reopen([central, owner], merged_at))
+        self.assertFalse(merge.deliberate_reopen(
+            [{**owner, "created_at": "2026-12-06T19:00:00Z"}], merged_at))
+
+    def test_native_close_reopen_then_verified_deployment_closes_once(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        reopened = [{"event": "reopened", "created_at": "2026-12-06T19:30:00Z",
+                     "actor": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"}}]
+        evidence = {"state": "satisfied", "issues": {3: "close"}, "close_issues": [3]}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[reopened]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "open_fix_forwards", return_value={}), \
+             patch.object(merge, "patch_issue_closed", return_value=closed) as close, \
+             patch.object(merge, "deployment_status"), \
+             patch.object(merge, "apply_deployment_plan"):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")),
+                "closed as completed after verified deployment")
+            close.assert_called_once()
+
+    def test_owner_reopen_still_blocks_deployment_closure(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        reopened = [{"event": "reopened", "created_at": "2026-12-06T19:30:00Z",
+                     "actor": {"login": review.OWNER, "type": "User"}}]
+        evidence = {"state": "satisfied", "issues": {3: "close"}, "close_issues": [3]}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[reopened]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "patch_issue_closed") as close:
+            with self.assertRaisesRegex(ValueError, "deliberately reopened"):
+                merge.complete_issue(merged, 3, COMMIT, merge.issue_body_digest("spec"))
+            close.assert_not_called()
+
+    def test_live_incident_holds_ordinary_merge_but_not_remediation(self):
+        incident = [{"key": "deployment:r0w4n/example:production:11", "state": "open"}]
+        with patch.object(review, "check_pr", return_value={"labels": [], "body": "spec"}), \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "api", return_value={"object": {"sha": BASE}}), \
+             patch.object(merge, "open_incidents", return_value=incident):
+            with self.assertRaisesRegex(ValueError, "deployment incident holds"):
+                merge.assert_delivery_policy(PR, HEAD, BASE)
+            fix = {"labels": [],
+                   "body": "<!-- central-ai-fix-forward incident=k -->\nrecover"}
+            with patch.object(review, "check_pr", return_value=fix):
+                merge.assert_delivery_policy(PR, HEAD, BASE)
+
+    def test_replayed_incident_reapplies_the_hold(self):
+        plan = {"actions": [{"action": "reuse-incident", "key": "k",
+                             "environment": "production", "deployment": 11,
+                             "sha": BASE}]}
+        with patch.object(merge, "ensure_fix_forward", return_value=90) as ensure, \
+             patch.object(merge, "apply_hold") as hold:
+            merge.apply_deployment_plan(plan, [], {})
+            ensure.assert_called_once()
+            hold.assert_called_once_with(90)
+
     def test_close_only_verified_merged_issue(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT, "merged_at": "2026-12-06T19:24:07Z"}
@@ -424,6 +508,8 @@ class MergeGateTests(unittest.TestCase):
             ({**marker, "user": PR["user"]}, [], False),
             ({**marker, "body": marker["body"].replace("issue=3", "issue=4")}, [], False),
             (marker, [{"event": "reopened", "created_at": merged["merged_at"]}], False),
+            (marker, [{"event": "reopened", "created_at": merged["merged_at"],
+                       "actor": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"}}], True),
         ):
             with patch.object(review, "api", side_effect=[{"default_branch": "main"}, merged]), \
                  patch.object(review, "pages", side_effect=[[[issue]], [[PR]], [[comment]], [events]]), \
@@ -468,6 +554,7 @@ class MergeGateTests(unittest.TestCase):
     def test_expected_policy_states_are_structured_declines(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
+             patch.object(merge, "open_incidents", return_value=[]), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             for change, reason in (({"draft": True}, "draft"),
                                    ({"labels": [{"name": "ai-no-merge"}]}, "owner-hold")):
@@ -673,6 +760,7 @@ class MergeGateTests(unittest.TestCase):
     def test_transient_merge_state_is_deferred_once_per_snapshot(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
+             patch.object(merge, "open_incidents", return_value=[]), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             with self.assertRaisesRegex(merge.MergeDeferred, "mergeability") as raised:
                 merge.assert_live_candidate({**PR, "mergeable_state": "blocked"}, HEAD, BASE)

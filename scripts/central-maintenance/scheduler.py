@@ -226,6 +226,9 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
             "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
                        "max_admissions_per_day": max_admissions_per_day},
             "recent_admissions": recent_admissions,
+            "deployment_incident": any(
+                "ai-deployment-incident" in [label["name"] for label in node["labels"]["nodes"]]
+                for node in nodes),
             "issues": issues}
 
 

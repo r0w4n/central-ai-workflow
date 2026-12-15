@@ -34,6 +34,7 @@ PRIORITY_LABEL = re.compile(r"^(?:priority:\s*)?p([0-3])$", re.I)
 DEFAULT_PRIORITY = 2
 SEVERITY = ("P0", "P1", "P2", "P3")
 DEPLOYMENT_HOLD_LABEL = "ai-deployment-incident"
+FIX_FORWARD_MARKER = re.compile(r"<!-- central-ai-fix-forward incident=(\S+) -->")
 
 
 def require(value, message):
@@ -103,7 +104,12 @@ def validate(issue):
                 f"#{issue['number']}: invalid policy_authorised")
 
 
-def assess(issue, max_attempts):
+def remediation(issue):
+    """The one fix-forward task that may proceed during an incident."""
+    return bool(FIX_FORWARD_MARKER.search(issue.get("body") or ""))
+
+
+def assess(issue, max_attempts, deployment_incident=False):
     """Return (state, reason) for one issue."""
     number = issue["number"]
     state = (issue.get("state") or "").lower()
@@ -114,7 +120,8 @@ def assess(issue, max_attempts):
         return "closed", "issue is closed"
     if not authorised(issue):
         return "not-authorised", "no trusted authorisation"
-    if DEPLOYMENT_HOLD_LABEL in labels(issue):
+    if DEPLOYMENT_HOLD_LABEL in labels(issue) or (
+            deployment_incident and not remediation(issue)):
         return "held", "deployment incident hold; only incident remediation may proceed"
     assignees = issue.get("assignees") or []
     if assignees:
@@ -154,6 +161,9 @@ def decide(backlog):
                 "max_admissions_per_day must be between 1 and 20")
     budget_exhausted = (max_admissions is not None and
                         recent_admissions >= max_admissions)
+    deployment_incident = backlog.get("deployment_incident", False)
+    require(deployment_incident in (True, False),
+            "deployment_incident must be a boolean")
 
     items, seen = [], set()
     for issue in backlog.get("issues") or []:
@@ -161,7 +171,7 @@ def decide(backlog):
         require(issue["number"] not in seen,
                 f"Duplicate issue #{issue['number']}")
         seen.add(issue["number"])
-        state, reason = assess(issue, max_attempts)
+        state, reason = assess(issue, max_attempts, deployment_incident)
         if state == "eligible" and budget_exhausted:
             state = "budget"
             reason = (f"daily admission budget exhausted "
@@ -195,6 +205,7 @@ def decide(backlog):
         "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "admissions_last_day": recent_admissions,
         "max_admissions_per_day": max_admissions,
+        "deployment_incident": deployment_incident,
         "selected": [item["number"] for item in selected],
         "items": sorted(items, key=lambda item: item["number"]),
     }

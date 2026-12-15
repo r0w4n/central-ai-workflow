@@ -101,6 +101,19 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(decision["selected"], [2])
         self.assertEqual(states(decision)[1], "held")
 
+    def test_live_incident_holds_new_ordinary_work_but_not_fix_forward(self):
+        ordinary, fix = item(1, "ordinary work"), item(2, "[P0] fix-forward", labels=("ai-task", "bug"))
+        fix["body"] = "<!-- central-ai-fix-forward incident=k -->\nrestore production"
+        document = backlog([ordinary, fix])
+        document["deployment_incident"] = True
+        decision = schedule.decide(document)
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(states(decision)[1], "held")
+        self.assertTrue(decision["deployment_incident"])
+        document["deployment_incident"] = "yes"
+        with self.assertRaisesRegex(ValueError, "deployment_incident"):
+            schedule.decide(document)
+
     def test_bounded_selection_is_ordered_and_reports_the_rest(self):
         decision = schedule.decide(backlog([
             item(3, "[P2]"), item(1, "[P0]"), item(2, "[P1]"),

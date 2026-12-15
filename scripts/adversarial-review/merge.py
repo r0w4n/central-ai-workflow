@@ -197,6 +197,12 @@ def assert_delivery_policy(p, sha, base):
         if any(label["name"].lower() == completion.INCIDENT_LABEL for label in labels):
             raise MergeDeclined("deployment-hold",
                                 f"A deployment incident holds delivery in {source}")
+    # The label is a snapshot; an issue created after the incident may not carry
+    # it yet. Re-read the live incident state and only let remediation through.
+    if open_incidents() and not incident_remediation(issue):
+        raise MergeDeclined(
+            "deployment-hold",
+            f"An open deployment incident holds ordinary delivery in {policy.repo()}")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
     if live["object"]["sha"] != base:
@@ -332,6 +338,32 @@ def issue_body_digest(body):
 INCIDENT_MARKER = re.compile(
     r"<!-- central-ai-deployment-incident key=(\S+) environment=(\S+) deployment=([1-9][0-9]*) sha=([0-9a-f]{40}) -->")
 FIX_FORWARD_MARKER = re.compile(r"<!-- central-ai-fix-forward incident=(\S+) -->")
+
+
+def central_reopen(event):
+    """True only for the reopen Central itself performed after a native close.
+
+    The publication App performs that reopen, so its bot identity is the
+    evidence. A human reopen has no actor match and stays authoritative.
+    """
+    actor = (event.get("actor") or {}).get("login") or ""
+    expected = os.environ.get("AUTOMATION_PR_AUTHOR") or ""
+    return bool(expected) and actor.lower() == expected.lower()
+
+
+def deliberate_reopen(events, merged_at):
+    """Any reopened event after the merge that Central did not perform."""
+    if not merged_at:
+        return False
+    return any(e.get("event") == "reopened"
+               and (e.get("created_at") or "") >= merged_at
+               and not central_reopen(e)
+               for e in events)
+
+
+def incident_remediation(issue):
+    """The fix-forward issue owns recovery; ordinary work stays held."""
+    return bool(FIX_FORWARD_MARKER.search(issue.get("body") or ""))
 
 
 def completion_policy():
@@ -530,9 +562,11 @@ def apply_deployment_plan(plan, existing, fix_forwards):
         if action["action"] == "create-incident":
             apply_hold(ensure_incident(action, existing, fix_forwards)[1])
         elif action["action"] == "reuse-incident":
-            if action["key"] not in fix_forwards:
-                ensure_fix_forward(action["key"], action["environment"],
-                                   action["deployment"], action["sha"], fix_forwards)
+            fix = ensure_fix_forward(action["key"], action["environment"],
+                                     action["deployment"], action["sha"], fix_forwards)
+            # Reapply on every replay: issues created after the incident have no
+            # label snapshot yet.
+            apply_hold(fix)
         elif action["action"] == "close-incident":
             release_hold(action.get("issue"))
 
@@ -561,9 +595,8 @@ def complete_deployment_issue(p, number, commit, body_digest, issue):
     require(issue["state"] == "open" and delivery_body_digest(p, issue) == body_digest,
             "Issue contract changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
-    require(reopened_native or not any(
-        e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"]
-        for e in events), "Issue was deliberately reopened after merge")
+    require(reopened_native or not deliberate_reopen(events, p.get("merged_at")),
+            "Issue was deliberately reopened after merge")
     state = evidence["issues"].get(number)
     if state != "close":
         if evidence["state"] == "failed":
@@ -918,9 +951,10 @@ def closure_candidates(endpoint, now=None):
                     break
             if digest is None:
                 continue
-            # Never override a deliberate reopening, even on a later scan.
+            # Never override a deliberate reopening, even on a later scan. The
+            # reopen Central performed after a native close is not deliberate.
             events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
-            if any(e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"] for e in events):
+            if deliberate_reopen(events, p["merged_at"]):
                 continue
             if closure_backoff_active(comments, p, now):
                 print(f"PR #{p['number']}: issue closure capability backoff active")
