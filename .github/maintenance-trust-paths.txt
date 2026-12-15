@@ -26,4 +26,8 @@ scripts/adversarial-review/merge.py
 scripts/adversarial-review/handover.py
 scripts/adversarial-review/issue_contract.py
 scripts/adversarial-review/recovery_policy.py
+scripts/adversarial-review/review.py
+scripts/adversarial-review/assessments.py
+scripts/adversarial-review/status.py
+config/release-policy.conf
 scripts/central-maintenance/*
