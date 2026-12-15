@@ -93,6 +93,14 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(decision["selected"], [2])
         self.assertEqual(states(decision)[1], "assigned")
 
+    def test_deployment_incident_holds_ordinary_work_but_not_remediation(self):
+        decision = schedule.decide(backlog([
+            item(1, labels=("ai-task", "ai-deployment-incident")),
+            item(2, "[P0] fix-forward", labels=("ai-task", "bug")),
+        ]))
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(states(decision)[1], "held")
+
     def test_bounded_selection_is_ordered_and_reports_the_rest(self):
         decision = schedule.decide(backlog([
             item(3, "[P2]"), item(1, "[P0]"), item(2, "[P1]"),

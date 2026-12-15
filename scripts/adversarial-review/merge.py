@@ -15,6 +15,7 @@ from urllib.parse import quote
 import review as policy
 import issue_reference
 import issue_contract
+import completion
 from recovery_policy import assessment_state, pending_handover, trusted
 
 require = policy.require
@@ -193,6 +194,9 @@ def assert_delivery_policy(p, sha, base):
                         for label in labels), f"{source} labels unavailable")
         if any(label["name"].lower() == "ai-no-merge" for label in labels):
             raise MergeDeclined("owner-hold", f"Owner placed an auto-merge hold on {source}")
+        if any(label["name"].lower() == completion.INCIDENT_LABEL for label in labels):
+            raise MergeDeclined("deployment-hold",
+                                f"A deployment incident holds delivery in {source}")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
     if live["object"]["sha"] != base:
@@ -325,6 +329,261 @@ def issue_body_digest(body):
     return hashlib.sha256((body or "").encode("utf-8")).hexdigest()
 
 
+INCIDENT_MARKER = re.compile(
+    r"<!-- central-ai-deployment-incident key=(\S+) environment=(\S+) deployment=([1-9][0-9]*) sha=([0-9a-f]{40}) -->")
+FIX_FORWARD_MARKER = re.compile(r"<!-- central-ai-fix-forward incident=(\S+) -->")
+
+
+def completion_policy():
+    return completion.parse_policy(os.environ.get("COMPLETION_POLICY"),
+                                   os.environ.get("COMPLETION_ENVIRONMENTS"))
+
+
+def merge_commit_message(linked):
+    """Never use a closing keyword when deployment completion is required."""
+    if completion_policy()["mode"] == "deployment":
+        return f"Related to #{linked}"
+    return f"Closes #{linked}"
+
+
+def patch_issue_state(endpoint, state):
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN") or ""
+    if not token:
+        raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
+    result = subprocess.run(
+        ["gh", "api", endpoint, "-X", "PATCH", "-f", f"state={state}"],
+        env={**os.environ, "GH_TOKEN": token}, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        if re.search(r"\bHTTP (401|403|404)\b", result.stderr):
+            raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
+        raise policy.ReviewPolicyError(
+            "GitHub issue state change failed; inspect the verified issue before retrying recovery.")
+    return json.loads(result.stdout)
+
+
+def issues_gh(endpoint, *args):
+    """Issue/label writes use only the scoped issue token, never the merge token."""
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN") or ""
+    if not token:
+        raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
+    return subprocess.check_output(
+        ["gh", "api", endpoint, *args],
+        env={**os.environ, "GH_TOKEN": token},
+        stderr=subprocess.PIPE, timeout=60)
+
+
+def add_label(number, label):
+    issues_gh(f"{policy.repo()}/issues/{number}/labels", "-X", "POST",
+              "-f", f"labels[]={label}")
+
+
+def remove_label(number, label):
+    issues_gh(f"{policy.repo()}/issues/{number}/labels/{quote(label, safe='')}",
+              "-X", "DELETE")
+
+
+def deployment_status(number, commit, state, detail):
+    """One durable issue status; repeated reconciliation is a no-op."""
+    marker = (f"<!-- central-ai-deployment-status issue={number} commit={commit} "
+              f"state={state} -->")
+    endpoint = f"{policy.repo()}/issues/{number}/comments"
+    comments = [c for page in policy.pages(endpoint + "?per_page=100") for c in page]
+    if any((c.get("body") or "").split("\n", 1)[0] == marker for c in comments):
+        return
+    issues_gh(endpoint, "-X", "POST", "-f", "body=" + marker +
+              f"\n### Merged; {state}\n\n{detail}\n\n"
+              "Completion is recorded only from trusted merge and deployment evidence.")
+
+
+def deployment_snapshot(number, commit, merged_at):
+    config = completion_policy()
+    repository = policy.repo()
+    deployments = [row for page in policy.pages(f"{repository}/deployments?per_page=100")
+                   for row in page]
+    statuses = {}
+    for environment in config["environments"]:
+        rows = [row for row in deployments if row.get("environment") == environment]
+        if not rows:
+            continue
+        latest = max(rows, key=lambda row: (
+            completion.parse_time(row.get("created_at") or row.get("updated_at")),
+            int(row.get("id") or 0)))
+        statuses[latest["id"]] = [
+            row for page in policy.pages(
+                f"{repository}/deployments/{latest['id']}/statuses?per_page=100")
+            for row in page]
+    cache = {}
+
+    def contains(delivered, deployed):
+        if delivered == deployed:
+            return True
+        if (delivered, deployed) not in cache:
+            comparison = policy.api(f"{repository}/compare/{delivered}...{deployed}")
+            cache[delivered, deployed] = (
+                comparison.get("status") in ("ahead", "identical")
+                and (comparison.get("merge_base_commit") or {}).get("sha") == delivered)
+        return cache[delivered, deployed]
+
+    evidence = completion.evaluate(
+        [{"issue": number, "commit": commit,
+          "merged_at": merged_at or "1970-01-01T00:00:00Z"}],
+        deployments, statuses, config["environments"], contains)
+    return evidence, deployments
+
+
+def open_incidents():
+    rows = []
+    issues = [issue for page in policy.pages(
+        f"{policy.repo()}/issues?state=open&labels={completion.INCIDENT_LABEL}&per_page=100")
+        for issue in page if not issue.get("pull_request")]
+    for issue in issues:
+        match = INCIDENT_MARKER.search(issue.get("body") or "")
+        if not match:
+            continue
+        rows.append({"key": match[1], "environment": match[2],
+                     "deployment": int(match[3]), "state": "open",
+                     "incident_issue": issue["number"]})
+    return rows
+
+
+def open_fix_forwards():
+    rows = {}
+    issues = [issue for page in policy.pages(
+        f"{policy.repo()}/issues?state=open&labels=ai-task&per_page=100")
+        for issue in page if not issue.get("pull_request")]
+    for issue in issues:
+        match = FIX_FORWARD_MARKER.search(issue.get("body") or "")
+        if match:
+            rows.setdefault(match[1], issue["number"])
+    return rows
+
+
+def ensure_fix_forward(key, environment, deployment, sha, existing=None):
+    existing = existing or open_fix_forwards()
+    if key in existing:
+        return existing[key]
+    title = f"[P0] Fix-forward: recover failed {environment} deployment {sha[:12]}"
+    body = (f"<!-- central-ai-fix-forward incident={key} -->\n"
+            f"Deployment `{deployment}` of `{sha}` in `{environment}` failed after the "
+            "delivered merge. Restore the production path with a reviewed change; "
+            "do not roll back automatically and do not bypass required gates.\n")
+    row = json.loads(issues_gh(f"{policy.repo()}/issues", "-X", "POST", "-f",
+                              "title=" + title, "-f", "body=" + body, "-f",
+                              "labels[]=ai-task", "-f", "labels[]=bug"))
+    require(type(row.get("number")) is int, "Fix-forward issue was not created")
+    return row["number"]
+
+
+def ensure_incident(action, existing, fix_forwards):
+    key = action["key"]
+    same = [row for row in existing if row["key"] == key]
+    if same:
+        incident = same[0]["incident_issue"]
+    else:
+        title = f"[P0] Deployment incident: {action['environment']} deployment failed"
+        body = (f"<!-- central-ai-deployment-incident key={key} "
+                f"environment={action['environment']} deployment={action['deployment']} "
+                f"sha={action['sha']} -->\n"
+                "A trusted production deployment of delivered code failed. Ordinary "
+                "delivery in this repository is held until a newer verified deployment "
+                "succeeds. One fix-forward task owns recovery; no automatic rollback is "
+                "performed.\n")
+        row = json.loads(issues_gh(f"{policy.repo()}/issues", "-X", "POST", "-f",
+                                  "title=" + title, "-f", "body=" + body, "-f",
+                                  f"labels[]={completion.INCIDENT_LABEL}"))
+        require(type(row.get("number")) is int, "Deployment incident was not created")
+        incident = row["number"]
+    fix = ensure_fix_forward(key, action["environment"], action["deployment"],
+                             action["sha"], fix_forwards)
+    return incident, fix
+
+
+def apply_hold(fix_forward):
+    issues = [issue for page in policy.pages(
+        f"{policy.repo()}/issues?state=open&labels=ai-task&per_page=100")
+        for issue in page if not issue.get("pull_request")]
+    for issue in issues:
+        if issue["number"] == fix_forward:
+            continue
+        names = {label.get("name") for label in issue.get("labels") or []}
+        if completion.INCIDENT_LABEL not in names:
+            add_label(issue["number"], completion.INCIDENT_LABEL)
+
+
+def release_hold(incident=None):
+    issues = [issue for page in policy.pages(
+        f"{policy.repo()}/issues?state=open&labels={completion.INCIDENT_LABEL}&per_page=100")
+        for issue in page if not issue.get("pull_request")]
+    for issue in issues:
+        if incident is not None and issue["number"] == incident:
+            continue
+        remove_label(issue["number"], completion.INCIDENT_LABEL)
+    if incident is not None:
+        current = policy.api(f"{policy.repo()}/issues/{incident}")
+        if current.get("state") == "open":
+            patch_issue_state(f"{policy.repo()}/issues/{incident}", "closed")
+
+
+def apply_deployment_plan(plan, existing, fix_forwards):
+    for action in plan["actions"]:
+        if action["action"] == "create-incident":
+            apply_hold(ensure_incident(action, existing, fix_forwards)[1])
+        elif action["action"] == "reuse-incident":
+            if action["key"] not in fix_forwards:
+                ensure_fix_forward(action["key"], action["environment"],
+                                   action["deployment"], action["sha"], fix_forwards)
+        elif action["action"] == "close-incident":
+            release_hold(action.get("issue"))
+
+
+def complete_deployment_issue(p, number, commit, body_digest, issue):
+    """Keep the issue open until trusted deployment evidence covers this merge."""
+    endpoint = f"{policy.repo()}/issues/{number}"
+    evidence, deployments = deployment_snapshot(number, commit, p.get("merged_at"))
+    incidents = open_incidents()
+    plan = completion.plan(os.environ["GITHUB_REPOSITORY"], evidence, incidents, deployments)
+    reopened_native = False
+    if issue["state"] == "closed":
+        events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
+        closed_by_merge = any(e.get("event") == "closed" and e.get("commit_id") == commit
+                              for e in events)
+        if evidence["issues"].get(number) != "close" and closed_by_merge:
+            issue = patch_issue_state(endpoint, "open")
+            reopened_native = True
+            deployment_status(number, commit, "awaiting-deployment",
+                              "GitHub closed the issue from the merge keyword; no verified "
+                              "deployment exists yet, so it was reopened.")
+        elif evidence["issues"].get(number) == "close":
+            return "already closed"
+        else:
+            return "already closed"
+    require(issue["state"] == "open" and delivery_body_digest(p, issue) == body_digest,
+            "Issue contract changed after review")
+    events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
+    require(reopened_native or not any(
+        e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"]
+        for e in events), "Issue was deliberately reopened after merge")
+    state = evidence["issues"].get(number)
+    if state != "close":
+        if evidence["state"] == "failed":
+            deployment_status(number, commit, "blocked",
+                              "The newest trusted deployment failed; delivery is held "
+                              "until a newer deployment succeeds.")
+            apply_deployment_plan(plan, incidents, open_fix_forwards())
+            return "merged; awaiting verified deployment (incident)"
+        deployment_status(number, commit, "awaiting-deployment",
+                          "The merged commit is not yet covered by a successful trusted deployment.")
+        return "merged; awaiting deployment"
+    deployment_status(number, commit, "delivered",
+                      "A trusted deployment contains this merged commit.")
+    updated = patch_issue_closed(endpoint)
+    require(updated.get("state") == "closed" and updated.get("state_reason") == "completed",
+            "GitHub did not confirm issue closure")
+    apply_deployment_plan(plan, incidents, open_fix_forwards())
+    return "closed as completed after verified deployment"
+
+
 def delivery_body_digest(p, live_issue):
     """Use the claimed contract for new PRs; preserve legacy PR semantics."""
     claim = issue_contract.marker_from_pr(p.get("body"))
@@ -350,6 +609,8 @@ def complete_issue(p, number, commit, body_digest):
     require(linked_issue_number(current, issue) == number
             and policy.trusted_issue_author(issue["user"]["login"]),
             "Issue is not the authorised linked issue")
+    if completion_policy()["mode"] == "deployment":
+        return complete_deployment_issue(p, number, commit, body_digest, issue)
     if issue["state"] == "closed":
         return "already closed"
     if os.environ.get("NATIVE_CLOSURE_GRACE") == "true":
@@ -426,9 +687,10 @@ def merge_candidate():
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
               "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.\n"
               + f"<!-- central-ai-issue-close issue={linked} body={digest_body} -->")
+    commit_message = merge_commit_message(linked)
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
                      "-f", "sha=" + sha, "-f", "merge_method=squash",
-                     "-f", f"commit_message=Closes #{linked}")
+                     "-f", f"commit_message={commit_message}")
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
             "GitHub did not confirm the merge")
     return answer["sha"], sha, base, p, linked, digest_body
@@ -457,6 +719,7 @@ def report_deferred(reason, detail):
 
 DECLINE_NEXT = {
     "owner-hold": "Remove the `ai-no-merge` hold when automatic delivery is intended, or merge manually.",
+    "deployment-hold": "Wait for verified deployment recovery, or remove the incident hold only after recovery is verified.",
     "manual-acceptance": "Complete the owner-declared manual acceptance, or merge manually.",
     "draft": "Mark the PR ready when it should be delivered.",
     "human-veto": "Resolve the human change request, or dismiss a stale review.",

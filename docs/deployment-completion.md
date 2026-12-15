@@ -1,0 +1,98 @@
+# Deployment completion policy
+
+Issue completion is normally confirmed by a protected default-branch merge.
+Some consumers only consider a change delivered after their own production
+deployment succeeds. This document defines the generic policy Central applies
+in that case. Deployment mechanics remain entirely in the consumer.
+
+## Explicit policy
+
+A consumer declares one mode:
+
+| Mode | Completion boundary |
+| --- | --- |
+| `merge` (default) | Confirmed protected merge of the reviewed head |
+| `deployment` | Confirmed protected merge **and** a newer trusted deployment of the delivered commit |
+
+The trusted merge process reads `COMPLETION_POLICY` (`merge` or `deployment`)
+and, for deployment mode, `COMPLETION_ENVIRONMENTS` (comma-separated, default
+`production`). A repository without deployment requirements keeps `merge` and
+completes at protected merge. An invalid or empty declaration fails closed.
+
+This is a small, generic interface: Central does not know how the consumer
+builds, publishes or deploys. It only correlates GitHub deployment evidence
+with the commit Central delivered.
+
+## Evidence correlation
+
+For each required environment Central reads GitHub deployments and their
+statuses and considers only the **newest deployment by creation time** (the
+deployment id breaks ties). Status completion time never reorders deployments.
+
+A deployment is trusted evidence only when:
+
+- its newest status is `success` (not an older success followed by a newer
+  failure, cancellation or pending status);
+- the delivered merge commit is an ancestor of the deployed commit (GitHub
+  compare evidence), not merely a green deployment of unrelated code;
+- the deployment was created after the issue's merge.
+
+Consequences:
+
+- A late success of a superseded deployment cannot clear a newer failure.
+- A cancelled or inactive deployment creates no incident.
+- Duplicate deployment/status events are idempotent.
+- Several merged issues close from one successful deployment only when their
+  delivered commits are contained in the deployed commit. An issue merged
+  after the deployment waits for a newer one.
+- Every required environment must succeed.
+
+## Issue status and native closure
+
+In deployment mode the merge commit uses `Related to #N` rather than a closing
+keyword. If GitHub still closes the issue natively from the pull-request body,
+Central reopens it only when the closing timeline event belongs to this merge
+and no verified deployment exists. A deliberate owner close is preserved.
+
+The issue stays open with one deduplicated status comment:
+
+- `awaiting-deployment` - merged, no verified deployment yet;
+- `blocked` - the newest trusted deployment failed;
+- `delivered` - a trusted deployment covered the merge, followed by closure.
+
+## Failed deployment, hold and fix-forward
+
+A failed newest deployment for a required environment creates at most one P0
+incident issue labelled `ai-deployment-incident`, with a marker binding the
+repository, environment, deployment and commit. Replaying the same event
+reuses it. A second failure while an incident is open never starts a competing
+fix.
+
+Central also creates one P0 fix-forward issue labelled `ai-task` and `bug` for
+that incident, then applies `ai-deployment-incident` to ordinary open AI task
+issues. The merge gate refuses an automatic merge while the pull request or its
+linked issue carries that label, and the scheduler reports labelled work as
+`held`. The fix-forward issue is not labelled, so incident remediation can
+progress while unrelated work waits.
+
+There is no automatic application rollback. Central's separately authorised
+known-good infrastructure recovery remains unchanged.
+
+## Recovery
+
+The existing post-merge recovery scan re-reads deployment evidence on bounded
+events. Only a success deployment **created after** the failed deployment
+closes the incident, removes the hold and resumes ordinary delivery. An older
+success can never recover a newer failure. Delivered issues close exactly once
+with the deployment evidence, and the incident is closed as completed.
+
+## Validation status
+
+Deterministic regressions cover successful, stale, failed, superseded,
+duplicate, cancelled, multi-issue and multi-environment evidence, P0
+preemption, competing-fix suppression, hold/release, recovery ordering and
+merge-only compatibility. Hosted tests on an isolated consumer deployment
+(success, stale success, failure, concurrent deployments, duplicate events,
+cancellation and recovery) have **not** been run in this workspace; they are
+required before claiming hosted behaviour. Caller wiring of
+`COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` is a consumer configuration step.

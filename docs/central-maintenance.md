@@ -223,6 +223,10 @@ skipped or retried.
 
 - `ai-no-merge` on the issue or PR is a live merge hold; remove it only when
   delivery is intended.
+- `ai-deployment-incident` is an automatic hold after a failed trusted
+  deployment. It is removed only when a newer deployment verifies recovery; the
+  P0 fix-forward task remains eligible. See
+  [deployment-completion.md](deployment-completion.md).
 - An assignee on an issue is a scheduling hold: the scheduler never starts
   work on an assigned issue. Remove the assignment to release it.
 - A draft PR, outstanding human change request, stale review, moved base or

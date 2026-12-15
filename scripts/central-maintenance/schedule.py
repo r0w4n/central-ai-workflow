@@ -33,6 +33,7 @@ PRIORITY_TITLE = re.compile(r"\[P([0-3])\]", re.I)
 PRIORITY_LABEL = re.compile(r"^(?:priority:\s*)?p([0-3])$", re.I)
 DEFAULT_PRIORITY = 2
 SEVERITY = ("P0", "P1", "P2", "P3")
+DEPLOYMENT_HOLD_LABEL = "ai-deployment-incident"
 
 
 def require(value, message):
@@ -113,6 +114,8 @@ def assess(issue, max_attempts):
         return "closed", "issue is closed"
     if not authorised(issue):
         return "not-authorised", "no trusted authorisation"
+    if DEPLOYMENT_HOLD_LABEL in labels(issue):
+        return "held", "deployment incident hold; only incident remediation may proceed"
     assignees = issue.get("assignees") or []
     if assignees:
         return "assigned", "assigned to " + ", ".join(assignees)

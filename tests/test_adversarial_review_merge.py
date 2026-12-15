@@ -161,6 +161,9 @@ class MergeGateTests(unittest.TestCase):
                 check.return_value = {"labels": labels}
                 with self.assertRaisesRegex(ValueError, "hold on linked issue"):
                     merge.assert_live_candidate(PR, HEAD, BASE)
+            check.return_value = {"labels": [{"name": "ai-deployment-incident"}]}
+            with self.assertRaisesRegex(ValueError, "deployment incident holds"):
+                merge.assert_live_candidate(PR, HEAD, BASE)
             for invalid in ({}, {"labels": None}, {"labels": [{}]}):
                 check.return_value = invalid
                 with self.assertRaisesRegex(ValueError, "linked issue labels unavailable"):
@@ -252,6 +255,100 @@ class MergeGateTests(unittest.TestCase):
              patch.object(merge.issue_contract, "load", return_value=(attacker, "a" * 64)):
             with self.assertRaisesRegex(ValueError, "not authorised"):
                 merge.delivery_body_digest(pr, issue)
+
+    def test_deployment_merge_never_uses_a_native_closing_keyword(self):
+        self.assertEqual(merge.merge_commit_message(3), "Closes #3")
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment"}):
+            self.assertEqual(merge.merge_commit_message(3), "Related to #3")
+
+    def test_deployment_completion_keeps_the_issue_open_until_verified(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(
+                 {"state": "awaiting", "issues": {3: "await"}, "close_issues": []}, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "deployment_status") as status, \
+             patch.object(merge, "patch_issue_closed") as close:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "merged; awaiting deployment")
+            close.assert_not_called()
+            self.assertEqual(status.call_args.args[2], "awaiting-deployment")
+
+    def test_verified_deployment_closes_and_recovers_the_incident(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        evidence = {"state": "satisfied", "issues": {3: "close"}, "close_issues": [3]}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "open_fix_forwards", return_value={}), \
+             patch.object(merge, "apply_deployment_plan") as plan, \
+             patch.object(merge, "deployment_status"):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")),
+                "closed as completed after verified deployment")
+            plan.assert_called_once()
+
+    def test_failed_deployment_creates_no_closure_and_plans_recovery(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        evidence = {"state": "failed", "issues": {3: "blocked"},
+                    "environments": {"production": {"state": "failed",
+                                                    "deployment": 11, "sha": BASE}},
+                    "close_issues": []}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "open_fix_forwards", return_value={}), \
+             patch.object(merge, "apply_deployment_plan") as plan, \
+             patch.object(merge, "deployment_status") as status, \
+             patch.object(merge, "patch_issue_closed") as close:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")),
+                "merged; awaiting verified deployment (incident)")
+            close.assert_not_called()
+            plan.assert_called_once()
+            self.assertEqual(status.call_args.args[2], "blocked")
+
+    def test_native_closing_keyword_is_reopened_without_deployment_evidence(self):
+        issue = {"number": 3, "state": "closed", "user": {"login": review.OWNER}, "body": "spec"}
+        reopened = {**issue, "state": "open"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        evidence = {"state": "awaiting", "issues": {3: "await"}, "close_issues": []}
+        with patch.dict(os.environ, {"COMPLETION_POLICY": "deployment",
+                                    "ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", side_effect=[
+                 [[{"event": "closed", "commit_id": COMMIT}]],
+                 [[{"event": "reopened", "created_at": "2026-12-06T19:30:00Z"}]]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "patch_issue_state", return_value=reopened) as patch_state, \
+             patch.object(merge, "deployment_status"):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "merged; awaiting deployment")
+            patch_state.assert_called_once_with("repos/r0w4n/example/issues/3", "open")
 
     def test_close_only_verified_merged_issue(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
