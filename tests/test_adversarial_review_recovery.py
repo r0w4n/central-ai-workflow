@@ -316,6 +316,28 @@ class Recovery(unittest.TestCase):
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=new_scope), ("dispatch", 1))
 
+    def test_escalation_survives_a_central_policy_revision(self):
+        # #262: two independent reviews and two bounded revisions escalated on
+        # hosted lifecycle evidence. A later merged Central change moved
+        # CENTRAL_SHA and reconciliation started a fresh chain for the same
+        # unchanged source and issue contract.
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review execution: hosted lifecycle evidence unavailable.", id=70)
+        rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
+        terminal = escalated(work, "signature")
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work), ("escalated", 0))
+        revised = policy.work_identity("d" * 40, "e" * 64, "f" * 40)
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=revised), ("escalated", 0))
+        scope_terminal = escalated(work, "scope", id=91)
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=revised), ("escalated", 0))
+        # A changed issue contract is a genuinely new source of requirements.
+        changed_contract = policy.work_identity("d" * 40, "3" * 64, "f" * 40)
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=changed_contract),
+                         ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed_contract),
+                         ("dispatch", 1))
+
     def test_signature_escalation_is_terminal_until_work_changes(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
