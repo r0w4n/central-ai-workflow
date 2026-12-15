@@ -1,0 +1,32 @@
+# Trust-boundary ownership for Central self-maintenance (#237).
+#
+# A candidate must never be able to change the rules that authorise, admit,
+# review, merge or recover it. With the main ruleset's "require code owner
+# review" enabled, changes to these paths need one owner approval; ordinary
+# Central work still merges through the trusted gate without it.
+#
+# Keep this list narrow: it is the authority boundary, not all automation code.
+
+/.github/CODEOWNERS @r0w4n
+
+# Self-hosted callers and the reusable delivery stack that wires authority.
+/.github/workflows/central-ai-*.yml @r0w4n
+/.github/workflows/opencode-ai-task.yml @r0w4n
+/.github/workflows/adversarial-review.yml @r0w4n
+/.github/workflows/bounded-review.yml @r0w4n
+/.github/workflows/reconcile-review.yml @r0w4n
+/.github/workflows/sync-ready-prs.yml @r0w4n
+/.github/workflows/ci-remediation.yml @r0w4n
+/.github/workflows/delivery-watchdog.yml @r0w4n
+/.github/workflows/delivery-watchdog-observer.yml @r0w4n
+/.github/workflows/delivery-watchdog-recovery.yml @r0w4n
+
+# Trusted gates and the maintenance control plane.
+/scripts/opencode-ai-task/authorise.sh @r0w4n
+/scripts/opencode-ai-task/implementation-gate.sh @r0w4n
+/scripts/opencode-ai-task/verify-trusted-checkout.sh @r0w4n
+/scripts/adversarial-review/merge.py @r0w4n
+/scripts/adversarial-review/handover.py @r0w4n
+/scripts/adversarial-review/issue_contract.py @r0w4n
+/scripts/adversarial-review/recovery_policy.py @r0w4n
+/scripts/central-maintenance/ @r0w4n
