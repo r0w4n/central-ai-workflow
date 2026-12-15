@@ -778,5 +778,210 @@ class ReportShape(unittest.TestCase):
                          json.dumps(watchdog.recovery_plan(report), sort_keys=True))
 
 
+class RecoveryRouting(unittest.TestCase):
+    def test_each_obligation_kind_routes_to_its_existing_mechanism(self):
+        automation = {"head_ref": "ai/issue-362", "login": "central-ai-publisher[bot]"}
+        ci_pr = pr(number=301, comments=[command(minutes_ago=40)],
+                   checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                            "conclusion": "failure", "updated_at": at(30)}],
+                   created=40, updated=30, **automation)
+        sync_pr = pr(number=302, comments=[command(minutes_ago=40)],
+                     behind_base=True, created=40, updated=300, **automation)
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        plan = {row["obligation"]: row for row in watchdog.recovery_plan(
+            liveness.audit(observation(prs=[ci_pr, sync_pr], issues=[issue])))}
+        self.assertEqual(plan[f"ci:{REPO}:301:browser"]["mechanism"], "remediate")
+        self.assertEqual(plan[f"ci:{REPO}:301:browser"]["action"],
+                         "remediate-existing-recovery")
+        self.assertEqual(plan[f"sync:{REPO}:302"]["mechanism"], "sync")
+        self.assertEqual(plan[f"sync:{REPO}:302"]["action"], "sync-existing-recovery")
+        self.assertEqual(plan[f"issue:{REPO}:303"]["mechanism"], "implement")
+        self.assertEqual(plan[f"issue:{REPO}:303"]["action"], "implement-existing-recovery")
+
+    def test_an_intentional_hold_is_never_planned(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
+               comments=[command(minutes_ago=40)],
+               checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                        "conclusion": "success", "updated_at": at(10)}],
+               created=40, updated=30)
+        report = liveness.audit(observation(prs=[p]))
+        self.assertTrue(any(row["state"] == "held" for row in report["obligations"]))
+        self.assertEqual(watchdog.recovery_plan(report), [])
+
+    def test_dispatch_targets_are_validated_and_routable(self):
+        self.assertEqual(watchdog.parse_dispatch_targets("reconcile-review.yml"),
+                         {"reconcile": "reconcile-review.yml"})
+        self.assertEqual(watchdog.parse_dispatch_targets("*=all.yml"), {"*": "all.yml"})
+        self.assertEqual(
+            watchdog.parse_dispatch_targets(
+                "reconcile=reconcile-review.yml,sync=sync-ready-prs.yml"),
+            {"reconcile": "reconcile-review.yml", "sync": "sync-ready-prs.yml"})
+        self.assertEqual(watchdog.parse_dispatch_targets("ci=ci-remediation.yml"),
+                         {"remediate": "ci-remediation.yml"})
+        for value in ("../../evil.yml", "unknown=ok.yml", "sync=a.yml,sync=b.yml"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                watchdog.parse_dispatch_targets(value)
+
+
+def eligible_pr():
+    """One eligible orphaned command with no competing actionable row."""
+    return pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+              comments=[command(minutes_ago=10)],
+              runs=[run(1, 5, jobs=(("review", "failure"),))],
+              checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                       "conclusion": "success", "updated_at": at(4)}],
+              created=12, updated=5)
+
+
+class DispatchVerification(unittest.TestCase):
+    def runs_pages(self, after):
+        calls = []
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                calls.append(endpoint)
+                return ([{"total_count": 0, "workflow_runs": []}] if len(calls) == 1
+                        else after)
+            raise AssertionError(endpoint)
+        return pages
+
+    def test_dispatch_is_verified_only_by_a_new_run(self):
+        report = liveness.audit(observation(prs=[eligible_pr()]))
+        after = [{"total_count": 1, "workflow_runs": [{"id": 99, "status": "queued"}]}]
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=self.runs_pages(after)), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(report, "reconcile-review.yml")
+        self.assertEqual(result[0]["result"], "dispatched-verified:99")
+        write.assert_called_once()
+
+    def test_a_request_without_a_visible_run_is_unverified_not_recovered(self):
+        report = liveness.audit(observation(prs=[eligible_pr()]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages",
+                          side_effect=self.runs_pages([{"total_count": 0, "workflow_runs": []}])), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(report, "reconcile-review.yml")
+        self.assertEqual(result[0]["result"], "dispatched-unverified")
+        write.assert_called_once()
+
+    def test_an_ambiguous_dispatch_post_is_not_retried_in_the_same_run(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)],
+               runs=[run(1, 20, jobs=(("review", "failure"),))],
+               checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                        "conclusion": "failure", "updated_at": at(20)}],
+               behind_base=True, created=40, updated=300)
+        report = liveness.audit(observation(prs=[p]))
+        posts = []
+
+        def gh(endpoint, *args):
+            if "dispatches" in endpoint:
+                posts.append(endpoint)
+                raise OSError("connection reset after POST")
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=self.runs_pages(
+                 [{"total_count": 0, "workflow_runs": []}])), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            result = watchdog.recover_live(report, "reconcile-review.yml", max_actions=4)
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(result[0]["result"].startswith("failed:"))
+        self.assertTrue(any(row["result"] == "deduplicated-this-run" for row in result))
+
+    def test_dispatch_targets_route_each_mechanism(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=30)],
+               runs=[run(1, 20, jobs=(("review", "failure"),))],
+               checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                        "conclusion": "failure", "updated_at": at(20)}],
+               behind_base=True, created=40, updated=300)
+        report = liveness.audit(observation(prs=[p]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog.review, "pages", side_effect=self.runs_pages(
+                 [{"total_count": 0, "workflow_runs": []}])), \
+             patch.object(watchdog.review, "gh") as write:
+            result = watchdog.recover_live(
+                report, "reconcile=reconcile-review.yml,sync=sync-ready-prs.yml",
+                max_actions=4)
+        endpoints = [call.args[0] for call in write.call_args_list]
+        self.assertEqual(sum("reconcile-review.yml/dispatches" in row for row in endpoints), 1)
+        self.assertEqual(sum("sync-ready-prs.yml/dispatches" in row for row in endpoints), 1)
+        self.assertTrue(any(row["result"].startswith("failed:") for row in result))
+
+
+class RecoveryMetrics(unittest.TestCase):
+    def test_percentiles_ignore_missing_values(self):
+        self.assertIsNone(liveness.percentile([], 0.5))
+        self.assertIsNone(liveness.percentile([None], 0.95))
+        self.assertEqual(liveness.percentile([10], 0.95), 10.0)
+        self.assertEqual(liveness.percentile([0, 10], 0.5), 5.0)
+        self.assertEqual(liveness.percentile([0, 10, 20], 0.95), 19.0)
+
+    def stalled_row(self):
+        return liveness.obligation(
+            "command:x:1", "command", "x/y", 1, "stalled", NOW,
+            created_at=NOW - timedelta(minutes=60),
+            progress_at=NOW - timedelta(minutes=40))
+
+    def test_the_three_stages_are_measured_separately(self):
+        records = {"command:x:1": {"dispatched_at": at(20), "resolved_at": at(5)}}
+        metrics = liveness.latency_metrics([self.stalled_row()],
+                                           {**liveness.THRESHOLDS}, records)
+        self.assertEqual(metrics["stall_to_detection_seconds"]["p50"], 25 * 60)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["p50"], 5 * 60)
+        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["p50"], 15 * 60)
+        self.assertEqual(metrics["unknown_stages"], [])
+
+    def test_oldest_outstanding_is_waiting_age_not_a_completed_sample(self):
+        metrics = liveness.latency_metrics([self.stalled_row()],
+                                           {**liveness.THRESHOLDS}, now=NOW)
+        dispatch = metrics["detection_to_dispatch_seconds"]
+        self.assertEqual(dispatch["observed"], 0)
+        self.assertEqual(dispatch["outstanding"], 1)
+        self.assertEqual(dispatch["oldest_outstanding_seconds"], 25 * 60)
+
+    def test_missing_dispatch_evidence_stays_unknown(self):
+        metrics = liveness.latency_metrics([self.stalled_row()],
+                                           {**liveness.THRESHOLDS})
+        self.assertEqual(metrics["stall_to_detection_seconds"]["observed"], 1)
+        self.assertIsNone(metrics["detection_to_dispatch_seconds"]["p50"])
+        self.assertIsNone(
+            metrics["dispatch_to_resolution_seconds"]["oldest_outstanding_seconds"])
+        self.assertIn("dispatch_to_resolution_seconds", metrics["unknown_stages"])
+
+    def test_recovery_records_require_trusted_markers_and_stay_separate(self):
+        obligation_id = f"command:{REPO}:260:{COMMAND_ID}"
+        dispatch = comment(1, f"<!-- central-ai-obligation-dispatch obligation={obligation_id} "
+                              "workflow=reconcile-review.yml state=requested -->", 20)
+        outcome = comment(2, f"<!-- central-ai-obligation-outcome "
+                             f"obligation={obligation_id} state=escalated -->", 5)
+        forged = comment(3, f"<!-- central-ai-obligation-dispatch obligation={obligation_id} "
+                            "workflow=evil.yml state=requested -->", 1,
+                         login="attacker", user_type="User")
+        record = liveness.recovery_records(
+            {260: [dispatch, outcome, forged]}, REPO, numbers=[260])[obligation_id]
+        self.assertEqual(record["dispatched_at"], at(20))
+        self.assertEqual(record["resolved_at"], at(5))
+        self.assertNotEqual(record["dispatched_at"], record["resolved_at"])
+
+    def test_queue_waits_and_outages_are_attributed_separately(self):
+        p = pr(runs=[run(1, 1, status="queued", conclusion=None)])
+        report = liveness.audit(observation(
+            prs=[p],
+            heartbeat={"watchdog_last_success": at(120),
+                       "reconciler_last_success": at(5)},
+            unknowns=["comments unavailable for PR #260", "capacity: run queued"]))
+        attribution = report["metrics"]["attribution"]
+        self.assertEqual(attribution["queue_wait_observations"], 1)
+        self.assertEqual(attribution["scheduler_heartbeat_missed"], ["watchdog"])
+        self.assertEqual(attribution["api_degraded"],
+                         ["comments unavailable for PR #260"])
+
+
 if __name__ == "__main__":
     unittest.main()

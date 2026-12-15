@@ -7,7 +7,7 @@ visible blocked outcome is valid; silent abandonment is not.
 """
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import assessments
 from recovery_policy import remediation_active
@@ -22,6 +22,22 @@ THRESHOLDS = {
 STATES = ("completed", "held", "in_flight", "waiting", "unacknowledged",
           "orphaned", "stalled", "escalated", "unknown")
 ACTIONABLE = frozenset(("unacknowledged", "orphaned", "stalled", "escalated"))
+# Every obligation kind is routed to the existing authorised mechanism that
+# owns it. The watchdog only requests that mechanism; it is never a second
+# decision engine and never merges or pushes code itself.
+RECOVERY_MECHANISMS = {
+    "command": "reconcile",
+    "pr": "reconcile",
+    "ci": "remediate",
+    "sync": "sync",
+    "issue": "implement",
+}
+DISPATCH_ACTIONS = {
+    "reconcile": "reconcile-existing-recovery",
+    "remediate": "remediate-existing-recovery",
+    "sync": "sync-existing-recovery",
+    "implement": "implement-existing-recovery",
+}
 COMMAND = re.compile(r"^/ai(?:\s+([a-z][a-z-]*))?(?:\s|$)")
 EXECUTABLE = frozenset(("review", "revise"))
 ACTIVE_RUN = frozenset(("queued", "in_progress", "waiting", "pending", "requested"))
@@ -41,6 +57,12 @@ REMEDIATION = re.compile(r"<!-- central-ai-remediation ")
 REVISION = re.compile(r"<!-- central-ai-revision ")
 OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state=([a-z-]+) -->")
 OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
+# A dispatch request is durable evidence that a mechanism was asked to run. It
+# is deliberately distinct from a verified recovery: only a later run or a
+# terminal outcome proves the request was honoured.
+DISPATCH = re.compile(r"<!-- central-ai-obligation-dispatch obligation=(.+?) "
+                      r"workflow=([A-Za-z0-9_.-]+) state=([a-z-]+)"
+                      r"(?: run=([1-9][0-9]*))? -->")
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
                     REMEDIATION, REVISION)
@@ -637,6 +659,167 @@ def heartbeat_state(now, last_success, threshold):
             "threshold_seconds": threshold}
 
 
+def percentile(values, fraction):
+    """Linear-interpolated percentile over known values only.
+
+    Missing evidence is excluded rather than treated as zero, so an
+    unmeasured stage stays unknown instead of looking fast.
+    """
+    rows = sorted(value for value in values if value is not None)
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return float(rows[0])
+    rank = (len(rows) - 1) * fraction
+    low = int(rank)
+    high = min(low + 1, len(rows) - 1)
+    weight = rank - low
+    return round(rows[low] + (rows[high] - rows[low]) * weight, 1)
+
+
+def stall_threshold(row, thresholds):
+    """The documented threshold that makes this row's state actionable."""
+    if row["state"] == "unacknowledged":
+        return thresholds["command_ack_seconds"]
+    if row["state"] == "escalated":
+        return thresholds["surface_stall_seconds"]
+    return thresholds["work_idle_seconds"]
+
+
+def detection_seconds(row, thresholds):
+    """Seconds past the configured threshold when the row became visible.
+
+    This is the only stage a schedule cadence bounds. Recovery dispatch and
+    verified resolution are measured separately because they depend on the
+    mechanism, queue and API, not on the cron interval.
+    """
+    idle = row.get("idle_seconds")
+    if idle is None:
+        return None
+    return max(0, idle - stall_threshold(row, thresholds))
+
+
+def recovery_records(comments_by_number, repository, numbers=None):
+    """Durable dispatch and terminal-outcome times per obligation id.
+
+    Only trusted bot markers on the exact issue/PR count. A dispatch record
+    proves a request was made; ``resolved_at`` is set only by a later terminal
+    outcome, so the two are never conflated.
+    """
+    records = {}
+    selected = numbers if numbers is not None else sorted(comments_by_number)
+    for number in selected:
+        comments = trusted_comments(comments_by_number.get(number) or [], repository, number)
+        for comment in comments:
+            stamp = comment_time(comment)
+            if not stamp:
+                continue
+            first = marker(comment)
+            match = DISPATCH.match(first)
+            if match:
+                record = records.setdefault(match[1], {})
+                previous = parse_time(record.get("dispatched_at"))
+                if previous is None or stamp > previous:
+                    record["dispatched_at"] = iso(stamp)
+                    record["dispatch_state"] = match[3]
+                continue
+            match = OUTCOME.match(first) or OBLIGATION_ESCALATION.match(first)
+            if not match:
+                continue
+            state = match[2] if match.re is OUTCOME else "escalated"
+            if state not in ("completed", "rejected", "held", "escalated"):
+                continue
+            record = records.setdefault(match[1], {})
+            previous = parse_time(record.get("resolved_at"))
+            if previous is None or stamp > previous:
+                record["resolved_at"] = iso(stamp)
+                record["resolution_state"] = state
+    return records
+
+
+STAGES = ("stall_to_detection_seconds", "detection_to_dispatch_seconds",
+          "dispatch_to_resolution_seconds")
+
+
+def stage_summary(values, outstanding=()):
+    rows = [value for value in values if value is not None]
+    waiting = [value for value in outstanding if value is not None]
+    return {"observed": len(rows),
+            "outstanding": len(waiting),
+            "p50": percentile(rows, 0.50),
+            "p95": percentile(rows, 0.95),
+            "oldest_outstanding_seconds": max(waiting) if waiting else None}
+
+
+def latency_metrics(obligations, thresholds, records=None, now=None):
+    """Measure the three recovery stages independently.
+
+    A five-minute cadence can only bound ``stall_to_detection``. Dispatch and
+    verified resolution keep their own distribution, and any stage without
+    evidence is listed as unknown rather than reported as healthy.
+    ``oldest_outstanding_seconds`` is the age of work still waiting at that
+    stage, not the slowest completed sample.
+    """
+    records = records or {}
+    detection, to_dispatch, to_resolution = [], [], []
+    outstanding_dispatch, outstanding_resolution = [], []
+    for row in obligations:
+        if row["state"] not in ACTIONABLE:
+            # Waiting, held, in-flight and completed work has no stall clock.
+            continue
+        seen = detection_seconds(row, thresholds)
+        if seen is not None:
+            detection.append(seen)
+        reference = parse_time(row.get("progress_at"))
+        crossing = (reference + timedelta(seconds=stall_threshold(row, thresholds))
+                    if reference is not None else None)
+        record = records.get(row["id"]) or {}
+        dispatched = parse_time(record.get("dispatched_at"))
+        if dispatched is not None:
+            if crossing is not None and dispatched >= crossing:
+                to_dispatch.append(int((dispatched - crossing).total_seconds()))
+            resolved = parse_time(record.get("resolved_at"))
+            if resolved is not None and resolved >= dispatched:
+                to_resolution.append(int((resolved - dispatched).total_seconds()))
+            elif now is not None and now >= dispatched:
+                outstanding_resolution.append(int((now - dispatched).total_seconds()))
+        elif crossing is not None and now is not None and now >= crossing:
+            outstanding_dispatch.append(int((now - crossing).total_seconds()))
+    metrics = {"stall_to_detection_seconds": stage_summary(detection, detection),
+               "detection_to_dispatch_seconds": stage_summary(to_dispatch,
+                                                              outstanding_dispatch),
+               "dispatch_to_resolution_seconds": stage_summary(to_resolution,
+                                                               outstanding_resolution)}
+    metrics["unknown_stages"] = [stage for stage in STAGES
+                                 if metrics[stage]["observed"] == 0]
+    metrics["note"] = ("Stages are measured separately. Scheduling cadence bounds "
+                       "detection only; it is not a recovery-time guarantee.")
+    return metrics
+
+
+def attribution(observation, heartbeat):
+    """Separate legitimate queue waits from scheduler and API outages."""
+    queued = 0
+    for pr in observation.get("pull_requests") or []:
+        if not isinstance(pr, dict):
+            continue
+        for run in pr.get("runs") or []:
+            if isinstance(run, dict) and (run.get("status") or "") in (
+                    "queued", "waiting", "pending", "requested"):
+                queued += 1
+    beats = heartbeat or {}
+    return {
+        "queue_wait_observations": queued,
+        "scheduler_heartbeat_missed": sorted(
+            name for name, beat in beats.items() if beat.get("state") == "missed"),
+        "heartbeat_unknown": sorted(
+            name for name, beat in beats.items() if beat.get("state") == "unknown"),
+        "api_degraded": sorted({str(row) for row in observation.get("unknowns") or []
+                               if re.search(r"unavailable|rate|truncat|timeout|failed",
+                                            str(row), re.I)}),
+    }
+
+
 def summary(obligations, unknowns):
     by_state = {}
     for row in obligations:
@@ -692,6 +875,14 @@ def audit(observation, thresholds=None, mode="audit"):
             unknowns.append(f"{name} heartbeat unavailable")
         elif beat["state"] == "missed":
             unknowns.append(f"{name} heartbeat missed by {beat['age_seconds'] - beat['threshold_seconds']}s")
+    comments_by_number = {
+        row["number"]: row.get("comments") or []
+        for row in observation.get("pull_requests") or []
+        if isinstance(row, dict) and type(row.get("number")) is int}
+    records = recovery_records(comments_by_number, observation.get("repository"),
+                               numbers=comments_by_number)
+    metrics = latency_metrics(obligations, effective, records, now=now)
+    metrics["attribution"] = attribution(observation, heartbeat)
     return {
         "schema": 1,
         "repository": observation.get("repository"),
@@ -700,6 +891,7 @@ def audit(observation, thresholds=None, mode="audit"):
         "thresholds": effective,
         "summary": summary(obligations, unknowns),
         "heartbeat": heartbeat,
+        "metrics": metrics,
         "obligations": obligations,
         "unknowns": sorted(set(unknowns)),
     }
@@ -721,6 +913,26 @@ def render_markdown(report):
              f"- Degraded: {'yes' if s['degraded'] else 'no'}",
              "", "| State | Count |", "| --- | --- |"]
     rows += [f"| {state} | {count} |" for state, count in sorted(s["by_state"].items())]
+    metrics = report.get("metrics") or {}
+    if metrics:
+        rows += ["", "## Recovery latency", "",
+                 "| Stage | Observed | p50 | p95 | Oldest |",
+                 "| --- | --- | --- | --- | --- |"]
+        for stage in STAGES:
+            value = metrics.get(stage) or {}
+            observed = value.get("observed", 0)
+            p50, p95 = value.get("p50"), value.get("p95")
+            oldest = value.get("oldest_outstanding_seconds")
+            rows.append(f"| {stage} | {observed} | {p50} | {p95} | {oldest} |")
+        unknown = metrics.get("unknown_stages") or []
+        if unknown:
+            rows += ["", "Unknown stages (no durable evidence, not healthy): "
+                     + ", ".join(f"`{stage}`" for stage in unknown)]
+        attribution_row = metrics.get("attribution") or {}
+        if attribution_row:
+            rows += ["", "Attribution: "
+                     + "; ".join(f"{name}={value}" for name, value in sorted(attribution_row.items())
+                                 if value not in ([], 0, None))]
     actionable = [row for row in report["obligations"] if row["state"] in ACTIONABLE]
     if actionable:
         rows += ["", "## Actionable obligations", "",
