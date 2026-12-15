@@ -262,6 +262,52 @@ evidence, elapsed time, bounded recovery attempts, next action and terminal
 reason. The existing delivery status, review handover and liveness watchdog
 provide this evidence; this bootstrap adds no second state store.
 
+## Operations runbook
+
+### Normal operation
+
+- The scheduler wakes on backlog issue events, default-branch pushes and task or
+  review completion. Each run admits at most one item, within the daily admission
+  budget and the per-snapshot attempt budget.
+- The task workflow implements, validates and publishes a draft pull request. The
+  bounded review chain reviews, revises at most twice and hands over. The trusted
+  merge gate squash-merges only when its exact-head, review, check, protection and
+  trust-boundary conditions hold.
+- Native commit statuses `central-ai/engineering-review` and
+  `central-ai/merge-eligibility`, the delivery status comment and the liveness
+  report are the observable state.
+
+### Owner controls
+
+- **Hold one issue:** assign it to yourself (the scheduler skips assigned issues),
+  or apply `ai-no-merge` to hold merging only.
+- **Veto:** close the pull request or issue, or remove `ai-task`.
+- **Pause autonomous admission:** set the `CENTRAL_MAINTENANCE_ENABLED` repository
+  variable to `false`. Existing runs and pull requests are unaffected.
+- **Trust-boundary changes:** approve the exact reviewed head; the merge gate
+  refuses automatic merge otherwise.
+
+### Triage an escalation
+
+1. Read the escalation comment: it names the blocker, the evidence and the
+   smallest next step.
+2. Decide whether the source must change, the issue contract must be amended (a
+   product decision) or the candidate should be restarted. Post `/ai review` only
+   after something changed; an unchanged blocker is not retried.
+3. Merge or close the draft pull request. The scheduler treats an open AI pull
+   request as work in progress.
+
+### Recovery
+
+- Known-good execution and promotion: [release-recovery.md](release-recovery.md).
+- A defective merged change: revert it through a reviewed pull request.
+- A looping caller: `gh workflow disable <caller>` and diagnose from the run.
+
+### Evidence
+
+Per-criterion status and hosted run links:
+[central-maintenance-evidence.md](central-maintenance-evidence.md).
+
 ## Known limitations at this stage
 - The first fully unattended merge (#263 -> PR #264, `d552d89`) has completed, but
   multi-item scheduler-driven sequencing has not: scheduled runs are still
