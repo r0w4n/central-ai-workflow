@@ -53,6 +53,17 @@ evidence is missing), not a **code defect** (a fault in the implementation).
 The two need different follow-up: a criterion needs the missing evidence,
 whereas a defect needs a code correction.
 
+## Commissioning outcomes (2026-12-15)
+
+| Workstream | Outcome | Evidence |
+| --- | --- | --- |
+| #308 release-policy trust boundary | Resolved (#314) | `review.py`, `assessments.py`, `status.py` and `config/release-policy.conf` now require owner approval |
+| #305 watchdog heartbeat | Resolved (#316) | Liveness audit wakes on pushes and task/review completion; schedules deliver nothing in this repo |
+| #313 reviewer continuity | Resolved with hosted verification | Repair assembly (#315) and approved fallback reviewer (#317); drum-converter #102 review run 49656868604 accepted an assessment with prior history and PR #102 merged as `d66a94d` |
+| #270 escalation livelock | Resolved (#273) | Escalation stays terminal across a Central policy revision |
+| #239/#240/#242 architecture candidates | Escalated drafts #302/#304/#312 | Independent review has not reached a passing verdict; owner-scoped decomposition required |
+| #311 liveness evidence for #228 | Owner-held | #228 is intentionally assigned; the finding is a hold, not a defect |
+
 ## Main acceptance criteria
 
 | Criterion | Evidence | Status |
