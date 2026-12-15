@@ -21,6 +21,7 @@ jq -e '(.labels | type) == "array"' "${ISSUE_LABELS_FILE}" >/dev/null \
   || fail "issue labels JSON must contain a labels array"
 
 default_model=""
+fallback_model=""
 alias_rows=""
 disabled_rows=""
 allowed_rows=""
@@ -28,6 +29,7 @@ while IFS='=' read -r key value; do
   case "${key}" in
     ''|'#'*) continue ;;
     default) default_model="${value}" ;;
+    fallback) fallback_model="${value}" ;;
     allowed_reviewer) allowed_rows+="${value}"$'\n' ;;
     reviewer:*)
       alias="${key#reviewer:}"
@@ -76,3 +78,8 @@ grep -Fxq -- "${selected}" <<<"${allowed_rows}" \
 # The review contract requires an explicit high reasoning variant. Never
 # silently downgrade if the model does not support it.
 printf 'model=%s\nvariant=high\nreviewer_label=%s\n' "${selected}" "${label}"
+if [ -n "${fallback_model}" ] && [ "${fallback_model}" != "${selected}" ]; then
+  grep -Fxq -- "${fallback_model}" <<<"${allowed_rows}" \
+    || fail "fallback reviewer model '${fallback_model}' is not in the approved reviewer allowlist"
+  printf 'fallback=%s\n' "${fallback_model}"
+fi
