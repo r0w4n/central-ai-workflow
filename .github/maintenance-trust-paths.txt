@@ -22,6 +22,11 @@
 scripts/opencode-ai-task/authorise.sh
 scripts/opencode-ai-task/implementation-gate.sh
 scripts/opencode-ai-task/verify-trusted-checkout.sh
+scripts/opencode-ai-task/validate-changes.sh
+scripts/opencode-ai-task/export-changes.sh
+scripts/opencode-ai-task/apply-validated.sh
+scripts/opencode-ai-task/publish-pr.sh
+scripts/opencode-ai-task/lib.sh
 scripts/adversarial-review/merge.py
 scripts/adversarial-review/handover.py
 scripts/adversarial-review/issue_contract.py

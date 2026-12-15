@@ -59,7 +59,7 @@ run_validate() { # $1 = artifact dir; $2 = trusted repo; $3 = branch (default ai
   ARTIFACT_DIR="$1" TRUSTED_REPO="$2" BASE_SHA="$BASE_SHA" \
     BRANCH="${3:-ai/issue-5}" ISSUE_NUMBER=5 \
     WORK_DIR="$tmp/work" VALIDATED_OUT="${VALIDATED_OUT:-}" \
-    bash "$validate" >"$tmp/stdout" 2>"$tmp/stderr" && rc=0 || rc=$?
+    bash "$validate" "${@:4}" >"$tmp/stdout" 2>"$tmp/stderr" && rc=0 || rc=$?
 }
 
 # make_meta DIR
@@ -133,6 +133,120 @@ agent_commit "$TRUSTED" ".github/workflows/evil.yml" "on: push"
 make_artifact "$tmp/art2" "$TRUSTED"
 run_validate "$tmp/art2" "$TRUSTED"
 check_reject "change under .github/ is rejected" "protected paths"
+
+# --- protected proposals: inspection cannot authorise publication ------------
+TRUSTED="$tmp/proposal"
+BASE_SHA="$(make_trusted_repo "$TRUSTED")"
+(
+  cd "$TRUSTED"
+  mkdir -p .github/workflows
+  printf 'name: original\n' >.github/workflows/recovery.yml
+  git add .github/workflows/recovery.yml
+  git commit -qm "trusted workflow"
+)
+BASE_SHA="$(git -C "$TRUSTED" rev-parse HEAD)"
+agent_commit "$TRUSTED" ".github/workflows/recovery.yml" "name: candidate"
+make_artifact "$tmp/proposal-art" "$TRUSTED"
+run_validate "$tmp/proposal-art" "$TRUSTED"
+check_reject "ordinary publication rejects the proposal" "protected paths"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_accept "explicit offline inspection accepts a scoped workflow modification"
+VALIDATED_OUT="$tmp/proposal-output" run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "proposal inspection cannot export a publishable artifact" "cannot export"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/other.yml
+check_reject "unlisted path rejected" "outside its explicit allowlist"
+run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal '.github/workflows/*.yml'
+check_reject "wildcard scope rejected" "exact workflow filename"
+agent_commit "$TRUSTED" ".github/workflows/new.yml" "name: new"
+make_artifact "$tmp/proposal-new" "$TRUSTED"
+run_validate "$tmp/proposal-new" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml .github/workflows/new.yml
+check_reject "new workflow cannot be accepted for inspection" "only modify existing"
+ 
+# --- independent-review regressions (#319) -----------------------------------
+proposal_fixture() {
+  TRUSTED="$tmp/$1"
+  BASE_SHA="$(make_trusted_repo "$TRUSTED")"
+  (
+    cd "$TRUSTED"
+    mkdir -p .github/workflows
+    printf "name: original\n" >.github/workflows/recovery.yml
+    git add .github/workflows/recovery.yml
+    git commit -qm "trusted workflow"
+  )
+  BASE_SHA="$(git -C "$TRUSTED" rev-parse HEAD)"
+  agent_commit "$TRUSTED" ".github/workflows/recovery.yml" "name: candidate"
+}
+
+# A regular file occupying a protected directory name is still protected.
+TRUSTED="$tmp/root-protected-file"
+BASE_SHA="$(make_trusted_repo "$TRUSTED")"
+agent_commit "$TRUSTED" ".github" "inert file"
+make_artifact "$tmp/root-protected-art" "$TRUSTED"
+run_validate "$tmp/root-protected-art" "$TRUSTED"
+check_reject "protected root file rejected" "protected paths"
+
+proposal_fixture proposal-rename
+git -C "$TRUSTED" mv .github/workflows/recovery.yml src/recovery.yml
+git -C "$TRUSTED" commit -qm "rename out of protected path"
+make_artifact "$tmp/rename-art" "$TRUSTED"
+run_validate "$tmp/rename-art" "$TRUSTED"
+check_reject "normal validation rejects rename out of protected paths" "protected paths"
+run_validate "$tmp/rename-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "inspection rejects protected rename" "only modify existing\|outside its explicit allowlist"
+
+proposal_fixture proposal-intermediate
+agent_commit "$TRUSTED" "src/app.txt" "temporary outside-scope change"
+git -C "$TRUSTED" revert --no-edit HEAD >/dev/null
+make_artifact "$tmp/intermediate-art" "$TRUSTED"
+run_validate "$tmp/intermediate-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "reverted intermediate scope escape rejected" "outside its explicit allowlist"
+
+proposal_fixture proposal-mode
+chmod +x "$TRUSTED/.github/workflows/recovery.yml"
+git -C "$TRUSTED" add .github/workflows/recovery.yml
+git -C "$TRUSTED" commit -qm "change executable mode"
+git -C "$TRUSTED" revert --no-edit HEAD >/dev/null
+make_artifact "$tmp/mode-art" "$TRUSTED"
+run_validate "$tmp/mode-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "intermediate executable mode rejected" "regular non-executable"
+
+proposal_fixture proposal-deletion
+git -C "$TRUSTED" rm -q .github/workflows/recovery.yml
+git -C "$TRUSTED" commit -qm "delete workflow"
+make_artifact "$tmp/deletion-art" "$TRUSTED"
+run_validate "$tmp/deletion-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "workflow deletion rejected" "only modify existing"
+
+proposal_fixture proposal-symlink
+rm "$TRUSTED/.github/workflows/recovery.yml"
+ln -s ../../src/app.txt "$TRUSTED/.github/workflows/recovery.yml"
+git -C "$TRUSTED" add .github/workflows/recovery.yml
+git -C "$TRUSTED" commit -qm "workflow symlink typechange"
+make_artifact "$tmp/symlink-art" "$TRUSTED"
+run_validate "$tmp/symlink-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "workflow symlink typechange rejected" "symlinks or submodules\|only modify existing\|regular non-executable"
+
+proposal_fixture proposal-guards
+make_artifact "$tmp/guards-art" "$TRUSTED"
+TASK_MODE=remediation run_validate "$tmp/guards-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "remediation cannot inspect protected proposals" "does not authorise remediation"
+RESUME_CHECKPOINT_SHA="$BASE_SHA" run_validate "$tmp/guards-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "checkpoint resume cannot inspect protected proposals" "cannot resume checkpoints"
+PR_KIND=dependabot run_validate "$tmp/guards-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "Dependabot cannot inspect protected proposals" "requires an AI task"
+cp -R "$tmp/guards-art" "$tmp/zero-art"
+rm -rf "$tmp/zero-art/patches"
+python3 - "$tmp/zero-art/meta.json" "$BASE_SHA" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+m = json.loads(p.read_text())
+m.update(commit_count=0, head_sha=sys.argv[2])
+p.write_text(json.dumps(m) + "\n")
+PY
+( . "$here/lib.sh"; write_checksums "$tmp/zero-art" )
+run_validate "$tmp/zero-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
+check_reject "zero-commit proposal rejected" "requires explicit changes"
 
 # --- attack 3: changes to .githooks/ must be rejected -------------------------
 TRUSTED="$tmp/trusted3"
