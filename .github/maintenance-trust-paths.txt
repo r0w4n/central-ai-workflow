@@ -1,0 +1,29 @@
+# Maintenance authority boundary for Central self-maintenance (#237).
+#
+# The trusted merge gate refuses an automatic merge when a candidate changes
+# one of these paths unless the owner's latest review approves the exact
+# reviewed head. Ordinary Central work is unaffected.
+#
+# Syntax: shell globs matched against pull-request file paths (no leading /).
+
+.github/CODEOWNERS
+.github/maintenance-trust-paths.txt
+.github/workflows/central-ai-*.yml
+.github/workflows/opencode-ai-task.yml
+.github/workflows/adversarial-review.yml
+.github/workflows/bounded-review.yml
+.github/workflows/reconcile-review.yml
+.github/workflows/sync-ready-prs.yml
+.github/workflows/ci-remediation.yml
+.github/workflows/delivery-watchdog.yml
+.github/workflows/delivery-watchdog-observer.yml
+.github/workflows/delivery-watchdog-recovery.yml
+
+scripts/opencode-ai-task/authorise.sh
+scripts/opencode-ai-task/implementation-gate.sh
+scripts/opencode-ai-task/verify-trusted-checkout.sh
+scripts/adversarial-review/merge.py
+scripts/adversarial-review/handover.py
+scripts/adversarial-review/issue_contract.py
+scripts/adversarial-review/recovery_policy.py
+scripts/central-maintenance/*

@@ -78,13 +78,21 @@ stale ruleset.
 ## Trust-boundary protection
 
 Autonomous merge is only safe if a candidate cannot change the rules that
-authorise, admit, review, merge or recover it. `.github/CODEOWNERS` marks that
-narrow boundary (the gates, admission/selection code, merge and handover
-evidence, recovery authority and the callers that wire them) as owner-owned.
-With the main ruleset's **Require review from Code Owners** enabled, a change to
-those paths needs one owner approval; ordinary Central work still merges through
-the trusted gate. Enabling that ruleset option is a one-time owner setting, and
-the owner approval remains a deliberate residual for trust-boundary changes.
+authorise, admit, review, merge or recover it. Two independent layers protect
+that narrow boundary:
+
+- `.github/maintenance-trust-paths.txt` lists the gates, admission and
+  selection code, merge and handover evidence, recovery authority and the
+  callers that wire them. The trusted merge gate, running from `main`, refuses
+  an automatic merge when a pull request changes one of those paths unless the
+  owner's latest review approves the exact reviewed head. The list is read from
+  trusted `main`, never from the candidate.
+- `.github/CODEOWNERS` marks the same boundary as owner-owned. If the owner
+  enables **Require review from Code Owners** on the main ruleset, native
+  protection adds a second layer.
+
+Ordinary Central work still merges through the trusted gate. An owner approval
+on a trust-boundary pull request is a deliberate residual, not routine work.
 
 ## Staged rollout
 

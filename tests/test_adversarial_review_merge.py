@@ -533,6 +533,7 @@ class MergeGateTests(unittest.TestCase):
                  patch.object(review, "api", return_value=comparison), \
                  patch.object(merge, "native_pr", return_value=NATIVE), \
                  patch.object(merge, "human_veto"), \
+             patch.object(merge, "assert_trust_boundary"), \
                  patch.object(merge, "native_strict_checks"), \
                  patch.object(review, "required_checks_green", return_value=True), \
                  patch.object(merge, "app_api") as api:
@@ -574,6 +575,41 @@ class MergeGateTests(unittest.TestCase):
             self.assertEqual(merge.main(), 0)
             report.assert_called_once_with("checks", "CI pending")
             api.assert_not_called()
+
+    def test_trust_boundary_requires_current_owner_approval(self):
+        files = [[{"filename": ".github/workflows/central-ai-task.yml"},
+                  {"filename": "docs/readme.md"}]]
+        approval = {"id": 1, "user": {"login": "r0w4n", "type": "User"},
+                    "state": "APPROVED", "commit_id": HEAD}
+        with patch.object(review, "pages", side_effect=[files, [[approval]]]):
+            merge.assert_trust_boundary(PR, HEAD)
+        with patch.object(review, "pages", side_effect=[files, [[approval]]]):
+            with self.assertRaisesRegex(ValueError, "trust-boundary"):
+                merge.assert_trust_boundary(PR, BASE)
+        for later in ({**approval, "id": 2, "state": "DISMISSED"},
+                      {**approval, "id": 2, "state": "CHANGES_REQUESTED"}):
+            with patch.object(review, "pages", side_effect=[files, [[approval, later]]]):
+                with self.assertRaisesRegex(ValueError, "trust-boundary"):
+                    merge.assert_trust_boundary(PR, HEAD)
+
+    def test_trust_boundary_ignores_ordinary_files(self):
+        with patch.object(review, "pages",
+                          return_value=[[{"filename": "docs/readme.md"}]]):
+            merge.assert_trust_boundary(PR, HEAD)
+
+    def test_trust_paths_are_narrow_and_cover_the_authority(self):
+        patterns = merge.trust_patterns("# comment\n\nscripts/central-maintenance/*\n")
+        self.assertEqual(patterns, ["scripts/central-maintenance/*"])
+        real = merge.trust_patterns()
+        for path in (".github/workflows/central-ai-task.yml",
+                     "scripts/opencode-ai-task/authorise.sh",
+                     "scripts/adversarial-review/merge.py",
+                     "scripts/central-maintenance/admission.py"):
+            self.assertTrue(any(merge.fnmatchcase(path, pattern) for pattern in real),
+                            path)
+        self.assertFalse(any(merge.fnmatchcase("docs/readme.md", pattern)
+                             for pattern in real))
+
 
 if __name__ == "__main__":
     unittest.main()
