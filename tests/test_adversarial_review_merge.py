@@ -814,16 +814,39 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(endpoint, "repos/r0w4n/example/issues/3/comments")
         self.assertIn("#3, #4", body)
         self.assertEqual(body.count("central-ai-deployment-incident"), 1)
-        # The same anchored record is reused, never duplicated.
+        # The same anchored record is reused, never duplicated, even when the
+        # marker lives on a different delivered issue than the entry anchor.
         marker = {"id": 90, "created_at": "2026-12-06T20:00:00Z",
                   "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
                   "body": merge.deployment.incident_marker(
                       {"repository": ENV["GITHUB_REPOSITORY"],
                        "environment": "production", "sha": "d" * 40})}
-        with patch.object(review, "pages", return_value=[[marker]]), \
+        with patch.object(review, "pages", side_effect=[[], [[marker]]]), \
              patch.object(merge, "issue_comment") as again:
-            merge.record_deployment_state(4, decision, [3, 4])
+            merge.record_deployment_state(3, decision, [3, 4])
             again.assert_not_called()
+
+    def test_recovery_resolves_an_incident_anchored_on_another_delivered_issue(self):
+        decision = {"state": "complete", "status": "complete",
+                    "attempt": {"id": 8, "sha": "e" * 40, "environment": "production"},
+                    "incident": None}
+        marker = {"id": 90, "created_at": "2026-12-06T20:00:00Z",
+                  "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                  "body": merge.deployment.incident_marker(
+                      {"repository": ENV["GITHUB_REPOSITORY"],
+                       "environment": "production", "sha": "d" * 40})}
+        with patch.object(review, "pages", side_effect=[[], [[marker]]]), \
+             patch.object(merge, "issue_comment") as comment:
+            merge.record_deployment_state(3, decision, [3, 4])
+        # Recovery is recorded on the anchor and on the issue holding the P0,
+        # so a later single-issue pass still observes the resolution.
+        self.assertEqual([call.args[0] for call in comment.call_args_list],
+                         ["repos/r0w4n/example/issues/3/comments",
+                          "repos/r0w4n/example/issues/4/comments"])
+        for call in comment.call_args_list:
+            self.assertIn(merge.deployment.recovery_marker(
+                {"repository": ENV["GITHUB_REPOSITORY"],
+                 "environment": "production", "sha": "d" * 40}), call.args[1])
 
     def test_trust_boundary_requires_current_owner_approval(self):
         files = [[{"filename": ".github/workflows/central-ai-task.yml"},

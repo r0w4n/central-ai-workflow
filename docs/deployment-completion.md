@@ -86,18 +86,24 @@ incident on the linked issue. The marker is:
 ```
 
 Repeated events or reconciliation reuse that marker instead of opening another
-incident. The record is written once on a stable anchor issue (the lowest
-delivered issue number) and names every issue the deployment delivered, so one
-failed deployment that completes several merged issues cannot open one incident
-per issue. Only markers written by the trusted automation App are accepted, so a
-forged comment cannot suppress a real P0. A verified recovery posts the
-matching resolution marker
+incident. Deduplication reads trusted markers from **every** issue the
+deployment delivered, not only the issue a caller entered with, so the merge
+path (which knows the completing issue) and the scheduled recovery (which knows
+the whole delivered batch) agree on one incident even when their anchors differ.
+The record is written once on a stable anchor issue (the lowest delivered issue
+number) and names every issue the deployment delivered, so one failed deployment
+that completes several merged issues cannot open one incident per issue. Only
+markers written by the trusted automation App are accepted, so a forged comment
+cannot suppress a real P0. A verified recovery posts the matching resolution
+marker
 
 ```text
 <!-- central-ai-deployment-recovered v=1 repo=owner/name env=production sha=<commit> -->
 ```
 
-and the incident no longer counts as open. Ordinary delivery in the affected
+on the anchor and on every delivered issue that carried the incident, so a later
+single-issue pass still observes the resolution. The incident no longer counts
+as open. Ordinary delivery in the affected
 repository (and any declared dependency scope) is held until a verified
 successful deployment recovers it;
 essential incident remediation and unrelated repositories are exempt. The
@@ -140,13 +146,14 @@ These are explicitly not claimed:
   caller workflow. Wiring them requires the same protected `.github/` change
   and a trusted remediation signal, so an ordinary merge hold could never
   deadlock the fix-forward task that is meant to clear it.
-- One deployment's incident is now aggregated across the issues the scheduled
-  recovery knows about and is anchored once, but each issue is still closed by
-  its own reconciliation pass rather than in a single transaction. The merge
-  path knows only the completing issue, so its anchor can differ from a later
-  recovery batch.
-- Coordination with #239 (recovery) and #243 (lifecycle scenarios) remains
-  open. The shared interface is the pure `deployment.py` evaluator: #239's
-  known-good infrastructure recovery is independent of application fix-forward,
-  and #243's lifecycle scenarios can consume the same decisions. No owner
-  agreement on a concrete interface change is recorded here.
+- One deployment's incident is aggregated across the issues the scheduled
+  recovery knows about and is deduplicated repo-wide across every delivered
+  issue, but each issue is still closed by its own reconciliation pass rather
+  than in a single transaction.
+- Coordination with #239 (recovery) and #243 (lifecycle scenarios) has no
+  recorded owner agreement. The concrete interface point is the pure
+  `deployment.py` evaluator and its markers: #239's known-good infrastructure
+  recovery (`release-recovery.md`) is a separately authorised, pinned protected
+  tag and is independent of application fix-forward, while #243's lifecycle
+  scenarios can consume the same decisions. Confirming or changing that
+  interface needs an owner decision, which this revision cannot record as done.

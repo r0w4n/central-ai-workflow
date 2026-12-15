@@ -443,20 +443,49 @@ def issue_comment(endpoint, body):
     return json.loads(result.stdout)
 
 
+def deployment_incidents(comments_by_issue):
+    """Unresolved trusted incidents across every delivered issue.
+
+    Deduplication must not depend on which issue a caller happens to evaluate
+    first: the merge path knows only the completing issue while a later
+    recovery knows the whole delivered batch, and both must agree that one
+    deployment failure is one incident. Markers are therefore read from every
+    delivered issue and a recovery marker on any of them resolves the incident.
+    """
+    trusted = [(issue, c) for issue, rows in comments_by_issue.items()
+               for c in rows if trusted_automation_comment(c)]
+    recovered = set()
+    for _, comment in trusted:
+        for match in deployment.RECOVERY_MARKER.finditer(comment.get("body") or ""):
+            recovered.add((match[1], match[2], match[3]))
+    incidents = []
+    for issue, comment in trusted:
+        for match in deployment.INCIDENT_MARKER.finditer(comment.get("body") or ""):
+            if (match[1], match[2], match[3]) in recovered:
+                continue
+            incidents.append({"comment": comment.get("id"), "issue": issue,
+                              "repository": match[1], "environment": match[2],
+                              "sha": match[3]})
+    return incidents
+
+
 def record_deployment_state(number, decision, delivered=None):
     """Create one deduplicated P0 incident, or resolve it on verified recovery.
 
     The record is written once per failure on a stable anchor issue (the lowest
     delivered issue number) and names every issue the deployment delivered, so
     a deployment that completes several merged issues cannot open one incident
-    per issue. Recovery resolves the same anchor record.
+    per issue. Deduplication and recovery inspect every delivered issue, so the
+    merge path and the scheduled recovery agree on the same incident even when
+    they enter with different anchors.
     """
     issues = sorted({number, *(delivered or ())})
-    endpoint = f"{policy.repo()}/issues/{issues[0]}"
-    comments = [c for page in policy.pages(endpoint + "/comments?per_page=100") for c in page]
-    trusted = [c for c in comments if trusted_automation_comment(c)]
-    incidents = deployment.unresolved_incidents(trusted)
+    comments = {issue: [c for page in policy.pages(
+        f"{policy.repo()}/issues/{issue}/comments?per_page=100") for c in page]
+        for issue in issues}
+    incidents = deployment_incidents(comments)
     action = deployment.incident_action(decision, incidents, os.environ["GITHUB_REPOSITORY"])
+    endpoint = f"{policy.repo()}/issues/{issues[0]}"
     if action["action"] == "create":
         incident = {**action["incident"], "issues": issues}
         issue_comment(endpoint + "/comments",
@@ -470,12 +499,16 @@ def record_deployment_state(number, decision, delivered=None):
                       "application rollback is performed.")
     elif action["action"] == "close":
         for incident in action["close"]:
-            issue_comment(endpoint + "/comments",
-                          deployment.recovery_marker(incident) +
-                          "\n### Production deployment recovered\n\n"
-                          f"The incident for `{incident['sha']}` in "
-                          f"`{incident['environment']}` is resolved by a newer verified "
-                          "successful deployment. The delivery hold for this scope is released.")
+            # Record recovery on the anchor and on every delivered issue that
+            # carried the incident, so a later single-issue pass still sees it.
+            targets = sorted({issues[0], incident.get("issue") or issues[0]})
+            for target in targets:
+                issue_comment(f"{policy.repo()}/issues/{target}/comments",
+                              deployment.recovery_marker(incident) +
+                              "\n### Production deployment recovered\n\n"
+                              f"The incident for `{incident['sha']}` in "
+                              f"`{incident['environment']}` is resolved by a newer verified "
+                              "successful deployment. The delivery hold for this scope is released.")
 
 
 def delivery_body_digest(p, live_issue):
