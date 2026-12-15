@@ -140,17 +140,22 @@ def apply(actions, repository, run_url, runner):
     for entry in actions:
         if entry["action"] != "create":
             continue
+        payload = json.dumps({"title": entry["row"]["title"],
+                              "body": body(entry["row"], run_url, repository)})
         issue = json.loads(runner(
-            ["api", f"repos/{repository}/issues", "-X", "POST",
-             "-f", f"title={entry['row']['title']}",
-             "-f", f"body={body(entry['row'], run_url, repository)}"]) or "null")
+            ["api", f"repos/{repository}/issues", "-X", "POST", "--input", "-"],
+            payload) or "null")
         created.append(issue.get("number"))
     return created
 
 
 def gh(args, input_text=None):
-    return subprocess.run(["gh", *args], check=True, text=True, input=input_text,
-                          capture_output=True).stdout
+    result = subprocess.run(["gh", *args], text=True, input=input_text,
+                            capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"gh {' '.join(args[:2])} failed: {result.stderr.strip()[:800]}")
+    return result.stdout
 
 
 def main(argv=None):
@@ -165,7 +170,8 @@ def main(argv=None):
     try:
         rows = findings(json.loads(Path(args.report).read_text(encoding="utf-8")))
         actions = plan(rows, existing(repository, gh))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+            subprocess.SubprocessError) as exc:
         print(f"::error::Maintenance discovery failed: {exc}", file=sys.stderr)
         return 2
     print(f"discovered={len(rows)} "

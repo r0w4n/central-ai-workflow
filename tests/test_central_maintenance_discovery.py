@@ -86,14 +86,17 @@ class Discovery(unittest.TestCase):
         known = {rows[0]["fingerprint"]: [3]}
         calls = []
 
-        def runner(args):
-            calls.append(args)
+        def runner(args, input_text=None):
+            calls.append((args, input_text))
             return json.dumps({"number": 100 + len(calls)})
 
         created = discover.apply(discover.plan(rows, known), REPO, RUN_URL, runner)
         self.assertEqual(created, [101])
         self.assertEqual(len(calls), 1)
-        self.assertIn("body=", " ".join(calls[0]))
+        args, payload = calls[0]
+        self.assertEqual(args[:4], ["api", f"repos/{REPO}/issues", "-X", "POST"])
+        self.assertIn("title", json.loads(payload))
+        self.assertIn("body", json.loads(payload))
 
 
 if __name__ == "__main__":
