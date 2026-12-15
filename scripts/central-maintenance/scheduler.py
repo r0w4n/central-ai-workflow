@@ -35,7 +35,9 @@ EVIDENCE_AUDIT_RUN = re.compile(
     r"^- Evidence run: https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)$", re.M)
 EVIDENCE_DISCOVERY_RUN = re.compile(
     r"^- Discovery run: https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)$", re.M)
-EVIDENCE_TITLE = re.compile(r"^\[(P[0-2])\] ")
+EVIDENCE_TITLE = re.compile(r"^\[(P[01])\] ")
+EVIDENCE_OBLIGATION = re.compile(r"^- Obligation: `([^`]+)` \(([a-z]+)\)$", re.M)
+EVIDENCE_FRESH = timedelta(hours=24)
 LIVENESS_WORKFLOW = "Central AI liveness"
 DISCOVERY_WORKFLOW = "Central AI maintenance discovery"
 DISCOVERY_WINDOW = timedelta(minutes=15)
@@ -104,13 +106,14 @@ def authorisation(issue, owner):
     return "owner-priority"
 
 
-def evidence_authorisation(issue, repository, runner=gh):
+def evidence_authorisation(issue, repository, runner=gh, now=None):
     """Admit a bot-authored discovery issue only when its recorded runs prove it.
 
-    Authority requires a trusted maintenance-evidence marker, a P0-P2 title,
+    Authority requires a trusted maintenance-evidence marker, a P0-P1 title,
     links to successful default-branch runs of the liveness audit and of the
-    discovery workflow in this repository, and creation inside the discovery
-    run's execution window. Issue text alone never suffices.
+    discovery workflow in this repository, creation inside the discovery run's
+    execution window, freshness of both runs, and an underlying obligation that
+    is still open. Issue text alone never suffices.
     """
     if (issue.get("author") or "").lower() != TRUSTED_EVIDENCE_AUTHOR:
         return None
@@ -142,6 +145,28 @@ def evidence_authorisation(issue, repository, runner=gh):
         return None
     if not started <= created <= finished + DISCOVERY_WINDOW:
         return None
+    if now is not None and any(
+            now - admission.parse_time(run.get("updated_at")) > EVIDENCE_FRESH
+            for run in runs.values()):
+        return None
+    obligation = EVIDENCE_OBLIGATION.search(body)
+    if not obligation:
+        return None
+    parts = obligation[1].split(":")
+    if (len(parts) < 3 or parts[1].lower() != repository.lower()
+            or not parts[2].isdigit()):
+        return None
+    number = int(parts[2])
+    if obligation[2] in ("pr", "ci", "sync", "command"):
+        live = gh_json(["api", f"repos/{repository}/pulls/{number}"], runner=runner)
+        if live.get("state") != "open":
+            return None
+    elif obligation[2] == "issue":
+        live = gh_json(["api", f"repos/{repository}/issues/{number}"], runner=runner)
+        if live.get("state") != "open":
+            return None
+    else:
+        return None
     return "trusted-evidence"
 
 
@@ -165,7 +190,7 @@ def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
             policy = evidence_authorisation(
                 {"author": node_author, "title": node["title"],
                  "body": node["body"], "createdAt": node["createdAt"]},
-                repository, runner)
+                repository, runner, now)
         if "ai-task" not in node_labels and policy is None:
             # Not an admitted work item: spend no further API reads on it.
             continue

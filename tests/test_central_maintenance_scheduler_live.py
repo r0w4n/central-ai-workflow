@@ -46,6 +46,7 @@ def evidence_issue(created="2026-12-14T11:30:00Z"):
                 " source=delivery-watchdog -->",
                 "- Evidence run: https://github.com/r0w4n/central-ai-workflow/actions/runs/111",
                 "- Discovery run: https://github.com/r0w4n/central-ai-workflow/actions/runs/222",
+                "- Obligation: `pr:r0w4n/central-ai-workflow:42` (pr)",
                 ""]),
             "author": {"login": "github-actions[bot]"},
             "labels": {"nodes": []}, "assignees": {"nodes": []},
@@ -54,9 +55,11 @@ def evidence_issue(created="2026-12-14T11:30:00Z"):
 
 class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
-                 dispatch_error=False, always_more=False, runs=None):
+                 dispatch_error=False, always_more=False, runs=None,
+                 pulls_state="open"):
         self.issues = issues
         self.runs = runs or {}
+        self.pulls_state = pulls_state
         self.branches = list(branches)
         self.prs = list(prs)
         self.comments = comments or {}
@@ -93,6 +96,8 @@ class FakeRunner:
             return ""
         if args[:3] == ["api", "--method", "DELETE"]:
             return ""
+        if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/[0-9]+", args[1]):
+            return json.dumps({"state": self.pulls_state})
         if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/actions/runs/[0-9]+", args[1]):
             number = int(args[1].rsplit("/", 1)[1])
             return json.dumps(self.runs.get(number, {}))
@@ -215,13 +220,20 @@ class Scheduler(unittest.TestCase):
             (evidence_issue(), {**EVIDENCE_RUNS,
                                 111: {**EVIDENCE_RUNS[111], "name": "Other workflow"}}),
             ({**evidence_issue(), "title": "[P3] low"}, EVIDENCE_RUNS),
+            ({**evidence_issue(), "title": "[P2] degraded observation"}, EVIDENCE_RUNS),
             ({**evidence_issue(), "author": {"login": "someone"}}, EVIDENCE_RUNS),
+            (evidence_issue(), {**EVIDENCE_RUNS,
+                                111: {**EVIDENCE_RUNS[111],
+                                      "updated_at": "2026-12-10T11:05:00Z"}}),
         )
         for issue, runs in cases:
             with self.subTest(issue=issue["title"]):
                 decision = scheduler.run(REPO, NOW, apply=False,
                                          runner=FakeRunner([issue], runs=runs))
                 self.assertEqual(decision["selected"], [])
+        closed = scheduler.run(REPO, NOW, apply=False, runner=FakeRunner(
+            [evidence_issue()], runs=EVIDENCE_RUNS, pulls_state="closed"))
+        self.assertEqual(closed["selected"], [])
 
     def test_unprioritised_or_foreign_issues_are_not_admitted(self):
         runner = FakeRunner([node(1, "plain", labels=()),
