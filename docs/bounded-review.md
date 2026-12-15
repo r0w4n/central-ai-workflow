@@ -80,8 +80,13 @@ is filled only for statuses that permit it, and a repair candidate that omits
 rows is completed from the original rejected report when the rows it returned
 are an ordered subset. Non-empty invalid identity claims, changed retained
 fields and unrelated, reordered or duplicate rows still fail closed: no prior
-identity is fabricated and no verdict is promoted. A repair that cannot be
-reconciled with the original report is never guessed.
+identity is fabricated and no verdict is promoted. Evidence is frozen as well,
+with one exception: a repair may append the documented continuity reason
+(`Criterion updated:` or `Assessment changed:`) that a rejected transition
+asked for, while keeping the original evidence as an exact prefix. Replacing or
+paraphrasing evidence is rejected. A repair that cannot be reconciled with the
+original report is never guessed; after bounded repairs do not converge, one
+fresh bounded review runs with the original task before the chain fails closed.
 
 When validation and repair still fail, the review job uploads one short-lived
 artifact containing only the bounded untrusted model output (`result.json`,

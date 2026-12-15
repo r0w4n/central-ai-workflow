@@ -297,7 +297,8 @@ def transition(previous, current, context, policy, fingerprints=None, head=None)
             if _changed_text(old[claimed], row):
                 if "Criterion updated:" not in row["evidence"]:
                     raise AcceptancePolicyError(
-                        f"Criterion text changed without an explicit 'Criterion updated:' reason: {claimed}")
+                        f"Criterion text changed without an explicit 'Criterion updated:' reason: {claimed}; "
+                        "keep the prior text or append the concrete clarification to evidence")
                 reclassified.add(claimed)
         new[identity] = row
     if previous["context"] != context or previous["policy"] != policy:
