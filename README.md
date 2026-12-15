@@ -114,8 +114,8 @@ automation being repaired: use Codex or another independently operated
 maintainer rather than depending on a potentially broken workflow to repair
 itself. Use reviewed PRs, protected central `main` or coordinated immutable
 release SHA pins, backward-compatible consumer interfaces, and a documented
-rollback path. Verify the immutable `job.workflow_sha` for each reusable
-workflow run. Candidate code must never become the trusted orchestration
+rollback path ([release-recovery.md](docs/release-recovery.md)). Verify the
+immutable `job.workflow_sha` for each reusable workflow run. Candidate code must never become the trusted orchestration
 revision, approve itself, access release credentials or weaken its own gates.
 Require regression tests for new transitions and their failure/recovery cases,
 and hosted end-to-end validation in an isolated consumer for changes affecting
