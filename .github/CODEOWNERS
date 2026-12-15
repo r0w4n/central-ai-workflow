@@ -29,4 +29,8 @@
 /scripts/adversarial-review/handover.py @r0w4n
 /scripts/adversarial-review/issue_contract.py @r0w4n
 /scripts/adversarial-review/recovery_policy.py @r0w4n
+/scripts/adversarial-review/review.py @r0w4n
+/scripts/adversarial-review/assessments.py @r0w4n
+/scripts/adversarial-review/status.py @r0w4n
+/config/release-policy.conf @r0w4n
 /scripts/central-maintenance/ @r0w4n
