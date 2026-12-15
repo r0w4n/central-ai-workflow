@@ -93,6 +93,16 @@ class ClaimTests(unittest.TestCase):
                 issue_contract.claim(REPO, NUMBER, "r0w4n", "dispatch")
             self.assertEqual(issue_contract.claim(REPO, NUMBER, "r0w4n", "admitted")[0], 11)
 
+    def test_admitted_trigger_accepts_a_trusted_bot_author(self):
+        self.live["user"] = {"login": "github-actions[bot]"}
+        self.live["status"] = {"category": "backlog"}
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "owner-authored"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "dispatch")
+            claim_id, _, value = issue_contract.claim(REPO, NUMBER, "r0w4n", "admitted")
+            self.assertEqual(claim_id, 11)
+            self.assertEqual(value["author"], "github-actions[bot]")
+
     def test_invalid_payload_and_marker_fail_closed(self):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             claim_id, checksum, _ = issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
