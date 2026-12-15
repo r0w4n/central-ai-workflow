@@ -185,8 +185,8 @@ of leaving authority behind.
 
 ## Recovery and rollback
 
-The bootstrap has no dedicated recovery workflow yet; stage 3 adds a
-known-good promotion path. Current recovery is deliberately ordinary:
+The known-good recovery authority is documented in
+[release-recovery.md](release-recovery.md). Ordinary recovery:
 
 1. **Stop the loop:** disable the affected caller workflow (`gh workflow
    disable <caller>`) or apply `ai-no-merge` / close the PR. Workflows on `main`
@@ -199,11 +199,12 @@ known-good promotion path. Current recovery is deliberately ordinary:
 4. **Roll back:** revert the offending Central change through a reviewed PR.
    Consumers that pin an immutable Central SHA are unaffected until they
    update. Never force-push `main`.
-5. **Recover the automation itself:** if the merged automation is defective,
-   dispatch the known-good revision explicitly (`gh workflow run <caller>
-   --ref <known-good-tag-or-branch>`) only after verifying that ref, or use an
-   independently operated maintainer. Stage 3 must automate this without
-   depending on the candidate release functioning.
+5. **Recover the automation itself:** dispatch `central-ai-recovery.yml` with a
+   validated `known-good/*` tag. It proves the tag matches the admin-owned
+   `CENTRAL_KNOWN_GOOD_SHA` pin and is an ancestor of `main`, then dispatches
+   the scheduler at that revision. If `main` is unusable, dispatch the recovery
+   workflow itself at the known-good tag, or use an independently operated
+   maintainer.
 
 ## Observability
 
@@ -214,14 +215,15 @@ reason. The existing delivery status, review handover and liveness watchdog
 provide this evidence; this bootstrap adds no second state store.
 
 ## Known limitations at this stage
-
-- No hosted Central issue has yet been processed by these callers.
-- The App secrets and installation may be absent; the callers fail closed
-  until the owner completes setup.
+- No hosted Central issue has yet been processed through the full
+  issue -> PR -> review -> merge lifecycle by these callers; the App
+  credentials and installation are still absent.
 - `auto_merge` remains false and the owner still merges.
 - Backlog scheduling and trusted admission are implemented, but scheduled runs
   are disabled until `CENTRAL_MAINTENANCE_ENABLED` is set. Evidence-backed
-  admission of bot-reported issues, release promotion/recovery and liveness
-  integration remain later stages.
-- The two existing test workflows are the only Central CI; there is no hosted
-  end-to-end consumer validation in this slice.
+  admission of bot-reported issues remains gated on hosted safeguards.
+- Hosted end-to-end consumer validation and hosted recovery evidence are
+  missing; local tests do not substitute for them.
+
+Per-criterion evidence and status live in
+[central-maintenance-evidence.md](central-maintenance-evidence.md).
