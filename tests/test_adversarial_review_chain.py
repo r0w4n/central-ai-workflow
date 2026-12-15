@@ -44,6 +44,14 @@ class ChainTests(unittest.TestCase):
         self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1"])
         self.assertEqual(review.chain_decision(RESULT, ["a.py"], 1), ("ready", {}))
 
+    def test_completion_policy_is_wired_to_the_trusted_merge(self):
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        self.assertIn("completion_policy:", workflow)
+        self.assertEqual(
+            workflow.count("COMPLETION_POLICY: ${{ inputs.completion_policy }}"), 3)
+        caller = (ROOT / ".github/workflows/central-ai-review.yml").read_text()
+        self.assertIn("completion_policy: merge", caller)
+
     def test_central_release_policy_blocks_p2_but_keeps_p3_advisory(self):
         central = review.assessments.CENTRAL_RELEASE_POLICY
         consumer = review.assessments.CONSUMER_POLICY

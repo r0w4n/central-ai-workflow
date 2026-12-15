@@ -29,6 +29,10 @@ on:
         description: Publish exact-head review and delivery commit statuses
         type: boolean
         default: false
+      completion_policy:
+        description: Release completion policy for the trusted merge (merge or deployment)
+        type: string
+        default: merge
     secrets:
       OPENCODE_GO_API_KEY:
         required: true
@@ -332,6 +336,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           FINAL_HEAD: ${{ needs.review3.outputs.reviewed_head || needs.review2.outputs.reviewed_head || needs.review1.outputs.reviewed_head }}
           FINAL_BASE: ${{ needs.review3.outputs.reviewed_base || needs.review2.outputs.reviewed_base || needs.review1.outputs.reviewed_base }}
           FINAL_DECISION: ${{ needs.review3.outputs.decision || needs.review2.outputs.decision || needs.review1.outputs.decision }}
@@ -476,6 +481,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           NATIVE_CLOSURE_GRACE: 'true'
           FINAL_HEAD: ${{ needs.final.outputs.head }}
           FINAL_BASE: ${{ needs.final.outputs.base }}
@@ -528,6 +534,7 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"

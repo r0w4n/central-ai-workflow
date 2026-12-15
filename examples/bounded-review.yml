@@ -40,6 +40,8 @@ jobs:
       setup: false
       # Opt in only after live review/revision validation and native strict protection.
       auto_merge: false
+      # Select deployment mode only in a consumer that has wired the policy.
+      completion_policy: merge
       # Advisory AI policy only; the consumer's CI remains separately required.
       publish_native_statuses: true
     secrets:

@@ -47,6 +47,7 @@ jobs:
       # revalidates exact head/base, review evidence, required checks,
       # trust-boundary owner approval and native protection before a merge.
       auto_merge: true
+      completion_policy: merge
       # Advisory AI policy only; the repository ruleset remains authoritative.
       publish_native_statuses: true
     secrets:
