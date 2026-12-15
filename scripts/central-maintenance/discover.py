@@ -114,7 +114,7 @@ def body(row, run_url, repository, discovery_run_url=""):
 
 
 def existing(repository, runner):
-    query = quote(f"repo:{repository} central-ai-maintenance-evidence in:body")
+    query = quote(f"repo:{repository} is:open central-ai-maintenance-evidence in:body")
     found = json.loads(runner(["api", f"search/issues?q={query}&per_page=100"]) or "null")
     rows = {}
     for item in (found or {}).get("items") or []:
