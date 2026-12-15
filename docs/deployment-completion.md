@@ -35,9 +35,11 @@ conclusion or a branch name:
   deployment and status id. Duplicate webhooks therefore cannot change the
   decision.
 - Attempts are ordered by deployment creation time and then id. The newest
-  attempt is authoritative: a newer failure is never cleared by an older
-  success, while a newer success recovers an older failure.
-- A deployment counts for delivery only when its commit contains every
+  **relevant** attempt is authoritative: a newer failure is never cleared by
+  an older success, while a newer success recovers an older failure. An
+  attempt that does not contain the delivered commit (unrelated code, a
+  cancelled redeploy) does not erase an older proven delivery.
+- A deployment counts for delivery only when its commit contains the
   pending delivered commit. The merge gate proves this with GitHub's compare
   API (`merge_base_commit.sha` equals the delivered commit, or the comparison
   is identical). A branch name, environment label or stale success is never
@@ -60,7 +62,10 @@ The merge gate's squash commit message uses `Closes #n` only for merge-only
 consumers. A deployment-required consumer gets a non-closing reference so the
 merge itself cannot complete the issue. If a native closing keyword from the
 pull-request description still closed the issue, the gate restores it (unless
-an owner deliberately reopened it) until delivery is verified.
+an owner deliberately reopened it) until delivery is verified. The restore is
+itself a `reopened` timeline event, so deliberate reopens are distinguished
+from automation restores by the event actor: only a non-automation actor bars
+later verified closure.
 
 ## Incidents, holds and recovery
 
@@ -72,8 +77,17 @@ incident on the linked issue. The marker is:
 ```
 
 Repeated events or reconciliation reuse that marker instead of opening another
-incident. Ordinary delivery in the affected repository (and any declared
-dependency scope) is held until a verified successful deployment recovers it;
+incident. Only markers written by the trusted automation App are accepted, so a
+forged comment cannot suppress a real P0. A verified recovery posts the
+matching resolution marker
+
+```text
+<!-- central-ai-deployment-recovered v=1 repo=owner/name env=production sha=<commit> -->
+```
+
+and the incident no longer counts as open. Ordinary delivery in the affected
+repository (and any declared dependency scope) is held until a verified
+successful deployment recovers it;
 essential incident remediation and unrelated repositories are exempt. The
 hold, affected-scope and prioritisation decisions are pure functions in
 `deployment.py` (`hold`, `affected_scope`, `prioritise`) so the scheduler can
@@ -106,5 +120,11 @@ These are explicitly not claimed:
   the scheduled closure scan still iterates issues.
 - Scheduler-driven hold release, incident issue creation and P0 preemption are
   specified as pure decisions but are not yet wired into a caller workflow.
+- The reusable caller workflows in this snapshot do not yet expose a
+  `completion_policy` input or set `COMPLETION_POLICY`, so a consumer cannot
+  select `deployment-required` in production delivery/recovery until that
+  plumbing lands. The merge gate already reads the variable when it is set.
+- Multi-issue incident deduplication is per linked issue: the marker is stable
+  across issues, but the scan is scoped to the issue being completed.
 - Coordination with #239 (recovery) and #243 (lifecycle scenarios) remains
   open.

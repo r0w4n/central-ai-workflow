@@ -621,7 +621,7 @@ class MergeGateTests(unittest.TestCase):
                   "ISSUE_CLOSURE_TOKEN": "closure-only"}
         with patch.dict(os.environ, policy), \
              patch.object(review, "api", side_effect=[merged, repo, issue, ahead, closed]), \
-             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]], [[]]]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]], [[]], [[]]]), \
              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                  [], 0, json.dumps(closed), "")):
             self.assertEqual(merge.complete_issue(
@@ -638,9 +638,11 @@ class MergeGateTests(unittest.TestCase):
             close.assert_not_called()
         # A verified failure opens one P0 incident and never closes the issue.
         failed = {**status, "id": 71, "state": "failure"}
-        incident = {"id": 90, "body": merge.deployment.incident_marker(
-            {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
-             "sha": "d" * 40}) + "\n### P0 production deployment incident"}
+        incident = {"id": 90,
+                    "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                    "body": merge.deployment.incident_marker(
+                        {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
+                         "sha": "d" * 40}) + "\n### P0 production deployment incident"}
         with patch.dict(os.environ, policy), \
              patch.object(review, "api", side_effect=[merged, repo, issue, ahead]), \
              patch.object(review, "pages", side_effect=[[[]], [[dep]], [[failed]], [[]]]), \
@@ -656,6 +658,90 @@ class MergeGateTests(unittest.TestCase):
              patch.object(merge, "issue_comment") as comment:
             merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
             comment.assert_not_called()
+
+    def test_verified_recovery_resolves_the_p0_incident(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        dep = {"id": 8, "sha": "d" * 40, "environment": "production",
+               "created_at": "2026-12-06T21:00:00Z"}
+        status = {"id": 80, "state": "success", "created_at": "2026-12-06T21:01:00Z"}
+        ahead = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        incident = {"id": 90,
+                    "user": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                    "body": merge.deployment.incident_marker(
+                        {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
+                         "sha": "e" * 40})}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}',
+                  "ISSUE_CLOSURE_TOKEN": "closure-only"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead, closed]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]], [[incident]], [[]]]), \
+             patch.object(merge, "issue_comment") as comment, \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
+            self.assertIn(merge.deployment.recovery_marker(
+                {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
+                 "sha": "e" * 40}), comment.call_args.args[1])
+
+    def test_automation_restore_is_not_a_deliberate_reopen(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        dep = {"id": 7, "sha": "d" * 40, "environment": "production",
+               "created_at": "2026-12-06T20:00:00Z"}
+        status = {"id": 70, "state": "success", "created_at": "2026-12-06T20:01:00Z"}
+        ahead = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        restore = {"event": "reopened", "created_at": merged["merged_at"],
+                   "actor": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"}}
+        owner = {"event": "reopened", "created_at": merged["merged_at"],
+                 "actor": {"login": review.OWNER, "type": "User"}}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}',
+                  "ISSUE_CLOSURE_TOKEN": "closure-only"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead, closed]), \
+             patch.object(review, "pages", side_effect=[[[restore]], [[dep]], [[status]], [[]], [[restore]]]), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", side_effect=[[[owner]]]), \
+             patch.object(merge, "patch_issue_closed") as close:
+            with self.assertRaisesRegex(ValueError, "reopened"):
+                merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
+            close.assert_not_called()
+
+    def test_forged_incident_marker_does_not_suppress_the_p0(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        dep = {"id": 7, "sha": "d" * 40, "environment": "production",
+               "created_at": "2026-12-06T20:00:00Z"}
+        failed = {"id": 71, "state": "failure", "created_at": "2026-12-06T20:01:00Z"}
+        ahead = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        marker = merge.deployment.incident_marker(
+            {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
+             "sha": "d" * 40})
+        forged = {"id": 90, "user": {"login": "attacker", "type": "User"},
+                  "body": marker}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}',
+                  "ISSUE_CLOSURE_TOKEN": "closure-only"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[failed]], [[forged]]]), \
+             patch.object(merge, "issue_comment") as comment:
+            self.assertTrue(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")).startswith("blocked"))
+            comment.assert_called_once()
 
     def test_trust_boundary_requires_current_owner_approval(self):
         files = [[{"filename": ".github/workflows/central-ai-task.yml"},

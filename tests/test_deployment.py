@@ -137,8 +137,24 @@ class EvaluateTests(unittest.TestCase):
                            row(2, D, created_at=LATER, state="failure", status_id=20))
         decision = deployment.evaluate(POLICY, PENDING, evidence,
                                        ancestry({C: {A, B}, D: {}}))
-        self.assertEqual(decision["state"], "awaiting")
+        self.assertEqual(decision["state"], "complete")
         self.assertIsNone(decision["incident"])
+
+    def test_a_newer_cancelled_or_pending_unrelated_attempt_does_not_strand(self):
+        for newer in (row(2, D, created_at=LATER, state="inactive"),
+                      row(2, D, created_at=LATER, state="in_progress")):
+            with self.subTest(newer=newer[1]["state"]):
+                evidence = records(row(1, C, created_at=NOW, state="success"), newer)
+                decision = deployment.evaluate(POLICY, PENDING, evidence,
+                                               ancestry({C: {A, B}, D: {}}))
+                self.assertEqual(decision["state"], "complete")
+
+    def test_a_relevant_pending_attempt_still_waits(self):
+        evidence = records(row(1, C, created_at=NOW, state="success"),
+                           row(2, C, created_at=LATER, state="in_progress"))
+        decision = deployment.evaluate(POLICY, PENDING, evidence,
+                                       ancestry({C: {A, B}}))
+        self.assertEqual(decision["state"], "awaiting")
 
     def test_malformed_delivery_fails_closed(self):
         for pending in ([], [{"commit": "not-a-sha", "issue": 3}],
@@ -166,6 +182,17 @@ class IncidentTests(unittest.TestCase):
                          "create")
         self.assertEqual(deployment.incident_action(failed, existing,
                                                     "r0w4n/example")["action"], "none")
+
+    def test_recovery_marker_resolves_an_incident(self):
+        incident = self.incident()
+        comments = [{"id": 5, "body": deployment.incident_marker(incident)}]
+        self.assertEqual(len(deployment.unresolved_incidents(comments)), 1)
+        comments.append({"id": 6, "body": deployment.recovery_marker(incident)})
+        self.assertEqual(deployment.unresolved_incidents(comments), [])
+        # A recovery marker for a different deployment cannot resolve it.
+        other = {**incident, "sha": D}
+        self.assertEqual(len(deployment.unresolved_incidents(
+            comments[:1] + [{"id": 7, "body": deployment.recovery_marker(other)}])), 1)
 
     def test_recovery_closes_only_older_incidents(self):
         success = {"state": "complete", "status": "complete",

@@ -130,6 +130,39 @@ def patch_issue_reopened(endpoint):
     return issue
 
 
+def automation_logins():
+    """Trusted automation identities that may restore or resolve issue state."""
+    names = {os.environ.get("AUTOMATION_PR_AUTHOR", ""), "github-actions[bot]"}
+    return {name for name in names if name}
+
+
+def owner_reopened(events, merged_at):
+    """True only for a human-style reopen, never an automation restore.
+
+    A native closing keyword can close a deployment-required issue. The gate
+    restores it, which itself creates a ``reopened`` timeline event. Treating
+    that event as a deliberate owner reopen would bar the issue from ever
+    closing after verified deployment, so only a reopen by a non-automation
+    actor counts as deliberate.
+    """
+    for event in events:
+        if event.get("event") != "reopened":
+            continue
+        if (event.get("created_at") or "") < (merged_at or ""):
+            continue
+        actor = event.get("actor") or {}
+        if actor.get("type") == "Bot" and actor.get("login") in automation_logins():
+            continue
+        return True
+    return False
+
+
+def trusted_automation_comment(comment):
+    """Only the trusted automation App may assert incidents or recovery."""
+    user = comment.get("user") or {}
+    return user.get("type") == "Bot" and user.get("login") in automation_logins()
+
+
 def native_pr():
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/", 1)
     result = app_api("graphql", "-f", "query=" + """
@@ -393,23 +426,31 @@ def issue_comment(endpoint, body):
 
 
 def record_deployment_state(number, decision):
-    """Create one deduplicated P0 incident for a verified production failure."""
+    """Create one deduplicated P0 incident, or resolve it on verified recovery."""
     endpoint = f"{policy.repo()}/issues/{number}"
     comments = [c for page in policy.pages(endpoint + "/comments?per_page=100") for c in page]
-    incidents = deployment.existing_incidents(comments)
+    trusted = [c for c in comments if trusted_automation_comment(c)]
+    incidents = deployment.unresolved_incidents(trusted)
     action = deployment.incident_action(decision, incidents, os.environ["GITHUB_REPOSITORY"])
-    if action["action"] != "create":
-        return
-    incident = action["incident"]
-    issue_comment(endpoint + "/comments",
-                  deployment.incident_marker(incident) +
-                  "\n### P0 production deployment incident\n\n"
-                  f"Production deployment `{incident['deployment']}` of `{incident['sha']}` "
-                  f"failed for delivered issue(s) "
-                  + ", ".join(f"#{n}" for n in incident["issues"])
-                  + ". Ordinary delivery in this repository is held until a verified "
-                  "successful deployment recovers it. Fix forward; no automatic "
-                  "application rollback is performed.")
+    if action["action"] == "create":
+        incident = action["incident"]
+        issue_comment(endpoint + "/comments",
+                      deployment.incident_marker(incident) +
+                      "\n### P0 production deployment incident\n\n"
+                      f"Production deployment `{incident['deployment']}` of `{incident['sha']}` "
+                      f"failed for delivered issue(s) "
+                      + ", ".join(f"#{n}" for n in incident["issues"])
+                      + ". Ordinary delivery in this repository is held until a verified "
+                      "successful deployment recovers it. Fix forward; no automatic "
+                      "application rollback is performed.")
+    elif action["action"] == "close":
+        for incident in action["close"]:
+            issue_comment(endpoint + "/comments",
+                          deployment.recovery_marker(incident) +
+                          "\n### Production deployment recovered\n\n"
+                          f"The incident for `{incident['sha']}` in "
+                          f"`{incident['environment']}` is resolved by a newer verified "
+                          "successful deployment. The delivery hold for this scope is released.")
 
 
 def delivery_body_digest(p, live_issue):
@@ -440,16 +481,17 @@ def complete_issue(p, number, commit, body_digest):
     completion = completion_policy()
     if completion["mode"] == "deployment-required":
         events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
-        require(not any(e.get("event") == "reopened"
-                        and (e.get("created_at") or "") >= current["merged_at"] for e in events),
+        require(not owner_reopened(events, current["merged_at"]),
                 "Issue was deliberately reopened after merge")
         decision = deployment.evaluate(
             completion, [{"commit": commit, "issue": number}],
             deployment_evidence(completion["environment"]), deployment_lineage)
         state = deployment.issue_state(completion, decision)
+        if decision["state"] in ("failed", "complete"):
+            # A failure opens (or reuses) one P0 incident; a verified success
+            # resolves it so normal delivery resumes after recovery.
+            record_deployment_state(number, decision)
         if state != "complete":
-            if decision["state"] == "failed":
-                record_deployment_state(number, decision)
             if issue["state"] == "closed":
                 # A native closing keyword must not complete a
                 # deployment-required issue; restore it until delivery is
@@ -469,8 +511,7 @@ def complete_issue(p, number, commit, body_digest):
     require(issue["state"] == "open" and delivery_body_digest(current, issue) == body_digest,
             "Issue contract changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
-    require(not any(e.get("event") == "reopened"
-                    and (e.get("created_at") or "") >= current["merged_at"] for e in events),
+    require(not owner_reopened(events, current["merged_at"]),
             "Issue was deliberately reopened after merge")
     updated = patch_issue_closed(endpoint)
     require(updated.get("state") == "closed" and updated.get("state_reason") == "completed",
@@ -763,9 +804,11 @@ def closure_candidates(endpoint, now=None):
                     break
             if digest is None:
                 continue
-            # Never override a deliberate reopening, even on a later scan.
+            # Never override a deliberate reopening, even on a later scan. An
+            # automation restore of a premature closing-keyword closure is not
+            # a deliberate reopen.
             events = [e for page in policy.pages(endpoint + f"/issues/{number}/timeline?per_page=100") for e in page]
-            if any(e.get("event") == "reopened" and (e.get("created_at") or "") >= p["merged_at"] for e in events):
+            if owner_reopened(events, p["merged_at"]):
                 continue
             if closure_backoff_active(comments, p, now):
                 print(f"PR #{p['number']}: issue closure capability backoff active")

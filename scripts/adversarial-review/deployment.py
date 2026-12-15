@@ -38,6 +38,9 @@ FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 INCIDENT_MARKER = re.compile(
     r"<!-- central-ai-deployment-incident v=1 repo=([\w.-]+/[\w.-]+) "
     r"env=(\S+) sha=([0-9a-f]{40}) -->")
+RECOVERY_MARKER = re.compile(
+    r"<!-- central-ai-deployment-recovered v=1 repo=([\w.-]+/[\w.-]+) "
+    r"env=(\S+) sha=([0-9a-f]{40}) -->")
 
 
 def require(value, message):
@@ -159,49 +162,59 @@ def evaluate(policy, pending, records, ancestry=None):
         require(type(item.get("issue")) is int and item["issue"] > 0,
                 "Invalid delivered issue number")
     environment = policy["environment"]
-    attempt = current(records, environment)
-    if attempt is None:
+    matching = [r for r in records if r["environment"] == environment]
+    if not matching:
         return {"state": "awaiting", "status": "merged/awaiting-deployment",
                 "attempt": None, "incident": None,
                 "reason": f"No production deployment for {environment} yet"}
-    state = (attempt.get("status") or {}).get("state")
-    if state in PENDING or state is None:
-        return {"state": "awaiting", "status": "merged/awaiting-deployment",
-                "attempt": attempt, "incident": None,
-                "reason": f"Production deployment {attempt['id']} is {state or 'unreported'}"}
-    if state in SUPERSEDED:
-        return {"state": "awaiting", "status": "merged/awaiting-deployment",
-                "attempt": attempt, "incident": None,
-                "reason": f"Production deployment {attempt['id']} was superseded"}
-    delivered = [item for item in pending
-                 if contains(ancestry, attempt["sha"], item["commit"])]
-    remaining = [item for item in pending if item not in delivered]
-    if state == SUCCESS:
-        if remaining:
-            return {"state": "awaiting", "status": "merged/awaiting-deployment",
-                    "attempt": attempt, "incident": None, "delivered": delivered,
-                    "reason": ("Latest production deployment does not contain "
-                               + ", ".join(f"#{item['issue']}" for item in remaining))}
-        return {"state": "complete", "status": "complete", "attempt": attempt,
-                "incident": None, "delivered": delivered,
-                "reason": f"Production deployment {attempt['id']} succeeded for the delivered commit"}
-    if state in FAILED:
+    # The newest *relevant* attempt is authoritative, not the newest overall
+    # attempt: an unrelated, cancelled or superseded deployment must not erase
+    # a proven delivery. A relevant in-progress attempt still waits, and a
+    # relevant failure still wins over an older success.
+    fallback = None
+    for attempt in reversed(matching):
+        state = (attempt.get("status") or {}).get("state")
+        delivered = [item for item in pending
+                     if contains(ancestry, attempt["sha"], item["commit"])]
         if not delivered:
-            # A failed deployment of unrelated code is not evidence about this
-            # delivery, so it must not block or open an incident for it.
+            continue
+        remaining = [item for item in pending if item not in delivered]
+        if state in PENDING or state is None:
             return {"state": "awaiting", "status": "merged/awaiting-deployment",
                     "attempt": attempt, "incident": None,
-                    "reason": "Latest failed deployment does not contain the delivered commit"}
-        incident = {"repository": None, "environment": environment,
-                    "sha": attempt["sha"], "deployment": attempt["id"],
-                    "status_id": (attempt.get("status") or {}).get("id"),
-                    "priority": "P0", "issues": sorted(item["issue"] for item in delivered)}
-        return {"state": "failed", "status": "blocked", "attempt": attempt,
-                "incident": incident, "delivered": delivered,
-                "reason": f"Production deployment {attempt['id']} failed for the delivered commit"}
+                    "reason": f"Production deployment {attempt['id']} is {state or 'unreported'}"}
+        if state in SUPERSEDED:
+            if fallback is None:
+                fallback = {"state": "awaiting", "status": "merged/awaiting-deployment",
+                            "attempt": attempt, "incident": None,
+                            "reason": f"Production deployment {attempt['id']} was superseded"}
+            continue
+        if state == SUCCESS:
+            if remaining:
+                return {"state": "awaiting", "status": "merged/awaiting-deployment",
+                        "attempt": attempt, "incident": None, "delivered": delivered,
+                        "reason": ("Production deployment does not contain "
+                                   + ", ".join(f"#{item['issue']}" for item in remaining))}
+            return {"state": "complete", "status": "complete", "attempt": attempt,
+                    "incident": None, "delivered": delivered,
+                    "reason": f"Production deployment {attempt['id']} succeeded for the delivered commit"}
+        if state in FAILED:
+            incident = {"repository": None, "environment": environment,
+                        "sha": attempt["sha"], "deployment": attempt["id"],
+                        "status_id": (attempt.get("status") or {}).get("id"),
+                        "priority": "P0", "issues": sorted(item["issue"] for item in delivered)}
+            return {"state": "failed", "status": "blocked", "attempt": attempt,
+                    "incident": incident, "delivered": delivered,
+                    "reason": f"Production deployment {attempt['id']} failed for the delivered commit"}
+        if fallback is None:
+            fallback = {"state": "awaiting", "status": "merged/awaiting-deployment",
+                        "attempt": attempt, "incident": None,
+                        "reason": f"Production deployment state {state} is not a success"}
+    if fallback is not None:
+        return fallback
     return {"state": "awaiting", "status": "merged/awaiting-deployment",
-            "attempt": attempt, "incident": None,
-            "reason": f"Production deployment state {state} is not a success"}
+            "attempt": None, "incident": None,
+            "reason": "No production deployment contains the delivered commit yet"}
 
 
 def incident_key(incident):
@@ -230,6 +243,28 @@ def existing_incidents(comments):
                           "repository": match[1], "environment": match[2],
                           "sha": match[3]})
     return found
+
+
+def recovery_marker(incident):
+    """Stable marker that resolves one incident after verified recovery."""
+    repository, environment, commit = incident_key(incident)
+    require(re.fullmatch(r"[\w.-]+/[\w.-]+", repository), "Invalid incident repository")
+    require(ENVIRONMENT.fullmatch(environment), "Invalid incident environment")
+    sha(commit)
+    return (f"<!-- central-ai-deployment-recovered v=1 repo={repository} "
+            f"env={environment} sha={commit} -->")
+
+
+def unresolved_incidents(comments):
+    """Incidents without a later trusted recovery marker."""
+    recovered = set()
+    for comment in comments or []:
+        body = comment.get("body") if isinstance(comment, dict) else None
+        for match in RECOVERY_MARKER.finditer(body or ""):
+            recovered.add((match[1], match[2], match[3]))
+    return [incident for incident in existing_incidents(comments)
+            if (incident["repository"], incident["environment"],
+                incident["sha"]) not in recovered]
 
 
 def incident_action(decision, incidents, repository):
