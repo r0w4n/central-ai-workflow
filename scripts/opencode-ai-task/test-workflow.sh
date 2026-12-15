@@ -357,6 +357,20 @@ assert_in "$root/.github/workflows/bounded-review.yml" "bounded review reports m
   'stage: merge'
 assert_in "$root/.github/workflows/adversarial-review.yml" \
   "the final fresh review can use the approved fallback model" "fallback-model.txt"
+assert_in "$workflow" "protected proposals require an owner dispatch" \
+  "proposal mode requires an owner workflow dispatch"
+assert_in "$workflow" "protected proposals run trusted default-branch code" \
+  "proposal mode must run trusted default-branch code"
+assert_in "$workflow" "protected proposals cannot use admission" \
+  "proposal mode cannot combine with an admission claim"
+assert_in "$workflow" "protected proposals use the offline inspection allowlist" \
+  "--inspect-protected-proposal"
+assert_in "$workflow" "protected proposals are presented instead of published" \
+  "opencode-protected-proposal"
+assert_in "$workflow" "protected proposals have an inert presentation job" \
+  "Present protected proposal for owner review"
+assert_in "$workflow" "ordinary publication is skipped for proposals" \
+  "needs.authorise.outputs.proposal != 'true'"
 assert_in "$root/.github/workflows/adversarial-review.yml" "the review worker reconciles its execution" \
   'Reconcile independent review worker execution'
 # --- Delivery liveness watchdog ------------------------------------------------
