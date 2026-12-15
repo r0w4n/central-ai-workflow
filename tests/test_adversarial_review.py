@@ -583,7 +583,12 @@ class ReviewTests(unittest.TestCase):
                 review.authorise()
             input_dir = Path(root) / "input"
             self.assertEqual({p.name for p in input_dir.iterdir()},
-                             {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json", "review-impact.json", "model.txt"})
+                             {"context.json", "context.txt", "ci-evidence.json", "previous-assessments.json",
+                              "review-impact.json", "model.txt", "release-policy.conf"})
+            # The isolated reviewer stages only .py files, so authorise must
+            # carry the trusted policy beside them unchanged.
+            self.assertEqual((input_dir / "release-policy.conf").read_text(),
+                             (Path(__file__).resolve().parents[1] / "config/release-policy.conf").read_text())
             self.assertEqual(json.loads((input_dir / "context.json").read_text()), context)
             self.assertIn("original requirement", (input_dir / "context.txt").read_text())
             self.assertEqual(json.loads((input_dir / "ci-evidence.json").read_text())["head_sha"], self.sha)
