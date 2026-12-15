@@ -195,10 +195,14 @@ maximum 10):
   `reconcile=reconcile-review.yml,sync=sync-ready-prs.yml`. Invalid or
   conflicting targets are reported per obligation and never dispatched.
 
-A dispatch is requested only when the target workflow has no active run. Before
-the POST the watchdog writes a trusted intent record
+A dispatch is requested only when the target workflow has no active run. A pass
+that observes an actionable obligation but defers the dispatch (an active run,
+the per-pass dedup or the attempt cap) first writes a trusted first-detection
+record (`central-ai-obligation-detected`) if none exists, so detection stays an
+independent durable event rather than a timestamp stamped only at dispatch.
+Before the POST the watchdog writes a trusted intent record
 (`central-ai-obligation-dispatch`) on the exact issue/PR with the obligation id,
-workflow, first-detection time and attempt number. That record is the durable
+workflow, earliest first-detection time and attempt number. That record is the durable
 evidence a restarted process consults: while a request is recent and unresolved,
 or the attempt cap is reached, a restart returns `deduplicated-durable` instead
 of creating a second worker. A retry is allowed only after a bounded backoff and
@@ -230,8 +234,10 @@ The report keeps three stages separate instead of collapsing them into one
 
 Each stage reports `observed`, `p50`, `p95` and `oldest_outstanding_seconds`.
 A stage with no durable evidence is listed in `unknown_stages`; it is never
-reported as zero or healthy. Detection is recorded, not inferred from the
-threshold crossing, so the first two stages never double-count the same wait.
+reported as zero or healthy. Detection is recorded durably by the pass that
+first observes an actionable obligation, even when dispatch is deferred, and is
+never inferred from the threshold crossing, so the first two stages never
+double-count the same wait.
 Resolved obligations still contribute their completed samples; a row is not
 dropped merely because it is no longer actionable. A five-minute reconciliation
 cadence can only bound detection. It is not a five-minute recovery guarantee,

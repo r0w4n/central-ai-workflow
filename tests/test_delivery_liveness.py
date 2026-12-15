@@ -957,6 +957,90 @@ class DispatchVerification(unittest.TestCase):
         self.assertTrue(any(row["result"].startswith("failed:") for row in result))
 
 
+class ProducerPathStages(unittest.TestCase):
+    """The producer path, not hand-crafted records, keeps stages separate."""
+
+    class Clock:
+        def __init__(self, when):
+            self.when = when
+
+        def now(self, tz=None):
+            return self.when
+
+    def test_a_deferred_dispatch_keeps_detection_earlier_than_dispatch(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+               comments=[command(minutes_ago=60)],
+               runs=[run(1, 55, jobs=(("review", "failure"),))],
+               checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
+                        "conclusion": "success", "updated_at": at(50)}],
+               created=70, updated=55)
+        report = liveness.audit(observation(prs=[p]))
+        plan = [row for row in watchdog.recovery_plan(report)
+                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
+        obligation = plan[0]["obligation"]
+        comments = []
+        clock = self.Clock(NOW)
+        active = {"run": True}
+
+        def stamped(cid, body):
+            stamp = clock.when.isoformat().replace("+00:00", "Z")
+            return {"id": cid, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": f"https://api.github.com/repos/{REPO}/issues/260",
+                    "body": body, "created_at": stamp, "updated_at": stamp,
+                    "html_url": f"https://github.com/{REPO}/pull/260#issuecomment-{cid}"}
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [list(comments)]
+            if "/runs?" in endpoint:
+                runs = ([{"id": 50, "status": "in_progress"}] if active["run"] else [])
+                return [{"total_count": len(runs), "workflow_runs": runs}]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if "/comments" in endpoint:
+                comments.append(stamped(1000 + len(comments), args[-1].split("=", 1)[1]))
+                return None
+            if "dispatches" in endpoint:
+                return None
+            raise AssertionError(endpoint)
+
+        env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}
+        with patch.dict(os.environ, env), patch.object(watchdog, "datetime", clock), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            first = watchdog.recover_live(report, "reconcile-review.yml")
+        self.assertTrue(any(row["result"] == "deduplicated-active" for row in first))
+        self.assertTrue(any("central-ai-obligation-detected" in row["body"]
+                            for row in comments))
+
+        active["run"] = False
+        clock.when = NOW + timedelta(minutes=10)
+        with patch.dict(os.environ, env), patch.object(watchdog, "datetime", clock), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            second = watchdog.recover_live(report, "reconcile-review.yml")
+        self.assertTrue(any(row["result"] == "dispatched-unverified" for row in second))
+
+        clock.when = NOW + timedelta(minutes=20)
+        comments.append(stamped(2000, f"<!-- central-ai-obligation-outcome "
+                                      f"obligation={obligation} state=completed -->"))
+        records = liveness.recovery_records(
+            {260: comments}, REPO, numbers=[260])[obligation]
+        self.assertEqual(records["detected_at"], liveness.iso(NOW))
+        self.assertEqual(records["dispatched_at"], liveness.iso(NOW + timedelta(minutes=10)))
+        self.assertEqual(records["resolved_at"], liveness.iso(NOW + timedelta(minutes=20)))
+
+        metrics = liveness.latency_metrics(report["obligations"], {**liveness.THRESHOLDS},
+                                           {obligation: records},
+                                           now=NOW + timedelta(minutes=20))
+        self.assertEqual(metrics["stall_to_detection_seconds"]["observed"], 1)
+        self.assertEqual(metrics["detection_to_dispatch_seconds"]["p50"], 10 * 60)
+        self.assertEqual(metrics["dispatch_to_resolution_seconds"]["p50"], 10 * 60)
+        self.assertEqual(metrics["unknown_stages"], [])
+
+
 class RecoveryMetrics(unittest.TestCase):
     def test_percentiles_ignore_missing_values(self):
         self.assertIsNone(liveness.percentile([], 0.5))

@@ -245,6 +245,13 @@ DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
 
 
+def detection_body(obligation, detected):
+    """Durable first-detection evidence, separate from the dispatch intent."""
+    if "-->" in obligation or "\n" in obligation:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
+    return f"<!-- central-ai-obligation-detected obligation={obligation} at={detected} -->"
+
+
 def dispatch_body(obligation, workflow, state, detected=None, attempt=None, run=None):
     """Encode durable dispatch evidence; never instructions."""
     if "-->" in obligation or "\n" in obligation:
@@ -535,22 +542,41 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             detected = liveness.parse_time(record.get("detected_at"))
             requested = liveness.parse_time(record.get("dispatched_at"))
             attempt = record.get("dispatch_attempt") or 0
+
+            def note_detection():
+                """Record first detection before a deferred dispatch.
+
+                A pass that observes an actionable obligation but cannot (or
+                must not) dispatch it still leaves durable evidence, so a later
+                dispatch carries the earlier detection time instead of making
+                detection and dispatch the same instant.
+                """
+                nonlocal detected
+                if detected is None:
+                    detected = now
+                    write(row, detection_body(row["obligation"], liveness.iso(now)))
+                return detected
+
             if requested is not None:
                 age = (now - requested).total_seconds()
                 if attempt >= DISPATCH_MAX_ATTEMPTS:
+                    note_detection()
                     return "dispatch-attempts-exhausted"
                 if age < DISPATCH_RETRY_AFTER_SECONDS:
                     # A durable request already exists and no run has been
                     # proven absent for long enough: never create a second
                     # worker after a restart or an ambiguous POST.
+                    note_detection()
                     dispatched[workflow] = "durable"
                     return "deduplicated-durable"
             if workflow in dispatched:
+                note_detection()
                 return "deduplicated-this-run"
             runs = workflow_runs(review.pages(
                 f"repos/{row['repository']}/actions/workflows/{workflow}"
                 f"/runs?per_page={DISPATCH_RUN_PAGE_SIZE}"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+                note_detection()
                 dispatched[workflow] = "active"
                 return "deduplicated-active"
             seen = {str(run.get("id")) for run in runs if run.get("id") is not None}

@@ -57,10 +57,16 @@ REMEDIATION = re.compile(r"<!-- central-ai-remediation ")
 REVISION = re.compile(r"<!-- central-ai-revision ")
 OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state=([a-z-]+) -->")
 OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
+# First detection is durable evidence in its own right: a pass that observes an
+# actionable obligation records it even when the dispatch is deferred (an active
+# run, the per-pass dedup or the attempt cap), so detection can genuinely precede
+# dispatch instead of being stamped onto the dispatch intent.
+DETECTED = re.compile(r"<!-- central-ai-obligation-detected obligation=(.+?) "
+                      r"at=(\S+) -->")
 # A dispatch request is durable evidence that a mechanism was asked to run. It
 # is deliberately distinct from a verified recovery: only a later run or a
-# terminal outcome proves the request was honoured. ``detected`` records when
-# the obligation was first seen so detection and dispatch stay separate stages,
+# terminal outcome proves the request was honoured. ``detected`` carries the
+# earliest first-detection time so detection and dispatch stay separate stages,
 # and ``attempt`` bounds retries after an uncertain POST across restarts.
 DISPATCH = re.compile(r"<!-- central-ai-obligation-dispatch obligation=(.+?) "
                       r"workflow=([A-Za-z0-9_.-]+) state=([a-z-]+)"
@@ -705,6 +711,14 @@ def recovery_records(comments_by_number, repository, numbers=None):
             if not stamp:
                 continue
             first = marker(comment)
+            match = DETECTED.match(first)
+            if match:
+                record = records.setdefault(match[1], {})
+                observed = parse_time(match[2]) or stamp
+                earliest = parse_time(record.get("detected_at"))
+                if earliest is None or observed < earliest:
+                    record["detected_at"] = iso(observed)
+                continue
             match = DISPATCH.match(first)
             if match:
                 record = records.setdefault(match[1], {})
