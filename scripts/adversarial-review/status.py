@@ -61,7 +61,8 @@ def engineering(p, comments):
     os.environ["MERGE_RECOVERY"] = "true"
     os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
     latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
-    state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"])
+    state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"],
+                                      assessments.review_policy())
     if state == "stale-policy" or assessment_state(
             p, comments, record, os.environ["CENTRAL_SHA"], historical=True) == "stale-policy":
         if (latest and latest.get("claim") != record["claim"]

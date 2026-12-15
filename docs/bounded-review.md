@@ -12,6 +12,27 @@ Opt in by using `.github/workflows/bounded-review.yml` from an approved base-bra
 
 This feature deliberately does not claim that successful CI or an AI review proves correctness. Keep the existing repository rulesets and required checks.
 
+## Release review policy
+
+The ordinary consumer policy above is the default and is unchanged. Central
+self-maintenance applies a stricter, independently enforced release policy from
+[#237](https://github.com/r0w4n/central-ai-workflow/issues/237): actionable
+in-scope P0, P1 and P2 findings block revision and release, and every P3 finding
+must be assessed with a recorded disposition (its evidence, impact and
+correction stay in the immutable acceptance record). P3 remains advisory and
+does not alone trigger another revision.
+
+The policy is selected from trusted run identity only: `config/release-policy.conf`
+names the Central repository, and the reviewed `GITHUB_REPOSITORY` must match it.
+A consumer run executes the same Central checkout but reviews a different
+repository, so it keeps the consumer default. Candidate code cannot set the
+repository identity, and no arbitrary environment value selects a policy. Pure
+review helpers default to the consumer policy; the production review and merge
+paths pass the selected policy explicitly. The trusted merge and status paths
+re-apply it to the recorded findings, so a passing claim produced under the
+consumer default cannot release a Central candidate with a blocking P2 or an
+undisposed P3.
+
 ## Out-of-scope findings
 
 The independent reviewer may report up to five structured P0-P2 defects that are

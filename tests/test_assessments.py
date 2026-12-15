@@ -449,6 +449,56 @@ class Assessments(unittest.TestCase):
             with patch.object(sys, "argv", argv_repair), patch.dict(os.environ, env):
                 review.validate_local()
 
+    def test_release_policy_is_selected_from_trusted_repository_identity(self):
+        self.assertEqual(assessments.review_policy(
+            {"GITHUB_REPOSITORY": "r0w4n/central-ai-workflow"},
+            central="r0w4n/central-ai-workflow"), assessments.CENTRAL_RELEASE_POLICY)
+        self.assertEqual(assessments.review_policy(
+            {"GITHUB_REPOSITORY": "r0w4n/consumer"},
+            central="r0w4n/central-ai-workflow"), assessments.CONSUMER_POLICY)
+        self.assertEqual(assessments.review_policy({}, central=""), assessments.CONSUMER_POLICY)
+        # A candidate-supplied variable is not a policy input.
+        self.assertEqual(assessments.review_policy(
+            {"GITHUB_REPOSITORY": "r0w4n/consumer", "CENTRAL_REVIEW_POLICY": "central-release"},
+            central="r0w4n/central-ai-workflow"), assessments.CONSUMER_POLICY)
+        self.assertEqual(assessments.central_repository(),
+                         "r0w4n/central-ai-workflow")
+
+    def test_central_release_policy_reapplies_severity_to_passing_history(self):
+        def record_for(*findings):
+            body = assessments.record(
+                {**result(criterion("Advance")), "findings": list(findings)},
+                "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS, chain_ready=True)
+            parsed = assessments.parse(
+                {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": ISSUE_URL, "created_at": "same", "updated_at": "same"}, ISSUE_URL)
+            self.assertIsNotNone(parsed)
+            return parsed, {"claim": parsed["claim"], "head": HEAD, "base": BASE, "digest": CTX}
+
+        clean, clean_record = record_for()
+        self.assertEqual(assessments.passing_state(clean, clean_record, POLICY,
+                                                  assessments.CONSUMER_POLICY), "current")
+        self.assertEqual(assessments.passing_state(clean, clean_record, POLICY,
+                                                  assessments.CENTRAL_RELEASE_POLICY), "current")
+
+        p2, p2_record = record_for(finding("medium"))
+        self.assertEqual(assessments.passing_state(p2, p2_record, POLICY,
+                                                  assessments.CONSUMER_POLICY), "current")
+        self.assertEqual(assessments.passing_state(p2, p2_record, POLICY,
+                                                  assessments.CENTRAL_RELEASE_POLICY), "invalid")
+
+        p3, p3_record = record_for(finding("low"))
+        self.assertEqual(assessments.passing_state(p3, p3_record, POLICY,
+                                                  assessments.CENTRAL_RELEASE_POLICY), "current")
+        undisposed, undisposed_record = record_for({**finding("low"), "correction": ""})
+        self.assertEqual(assessments.passing_state(undisposed, undisposed_record, POLICY,
+                                                  assessments.CENTRAL_RELEASE_POLICY), "invalid")
+        # A stale snapshot is rejected before any policy conclusion.
+        self.assertEqual(assessments.passing_state(clean, {**clean_record, "head": "9" * 40},
+                                                  POLICY, assessments.CENTRAL_RELEASE_POLICY), "invalid")
+        self.assertEqual(assessments.passing_state(clean, clean_record, "9" * 40,
+                                                  assessments.CENTRAL_RELEASE_POLICY), "stale-policy")
+
 
 
 
