@@ -260,6 +260,26 @@ publication tests cover lost PR-create responses without branch deletion;
 revision tests reject edited comments and pin their body digest. Generic CI
 context tests reject assumptions about consumer-specific report artifacts.
 
+The issue #228 livelock regression coverage maps to named tests: many main
+merges, unchanged PR content and empty revisions to
+`test_durable_budget_survives_base_and_empty_revision` and
+`test_scope_circuit_breaker_and_duplicate_reservations`; duplicate CI events to
+`test_duplicate_wakeups_and_closed_episode_grace`; repeated Central deployments
+to `test_legacy_sha_budget_is_preserved_after_identity_upgrade`,
+`test_reconcile_attributes_pre_identity_markers_from_trusted_history` and
+`test_scope_escalation_survives_unrelated_deployment`; incomplete review
+results to `test_failure_class_controls_the_bounded_limit`; owner hold and
+release to `test_human_veto`, `test_linked_issue_merge_hold_and_missing_labels`
+and `test_expected_policy_states_are_structured_declines`; a base change that
+causes a real regression to `test_base_only_revalidation_is_conservative`,
+`test_exact_tree_revalidation_and_uncertain_impact` and
+`test_unknown_mergeability_does_not_invoke_ai`; a relevant policy change
+requiring reassessment to `test_unrelated_central_revision_does_not_repeat_accepted_review`;
+and a stale or unknown dependency blocking merge to
+`test_passing_state_accepts_only_verified_identity` and
+`test_ai_delivery_policy_does_not_consult_github_mergeability`. Hosted
+hold-release-to-delivery evidence remains an external gate, not a fixture claim.
+
 `test_review_event_recovery.py` exercises the real discovery/observation loop
 with fault-injected GitHub responses and a simulated clock, including lost POST
 responses, dispatches that create no run, failed workers, persisted reservations,

@@ -215,10 +215,11 @@ retain their authority.
 
 Recovery budget is scoped by the same policy identity, so an unrelated Central
 deployment does not reset attempts. Reservations and escalations written before
-the identity existed remain attributable through their recorded Central SHA for
-the same work state. A relevant policy change creates a new scope and invalidates
-the affected evidence. No native mergeability or required-check protection is
-relaxed.
+the identity existed remain attributable through every policy value recorded in
+the PR's trusted history, including assessment Central SHAs and review-policy
+identities, not merely the current deployment SHA. A relevant policy change
+creates a new scope and invalidates the affected evidence. No native
+mergeability or required-check protection is relaxed.
 
 The merge stage records a successful delivery only when the native merge API
 confirms the merge. A successful workflow exit following a deferral, decline

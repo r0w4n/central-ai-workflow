@@ -8,6 +8,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
+import assessments
 import review
 import recovery_policy as policy
 from recovery_policy import eligible, checkpoint_recovered, decide, handoff_run_ids, trusted, first, REMEDIATION
@@ -155,6 +156,32 @@ def requirements_digest(issue, comments, endpoint, p, cache):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def legacy_policy_values(comments, p, endpoint):
+    """Policy values recorded in trusted history that may scope older markers.
+
+    A pre-identity reservation or escalation stores only signature/scope
+    hashes. The policy that produced them must therefore come from another
+    immutable trusted record: assessment markers carry the exact Central SHA
+    and, for newer records, the review-policy identity. The current deployment
+    SHA is always a candidate, but it cannot be the only one because the first
+    deployment after the identity exists has already moved past the SHA that
+    wrote the older marker.
+    """
+    values = {os.environ.get("CENTRAL_SHA")} - {None}
+    issue_url = f"{endpoint}/issues/{p['number']}"
+    for c in comments:
+        if not trusted(c, p):
+            continue
+        record = assessments.parse(c, issue_url)
+        if not record:
+            continue
+        values.add(record["policy"])
+        identity = assessments.stored_identity(record)
+        if identity:
+            values.add(identity)
+    return sorted(values)
+
+
 def work_identity(issue, comments, endpoint, p, sha, cache, policy_identity=None):
     """Durable work state, or None when trusted reads are unavailable."""
     try:
@@ -168,8 +195,8 @@ def work_identity(issue, comments, endpoint, p, sha, cache, policy_identity=None
         return policy.work_identity(cache[key],
                                     requirements_digest(issue, comments, endpoint, p, cache),
                                     policy_identity or os.environ["CENTRAL_SHA"],
-                                    legacy_policy=(os.environ["CENTRAL_SHA"]
-                                                   if policy_identity else None))
+                                    legacy_policy=os.environ["CENTRAL_SHA"],
+                                    legacy_policies=legacy_policy_values(comments, p, endpoint))
     except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
         print(f"PR #{p['number']}: recovery identity unavailable: {review.diagnostic(exc)}")
         return None

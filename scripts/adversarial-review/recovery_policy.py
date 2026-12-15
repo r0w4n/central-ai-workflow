@@ -69,14 +69,17 @@ def clean(text):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
 
 
-def work_identity(tree, context, policy, legacy_policy=None):
+def work_identity(tree, context, policy, legacy_policy=None, legacy_policies=None):
     """Stable identity of the reviewed work, independent of the base commit.
 
     The signature changes only when the reviewed source, the owner
     requirements or the review policy changes. A base advance, an empty
     revision or a duplicate event cannot reset the durable budget. When a
     verified policy identity replaces the raw Central SHA, the previous
-    SHA-scoped budget remains attributable through ``legacy_policy``.
+    SHA-scoped budget remains attributable through every policy value recorded
+    in trusted history. A single deployment cannot know the policy that wrote
+    an older marker, so callers pass all candidates rather than only the
+    current SHA.
     """
     if not (re.fullmatch(rf"(?:{SHA}|{DIGEST})", tree or "") and re.fullmatch(DIGEST, context or "")
             and re.fullmatch(rf"(?:{SHA}|{DIGEST})", policy or "")):
@@ -84,21 +87,46 @@ def work_identity(tree, context, policy, legacy_policy=None):
     signature = hashlib.sha256(("v1\0" + tree + "\0" + context + "\0" + policy).encode()).hexdigest()
     scope = hashlib.sha256(("v1\0" + context + "\0" + policy).encode()).hexdigest()
     work = {"signature": signature, "scope": scope}
-    if legacy_policy and legacy_policy != policy:
-        legacy = work_identity(tree, context, legacy_policy)
-        if legacy:
-            work["legacy_signature"], work["legacy_scope"] = legacy["signature"], legacy["scope"]
+    candidates = []
+    for candidate in ([legacy_policy] if legacy_policy else []) + list(legacy_policies or []):
+        if (candidate and candidate != policy and candidate not in candidates
+                and re.fullmatch(rf"(?:{SHA}|{DIGEST})", candidate)):
+            candidates.append(candidate)
+    legacy = []
+    for candidate in candidates:
+        previous = work_identity(tree, context, candidate)
+        if previous and {"signature": previous["signature"],
+                         "scope": previous["scope"]} not in legacy:
+            legacy.append({"signature": previous["signature"], "scope": previous["scope"]})
+    if legacy:
+        work["legacy"] = legacy
+        # The singular fields keep existing marker and evidence consumers
+        # working; budget and decide consult every legacy pair.
+        work["legacy_signature"], work["legacy_scope"] = legacy[0]["signature"], legacy[0]["scope"]
     return work
 
 
+def legacy_pairs(work):
+    """(signature, scope) pairs from policies that preceded the current one."""
+    work = work or {}
+    pairs = {(row.get("signature"), row.get("scope"))
+             for row in work.get("legacy", []) if isinstance(row, dict)}
+    pairs.add((work.get("legacy_signature"), work.get("legacy_scope")))
+    return {(signature, scope) for signature, scope in pairs if signature and scope}
+
+
 def signatures(work):
-    return {value for value in ((work or {}).get("signature"),
-                                (work or {}).get("legacy_signature")) if value}
+    values = {(work or {}).get("signature"), (work or {}).get("legacy_signature")}
+    values |= {row.get("signature") for row in (work or {}).get("legacy", [])
+               if isinstance(row, dict)}
+    return {value for value in values if value}
 
 
 def scopes(work):
-    return {value for value in ((work or {}).get("scope"),
-                                (work or {}).get("legacy_scope")) if value}
+    values = {(work or {}).get("scope"), (work or {}).get("legacy_scope")}
+    values |= {row.get("scope") for row in (work or {}).get("legacy", [])
+               if isinstance(row, dict)}
+    return {value for value in values if value}
 
 
 FAILURE_LINE = re.compile(r"^Review validation failed at ([^.\n]{1,300})", re.M)
@@ -415,10 +443,9 @@ def budget(comments, p, work):
         if scope:
             if marker_scope == scope:
                 key = marker_signature
-            elif (work.get("legacy_scope") and marker_scope == work["legacy_scope"]
-                  and marker_signature == work.get("legacy_signature")):
-                # The same work recorded before the policy identity replaced
-                # the raw Central SHA keeps its durable budget.
+            elif (marker_signature, marker_scope) in legacy_pairs(work):
+                # The same work recorded under any policy value recovered from
+                # trusted history keeps its durable budget across deployments.
                 key = signature
             elif not marker_scope and m[3] == head and m[4] == base:
                 # A pre-upgrade reservation for this exact snapshot belongs to

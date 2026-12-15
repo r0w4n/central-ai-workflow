@@ -1,15 +1,20 @@
 """Review-policy identity: compatible revisions reuse evidence, others fail closed."""
 import ast
+import hashlib
+import json
+import os
 import re
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments
+import reconcile
 import recovery_policy as policy
 
 HEAD, BASE, TREE = "a" * 40, "b" * 40, "d" * 40
@@ -166,6 +171,39 @@ class PolicyIdentity(unittest.TestCase):
         self.assertEqual(state["used"], 2)
         # The legacy marker also keeps its visibility grace for the new scope.
         self.assertEqual(policy.decide(PR, rows, [], NOW, work=upgraded), ("grace", 0))
+
+    def test_reconcile_attributes_pre_identity_markers_from_trusted_history(self):
+        obj = {"requirements": [{"requirement": "Do it", "source": "issue #3",
+                                 "status": "met", "evidence": "a.py does it",
+                                 "correction": ""}],
+               "findings": [], "verdict": "pass", "coverage": ["a.py"], "limitations": []}
+        issue = {"title": "Issue", "body": "Body", "_claim_comments": []}
+        endpoint = f"https://api.github.com/repos/{REPO}"
+        context = reconcile.requirements_digest(issue, [], endpoint, PR, {})
+        files = {"a.py": "f" * 40}
+        tree = hashlib.sha256(json.dumps(sorted(files.items())).encode()).hexdigest()
+        legacy = policy.work_identity(tree, context, OLD)
+        assessment = comment(assessments.record(
+            obj, "80", HEAD, BASE, context, OLD, "d" * 40, files, chain_ready=True), id=80)
+        reservation = legacy_reservation(legacy, id=81)
+        escalation = comment(
+            "<!-- central-ai-chain-recovery-escalated "
+            f"head={HEAD} base={BASE} signature={legacy['signature']} "
+            f"scope={legacy['scope']} reason=scope -->", id=82)
+        with patch.dict(os.environ, {"CENTRAL_SHA": NEW}), \
+             patch.object(reconcile.review, "reviewed_file_fingerprints", return_value=files):
+            work = reconcile.work_identity(
+                issue, [assessment, reservation, escalation], endpoint, PR, HEAD, {}, IDENTITY)
+            without = reconcile.work_identity(
+                issue, [reservation, escalation], endpoint, PR, HEAD, {}, IDENTITY)
+        self.assertEqual(work["signature"],
+                         policy.work_identity(tree, context, IDENTITY)["signature"])
+        self.assertIn((legacy["signature"], legacy["scope"]), policy.legacy_pairs(work))
+        # Only the recorded assessment supplies the pre-identity policy.
+        self.assertNotIn((legacy["signature"], legacy["scope"]), policy.legacy_pairs(without))
+        self.assertEqual(policy.budget([reservation], PR, work)["used"], 2)
+        self.assertEqual(policy.decide(PR, [escalation], [], NOW, work=work), ("escalated", 0))
+        self.assertEqual(policy.decide(PR, [escalation], [], NOW, work=without), ("dispatch", 1))
 
     def test_unrelated_central_revision_does_not_repeat_accepted_review(self):
         obj = {"requirements": [{"requirement": "Do it", "source": "issue #3",
