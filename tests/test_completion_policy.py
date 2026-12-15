@@ -152,6 +152,19 @@ class IncidentPlan(unittest.TestCase):
                          ["reuse-incident", "hold"])
         self.assertEqual(plan["actions"][0]["issue"], 90)
 
+    def test_concurrent_environment_failures_create_only_one_incident(self):
+        evidence = {"state": "failed", "environments": {
+            "production": {"state": "failed", "deployment": 11, "sha": B},
+            "preview": {"state": "failed", "deployment": 12, "sha": C}},
+            "issues": {3: "blocked"}, "close_issues": []}
+        plan = completion.plan(REPO, evidence, [],
+                               [deploy(11, B, 10), deploy(12, C, 12, "preview")])
+        actions = [row["action"] for row in plan["actions"]]
+        self.assertEqual(actions.count("create-incident"), 1)
+        self.assertEqual(actions.count("prioritise-fix-forward"), 1)
+        self.assertEqual(actions.count("suppress-competing"), 1)
+        self.assertTrue(plan["hold"])
+
     def test_a_second_failure_never_starts_a_competing_fix(self):
         key = completion.incident_key(REPO, "production", 11)
         incidents = [{"key": key, "state": "open", "deployment": 11,

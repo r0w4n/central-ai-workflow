@@ -230,6 +230,7 @@ def plan(repository, evidence, incidents, deployments):
         failed = [(environment, row) for environment, row in evidence["environments"].items()
                   if row["state"] == "failed"]
         keys = []
+        owner = open_incidents[0].get("key") if open_incidents else None
         for environment, row in failed:
             key = incident_key(repository, environment, row["deployment"])
             keys.append(key)
@@ -239,10 +240,11 @@ def plan(repository, evidence, incidents, deployments):
                                 "issue": same[0].get("incident_issue"),
                                 "environment": environment,
                                 "deployment": row["deployment"], "sha": row["sha"]})
-            elif open_incidents:
-                # One incident owns recovery. Never start a competing fix.
+            elif owner:
+                # One incident owns recovery, including when several required
+                # environments fail in the same pass. Never start a competing fix.
                 actions.append({"action": "suppress-competing", "key": key,
-                                "incident": open_incidents[0].get("key")})
+                                "incident": owner})
             else:
                 actions.append({"action": "create-incident", "key": key,
                                 "priority": "P0", "environment": environment,
@@ -250,6 +252,7 @@ def plan(repository, evidence, incidents, deployments):
                 actions.append({"action": "prioritise-fix-forward", "key": key,
                                 "priority": "P0", "environment": environment,
                                 "deployment": row["deployment"]})
+                owner = key
         actions.append({"action": "hold", "scope": repository, "keys": keys})
         return {"hold": True, "resume": False, "incident": keys[0] if keys else None,
                 "close_issues": [], "actions": actions}
