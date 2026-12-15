@@ -14,6 +14,10 @@ on:
     # Advance the backlog after a task or review finishes.
     workflows: [Central AI task, Central AI review]
     types: [completed]
+  push:
+    # Scheduled triggers have not fired in this repository (no schedule events
+    # ever recorded), so every default-branch change is also a bounded wake-up.
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
