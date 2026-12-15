@@ -418,7 +418,8 @@ def delivery_body_digest(p, live_issue):
     if not claim:
         return issue_body_digest(live_issue.get("body"))
     frozen, _ = issue_contract.load(os.environ["GITHUB_REPOSITORY"], live_issue["number"], *claim)
-    require(frozen["author"].lower() == policy.OWNER, "Claimed issue author is not authorised")
+    require(policy.trusted_issue_author(frozen["author"]),
+            "Claimed issue author is not authorised")
     return issue_body_digest(frozen["body"])
 
 
@@ -434,7 +435,7 @@ def complete_issue(p, number, commit, body_digest):
     endpoint = f"{policy.repo()}/issues/{number}"
     issue = policy.api(endpoint)
     require(linked_issue_number(current, issue) == number
-            and issue["user"]["login"].lower() == policy.OWNER,
+            and policy.trusted_issue_author(issue["user"]["login"]),
             "Issue is not the authorised linked issue")
     completion = completion_policy()
     if completion["mode"] == "deployment-required":
@@ -724,7 +725,8 @@ def closure_candidates(endpoint, now=None):
         return
     issues = [i for page in policy.pages(endpoint + "/issues?state=open&labels=ai-task&per_page=100") for i in page]
     for issue in issues:
-        if issue.get("pull_request") or issue.get("user", {}).get("login", "").lower() != policy.OWNER:
+        if issue.get("pull_request") or not policy.trusted_issue_author(
+                issue.get("user", {}).get("login", "")):
             continue
         number = issue["number"]
         owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
