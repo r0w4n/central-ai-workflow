@@ -137,6 +137,17 @@ class ObligationDiscovery(unittest.TestCase):
         self.assertEqual(rows(liveness.audit(observation(issues=[stale])))[
             "issue:r0w4n/Rudiment:221"]["state"], "stalled")
 
+    def test_owner_assigned_issue_is_a_hold_not_an_obligation(self):
+        issue = {"number": 221, "state": "open", "labels": [{"name": "ai-task"}],
+                 "assignees": [{"login": "r0w4n"}],
+                 "created_at": at(120), "updated_at": at(5)}
+        report = liveness.audit(observation(issues=[issue]))
+        self.assertNotIn("issue:r0w4n/Rudiment:221", rows(report))
+        # A bot assignee is not an owner hold.
+        bot = {**issue, "assignees": [{"login": "github-actions[bot]"}]}
+        self.assertIn("issue:r0w4n/Rudiment:221",
+                      rows(liveness.audit(observation(issues=[bot]))))
+
     def test_ordinary_unmanaged_work_is_not_an_ai_task(self):
         report = liveness.audit(observation(prs=[pr(login="someone", user_type="User")]))
         self.assertEqual(report["obligations"], [])

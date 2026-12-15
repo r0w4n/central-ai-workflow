@@ -562,6 +562,14 @@ def project_issues(observation, now, thresholds, prs):
         if issue.get("state") != "open" or "ai-task" not in labels_of(issue) \
                 or type(number) is not int:
             continue
+        # An issue assigned to the repository owner is an explicit hold: the
+        # automation has no obligation to start or advance it. A bot assignee
+        # is not such a hold.
+        owner = (observation.get("owner") or "").lower()
+        assignees = [((row or {}).get("login") or "").lower()
+                     for row in issue.get("assignees") or []]
+        if owner and owner in assignees:
+            continue
         obligation_id = f"issue:{observation['repository']}:{number}"
         # Any open PR that names the issue, not only the canonical ai/ branch,
         # is evidence of work in progress. A reference is not an execution
