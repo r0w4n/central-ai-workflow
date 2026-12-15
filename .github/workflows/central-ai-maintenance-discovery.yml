@@ -51,9 +51,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.event.workflow_run.html_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, inputs.run_id) }}
+          DISCOVERY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           python3 scripts/central-maintenance/discover.py \
             --report watchdog/report.json \
             --run-url "${RUN_URL}" \
+            --discovery-run-url "${DISCOVERY_RUN_URL}" \
             --apply

@@ -28,10 +28,35 @@ def node(number, title=None, body="Details", labels=("ai-task",), blocked=(),
             "blockedBy": {"nodes": [{"number": n, "state": s} for n, s in blocked]}}
 
 
+EVIDENCE_RUNS = {
+    111: {"name": "Central AI liveness", "conclusion": "success",
+          "head_branch": "main", "created_at": "2026-12-14T11:00:00Z",
+          "updated_at": "2026-12-14T11:05:00Z"},
+    222: {"name": "Central AI maintenance discovery", "conclusion": "success",
+          "head_branch": "main", "created_at": "2026-12-14T11:25:00Z",
+          "updated_at": "2026-12-14T11:35:00Z"},
+}
+
+
+def evidence_issue(created="2026-12-14T11:30:00Z"):
+    return {"number": 9, "title": "[P1] delivery liveness: pr x", "state": "OPEN",
+            "createdAt": created,
+            "body": "\n".join([
+                "<!-- central-ai-maintenance-evidence v=1 fingerprint=" + "a" * 64 +
+                " source=delivery-watchdog -->",
+                "- Evidence run: https://github.com/r0w4n/central-ai-workflow/actions/runs/111",
+                "- Discovery run: https://github.com/r0w4n/central-ai-workflow/actions/runs/222",
+                ""]),
+            "author": {"login": "github-actions[bot]"},
+            "labels": {"nodes": []}, "assignees": {"nodes": []},
+            "blockedBy": {"nodes": []}}
+
+
 class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
-                 dispatch_error=False, always_more=False):
+                 dispatch_error=False, always_more=False, runs=None):
         self.issues = issues
+        self.runs = runs or {}
         self.branches = list(branches)
         self.prs = list(prs)
         self.comments = comments or {}
@@ -68,6 +93,9 @@ class FakeRunner:
             return ""
         if args[:3] == ["api", "--method", "DELETE"]:
             return ""
+        if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/actions/runs/[0-9]+", args[1]):
+            number = int(args[1].rsplit("/", 1)[1])
+            return json.dumps(self.runs.get(number, {}))
         if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/[0-9]+", args[1]):
             number = int(args[1].rsplit("/", 1)[1])
             source = next(entry for entry in self.issues if entry["number"] == number)
@@ -173,6 +201,27 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(len(runner.label_posts), 1)
         dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
         self.assertIn("admission_comment_id=555", dispatch)
+
+    def test_evidence_issue_is_admitted_from_verified_runs(self):
+        runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [9])
+
+    def test_evidence_issue_outside_the_run_window_or_untrusted_is_rejected(self):
+        cases = (
+            (evidence_issue(created="2026-12-14T12:30:00Z"), EVIDENCE_RUNS),
+            (evidence_issue(), {**EVIDENCE_RUNS,
+                                222: {**EVIDENCE_RUNS[222], "conclusion": "failure"}}),
+            (evidence_issue(), {**EVIDENCE_RUNS,
+                                111: {**EVIDENCE_RUNS[111], "name": "Other workflow"}}),
+            ({**evidence_issue(), "title": "[P3] low"}, EVIDENCE_RUNS),
+            ({**evidence_issue(), "author": {"login": "someone"}}, EVIDENCE_RUNS),
+        )
+        for issue, runs in cases:
+            with self.subTest(issue=issue["title"]):
+                decision = scheduler.run(REPO, NOW, apply=False,
+                                         runner=FakeRunner([issue], runs=runs))
+                self.assertEqual(decision["selected"], [])
 
     def test_unprioritised_or_foreign_issues_are_not_admitted(self):
         runner = FakeRunner([node(1, "plain", labels=()),

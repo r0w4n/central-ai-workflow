@@ -203,6 +203,12 @@ Admission without a per-item owner label:
   duplicate work.
 - Assigned issues, open dependencies, existing AI branches or pull requests,
   active claims and exhausted attempts still hold or skip an item.
+- A trusted evidence issue - authored by `github-actions[bot]`, titled P0-P2,
+  carrying a maintenance-evidence marker and links to successful default-branch
+  runs of the liveness audit and of the discovery workflow in this repository,
+  and created inside the discovery run's window - is admitted as
+  `trusted-evidence`. Issue text alone confers nothing; the recorded runs are
+  re-read from GitHub.
 - The daily admission budget and per-snapshot attempt budget bound the loop.
 
 Admissions are also capped across issues per rolling day
