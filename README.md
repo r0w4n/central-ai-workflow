@@ -578,6 +578,17 @@ after validating a model and adding it to `allowed_model`. The reviewer must
 also permit any newly approved model. Runner sizing remains independent of model selection.
 The draft PR records complexity, model, and central automation SHA.
 
+## Deployment completion boundary
+
+A consumer may declare `{"mode":"deployment-required","environment":"production"}`
+in `COMPLETION_POLICY`; the default `merge-only` completes at protected merge.
+For deployment-required delivery, a merged issue stays open as
+`merged/awaiting-deployment` until GitHub deployment evidence proves a
+successful production deployment containing the delivered commit. A verified
+failure opens one deduplicated P0 incident and holds ordinary delivery in the
+affected scope for fix-forward recovery. See
+[deployment-completion.md](docs/deployment-completion.md).
+
 ## Issue lifecycle and manual testing
 
 Applying `ai-task` is the implementation trigger. GitHub's native issue

@@ -1,0 +1,110 @@
+# Deployment completion boundary and fix-forward incidents
+
+This document defines the generic lifecycle policy Central applies after a
+protected merge (issue #240). Central owns the policy and evidence rules; each
+consumer owns how it builds, tests and deploys.
+
+## Per-consumer completion policy
+
+A consumer declares one policy. The default preserves existing behaviour:
+
+```json
+{"mode": "merge-only"}
+{"mode": "deployment-required", "environment": "production"}
+```
+
+`merge-only` completes the issue at a confirmed protected merge.
+`deployment-required` keeps the issue open after merge until a trusted
+production deployment that contains the delivered commit succeeds. The
+environment defaults to `production`; an unknown mode, an unknown field or a
+malformed environment fails closed rather than silently degrading to
+merge-only.
+
+The merge gate reads the policy from `COMPLETION_POLICY` (decoded JSON) in
+`scripts/adversarial-review/merge.py`. The pure policy and evidence logic is
+`scripts/adversarial-review/deployment.py`; the consumer's caller workflow is
+the only place its project-specific policy should be configured.
+
+## Trusted evidence and lineage
+
+Deployment evidence is GitHub's native Deployments API, not a workflow
+conclusion or a branch name:
+
+- Deployments are filtered by their own `environment` field.
+- Each deployment is correlated with its **newest** status, deduplicated by
+  deployment and status id. Duplicate webhooks therefore cannot change the
+  decision.
+- Attempts are ordered by deployment creation time and then id. The newest
+  attempt is authoritative: a newer failure is never cleared by an older
+  success, while a newer success recovers an older failure.
+- A deployment counts for delivery only when its commit contains every
+  pending delivered commit. The merge gate proves this with GitHub's compare
+  API (`merge_base_commit.sha` equals the delivered commit, or the comparison
+  is identical). A branch name, environment label or stale success is never
+  accepted as lineage.
+- `pending`, `queued`, `in_progress`, `inactive` and unreported attempts are
+  not failures. Cancelled or superseded runs never create a false incident.
+- A failed deployment of unrelated code is not evidence about this delivery
+  and does not block it.
+
+## Lifecycle statuses
+
+| Situation | Issue status | Issue |
+| --- | --- | --- |
+| Merge-only consumer | complete | closes at protected merge |
+| Deployment required, no trusted success | `merged/awaiting-deployment` | stays open |
+| Verified production failure | `blocked` | stays open, P0 incident |
+| Verified successful deployment of the delivered commit | complete | closes exactly once |
+
+The merge gate's squash commit message uses `Closes #n` only for merge-only
+consumers. A deployment-required consumer gets a non-closing reference so the
+merge itself cannot complete the issue. If a native closing keyword from the
+pull-request description still closed the issue, the gate restores it (unless
+an owner deliberately reopened it) until delivery is verified.
+
+## Incidents, holds and recovery
+
+On a verified production failure the merge gate posts **one** deduplicated P0
+incident on the linked issue. The marker is:
+
+```text
+<!-- central-ai-deployment-incident v=1 repo=owner/name env=production sha=<commit> -->
+```
+
+Repeated events or reconciliation reuse that marker instead of opening another
+incident. Ordinary delivery in the affected repository (and any declared
+dependency scope) is held until a verified successful deployment recovers it;
+essential incident remediation and unrelated repositories are exempt. The
+hold, affected-scope and prioritisation decisions are pure functions in
+`deployment.py` (`hold`, `affected_scope`, `prioritise`) so the scheduler can
+consume them without duplicating policy.
+
+Fix-forward is the remediation. No automatic application rollback is performed,
+and Central's separately authorised known-good infrastructure recovery
+(issue #237, `release-recovery.md`) remains intact.
+
+## Compatibility and validation
+
+- Merge-only consumers need no change: the default is merge-only and the
+  existing closure and recovery paths are unchanged.
+- The pure policy is covered by `tests/test_deployment.py` (lineage, stale
+  success, failure, supersession, concurrent attempts, duplicate events,
+  cancellation, recovery, incident deduplication, scoped hold, preemption and
+  merge-only compatibility). Merge-gate integration is covered by
+  `tests/test_adversarial_review_merge.py`.
+
+## Unverified criteria
+
+These are explicitly not claimed:
+
+- No hosted test on an isolated consumer has run yet (successful deploy, stale
+  success, failure, concurrent/superseding deploys, duplicate events,
+  cancellation and recovery). Local deterministic tests do not substitute for
+  it.
+- Multi-issue aggregation is supported and tested in the pure evaluator, but
+  the merge integration evaluates the issue whose merge is being completed;
+  the scheduled closure scan still iterates issues.
+- Scheduler-driven hold release, incident issue creation and P0 preemption are
+  specified as pure decisions but are not yet wired into a caller workflow.
+- Coordination with #239 (recovery) and #243 (lifecycle scenarios) remains
+  open.

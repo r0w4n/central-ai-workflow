@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import review as policy
+import deployment
 import issue_reference
 import issue_contract
 from recovery_policy import assessment_state, pending_handover, trusted
@@ -108,6 +109,25 @@ def patch_issue_closed(endpoint):
         raise policy.ReviewPolicyError(
             "GitHub issue closure request failed; inspect the verified issue before retrying recovery.")
     return json.loads(result.stdout)
+
+
+def patch_issue_reopened(endpoint):
+    """Restore an issue closed prematurely by a native closing keyword."""
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN") or os.environ.get("MERGE_TOKEN") or ""
+    if not token:
+        raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
+    result = subprocess.run(
+        ["gh", "api", endpoint, "-X", "PATCH", "-f", "state=open", "-f", "state_reason=reopened"],
+        env={**os.environ, "GH_TOKEN": token}, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        if re.search(r"\bHTTP (401|403|404)\b", result.stderr):
+            raise ClosureCapabilityUnavailable(ISSUE_PERMISSION_HELP)
+        raise policy.ReviewPolicyError(
+            "GitHub issue reopen request failed; inspect the verified issue before retrying recovery.")
+    issue = json.loads(result.stdout)
+    require(issue.get("state") == "open", "GitHub did not confirm issue reopening")
+    return issue
 
 
 def native_pr():
@@ -325,6 +345,73 @@ def issue_body_digest(body):
     return hashlib.sha256((body or "").encode("utf-8")).hexdigest()
 
 
+def completion_policy():
+    """Explicit per-consumer completion policy; merge-only is the default."""
+    raw = os.environ.get("COMPLETION_POLICY", "")
+    try:
+        value = json.loads(raw) if raw.strip() else None
+    except json.JSONDecodeError as exc:
+        raise ValueError("Completion policy is not valid JSON") from exc
+    return deployment.parse_policy(value)
+
+
+def deployment_lineage(descendant, ancestor):
+    """True only when the deployed commit provably contains the delivered one."""
+    if descendant == ancestor:
+        return True
+    comparison = policy.api(f"{policy.repo()}/compare/{ancestor}...{descendant}")
+    if comparison.get("status") == "identical":
+        return True
+    return (comparison.get("status") == "ahead"
+            and comparison.get("merge_base_commit", {}).get("sha") == ancestor)
+
+
+def deployment_evidence(environment):
+    """Trusted deployment attempts for the configured production environment."""
+    path = f"{policy.repo()}/deployments?environment={quote(environment, safe='')}&per_page=100"
+    rows = [row for page in policy.pages(path) for row in page]
+    statuses = {
+        row["id"]: [s for page in policy.pages(
+            f"{policy.repo()}/deployments/{row['id']}/statuses?per_page=100") for s in page]
+        for row in rows
+    }
+    return deployment.attempts(rows, statuses)
+
+
+def issue_comment(endpoint, body):
+    """Post one trusted incident record with the scoped issue-write credential."""
+    token = os.environ.get("ISSUE_CLOSURE_TOKEN") or os.environ.get("MERGE_TOKEN") or ""
+    require(bool(token), "Issue write capability unavailable")
+    result = subprocess.run(
+        ["gh", "api", endpoint, "-X", "POST", "-f", "body=" + body],
+        env={**os.environ, "GH_TOKEN": token}, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        raise policy.ReviewPolicyError(
+            "GitHub incident comment failed; inspect the verified issue before retrying recovery.")
+    return json.loads(result.stdout)
+
+
+def record_deployment_state(number, decision):
+    """Create one deduplicated P0 incident for a verified production failure."""
+    endpoint = f"{policy.repo()}/issues/{number}"
+    comments = [c for page in policy.pages(endpoint + "/comments?per_page=100") for c in page]
+    incidents = deployment.existing_incidents(comments)
+    action = deployment.incident_action(decision, incidents, os.environ["GITHUB_REPOSITORY"])
+    if action["action"] != "create":
+        return
+    incident = action["incident"]
+    issue_comment(endpoint + "/comments",
+                  deployment.incident_marker(incident) +
+                  "\n### P0 production deployment incident\n\n"
+                  f"Production deployment `{incident['deployment']}` of `{incident['sha']}` "
+                  f"failed for delivered issue(s) "
+                  + ", ".join(f"#{n}" for n in incident["issues"])
+                  + ". Ordinary delivery in this repository is held until a verified "
+                  "successful deployment recovers it. Fix forward; no automatic "
+                  "application rollback is performed.")
+
+
 def delivery_body_digest(p, live_issue):
     """Use the claimed contract for new PRs; preserve legacy PR semantics."""
     claim = issue_contract.marker_from_pr(p.get("body"))
@@ -349,6 +436,25 @@ def complete_issue(p, number, commit, body_digest):
     require(linked_issue_number(current, issue) == number
             and issue["user"]["login"].lower() == policy.OWNER,
             "Issue is not the authorised linked issue")
+    completion = completion_policy()
+    if completion["mode"] == "deployment-required":
+        events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
+        require(not any(e.get("event") == "reopened"
+                        and (e.get("created_at") or "") >= current["merged_at"] for e in events),
+                "Issue was deliberately reopened after merge")
+        decision = deployment.evaluate(
+            completion, [{"commit": commit, "issue": number}],
+            deployment_evidence(completion["environment"]), deployment_lineage)
+        state = deployment.issue_state(completion, decision)
+        if state != "complete":
+            if decision["state"] == "failed":
+                record_deployment_state(number, decision)
+            if issue["state"] == "closed":
+                # A native closing keyword must not complete a
+                # deployment-required issue; restore it until delivery is
+                # verified. A deliberate reopen above is never overridden.
+                issue = patch_issue_reopened(endpoint)
+            return f"{state}: {decision['reason']}"
     if issue["state"] == "closed":
         return "already closed"
     if os.environ.get("NATIVE_CLOSURE_GRACE") == "true":
@@ -427,7 +533,9 @@ def merge_candidate():
               + f"<!-- central-ai-issue-close issue={linked} body={digest_body} -->")
     answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
                      "-f", "sha=" + sha, "-f", "merge_method=squash",
-                     "-f", f"commit_message=Closes #{linked}")
+                     "-f", "commit_message=" + (
+                         f"Closes #{linked}" if completion_policy()["mode"] == "merge-only"
+                         else f"Delivers #{linked}; closes after verified deployment"))
     require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
             "GitHub did not confirm the merge")
     return answer["sha"], sha, base, p, linked, digest_body

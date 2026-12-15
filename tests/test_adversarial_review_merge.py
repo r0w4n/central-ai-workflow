@@ -576,6 +576,56 @@ class MergeGateTests(unittest.TestCase):
             report.assert_called_once_with("checks", "CI pending")
             api.assert_not_called()
 
+    def test_deployment_completion_boundary(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        dep = {"id": 7, "sha": "d" * 40, "environment": "production",
+               "created_at": "2026-12-06T20:00:00Z"}
+        status = {"id": 70, "state": "success", "created_at": "2026-12-06T20:01:00Z"}
+        ahead = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        policy = {"COMPLETION_POLICY": '{"mode":"deployment-required"}',
+                  "ISSUE_CLOSURE_TOKEN": "closure-only"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead, closed]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]], [[]]]), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, json.dumps(closed), "")):
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "closed as completed")
+        # A stale success that predates the delivered commit keeps the issue
+        # open with an explicit status and performs no closure write.
+        behind = {"status": "behind", "merge_base_commit": {"sha": BASE}}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, behind]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[status]]]), \
+             patch.object(merge, "patch_issue_closed") as close:
+            result = merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
+            self.assertTrue(result.startswith("merged/awaiting-deployment"))
+            close.assert_not_called()
+        # A verified failure opens one P0 incident and never closes the issue.
+        failed = {**status, "id": 71, "state": "failure"}
+        incident = {"id": 90, "body": merge.deployment.incident_marker(
+            {"repository": ENV["GITHUB_REPOSITORY"], "environment": "production",
+             "sha": "d" * 40}) + "\n### P0 production deployment incident"}
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[failed]], [[]]]), \
+             patch.object(merge, "issue_comment") as comment, \
+             patch.object(merge, "patch_issue_closed") as close:
+            result = merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
+            self.assertTrue(result.startswith("blocked"))
+            comment.assert_called_once()
+            close.assert_not_called()
+        with patch.dict(os.environ, policy), \
+             patch.object(review, "api", side_effect=[merged, repo, issue, ahead]), \
+             patch.object(review, "pages", side_effect=[[[]], [[dep]], [[failed]], [[incident]]]), \
+             patch.object(merge, "issue_comment") as comment:
+            merge.complete_issue(PR, 3, COMMIT, merge.issue_body_digest("spec"))
+            comment.assert_not_called()
+
     def test_trust_boundary_requires_current_owner_approval(self):
         files = [[{"filename": ".github/workflows/central-ai-task.yml"},
                   {"filename": "docs/readme.md"}]]
