@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
 from urllib.parse import quote
 
 import review as policy
@@ -266,6 +268,48 @@ def human_veto(p):
         raise MergeDeclined("human-veto", "Outstanding human change request")
 
 
+TRUST_PATHS = Path(__file__).resolve().parents[2] / ".github/maintenance-trust-paths.txt"
+
+
+def trust_patterns(text=None):
+    """Glob patterns for the maintenance authority boundary, from trusted main."""
+    if text is None:
+        text = TRUST_PATHS.read_text(encoding="utf-8")
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def changed_files(p):
+    return [row.get("filename") or "" for page in
+            policy.pages(f"{policy.repo()}/pulls/{p['number']}/files?per_page=100")
+            for row in page]
+
+
+def owner_approval(p, sha):
+    """True only for the owner's latest review state approving this exact head."""
+    rows = [r for page in policy.pages(f"{policy.repo()}/pulls/{p['number']}/reviews?per_page=100")
+            for r in page]
+    latest = None
+    for row in sorted(rows, key=lambda r: r.get("id", 0)):
+        user = row.get("user") or {}
+        if ((user.get("login") or "").lower() == policy.OWNER
+                and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")):
+            latest = row
+    return bool(latest and latest.get("state") == "APPROVED"
+                and latest.get("commit_id") == sha)
+
+
+def assert_trust_boundary(p, sha):
+    """A candidate may not change its own authority without the owner's approval."""
+    touched = sorted(path for path in changed_files(p)
+                     if any(fnmatchcase(path, pattern) for pattern in trust_patterns()))
+    if touched and not owner_approval(p, sha):
+        raise MergeDeclined(
+            "trust-boundary",
+            "Maintenance trust-boundary paths changed without a current owner "
+            "approval on the reviewed head: " + ", ".join(touched[:5]))
+
+
 
 def linked_issue_number(p, issue):
     """Use the reviewed same-repository branch and issue, never arbitrary PR text."""
@@ -348,6 +392,7 @@ def merge_candidate():
             and comparison.get("merge_base_commit", {}).get("sha") == base):
         raise MergeDeferred("base", "Reviewed head does not contain the reviewed base")
     human_veto(p)
+    assert_trust_boundary(p, sha)
     native = native_pr()
     check_native(native, sha, base)
     native_strict_checks(native, required)
@@ -359,6 +404,7 @@ def merge_candidate():
     if not policy.required_checks_green(sha, required):
         raise MergeDeferred("checks", "Mandatory CI changed before merge")
     human_veto(p)
+    assert_trust_boundary(p, sha)
     comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
     if not (comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
             and comparison.get("merge_base_commit", {}).get("sha") == base):
