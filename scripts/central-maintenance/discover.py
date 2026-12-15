@@ -87,12 +87,15 @@ def findings(report):
     return sorted(rows, key=lambda row: (row["kind"] != "obligation", row["fingerprint"]))
 
 
-def body(row, run_url, repository):
+def body(row, run_url, repository, discovery_run_url=""):
     marker_line = (f"<!-- central-ai-maintenance-evidence v=1 fingerprint={row['fingerprint']} "
                    f"source={SOURCE} -->")
     lines = [marker_line, "## Delivery liveness finding", "",
              f"- Repository: `{repository}`",
-             f"- Evidence run: {run_url}",
+             f"- Evidence run: {run_url}"]
+    if discovery_run_url:
+        lines.append(f"- Discovery run: {discovery_run_url}")
+    lines += [
              f"- Obligation: `{row['identity']}` ({row['kind']})",
              f"- State: `{row['state']}`",
              f"- Owner of the next action: `{row['owner'] or 'unknown'}`",
@@ -135,13 +138,14 @@ def plan(rows, known):
     return actions
 
 
-def apply(actions, repository, run_url, runner):
+def apply(actions, repository, run_url, runner, discovery_run_url=""):
     created = []
     for entry in actions:
         if entry["action"] != "create":
             continue
         payload = json.dumps({"title": entry["row"]["title"],
-                              "body": body(entry["row"], run_url, repository)})
+                              "body": body(entry["row"], run_url, repository,
+                                           discovery_run_url)})
         issue = json.loads(runner(
             ["api", f"repos/{repository}/issues", "-X", "POST", "--input", "-"],
             payload) or "null")
@@ -162,6 +166,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", required=True)
     parser.add_argument("--run-url", required=True)
+    parser.add_argument("--discovery-run-url", default="")
     parser.add_argument("--repository", default="")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
@@ -179,7 +184,8 @@ def main(argv=None):
           f"reuse={sum(1 for e in actions if e['action'] == 'reuse')} "
           f"deferred={sum(1 for e in actions if e['action'] == 'deferred')}")
     if args.apply:
-        created = apply(actions, repository, args.run_url, gh)
+        created = apply(actions, repository, args.run_url, gh,
+                        args.discovery_run_url)
         print("created=" + ",".join(str(number) for number in created))
     return 0
 
