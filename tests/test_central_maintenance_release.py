@@ -32,6 +32,12 @@ class KnownGoodRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pin"):
             release.verify("known-good/x", GOOD, OTHER, OTHER, True)
 
+    def test_recovery_workflow_verifies_the_dispatched_run(self):
+        workflow = (ROOT / ".github/workflows/central-ai-recovery.yml").read_text()
+        self.assertIn("steps.verify.outputs.ref_sha", workflow)
+        self.assertIn('gh run list --repo "${GITHUB_REPOSITORY}"', workflow)
+        self.assertIn("Known-good scheduler did not execute", workflow)
+
     def test_release_must_be_an_ancestor_of_main(self):
         with self.assertRaisesRegex(ValueError, "ancestor"):
             release.verify("known-good/x", GOOD, GOOD, OTHER, False)
