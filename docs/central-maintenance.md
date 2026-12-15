@@ -280,7 +280,9 @@ provide this evidence; this bootstrap adds no second state store.
 ### Owner controls
 
 - **Hold one issue:** assign it to yourself (the scheduler skips assigned issues),
-  or apply `ai-no-merge` to hold merging only.
+  or apply `ai-no-merge` to hold merging only. The merge gate re-reads the hold
+  immediately before merging, so one added after review still prevents delivery;
+  remove it only when delivery is intended.
 - **Veto:** close the pull request or issue, or remove `ai-task`.
 - **Pause autonomous admission:** set the `CENTRAL_MAINTENANCE_ENABLED` repository
   variable to `false`. Existing runs and pull requests are unaffected.
