@@ -106,8 +106,10 @@ obligation: losing a separate registration event cannot erase that work.
   existing 15-minute grace, then uses a **new** reservation. A failed/incomplete
   read-only worker follows the same budget.
 - The reservation records a base-independent work signature (PR source/diff +
-  owner requirements + review policy) and its scope (requirements + policy).
-  Attempts are counted per review episode. An accepted independent verdict
+  owner requirements) and its scope (requirements). A merged Central policy
+  revision does not reset either, so an escalation stays terminal for the same
+  source snapshot. Attempts are counted per review episode. An accepted
+  independent verdict
   closes the episode that preceded it even when handover or merge is later
   deferred, so a subsequent base/head synchronisation starts the appropriate
   fresh review lifecycle at attempt one instead of inheriting the closed
@@ -116,16 +118,17 @@ obligation: losing a separate registration event cannot erase that work.
   interruption) allow three; stale or unclassified failures allow three or two
   respectively. A base advance, an empty/no-op revision or a duplicate event
   does not reset attempts while the episode is open.
-- A separate global safety limit caps one scope (requirements + policy) at six
+- A separate global safety limit caps one scope (requirements) at six
   automatic attempts across every episode and source revision. It is not reset
-  by an accepted verdict, a base advance, an empty/no-op revision or a
-  duplicate event, so cosmetic revisions and base churn cannot restart the
-  loop indefinitely.
+  by an accepted verdict, a base advance, an empty/no-op revision, a duplicate
+  event or a Central policy revision, so cosmetic revisions and base churn
+  cannot restart the loop indefinitely.
 - Exhaustion of either limit publishes one terminal escalation naming the
   stage, failure class, episode attempts, scope attempts, evidence link, the
   limit that stopped it and the smallest next step. It is keyed by the work
   signature (or scope, for the circuit breaker), so later automatic events are
-  no-ops until the source, requirements or policy actually change. A cached
+  no-ops until the source or requirements actually change; a merged Central
+  policy revision alone does not revive an escalated chain. A cached
   work-state escalation is revalidated against the live budget: an accepted
   verdict that closed the episode also clears the stop, while the scope safety
   stop remains terminal. An owner `/ai review` remains an explicit, auditable

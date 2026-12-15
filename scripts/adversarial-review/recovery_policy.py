@@ -72,15 +72,17 @@ def clean(text):
 def work_identity(tree, context, policy):
     """Stable identity of the reviewed work, independent of the base commit.
 
-    The signature changes only when the reviewed source, the owner
-    requirements or the review policy changes. A base advance, an empty
-    revision or a duplicate event cannot reset the durable budget.
+    The signature changes only when the reviewed source or the owner
+    requirements change. A base advance, an empty revision, a duplicate event
+    or a merged Central policy revision cannot reset the durable budget or
+    revive an escalated chain. ``policy`` remains validated because callers
+    must still supply the immutable Central revision they reviewed under.
     """
     if not (re.fullmatch(rf"(?:{SHA}|{DIGEST})", tree or "") and re.fullmatch(DIGEST, context or "")
             and re.fullmatch(SHA, policy or "")):
         return None
-    signature = hashlib.sha256(("v1\0" + tree + "\0" + context + "\0" + policy).encode()).hexdigest()
-    scope = hashlib.sha256(("v1\0" + context + "\0" + policy).encode()).hexdigest()
+    signature = hashlib.sha256(("v2\0" + tree + "\0" + context).encode()).hexdigest()
+    scope = hashlib.sha256(("v2\0" + context).encode()).hexdigest()
     return {"signature": signature, "scope": scope}
 
 
@@ -452,16 +454,16 @@ def escalation(head, base, work, state, reason, abandoned=False):
         next_step = NEXT_STEP.get(kind, NEXT_STEP["unknown"])
     if abandoned:
         stopped = (f"Automatic recovery stopped on an ambiguous revision handoff; "
-                   f"{state['total']} automatic attempt(s) for this requirements and policy scope.")
+                   f"{state['total']} automatic attempt(s) for this requirements scope.")
     elif reason == "scope":
-        stopped = (f"Automatic recovery stopped by the requirements and policy scope "
+        stopped = (f"Automatic recovery stopped by the requirements scope "
                    f"safety limit after {state['total']} automatic attempt(s) across all review episodes.")
     else:
         stopped = (f"Automatic recovery stopped for this review episode after "
                    f"{state['used']} of {state['limit']} attempt(s); "
-                   f"{state['total']} automatic attempt(s) for this requirements and policy scope.")
+                   f"{state['total']} automatic attempt(s) for this requirements scope.")
     limit = ("ambiguous revision handoff" if abandoned else
-             "requirements and policy scope safety cap" if reason == "scope" else
+             "requirements scope safety cap" if reason == "scope" else
              "review episode attempt limit")
     lines = [
         marker,
@@ -476,12 +478,12 @@ def escalation(head, base, work, state, reason, abandoned=False):
     if evidence.startswith("https://github.com/"):
         lines.append(f"- Evidence: {evidence}")
     if work:
-        lines.append(f"- Work state: `{signature[:12]}` (PR source, requirements and policy)")
+        lines.append(f"- Work state: `{signature[:12]}` (PR source and requirements)")
     lines += [
         f"- Smallest next step: {next_step}",
         "",
         f"The PR was not merged. No further automatic review starts for "
-        f"{'this requirements and policy scope' if reason == 'scope' else 'this work state'} "
+        f"{'this requirements scope' if reason == 'scope' else 'this work state'} "
         "until it changes or an accepted verdict closes this episode. "
         "Change the source or issue contract, or post `/ai review` to retry explicitly.",
     ]
