@@ -62,8 +62,12 @@ statically linted.
 Hosted on 2026-12-15: `known-good/2026-12-15` was created at `75b6007`, the
 `CENTRAL_KNOWN_GOOD_SHA` pin set to the same commit, a tag ruleset created, and
 recovery run 49502632395 verified the authority and dispatched the scheduler at
-the tag. The dispatched scheduler run 49502676619 **skipped** because the
-scheduler job only runs from the default branch. The known-good execution path
-is therefore not yet end to end: ref propagation through the scheduler, task and
-review callers still needs a reviewed change, and hosted recovery must be
-demonstrated again after it. Do not claim hosted recovery until then.
+the tag. That scheduler run (49502676619) skipped because it only ran from the
+default branch. After #267, `known-good/2026-12-15b` was created at `b72d058`,
+the pin updated, and recovery run 49506073401 dispatched the scheduler again:
+run 49506101470 **executed** at the pinned tag with the pin verified and
+selected nothing (no eligible work).
+
+Still not proven: recovery from an actually defective release and a recovered
+delivery completing end to end. Do not claim that without an isolated
+environment demonstration.
