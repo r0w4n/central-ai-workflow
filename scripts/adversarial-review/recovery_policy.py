@@ -69,19 +69,36 @@ def clean(text):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
 
 
-def work_identity(tree, context, policy):
+def work_identity(tree, context, policy, legacy_policy=None):
     """Stable identity of the reviewed work, independent of the base commit.
 
     The signature changes only when the reviewed source, the owner
     requirements or the review policy changes. A base advance, an empty
-    revision or a duplicate event cannot reset the durable budget.
+    revision or a duplicate event cannot reset the durable budget. When a
+    verified policy identity replaces the raw Central SHA, the previous
+    SHA-scoped budget remains attributable through ``legacy_policy``.
     """
     if not (re.fullmatch(rf"(?:{SHA}|{DIGEST})", tree or "") and re.fullmatch(DIGEST, context or "")
-            and re.fullmatch(SHA, policy or "")):
+            and re.fullmatch(rf"(?:{SHA}|{DIGEST})", policy or "")):
         return None
     signature = hashlib.sha256(("v1\0" + tree + "\0" + context + "\0" + policy).encode()).hexdigest()
     scope = hashlib.sha256(("v1\0" + context + "\0" + policy).encode()).hexdigest()
-    return {"signature": signature, "scope": scope}
+    work = {"signature": signature, "scope": scope}
+    if legacy_policy and legacy_policy != policy:
+        legacy = work_identity(tree, context, legacy_policy)
+        if legacy:
+            work["legacy_signature"], work["legacy_scope"] = legacy["signature"], legacy["scope"]
+    return work
+
+
+def signatures(work):
+    return {value for value in ((work or {}).get("signature"),
+                                (work or {}).get("legacy_signature")) if value}
+
+
+def scopes(work):
+    return {value for value in ((work or {}).get("scope"),
+                                (work or {}).get("legacy_scope")) if value}
 
 
 FAILURE_LINE = re.compile(r"^Review validation failed at ([^.\n]{1,300})", re.M)
@@ -210,12 +227,13 @@ def pending_handover(p, comments):
     return max(records, key=lambda row: row[0])[1] if records else None
 
 
-def assessment_state(p, comments, record, current_policy, *, historical=False):
+def assessment_state(p, comments, record, current_policy, *, historical=False,
+                     current_identity=None):
     """Historical lookup is only for detecting stale obligations, never delivery."""
     endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
     latest = (assessments.latest(comments, endpoint, claim=record["claim"]) if historical
               else assessments.latest(comments, endpoint))
-    return assessments.passing_state(latest, record, current_policy)
+    return assessments.passing_state(latest, record, current_policy, current_identity)
 
 
 def verify_origin(p, event, env, reservation):
@@ -269,7 +287,7 @@ def clarification_terminal(rows, head):
     return False
 
 
-def terminal_evidence(comments, p, current_policy=None):
+def terminal_evidence(comments, p, current_policy=None, current_identity=None):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed)."""
     rows = [c for c in comments if trusted(c, p)]
@@ -281,7 +299,8 @@ def terminal_evidence(comments, p, current_policy=None):
     # Only a matching parsed assessment proves this specific invalidation.
     record = pending_handover(p, rows) if current_policy else None
     stale_claim = (int(record["claim"]) if record and
-                   assessment_state(p, rows, record, current_policy, historical=True) == "stale-policy" else 0)
+                   assessment_state(p, rows, record, current_policy, historical=True,
+                                    current_identity=current_identity) == "stale-policy" else 0)
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
     # snapshot; they cannot suppress review after subsequent commits.
@@ -396,6 +415,11 @@ def budget(comments, p, work):
         if scope:
             if marker_scope == scope:
                 key = marker_signature
+            elif (work.get("legacy_scope") and marker_scope == work["legacy_scope"]
+                  and marker_signature == work.get("legacy_signature")):
+                # The same work recorded before the policy identity replaced
+                # the raw Central SHA keeps its durable budget.
+                key = signature
             elif not marker_scope and m[3] == head and m[4] == base:
                 # A pre-upgrade reservation for this exact snapshot belongs to
                 # the current work state; it cannot be attributed more widely.
@@ -488,7 +512,8 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
-def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None):
+def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
+           current_identity=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -506,14 +531,14 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         # revalidated against the live budget below: an accepted verdict closes
         # its episode, so the cached stop must not outlive the exhausted state.
         if m[5] == "scope":
-            if work and scope and m[4] == scope:
+            if work and scope and m[4] in scopes(work):
                 return "escalated", 0
         elif m[5] == "handoff":
-            if work and signature and m[3] == signature:
+            if work and signature and m[3] in signatures(work):
                 return "escalated", 0
         elif not m[3] and m.groups()[:2] == (head, base):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p, current_policy)
+    terminal = terminal_evidence(rows, p, current_policy, current_identity)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":
@@ -549,7 +574,7 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         if episode(c["id"], accepted) != current_episode:
             continue
         if work:
-            if m[5] == signature or (not m[5] and m[3] == head and m[4] == base):
+            if m[5] in signatures(work) or (not m[5] and m[3] == head and m[4] == base):
                 current.append(c)
         elif m[3] == head and m[4] == base:
             current.append(c)
@@ -562,7 +587,7 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
                  if work else state["used"] >= MAX_ATTEMPTS)
     if (exhausted and work and signature and exhaustion_reason(state) == "signature"
             and any((m := ESCALATION.fullmatch(first(c))) and m[5] == "signature"
-                    and m[3] == signature for c in rows)):
+                    and m[3] in signatures(work) for c in rows)):
         return "escalated", 0
     if exhausted:
         return "exhausted", state["used"]

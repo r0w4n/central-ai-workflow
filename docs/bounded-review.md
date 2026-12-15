@@ -191,23 +191,34 @@ mergeability, and the trusted direct merge gate remains authoritative.
 
 ### Central revision changes and review recovery
 
-The immutable Central workflow SHA remains the conservative policy identity.
-A passing assessment from another SHA cannot authorise handover or merge.
-When a trusted, parsed passing assessment is bound to the exact pending
-handover and consumer snapshot but its Central SHA differs, reconciliation
-classifies it as stale policy, not a permanent terminal verdict. The existing
-bounded recovery reservation and episode budget allow a new independent review;
-handover discovery skips the stale record. A later incomplete review does not
-hide the historical stale assessment; only the latest current assessment can
-authorise delivery. An unknown or unparseable assessment
+The immutable Central workflow SHA remains recorded as provenance on every
+assessment. A separate review-policy identity covers the complete review-policy
+closure: the review engine, the workflow prompt and validation that consume it,
+the reviewer configuration, and the helper scripts the engine invokes. The
+identity is a content digest over that closure; a Central revision that changes
+only documentation, tests or unrelated scripts therefore does not invalidate
+acceptance evidence, while any change to a policy input does.
+
+A passing assessment from another SHA is accepted only when its recorded policy
+identity equals the current verified identity. When the closure is incomplete or
+unreadable the identity is unknown and the code falls back to the exact Central
+SHA, never to partial evidence. When a trusted, parsed passing assessment is
+bound to the exact pending handover and consumer snapshot but its Central SHA
+differs, reconciliation classifies it as stale policy, not a permanent terminal
+verdict. The existing bounded recovery reservation and episode budget allow a
+new independent review; handover discovery skips the stale record. A later
+incomplete review does not hide the historical stale assessment; only the latest
+current assessment can authorise delivery. An unknown or unparseable assessment
 does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
 
-A narrower compatibility fingerprint is deliberately deferred: proving all
-review-policy inputs and their transitive trusted dependencies are equivalent
-is necessary before accepting evidence from different workflow revisions.
-No native mergeability or required-check protection is relaxed.
+Recovery budget is scoped by the same policy identity, so an unrelated Central
+deployment does not reset attempts. Reservations and escalations written before
+the identity existed remain attributable through their recorded Central SHA for
+the same work state. A relevant policy change creates a new scope and invalidates
+the affected evidence. No native mergeability or required-check protection is
+relaxed.
 
 The merge stage records a successful delivery only when the native merge API
 confirms the merge. A successful workflow exit following a deferral, decline

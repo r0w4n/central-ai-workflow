@@ -61,12 +61,14 @@ def engineering(p, comments):
     os.environ["MERGE_RECOVERY"] = "true"
     os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
     latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
-    state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"])
+    identity = review.policy_identity()
+    state = assessments.passing_state(latest, record, os.environ["CENTRAL_SHA"], identity)
     if state == "stale-policy" or assessment_state(
-            p, comments, record, os.environ["CENTRAL_SHA"], historical=True) == "stale-policy":
+            p, comments, record, os.environ["CENTRAL_SHA"], historical=True,
+            current_identity=identity) == "stale-policy":
         if (latest and latest.get("claim") != record["claim"]
                 and latest.get("head") == record["head"] and latest.get("base") == record["base"]
-                and latest.get("policy") == os.environ["CENTRAL_SHA"]):
+                and assessments.compatible(latest, os.environ["CENTRAL_SHA"], identity)):
             if any(row.get("status") == review.CLARIFICATION_STATUS for row in latest.get("criteria", [])):
                 return "failure", "Owner clarification required for acceptance criteria", None
             if latest.get("verdict") == "changes_required":

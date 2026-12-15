@@ -29,7 +29,8 @@ def candidates():
         comments = comments_for(p)
         metadata = pending_handover(p, comments)
         if metadata and assessment_state(
-                p, comments, metadata, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
+                p, comments, metadata, os.environ.get("CENTRAL_SHA"), historical=True,
+                current_identity=review.policy_identity()) == "stale-policy":
             continue  # The review reconciler owns the fresh-review obligation.
         if metadata and (p.get("draft") or metadata["merge"] == "1"):
             found.append(p["number"])
@@ -76,7 +77,8 @@ def recover():
                   f"{p['head']['sha']}; nothing to recover")
             return
         review.require(False, "No trusted pending handover for current snapshot")
-    if assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
+    if assessment_state(p, rows, metadata, os.environ.get("CENTRAL_SHA"), historical=True,
+                        current_identity=review.policy_identity()) == "stale-policy":
         print("Central review policy changed; fresh independent review required")
         return
     os.environ.update({
@@ -139,7 +141,8 @@ def handover():
     review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
                    "Owner requirements or PR discussion changed after independent review")
     record = {"claim": claim_id, "head": sha, "base": base, "digest": digest}
-    review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA")) == "current",
+    review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA"),
+                                   current_identity=review.policy_identity()) == "current",
                    "Trusted current acceptance record is missing or stale")
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
                    "Required checks changed after final review")

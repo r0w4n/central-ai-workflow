@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from pathlib import Path
 
 # v1 rows carried only a content-derived id. v2 keeps the content-derived id as
 # `derived_id` and adds a stable `id` that survives faithful rewording or a
@@ -20,6 +21,92 @@ TOP_LEVEL_KEYS = {"criteria", "tree", "verdict", "coverage", "findings", "findin
                   "changed_files", "chain_ready", "impact", "telemetry"}
 STATUSES = ("met", "unmet", "unverified", "advisory", "manual_required",
             "owner_clarification_required")
+
+# The complete review-policy closure: the review engine, the workflow prompt and
+# validation that consume it, the configuration that selects the reviewer, and
+# the helpers the engine invokes. A Central revision that touches none of these
+# cannot change how evidence is produced or accepted. Directories are hashed
+# recursively so a new engine module cannot be omitted by forgetting to list it.
+POLICY_IDENTITY_VERSION = "v1"
+POLICY_DIRECTORIES = (
+    "scripts/adversarial-review",
+    ".github/actions/delivery-status",
+)
+POLICY_FILES = (
+    ".github/workflows/adversarial-review.yml",
+    ".github/workflows/bounded-review.yml",
+    ".github/workflows/reconcile-review.yml",
+    "config/review-models.conf",
+    "scripts/delivery-report/delivery-status.sh",
+    "scripts/delivery-report/report.py",
+    "scripts/opencode-ai-task/observe-events.py",
+    "scripts/opencode-ai-task/select-review-model.sh",
+)
+IDENTITY = re.compile(r"[0-9a-f]{64}")
+
+
+def _policy_paths(root):
+    paths = []
+    for directory in POLICY_DIRECTORIES:
+        base = root / directory
+        if not base.is_dir():
+            return None
+        found = sorted(p for p in base.rglob("*")
+                       if p.is_file() and "__pycache__" not in p.parts)
+        if not found:
+            return None
+        paths.extend(found)
+    for name in POLICY_FILES:
+        path = root / name
+        if not path.is_file():
+            return None
+        paths.append(path)
+    return sorted(set(paths))
+
+
+def review_policy_identity(root=None):
+    """Content identity of every input that can change review acceptance.
+
+    Returns None when the complete closure is unavailable, so callers fall
+    back to the immutable Central SHA instead of accepting partial evidence.
+    The identity is deliberately independent of the execution SHA: a docs,
+    test or unrelated-script revision is not a new review policy.
+    """
+    try:
+        root = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+        paths = _policy_paths(root)
+        if not paths:
+            return None
+        digest = hashlib.sha256((POLICY_IDENTITY_VERSION + "\0").encode())
+        for path in paths:
+            relative = path.relative_to(root).as_posix()
+            digest.update(relative.encode() + b"\0" +
+                          hashlib.sha256(path.read_bytes()).hexdigest().encode() + b"\n")
+        return digest.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def stored_identity(record):
+    """The policy identity recorded with immutable acceptance evidence."""
+    telemetry = (record or {}).get("telemetry")
+    value = telemetry.get("policy_identity") if isinstance(telemetry, dict) else None
+    return value if isinstance(value, str) and IDENTITY.fullmatch(value) else None
+
+
+def compatible(record, current_policy, current_identity=None):
+    """Evidence is current for the exact provenance SHA or the verified policy.
+
+    An unknown or partial identity never matches: a stale policy must fail
+    closed rather than authorise delivery.
+    """
+    if not record:
+        return False
+    if record.get("policy") == current_policy:
+        return True
+    prior = stored_identity(record)
+    return bool(prior and isinstance(current_identity, str)
+                and IDENTITY.fullmatch(current_identity) and prior == current_identity)
 
 
 class AcceptancePolicyError(ValueError):
@@ -54,7 +141,8 @@ def _ids(label, values, pattern, unique=True):
 
 
 def record(obj, claim, head, base, context, policy, tree, fingerprints,
-           mode="full", counts=None, chain_ready=False, impact=None):
+           mode="full", counts=None, chain_ready=False, impact=None,
+           policy_identity=None):
     rows = []
     for row in obj["requirements"]:
         # Only files whose blobs were read by the trusted API may be used as
@@ -76,6 +164,9 @@ def record(obj, claim, head, base, context, policy, tree, fingerprints,
     _ids("finding", [f["id"] for f in findings], FINDING_ID, unique=False)
     marker = f"<!-- central-ai-assessments v=2 claim={claim} head={head} base={base} context={context} policy={policy} -->"
     telemetry = {"review_mode": mode, "assessment_counts": counts,
+                 "policy_identity": (policy_identity
+                                     if isinstance(policy_identity, str)
+                                     and IDENTITY.fullmatch(policy_identity) else None),
                  "verdict_change_reasons": [r["evidence"][:1000] for r in rows
                                             if "Assessment changed:" in r["evidence"]],
                  "model_invocations": 0 if mode == "incremental" else None,
@@ -166,11 +257,12 @@ def latest(comments, issue_url, claim=None):
     return max(records, key=lambda r: r["id"], default=None)
 
 
-def passing_state(latest, record, current_policy):
+def passing_state(latest, record, current_policy, current_identity=None):
     """Classify parsed, immutable acceptance evidence bound to a passing claim.
 
-    A Central SHA is deliberately the conservative compatibility identity.
-    Unknown or mismatched evidence never authorises delivery.
+    The exact Central SHA is provenance. A verified policy identity may accept
+    the same evidence from a compatible revision, but unknown or mismatched
+    evidence never authorises delivery.
     """
     if (not latest or not record
             or not isinstance(current_policy, str)
@@ -184,7 +276,7 @@ def passing_state(latest, record, current_policy):
             or latest.get("chain_ready") is not True
             or latest.get("verdict") != "pass"):
         return "invalid"
-    return "current" if latest["policy"] == current_policy else "stale-policy"
+    return "current" if compatible(latest, current_policy, current_identity) else "stale-policy"
 
 
 def _changed_text(old, new):
@@ -192,7 +284,8 @@ def _changed_text(old, new):
             or old["source"].strip().casefold() != new["source"].strip().casefold())
 
 
-def transition(previous, current, context, policy, fingerprints=None, head=None):
+def transition(previous, current, context, policy, fingerprints=None, head=None,
+               policy_identity=None):
     """Require complete, explicit reassessment while allowing faithful rewording."""
     if previous is None:
         return {"retained": 0, "reassessed": len(current["requirements"]), "invalidated": 0}
@@ -218,7 +311,7 @@ def transition(previous, current, context, policy, fingerprints=None, head=None)
                         f"Criterion text changed without an explicit 'Criterion updated:' reason: {claimed}")
                 reclassified.add(claimed)
         new[identity] = row
-    if previous["context"] != context or previous["policy"] != policy:
+    if previous["context"] != context or not compatible(previous, policy, policy_identity):
         # A changed issue, owner feedback or policy invalidates every prior
         # assessment. The reviewer must enumerate requirements again.
         return {"retained": 0, "reassessed": len(new), "invalidated": len(old)}
@@ -264,9 +357,9 @@ def transition(previous, current, context, policy, fingerprints=None, head=None)
             "invalidated": len(stale)}
 
 
-def impact(previous, context, policy, fingerprints, head):
+def impact(previous, context, policy, fingerprints, head, policy_identity=None):
     """Conservative evidence reuse; unknown dependencies require full review."""
-    if previous is None or previous["context"] != context or previous["policy"] != policy:
+    if previous is None or previous["context"] != context or not compatible(previous, policy, policy_identity):
         return "full"
     for row in previous["criteria"]:
         if row["head_bound"] and previous["head"] != head:
@@ -276,17 +369,19 @@ def impact(previous, context, policy, fingerprints, head):
     return "incremental"
 
 
-def exact_tree_revalidation(previous, context, policy, tree, changed_files):
+def exact_tree_revalidation(previous, context, policy, tree, changed_files,
+                            policy_identity=None):
     """A different commit with identical full source tree needs no new AI read."""
     return bool(previous and previous["chain_ready"] and previous["verdict"] == "pass" and previous["context"] == context
-                and previous["policy"] == policy and previous["tree"] == tree
+                and compatible(previous, policy, policy_identity) and previous["tree"] == tree
                 and previous["changed_files"] == changed_files and
                 not previous["findings"] and not previous["limitations"] and
                 all(r["status"] in ("met", "advisory", "manual_required")
                     for r in previous["criteria"]))
 
 
-def base_only_revalidation(previous, context, policy, changed_files, base_files):
+def base_only_revalidation(previous, context, policy, changed_files, base_files,
+                           policy_identity=None):
     """A verified base-only merge can retain a complete prior assessment.
 
     The caller must separately prove that the current head descends from the
@@ -297,7 +392,7 @@ def base_only_revalidation(previous, context, policy, changed_files, base_files)
     review. Dependency interactions remain a documented residual risk.
     """
     if (previous is None or not previous["chain_ready"] or previous["verdict"] != "pass"
-            or previous["context"] != context or previous["policy"] != policy
+            or previous["context"] != context or not compatible(previous, policy, policy_identity)
             or previous["changed_files"] != changed_files
             or not isinstance(base_files, list)
             or set(base_files) & set(changed_files)
@@ -310,7 +405,7 @@ def base_only_revalidation(previous, context, policy, changed_files, base_files)
     return True
 
 
-def no_actionable_progress(previous, current, context, policy):
+def no_actionable_progress(previous, current, context, policy, policy_identity=None):
     """No new information since the prior assessment.
 
     A source change alone is not progress: if the same blocking findings and
@@ -318,7 +413,7 @@ def no_actionable_progress(previous, current, context, policy):
     paid revision would repeat the same work. Any resolved finding, changed
     status or changed correction is progress and keeps the bounded loop.
     """
-    if previous is None or previous["context"] != context or previous["policy"] != policy:
+    if previous is None or previous["context"] != context or not compatible(previous, policy, policy_identity):
         return False
     old_criteria = {r["id"]: r for r in previous["criteria"]
                     if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())}
@@ -333,7 +428,8 @@ def no_actionable_progress(previous, current, context, policy):
     return criteria_stalled or findings_stalled
 
 
-def impact_report(previous, context, policy, head, base, tree, files, base_files=None):
+def impact_report(previous, context, policy, head, base, tree, files, base_files=None,
+                  policy_identity=None):
     """Bounded, advisory change inventory; never substitutes for review policy."""
     if previous is None:
         return {"mode": "full", "reason": "no_previous_assessment", "head": head,
@@ -345,7 +441,7 @@ def impact_report(previous, context, policy, head, base, tree, files, base_files
                         if prior_files.get(path) != files.get(path))
     changed = set(pr_changed) | set(base_files or [])
     context_changed = previous["context"] != context
-    policy_changed = previous["policy"] != policy
+    policy_changed = not compatible(previous, policy, policy_identity)
     same_tree = previous["tree"] == tree
     same_diff = not pr_changed
     reassess, candidates = [], []
@@ -355,7 +451,8 @@ def impact_report(previous, context, policy, head, base, tree, files, base_files
                     bool(set(row["files"]) & changed) or
                     any(files.get(path) != digest for path, digest in row["files"].items()))
         (reassess if affected else candidates).append(row["id"])
-    safe_reuse = exact_tree_revalidation(previous, context, policy, tree, files)
+    safe_reuse = exact_tree_revalidation(previous, context, policy, tree, files,
+                                        policy_identity=policy_identity)
     return {"mode": "incremental" if safe_reuse else "full",
             "head": head, "base": base, "previous_head": previous["head"],
             "previous_base": previous["base"],

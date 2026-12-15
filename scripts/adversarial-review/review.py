@@ -82,6 +82,16 @@ MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
 ROOT = Path(__file__).resolve().parents[2]
 
+
+def policy_identity():
+    """Verified review-policy identity, or None when the closure is unavailable.
+
+    A missing or partial closure falls back to the full Central SHA rather than
+    accepting evidence under a guessed policy.
+    """
+    return assessments.review_policy_identity(ROOT)
+
+
 class ReviewPolicyError(ValueError):
     """A diagnostic from a trusted, static policy check, not model text."""
 
@@ -595,7 +605,7 @@ def prepare_round():
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA")):
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), policy_identity()):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -781,15 +791,17 @@ def authorise():
         tree = commit_tree(sha)
         digest = context_digest(context)
         base_files = changed_base_files(previous, base)
+        identity = policy_identity()
         impact = assessments.impact_report(previous, digest, os.environ["CENTRAL_SHA"],
-                                           sha, base, tree, files, base_files)
+                                           sha, base, tree, files, base_files,
+                                           policy_identity=identity)
         reuse_mode = ""
         if previous and previous["head"] != sha:
             if assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
-                                                    tree, files):
+                                                    tree, files, policy_identity=identity):
                 reuse_mode = "exact"
             elif (assessments.base_only_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
-                                                     files, base_files)
+                                                     files, base_files, policy_identity=identity)
                   and base_only_ancestry(previous["head"], sha, base)):
                 reuse_mode = "base-only"
         reuse = bool(reuse_mode)
@@ -1139,7 +1151,8 @@ def validate_local():
         digest = os.environ.get("REVIEW_CONTEXT_DIGEST")
         policy = os.environ.get("CENTRAL_SHA")
         require(bool(digest) and bool(policy), "Missing prior acceptance context")
-        assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+        assessments.transition(prior, obj, digest, policy, head=manifest.get("head"),
+                               policy_identity=policy_identity())
 
 
 OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
@@ -1277,6 +1290,7 @@ def publish():
     obj = None
     stage = "PR authorisation"
     failure = None
+    identity = policy_identity()
     try:
         issue = check_pr(p)
         stage = "review request authorisation"
@@ -1301,7 +1315,8 @@ def publish():
                 "Acceptance history changed during review")
         fingerprints = reviewed_file_fingerprints(p)
         counts = assessments.transition(previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"],
-                                        os.environ["CENTRAL_SHA"], fingerprints, sha)
+                                        os.environ["CENTRAL_SHA"], fingerprints, sha,
+                                        policy_identity=identity)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
@@ -1329,7 +1344,8 @@ def publish():
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round()) if auto_round() else ("", {})
     if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
-            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"]):
+            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"],
+            policy_identity=identity):
         decision, work = "escalate", {}
         rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
     if decision == "revise" and previous:
@@ -1341,9 +1357,11 @@ def publish():
     history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
                                  os.environ["CENTRAL_SHA"], tree, fingerprints,
                                  counts=counts, chain_ready=decision == "ready",
+                                 policy_identity=identity,
                                  impact=assessments.impact_report(previous, os.environ["REVIEW_CONTEXT_DIGEST"],
                                      os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
-                                     changed_base_files(previous, base)))
+                                     changed_base_files(previous, base),
+                                     policy_identity=identity))
     require(len(history.encode()) <= 60_000, "Acceptance history too large")
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
@@ -1403,14 +1421,17 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     fingerprints = reviewed_file_fingerprints(p)
     tree = commit_tree(sha)
     base_files = changed_base_files(previous, base)
+    identity = policy_identity()
     base_only = os.environ.get("REUSE_MODE") == "base-only"
     if base_only:
         require(assessments.base_only_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
-                                                   fingerprints, base_files), "Full review required")
+                                                   fingerprints, base_files,
+                                                   policy_identity=identity), "Full review required")
         require(base_only_ancestry(previous["head"], sha, base), "Base-only ancestry changed")
     else:
         require(assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
-                                                   tree, fingerprints), "Full review required")
+                                                   tree, fingerprints,
+                                                   policy_identity=identity), "Full review required")
     require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
             "Mandatory exact-head CI did not pass")
     require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
@@ -1432,9 +1453,10 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     record = assessments.record(obj, claim_id, sha, base, digest, os.environ["CENTRAL_SHA"],
                                 tree, fingerprints, mode="incremental",
                                 counts={"retained": len(obj["requirements"]), "reassessed": 0, "invalidated": 0},
-                                chain_ready=True, impact=assessments.impact_report(previous, digest,
+                                chain_ready=True, policy_identity=identity,
+                                impact=assessments.impact_report(previous, digest,
                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
-                                    base_files))
+                                    base_files, policy_identity=identity))
     saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + record))
     require(type(saved.get("id")) is int and saved["id"] > 0, "Revalidation record publication uncertain")
     ready = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
