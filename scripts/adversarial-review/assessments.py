@@ -1,7 +1,9 @@
 """Trusted acceptance history. Records are immutable PR comments, not agent files."""
 import hashlib
 import json
+import os
 import re
+from pathlib import Path
 
 # v1 rows carried only a content-derived id. v2 keeps the content-derived id as
 # `derived_id` and adds a stable `id` that survives faithful rewording or a
@@ -20,6 +22,81 @@ TOP_LEVEL_KEYS = {"criteria", "tree", "verdict", "coverage", "findings", "findin
                   "changed_files", "chain_ready", "impact", "telemetry"}
 STATUSES = ("met", "unmet", "unverified", "advisory", "manual_required",
             "owner_clarification_required")
+
+# An ordinary consumer delivery keeps the documented default: P0/P1 findings
+# and essential unmet criteria block, while P2/P3 findings stay advisory.
+# Central self-maintenance has an independently enforced, stricter release
+# policy: actionable in-scope P0-P2 findings block and every P3 finding needs a
+# recorded disposition. This is a policy distinction, not a second engine.
+CONSUMER_POLICY = "consumer"
+CENTRAL_RELEASE_POLICY = "central-release"
+POLICY_SEVERITIES = {
+    CONSUMER_POLICY: ("critical", "high"),
+    CENTRAL_RELEASE_POLICY: ("critical", "high", "medium"),
+}
+POLICY_FILENAME = "release-policy.conf"
+# The trusted checkout keeps the policy under config/. The isolated reviewer
+# stages only the trusted scripts, so authorise copies the same file beside
+# them. Resolve that staged copy first; never read a policy from candidate code.
+POLICY_CONFIGS = (
+    Path(__file__).resolve().parent / POLICY_FILENAME,
+    Path(__file__).resolve().parents[2] / "config" / POLICY_FILENAME,
+)
+
+
+def policy_config():
+    """The trusted policy file for this layout, preferring the staged copy."""
+    for path in POLICY_CONFIGS:
+        if path.is_file():
+            return path
+    return POLICY_CONFIGS[-1]
+
+
+def central_repository(path=None):
+    """The repository that owns the trusted Central workflow revision."""
+    values = {}
+    try:
+        text = (path or policy_config()).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values.get("central_repository", "")
+
+
+def review_policy(environ=None, central=None):
+    """Select the release review policy from trusted run identity only.
+
+    The Central checkout and its configuration are trusted main, but a
+    consumer run also executes them. The reviewed repository therefore decides:
+    only Central reviewing itself gets the stricter release policy. Candidate
+    code cannot change either side of this comparison.
+    """
+    environ = os.environ if environ is None else environ
+    repository = environ.get("GITHUB_REPOSITORY", "")
+    owner = central if central is not None else central_repository()
+    return CENTRAL_RELEASE_POLICY if owner and repository.lower() == owner.lower() else CONSUMER_POLICY
+
+
+def blocking_severities(mode=None):
+    """Pure policy lookup. Production passes review_policy() explicitly."""
+    return POLICY_SEVERITIES[mode or CONSUMER_POLICY]
+
+
+def blocking_findings(findings, mode=None):
+    severities = blocking_severities(mode)
+    return [f for f in findings if f.get("severity") in severities]
+
+
+def undisposed_findings(findings, mode=None):
+    """P3 findings need an explicit disposition under the Central policy."""
+    if (mode or CONSUMER_POLICY) != CENTRAL_RELEASE_POLICY:
+        return []
+    return [f for f in findings if f.get("severity") == "low"
+            and not (f.get("correction") or "").strip()]
 
 
 class AcceptancePolicyError(ValueError):
@@ -166,11 +243,14 @@ def latest(comments, issue_url, claim=None):
     return max(records, key=lambda r: r["id"], default=None)
 
 
-def passing_state(latest, record, current_policy):
+def passing_state(latest, record, current_policy, mode=None):
     """Classify parsed, immutable acceptance evidence bound to a passing claim.
 
     A Central SHA is deliberately the conservative compatibility identity.
-    Unknown or mismatched evidence never authorises delivery.
+    Unknown or mismatched evidence never authorises delivery. The current
+    release policy is also re-applied to the recorded findings so a passing
+    claim from the consumer default cannot release a Central candidate with a
+    blocking P2 or an undisposed P3.
     """
     if (not latest or not record
             or not isinstance(current_policy, str)
@@ -182,7 +262,9 @@ def passing_state(latest, record, current_policy):
             or latest.get("base") != record.get("base")
             or latest.get("context") != record.get("digest")
             or latest.get("chain_ready") is not True
-            or latest.get("verdict") != "pass"):
+            or latest.get("verdict") != "pass"
+            or blocking_findings(latest.get("findings") or [], mode)
+            or undisposed_findings(latest.get("findings") or [], mode)):
         return "invalid"
     return "current" if latest["policy"] == current_policy else "stale-policy"
 
@@ -310,7 +392,7 @@ def base_only_revalidation(previous, context, policy, changed_files, base_files)
     return True
 
 
-def no_actionable_progress(previous, current, context, policy):
+def no_actionable_progress(previous, current, context, policy, mode=None):
     """No new information since the prior assessment.
 
     A source change alone is not progress: if the same blocking findings and
@@ -327,8 +409,9 @@ def no_actionable_progress(previous, current, context, policy):
         key in new_criteria and new_criteria[key]["status"] == row["status"]
         and new_criteria[key]["correction"] == row["correction"]
         for key, row in old_criteria.items())
-    old_findings = {f["id"] for f in previous["findings"] if f["severity"] in ("critical", "high")}
-    new_findings = {finding_identity(f) for f in current["findings"] if f["severity"] in ("critical", "high")}
+    severities = blocking_severities(mode)
+    old_findings = {f["id"] for f in previous["findings"] if f["severity"] in severities}
+    new_findings = {finding_identity(f) for f in current["findings"] if f["severity"] in severities}
     findings_stalled = bool(old_findings) and old_findings == new_findings
     return criteria_stalled or findings_stalled
 
