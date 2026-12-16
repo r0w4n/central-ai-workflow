@@ -211,14 +211,65 @@ Admission without a per-item owner label:
   confers nothing; the recorded runs and the live obligation are re-read from
   GitHub. Degraded observability (P2) is owner triage, not automatic
   commissioning.
-- The daily admission budget and per-snapshot attempt budget bound the loop.
+- The concurrent work-in-progress limit and the per-snapshot attempt budget
+  bound the loop.
 
-Admissions are also capped across issues per rolling day
-(unlimited by default; an optional cap can be set with
-`CENTRAL_MAX_ADMISSIONS_PER_DAY` for future use), so a
-large backlog cannot burn model budget without bound. When the cap is reached,
-every otherwise-eligible item is reported as `budget` instead of being silently
-skipped or retried.
+Admission is also limited by concurrent work in progress (WIP): at most
+`max_concurrent_admissions` admitted items (1-5, default 1) may be active at
+once, so the finite default admits one item at a time. The scheduler resolves
+the limit from `--max-concurrent-admissions`, then the
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` environment variable, then the repository
+variable of the same name read through the GitHub API, and finally the default.
+The decision output records `max_concurrent_source` (`argument`, `environment`,
+`repository-variable`, `repository-variable-unreadable` or `default`), so a dry
+run shows whether an owner-set repository variable was effective, could not be
+read, or whether the finite default applied. Only a confirmed 404 is reported as
+`default` (unset); a permission or transport failure is reported as
+`repository-variable-unreadable` and still falls back to the finite default.
+There is no daily admission cap, so as soon as an item merges, closes or
+otherwise leaves the active lifecycle, the next admission may proceed the same
+day.
+
+The hosted scheduler exports `GH_TOKEN` but not the `vars` context, so the
+repository variable reaches it only through the API read above. Whether the
+workflow token is allowed to read repository variables is not demonstrated by
+this repository: treat the hosted override as unverified until a hosted dry run
+reports `max_concurrent_source=repository-variable`, or the workflow exports the
+variable explicitly. Passing `--max-concurrent-admissions` or exporting the
+environment variable is authoritative, and Gate A/owner confirmation of the
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` value is still required.
+
+An admitted item - one with an unexpired admission claim, an AI branch or an
+open AI pull request - is **active** unless it is parked awaiting the owner:
+
+- an unexpired claim is always active: automation is authorised right now;
+- an explicit hold parks it: `ai-no-merge` on the issue or its pull request, or
+  an assignee on the issue;
+- a ready (non-draft) pull request stays active until it merges or closes;
+- a draft pull request is active only while its latest observable activity -
+  the newest admission or pull-request update - is within six hours; an idle
+  draft is presumed parked awaiting owner disposition. Continuous branch
+  synchronization skips drafts, so a draft's update reflects real work
+  (revision pushes, review comments) rather than sync noise;
+- a branch without a pull request is active only while its latest admission is
+  within six hours.
+
+Continuous branch synchronization (default-branch pushes, schedules and
+completion wake-ups) skips parked drafts and pull requests held with
+`ai-no-merge`, so parked work keeps its branch and history without spending sync
+or conflict-remediation runs on it. A manual `workflow_dispatch` and the
+explicit ready-for-review handover still synchronise them, which keeps the
+landing lane updatable on demand. A manual synchronization is an owner action,
+so its refresh of the pull-request timestamp still counts as activity for the
+idle lease above.
+
+The six-hour idle lease is what keeps the existing stall - several escalated
+drafts awaiting disposition - from deadlocking all later admissions; the owner
+can park an item immediately with a hold. When the active count reaches the
+limit, every otherwise-eligible item is reported as `wip` instead of being
+silently skipped. The decision output records `active_admissions` and
+`max_concurrent_admissions`, and the markdown summary prints the WIP count, so a
+dry run shows the effective limit and why admission was held.
 
 ## Release review policy
 
@@ -280,8 +331,8 @@ provide this evidence; this bootstrap adds no second state store.
 ### Normal operation
 
 - The scheduler wakes on backlog issue events, default-branch pushes and task or
-  review completion. Each run admits at most one item, within the daily admission
-  budget and the per-snapshot attempt budget.
+  review completion. Each run admits at most one item, within the concurrent WIP
+  limit and the per-snapshot attempt budget.
 - The task workflow implements, validates and publishes a draft pull request. The
   bounded review chain reviews, revises at most twice and hands over. The trusted
   merge gate squash-merges only when its exact-head, review, check, protection and
