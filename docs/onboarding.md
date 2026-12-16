@@ -92,38 +92,42 @@ the GitHub API: Rudiment `main` at
 `14a2f68beff0d861b3e3450a18823d59bb383de6` and drum-converter `main` at
 `e84f9c0c4aa232614de4108f8a681a04cce0e254`. No consumer checkout was modified.
 
-The per-consumer **field** rows below remain explicitly **unverified**: the API
-read is not committed with this repository and no consumer checkout was
-available, so a reviewer cannot reproduce them from this snapshot. Re-read each
-consumer before relying on a row. The caller **filenames** at those SHAs were
-also read through the contents API and are recorded in the migration table
-below; they are a point-in-time read, not a committed artifact. Any owner can
-reconcile a row read-only at the pinned SHA without a checkout:
+The read is committed as
+[`consumer-integration-inventory.json`](consumer-integration-inventory.json):
+for every caller it records the workflow path, the Git blob SHA of the exact
+file, its native triggers, jobs, `with:` fields and secret names (never a secret
+value). The per-consumer rows below were reconciled against that artifact, so a
+reviewer can reproduce any row from this snapshot without a consumer checkout.
+Fetch a pinned file and verify its blob SHA before reading a value:
 
 ```sh
-owner_repo=OWNER/Rudiment
+owner_repo=r0w4n/Rudiment
 sha=14a2f68beff0d861b3e3450a18823d59bb383de6
+file=.github/workflows/opencode-ai-task.yml
+gh api "repos/$owner_repo/contents/$file?ref=$sha" --jq '.content' \
+  | base64 -d > /tmp/caller.yml
+git hash-object /tmp/caller.yml   # must equal the artifact's blob_sha
 gh api "repos/$owner_repo/contents/.github/workflows?ref=$sha" --jq '.[].name'
-gh api "repos/$owner_repo/contents/.github/workflows/opencode-ai-task.yml?ref=$sha" \
-  --jq '.content' | base64 -d
 ```
 
-Repeat with `OWNER/drum-converter` and
-`e84f9c0c4aa232614de4108f8a681a04cce0e254`. Those commands are the only
-reproducible part; the per-consumer values stay unverified until someone runs
-them and records the result.
+Repeat with `r0w4n/drum-converter` and
+`e84f9c0c4aa232614de4108f8a681a04cce0e254`. A changed upstream file changes its
+blob SHA, which is the signal to re-read the row; the artifact is a point-in-time
+record, not a live mirror.
 
 ### Recheck record (2026-12-16)
 
 - This revision was reviewed against base
-  `acccdefd4da6a4ee3dc1632a8059245f35349a15` (Central `main`) and head
-  `3dd222e0fbbb438911930fc6d155c308ec765864`, superseding the earlier
-  `8d981094`/`61a5665` read.
-- Hosted CI run `49897104263` passed at head `3dd222e0`, including the Python
-  unittest discovery step; the independent review run `49905096536` produced
-  the revision request recorded here. That evidence only covers those hosted
-  jobs: consumer migration, greenfield enrolment timing and end-to-end delivery
-  remain unverified.
+  `94d3c0a303843dc67d2a6141589b7564ee100021` (Central `main`) and head
+  `0c6d12b3d4a347f03ee780ac04791cd037c3a16c`, superseding the earlier
+  `acccdefd`/`3dd222e0` read. Central `main` advanced after that record, so the
+  earlier pair is stale even though the PR content it reviewed is unchanged.
+- The review handoff cites hosted CI run `49911628240` passing at head
+  `0c6d12b`, including the Python unittest discovery step. Independent review
+  run `49921083285` produced the revision request recorded here. That evidence
+  only covers those hosted jobs: consumer migration, greenfield enrolment
+  timing, hosted backlog dispatch, watchdog aggregation/recovery and
+  end-to-end delivery remain unverified and are not claimed.
 
 ### Caller entry points and fields
 
@@ -207,7 +211,8 @@ re-apply consumer-specific values (`auto_merge`, `publish_native_statuses`,
 `remediation_max_attempts`, `setup`, extra jobs or triggers) before `--write`.
 
 Caller filenames read from each consumer's `.github/workflows` at the pinned SHA
-(contents API, 2026-12-16):
+(committed at [`consumer-integration-inventory.json`](consumer-integration-inventory.json),
+2026-12-16):
 
 | Consumer | Central callers present | After bootstrap |
 | --- | --- | --- |
@@ -219,6 +224,16 @@ Validation of the rendered set is deterministic and Central-owned
 and `scripts/check-caller-compatibility.py`). No consumer checkout or consumer
 CI was run for this revision, so the live migration result for either consumer
 remains **unverified**; the table records the expected set, not a hosted result.
+A deterministic plan can still be reviewed from the pinned files: copy each
+consumer's callers from the inventory into a throwaway
+`.github/workflows` directory, write the bootstrap configuration with that
+consumer's values, and run `bootstrap.py --check`. At these SHAs the plan is
+8 `update` entries and 0 deletions for Rudiment, and 8 `update` plus the three
+legacy `delete` entries for drum-converter; `ai-pr-preview.yml` and the
+consumer CI files are never touched. That reproduces the expected diff without a
+checkout, but it is not a hosted migration and does not apply consumer-specific
+values (`auto_merge`, `publish_native_statuses`, `remediation_max_attempts`,
+`setup`, extra jobs or triggers) back onto the rendered files.
 
 No consumer-specific field above is duplicated Central policy: each is either a
 native event value, a local filename, native-protection metadata, an owner risk

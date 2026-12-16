@@ -1,0 +1,625 @@
+{
+  "schema": 1,
+  "recorded": "2026-12-16",
+  "source": "GitHub contents API, read-only; no consumer checkout was modified",
+  "consumers": [
+    {
+      "repository": "r0w4n/Rudiment",
+      "revision": "14a2f68beff0d861b3e3450a18823d59bb383de6",
+      "files": [
+        {
+          "path": ".github/workflows/adversarial-review.yml",
+          "blob_sha": "d130a76b566b26a5abdd1a1bf0cd19ded55b5b97",
+          "triggers": [
+            "issue_comment",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "chain",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main",
+              "with": {
+                "pr_number": "${{ format('{0}', github.event.issue.number || github.event.inputs.pr_number) }}",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "required_checks": "${{ vars.AI_REQUIRED_CHECKS || '[\"Code quality, unit tests, and build\", \"Browser correctness and accessibility\", \"fast\", \"CodeQL (javascript-typescript)\", \"CodeQL (rust)\"]' }}",
+                "setup": true,
+                "sync_before_review": true,
+                "auto_merge": true,
+                "publish_native_statuses": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            },
+            {
+              "name": "advisory",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/adversarial-review.yml@main",
+              "with": {
+                "pr_number": "${{ format('{0}', github.event.issue.number) }}",
+                "comment_id": "${{ format('{0}', github.event.comment.id) }}",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}"
+              },
+              "secrets": [
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ai-branch-sync.yml",
+          "blob_sha": "063139f029dd7d596ba55b2d1b65f1a18a546b4d",
+          "triggers": [
+            "push",
+            "workflow_run",
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "sync",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/sync-ready-prs.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "caller_workflow": "opencode-ai-task.yml"
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ai-ci-remediation.yml",
+          "blob_sha": "452cd1b04817a11c2537b9cd212a034e3d66af0c",
+          "triggers": [
+            "workflow_run",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "evaluate",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/ci-remediation.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "caller_workflow": "opencode-ai-task.yml",
+                "remediation_max_attempts": "3",
+                "quiesce_policy": "reenter",
+                "pr_number": "${{ inputs.pr_number }}",
+                "dry_run": "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
+              }
+            },
+            {
+              "name": "close_green_episode",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main",
+              "with": {
+                "task_mode": "remediation",
+                "pr_number": "${{ needs.evaluate.outputs.green_pr }}",
+                "remediation_event": "checks-passed",
+                "remediation_run_id": "${{ format('{0}', github.event.workflow_run.id) }}",
+                "caller_workflow": "opencode-ai-task.yml",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "qa_registration_paths": "[\"scripts/qa/browser.json\",\"scripts/qa/accessibility.json\",\"scripts/qa/unit.json\"]",
+                "approved_base_branch": "${{ github.event.repository.default_branch }}",
+                "setup": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            },
+            {
+              "name": "reconcile_after_remediation",
+              "uses": "./.github/workflows/ai-review-reconciliation.yml",
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ai-pr-preview.yml",
+          "blob_sha": "e018059951f5d65bc4f156fe75054b9ff4752a39",
+          "triggers": [
+            "pull_request"
+          ],
+          "permissions": {
+            "contents": "read"
+          },
+          "jobs": [
+            {
+              "name": "validation-eligibility",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]"
+              }
+            },
+            {
+              "name": "build"
+            },
+            {
+              "name": "publish",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/pr-preview.yml@main",
+              "with": {
+                "artifact_name": "ai-pr-preview",
+                "preview_repository_owner": "r0w4n",
+                "preview_repository_name": "Rudiment-previews",
+                "preview_base_url": "https://r0w4n.github.io/Rudiment-previews",
+                "comment_marker": "<!-- rudiment-ai-pr-preview -->",
+                "comment_title": "Rudiment preview",
+                "required_files": "index.html\npublic/bridge.js\n",
+                "required_globs": "**/*.wasm\n",
+                "forbidden_paths": "public/reference\n"
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            },
+            {
+              "name": "cleanup",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/pr-preview.yml@main",
+              "with": {
+                "preview_repository_owner": "r0w4n",
+                "preview_repository_name": "Rudiment-previews",
+                "preview_base_url": "https://r0w4n.github.io/Rudiment-previews",
+                "comment_marker": "<!-- rudiment-ai-pr-preview -->",
+                "comment_title": "Rudiment preview"
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ai-review-reconciliation.yml",
+          "blob_sha": "cfb0315d472578c3d6c24815a39c7ae0b3fc1966",
+          "triggers": [
+            "workflow_run",
+            "push",
+            "schedule",
+            "workflow_dispatch",
+            "workflow_call"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "reconcile",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "required_checks": "${{ vars.AI_REQUIRED_CHECKS || '[\"Code quality, unit tests, and build\", \"Browser correctness and accessibility\", \"fast\", \"CodeQL (javascript-typescript)\", \"CodeQL (rust)\"]' }}",
+                "review_router": "adversarial-review.yml",
+                "sync_before_review": true,
+                "handover_recovery": true,
+                "publish_native_statuses": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog-observer.yml",
+          "blob_sha": "a149867cfd87e4792887e5f63ef97e528780b29f",
+          "triggers": [
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "observe",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-observer.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "ai-review-reconciliation.yml",
+                "watchdog_stale_seconds": 5400,
+                "reconciler_stale_seconds": 3900
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog-recovery.yml",
+          "blob_sha": "1c332b0d656a5d1d8143ece168574b800de735f9",
+          "triggers": [
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "recover",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-recovery.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "owner": "r0w4n",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "required_checks": "${{ vars.AI_REQUIRED_CHECKS || '[\"Code quality, unit tests, and build\", \"Browser correctness and accessibility\", \"fast\", \"CodeQL (javascript-typescript)\", \"CodeQL (rust)\"]' }}",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "ai-review-reconciliation.yml",
+                "max_writes": "${{ fromJSON(inputs.max_writes) }}",
+                "dispatch_workflow": "${{ inputs.dispatch_workflow }}"
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog.yml",
+          "blob_sha": "fe0af89a971fa39b540cda3217739ec188847514",
+          "triggers": [
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "audit",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "owner": "r0w4n",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "required_checks": "${{ vars.AI_REQUIRED_CHECKS || '[\"Code quality, unit tests, and build\", \"Browser correctness and accessibility\", \"fast\", \"CodeQL (javascript-typescript)\", \"CodeQL (rust)\"]' }}",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "ai-review-reconciliation.yml"
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/opencode-ai-task.yml",
+          "blob_sha": "9eeb137611fc1de96684defc93f987c722ac5ae2",
+          "triggers": [
+            "issues",
+            "issue_comment",
+            "workflow_dispatch"
+          ],
+          "permissions": {
+            "contents": "write",
+            "issues": "write",
+            "pull-requests": "write",
+            "actions": "write",
+            "checks": "read"
+          },
+          "jobs": [
+            {
+              "name": "ai-task",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main",
+              "with": {
+                "task_mode": "${{ github.event_name == 'issue_comment' && 'revision' || inputs.task_mode || 'implementation' }}",
+                "issue_number": "${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}",
+                "pr_number": "${{ format('{0}', github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr_number) }}",
+                "comment_id": "${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}",
+                "remediation_event": "${{ inputs.remediation_event || 'checks-failed' }}",
+                "remediation_max_attempts": "${{ inputs.remediation_max_attempts || '3' }}",
+                "remediation_run_id": "${{ inputs.remediation_run_id }}",
+                "conflict_head": "${{ inputs.conflict_head }}",
+                "conflict_base": "${{ inputs.conflict_base }}",
+                "caller_workflow": "opencode-ai-task.yml",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "qa_registration_paths": "[\"scripts/qa/browser.json\",\"scripts/qa/accessibility.json\",\"scripts/qa/unit.json\"]",
+                "approved_base_branch": "${{ github.event.repository.default_branch }}",
+                "dependabot_revision_enabled": true,
+                "dry_run": "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}",
+                "setup": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/quality.yml",
+          "blob_sha": "48dbdf2944c5623c92380b2adf055fc4adf7a99f",
+          "triggers": [
+            "pull_request",
+            "workflow_dispatch",
+            "schedule"
+          ],
+          "permissions": {
+            "contents": "read"
+          },
+          "jobs": [
+            {
+              "name": "validation-eligibility",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/validation-eligibility.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "required_checks": "${{ vars.AI_REQUIRED_CHECKS || '[\"Code quality, unit tests, and build\", \"Browser correctness and accessibility\", \"fast\", \"CodeQL (javascript-typescript)\", \"CodeQL (rust)\"]' }}"
+              }
+            },
+            {
+              "name": "code-and-unit"
+            },
+            {
+              "name": "browser-and-accessibility"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repository": "r0w4n/drum-converter",
+      "revision": "e84f9c0c4aa232614de4108f8a681a04cce0e254",
+      "files": [
+        {
+          "path": ".github/workflows/adversarial-review.yml",
+          "blob_sha": "7d27f2125848ec82df0cf917f00b3bb9046215c9",
+          "triggers": [
+            "issue_comment",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "chain",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main",
+              "with": {
+                "pr_number": "${{ format('{0}', github.event.issue.number || github.event.inputs.pr_number) }}",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "required_checks": "[\"CI\"]",
+                "setup": false,
+                "auto_merge": true,
+                "publish_native_statuses": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            },
+            {
+              "name": "advisory",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/adversarial-review.yml@main",
+              "with": {
+                "pr_number": "${{ format('{0}', github.event.issue.number) }}",
+                "comment_id": "${{ format('{0}', github.event.comment.id) }}",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}"
+              },
+              "secrets": [
+                "OPENAI_API_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ci-remediation.yml",
+          "blob_sha": "a173f2637f9341c993141a1485133be362277372",
+          "triggers": [
+            "workflow_run",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "route",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/ci-remediation.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "main",
+                "caller_workflow": "opencode-ai-task.yml",
+                "remediation_max_attempts": "3",
+                "pr_number": "${{ inputs.pr_number }}",
+                "dry_run": "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "blob_sha": "c6ffc7b91776f8f8fc212495ff9a4676e8d3a95b",
+          "triggers": [
+            "pull_request",
+            "workflow_dispatch"
+          ],
+          "permissions": {
+            "contents": "read"
+          },
+          "jobs": [
+            {
+              "name": "validate"
+            },
+            {
+              "name": "benchmark"
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog-observer.yml",
+          "blob_sha": "240ab88d0b495cf0b7917fd26837b63dcf147e7c",
+          "triggers": [
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "observe",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-observer.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "reconcile-review.yml",
+                "watchdog_stale_seconds": 5400,
+                "reconciler_stale_seconds": 3900
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog-recovery.yml",
+          "blob_sha": "f8a3c36579fc1c8bd47385956db671dfc8e469ba",
+          "triggers": [
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "recover",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-recovery.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "owner": "r0w4n",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "required_checks": "[\"CI\"]",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "reconcile-review.yml",
+                "max_writes": "${{ fromJSON(inputs.max_writes) }}",
+                "dispatch_workflow": "${{ inputs.dispatch_workflow }}"
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/delivery-watchdog.yml",
+          "blob_sha": "66f0f6c42a0b39238aaa629fbfa0ce140d316ce8",
+          "triggers": [
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "audit",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog.yml@main",
+              "with": {
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "owner": "r0w4n",
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "required_checks": "[\"CI\"]",
+                "watchdog_workflow": "delivery-watchdog.yml",
+                "reconciler_workflow": "reconcile-review.yml"
+              }
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/opencode-ai-task.yml",
+          "blob_sha": "dd9e48208050e9c263dec01cbee559052901229d",
+          "triggers": [
+            "issues",
+            "issue_comment",
+            "workflow_dispatch"
+          ],
+          "permissions": {
+            "contents": "write",
+            "issues": "write",
+            "pull-requests": "write",
+            "checks": "read",
+            "actions": "write"
+          },
+          "jobs": [
+            {
+              "name": "ai-task",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main",
+              "with": {
+                "task_mode": "${{ github.event_name == 'issue_comment' && 'revision' || inputs.task_mode || 'implementation' }}",
+                "issue_number": "${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}",
+                "pr_number": "${{ format('{0}', github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr_number) }}",
+                "comment_id": "${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}",
+                "remediation_event": "${{ inputs.remediation_event || 'checks-failed' }}",
+                "remediation_max_attempts": "${{ inputs.remediation_max_attempts || '3' }}",
+                "conflict_head": "${{ inputs.conflict_head || '' }}",
+                "conflict_base": "${{ inputs.conflict_base || '' }}",
+                "proposal_paths": "${{ inputs.proposal_paths || '' }}",
+                "apply_proposal": "${{ inputs.apply_proposal || '' }}",
+                "caller_workflow": "opencode-ai-task.yml",
+                "dry_run": "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}",
+                "automation_pr_author": "central-ai-publisher[bot]"
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "OPENCODE_GO_API_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/reconcile-review.yml",
+          "blob_sha": "911633698fd7b07c49349348a4eb65ec6f018d0f",
+          "triggers": [
+            "workflow_run",
+            "push",
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "reconcile",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "required_checks": "[\"CI\"]",
+                "review_router": "adversarial-review.yml",
+                "handover_recovery": true,
+                "publish_native_statuses": true
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        },
+        {
+          "path": ".github/workflows/sync-ready-prs.yml",
+          "blob_sha": "a046a16027bd322ba4e7077f481a15167d8988f5",
+          "triggers": [
+            "push",
+            "workflow_run",
+            "schedule",
+            "workflow_dispatch"
+          ],
+          "permissions": {},
+          "jobs": [
+            {
+              "name": "synchronize",
+              "uses": "r0w4n/central-ai-workflow/.github/workflows/sync-ready-prs.yml@main",
+              "with": {
+                "automation_pr_author": "central-ai-publisher[bot]",
+                "approved_base": "${{ github.event.repository.default_branch }}",
+                "caller_workflow": "opencode-ai-task.yml"
+              },
+              "secrets": [
+                "APP_ID",
+                "APP_PRIVATE_KEY"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
