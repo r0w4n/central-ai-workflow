@@ -1,0 +1,107 @@
+{
+  "attribution": {
+    "candidate_avoidable": {
+      "reviews_on_repeated_exact_snapshot": 0
+    },
+    "legitimate": {
+      "base_sync_updates": 5,
+      "note": "A base update and an owner hold are legitimate; their elapsed time is not avoidable friction.",
+      "owner_hold_hours": 0.0
+    },
+    "measured_productive": {
+      "implementation_commits": 2,
+      "review_rounds_with_exact_snapshot": 5
+    },
+    "unknown": {
+      "avoidable_hours": null,
+      "reason": "No trusted marker records why a snapshot changed or a run was retried; elapsed time alone is not evidence of avoidability.",
+      "reviews_without_assessment": 0
+    }
+  },
+  "changes": {
+    "additions": 1,
+    "deletions": 1,
+    "files": 1
+  },
+  "collected_at": "2026-12-16",
+  "collection": "Read-only public GitHub REST API GET, unauthenticated; no job logs or artifacts.",
+  "commits": {
+    "base_syncs": 5,
+    "first_at": "2026-12-15T22:36:04Z",
+    "last_at": "2026-12-16T00:43:17Z",
+    "other": 2,
+    "total": 7
+  },
+  "consumer": "r0w4n/Rudiment",
+  "coverage": {
+    "attribution": "Observed co-occurrence is not causation.",
+    "logs": "Job logs and artifacts are not included; active agent minutes are unknown here.",
+    "retention": "Only records still retained at collection time are represented.",
+    "source": "GitHub REST API GET objects supplied by the caller (read-only)"
+  },
+  "holds": {
+    "hold_hours": 0.0,
+    "owner_hold_declines": 0,
+    "periods": []
+  },
+  "inputs": {
+    "comments": 40,
+    "commits": 7,
+    "events": 12,
+    "pull_request": 1,
+    "source_urls": [
+      "https://github.com/r0w4n/Rudiment/pull/450"
+    ]
+  },
+  "merge": {
+    "attempt_snapshots": 1,
+    "attempts": 1,
+    "declines": [],
+    "deferrals": [
+      "base",
+      "base",
+      "base",
+      "mergeability"
+    ],
+    "first_attempt_to_merge_hours": 0.001
+  },
+  "merged_by": "central-ai-publisher[bot]",
+  "owner": {
+    "commands": 0,
+    "comments": 0,
+    "merged": false
+  },
+  "pr": 450,
+  "readiness": {
+    "draft_transitions": 4,
+    "first_ready_at": "2026-12-15T23:02:32Z",
+    "last_ready_at": "2026-12-16T01:02:17Z",
+    "ready_transitions": 5
+  },
+  "recovery": {
+    "escalations": 0,
+    "recovery_markers": 5,
+    "remediation_attempts": 0,
+    "revision_attempts": 0
+  },
+  "reviews": {
+    "distinct_snapshots": 5,
+    "first_at": "2026-12-15T23:00:36Z",
+    "last_at": "2026-12-16T01:00:28Z",
+    "paired": 5,
+    "pairing": "a review is paired only with the immediately following trusted assessments marker; the values are exact but the markers share no id",
+    "repeated_snapshots": {},
+    "reviews": 5,
+    "unpaired": 0
+  },
+  "schema": 1,
+  "tool": "reliability-baseline/reconstruction",
+  "url": "https://github.com/r0w4n/Rudiment/pull/450",
+  "window": {
+    "created_at": "2026-12-15T22:36:06Z",
+    "draft": false,
+    "hours": 2.452,
+    "merged_at": "2026-12-16T01:03:14Z",
+    "state": "closed"
+  }
+}
