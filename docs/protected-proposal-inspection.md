@@ -40,3 +40,44 @@ contract, base, candidate tree and scope to trusted authorisation, apply
 credential-free policy validation and require exact-revision approval where
 appropriate before executable publication. Independent hosted proof remains
 mandatory. No hosted caller is enabled here.
+
+## Hosted inert presentation
+
+An owner may dispatch `central-ai-task.yml` with `proposal_paths` (comma-separated
+exact workflow filenames) for an open owner-authored `ai-task` issue. The trusted
+default-branch pipeline then:
+
+- requires an owner `workflow_dispatch` of trusted default-branch code,
+  implementation mode, a real run and no admission claim;
+- runs the ordinary coding agent in its ordinary isolated workspace;
+- validates the artifact with the inspection mode above instead of the normal
+  validator, and never exports a validated publication artifact;
+- posts one deduplicated proposal comment with the pinned base, candidate head,
+  allowlist, digest and bounded diff, and skips the publication job entirely.
+  The early draft pull request stays open as the inert application vehicle: it
+  carries no candidate code until an independently authorised application.
+
+No branch is pushed, no workflow is executed, no approval is granted and no
+release credential is used. Exact-head owner approval and manual application
+remain mandatory. `proposal_paths` is owner-supplied trusted input; model output,
+issue text, labels and candidate metadata never grant the scope.
+
+## Approved application
+
+After reviewing a presented proposal, the owner comments exactly
+`/ai apply-proposal <digest>` and dispatches the task caller with
+`apply_proposal=<that comment id>`. The trusted pipeline then:
+
+- re-reads the approval and requires the owner as author, the exact command
+  form and the digest of the latest proposal on the issue;
+- requires the proposal's pinned base to equal the current default-branch
+  revision (a moved base fails closed: present a fresh proposal);
+- downloads the inert proposal artifact from the recorded run, verifies its
+  checksums and recomputes the approved digest;
+- re-runs the protected-path inspection in apply mode with the recorded exact
+  allowlist, re-exports the validated artifact and publishes it to the existing
+  placeholder pull request through the ordinary trusted publication path.
+
+The resulting pull request still needs mandatory CI, independent review and
+exact-head owner approval before merge. Application never approves, merges or
+executes the candidate workflow itself.

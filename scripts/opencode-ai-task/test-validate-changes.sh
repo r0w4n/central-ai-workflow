@@ -153,6 +153,11 @@ run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-propo
 check_accept "explicit offline inspection accepts a scoped workflow modification"
 VALIDATED_OUT="$tmp/proposal-output" run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/recovery.yml
 check_reject "proposal inspection cannot export a publishable artifact" "cannot export"
+VALIDATED_OUT="$tmp/proposal-output" run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --apply-protected-proposal .github/workflows/recovery.yml
+check_reject "proposal application requires an owner approval" "owner approval"
+PROPOSAL_APPROVED=true VALIDATED_OUT="$tmp/proposal-output" run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --apply-protected-proposal .github/workflows/recovery.yml
+check_accept "approved proposal application re-exports"
+[ -f "$tmp/proposal-output/meta.json" ] || { echo "FAIL: approved export missing"; exit 1; }
 run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal .github/workflows/other.yml
 check_reject "unlisted path rejected" "outside its explicit allowlist"
 run_validate "$tmp/proposal-art" "$TRUSTED" ai/issue-5 --inspect-protected-proposal '.github/workflows/*.yml'
