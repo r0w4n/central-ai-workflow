@@ -328,10 +328,12 @@ of the audit code. The three scenarios named by the acceptance criteria map as:
 | Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
 | Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
 
-The shared blocker is that `central-ai-liveness-recovery.yml` is
-`workflow_dispatch` only. Scheduling or event-triggering that caller is a
-repository-configuration change, and the five-minute reconciliation cadence is
-a caller decision that would only bound detection, not recovery. The watchdog's
+`central-ai-liveness-recovery.yml` now runs after each liveness audit,
+hourly as reconciliation and on owner dispatch. The audit itself stays
+read-only; the write pass is bounded by `max_writes`, serialised by its
+concurrency group and revalidates provenance and policy before every write.
+Native schedule delivery is delayed, so the audit-completion trigger is the
+prompt path and the schedule is only a fallback. The watchdog's
 implement dispatch now sends the full non-dry-run payload (`issue_number`,
 `task_mode=implementation`, `dry_run=false`), so a scheduled or event-driven
 caller could re-drive a checkpoint resume. A fresh attempt without a checkpoint
