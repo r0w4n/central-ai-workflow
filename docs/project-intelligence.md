@@ -82,9 +82,16 @@ genuinely new event gets a new key.
 carrying the `project-intelligence` provenance label. A proposal therefore
 cannot re-trigger its own assessment. `run_state()` makes replays no-ops, lets a
 failed attempt retry only inside the bounded budget, skips a still-running
-assessment, and retries an interrupted run after its runtime deadline. Terminal
+assessment, and retries an interrupted run after its runtime deadline. Failed
+and interrupted (expired) attempts share the same attempt budget, so repeated
+crashes or timeouts become terminal instead of retrying forever. Terminal
 outcomes (`published`, `no-op`, `duplicate`, `denied`, `budget`, `failed`) are
 never replayed.
+
+`within_budget()` counts in-flight (`started`) runs in the rolling-day window as
+well as finished ones: the run budget is reserved when an assessment starts and
+is not released early, so concurrent assessments cannot exceed
+`max_runs_per_day`.
 
 ## Prompt contract
 
@@ -109,7 +116,6 @@ The agent returns one JSON assessment:
   "event_key": "<64 hex characters>",
   "summary": "bounded assessment",
   "no_op_reason": "only when proposals is empty",
-  "next_action": "trusted publication",
   "proposals": [
     {
       "kind": "new-issue",
@@ -139,7 +145,10 @@ follow-up proposal instead of editing it.
 ## Publication and admission
 
 `validate_assessment()` classifies proposals as `accepted`, `duplicate` or
-`denied`, and records a terminal outcome plus provenance and next action.
+`denied`, and records a terminal outcome plus provenance. `summary` and
+`no_op_reason` must be strings when present, and the next action is derived from
+the classified outcome with a fixed enum rather than accepted from agent
+output.
 `publication_plan()` is data: the only durable actions are issue creation with
 the configured labels. The plan never applies `ai-task`, dispatches a worker,
 edits an issue or merges anything.
@@ -153,9 +162,11 @@ dependencies; it cannot decide readiness.
 
 Deduplication uses a content fingerprint over kind, target, normalised title and
 acceptance criteria. It is checked against open issues carrying the provenance
-marker and within one assessment. Repeated events are deduplicated by
-`event_key` and terminal run state. An unchanged finding never creates a second
-issue.
+marker and within one assessment. Only the leading provenance line of an issue
+body is trusted, and only for the same project: untrusted proposal text is
+escaped when rendered, so it cannot inject a marker and poison deduplication.
+Repeated events are deduplicated by `event_key` and terminal run state. An
+unchanged finding never creates a second issue.
 
 ## Capabilities, isolation and cost controls
 
@@ -188,7 +199,7 @@ isolation; the validator provides fail-closed policy checking.
 | Outcome `duplicate` | An open issue already carries the same fingerprint, or the assessment repeated a proposal. |
 | Outcome `budget` | Rolling-day run or new-issue budget is exhausted; wait for the window or adjust the approved budget. |
 | No proposals | The assessment must include `no_op_reason`; "nothing interesting" is not an actionable finding. |
-| Retry exhausted | Three failed attempts for one event key are terminal; investigate the input rather than replaying it. |
+| Retry exhausted | Three interrupted or failed attempts for one event key are terminal; investigate the input rather than replaying it. |
 
 ## Migration from local project agents
 

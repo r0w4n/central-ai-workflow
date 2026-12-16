@@ -54,6 +54,16 @@ ALLOWED_EVENTS = (
 KINDS = ("new-issue", "refine-issue")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 OUTCOMES = ("published", "no-op", "duplicate", "denied", "budget", "failed")
+# The trusted next action is a function of the classified outcome. It is never
+# copied from the untrusted assessment.
+NEXT_ACTIONS = {
+    "published": "trusted publication",
+    "no-op": "none",
+    "duplicate": "none",
+    "denied": "none",
+    "budget": "none",
+    "failed": "none",
+}
 MAX_RUNTIME_MINUTES = 45
 MAX_PROPOSALS = 5
 MAX_RUNS_PER_DAY = 20
@@ -228,36 +238,49 @@ def self_generated(event, actor, labels, automation_actor):
 def run_state(state, key, now, max_attempts=MAX_ATTEMPTS):
     """Reconcile a previous invocation for the same event key.
 
-    Terminal outcomes are never replayed. A failed attempt may be retried only
-    while it is inside the bounded attempt budget; an interrupted or expired
-    run is retryable once.
+    Terminal outcomes are never replayed. Failed attempts and interrupted
+    (expired) runs share the bounded attempt budget, so repeated crashes or
+    timeouts cannot retry forever.
     """
     runs = [run for run in (state.get("runs") or [])
             if run.get("event_key") == key]
     if any(run.get("outcome") in OUTCOMES and
            run.get("outcome") != "failed" for run in runs):
         return {"decision": "skip", "reason": "event already has a terminal outcome"}
-    failed = [run for run in runs if run.get("outcome") == "failed"]
-    if len(failed) >= max_attempts:
-        return {"decision": "exhausted",
-                "reason": f"{len(failed)} failed attempts for this event"}
     started = [run for run in runs if run.get("outcome") == "started"]
     if started:
         deadline = parse_time(started[-1]["started_at"]) + timedelta(
             minutes=started[-1].get("max_runtime_minutes", 30))
         if now < deadline:
             return {"decision": "skip", "reason": "assessment still running"}
+    failed = [run for run in runs if run.get("outcome") == "failed"]
+    # Every started run still in state is expired once the latest one is: they
+    # are interrupted attempts and must consume the same budget as failures.
+    attempts = len(failed) + len(started)
+    if attempts >= max_attempts:
+        return {"decision": "exhausted",
+                "reason": f"{attempts} interrupted or failed attempts for this event"}
+    if started:
         return {"decision": "retry", "reason": "interrupted assessment expired"}
     return {"decision": "retry" if failed else "run",
             "reason": "retry after a bounded failure" if failed else "new event"}
 
 
 def within_budget(config, state, now):
-    """Check the rolling-day run budget and the proposal budget."""
+    """Check the rolling-day run budget and the proposal budget.
+
+    In-flight (``started``) runs are counted in the rolling window: the budget
+    is reserved when a run starts, not only when it finishes, so concurrent
+    assessments cannot exceed ``max_runs_per_day``.
+    """
     cutoff = now - timedelta(days=1)
-    runs = [run for run in (state.get("runs") or [])
-            if run.get("outcome") in OUTCOMES and
-            parse_time(run["finished_at"]) >= cutoff]
+    runs = []
+    for run in state.get("runs") or []:
+        if run.get("outcome") not in OUTCOMES and run.get("outcome") != "started":
+            continue
+        stamp = run.get("finished_at") or run.get("started_at")
+        if parse_time(stamp) >= cutoff:
+            runs.append(run)
     limit = config["budgets"]["max_runs_per_day"]
     if len(runs) >= limit:
         return {"allowed": False, "reason": f"daily run budget exhausted ({len(runs)}/{limit})"}
@@ -307,17 +330,36 @@ def proposal_fingerprint(proposal):
     })
 
 
-def existing_fingerprints(backlog):
-    """Fingerprints already published, recovered from provenance markers."""
+def existing_fingerprints(backlog, project=None):
+    """Fingerprints already published, recovered from the leading marker.
+
+    Only the first line is trusted provenance: an issue body also contains
+    untrusted proposal text, so a marker-looking line further down must never
+    poison deduplication. When ``project`` is given, a marker from another
+    project is ignored.
+    """
     found = {}
     for issue in backlog or []:
         if (issue.get("state") or "").lower() != "open":
             continue
-        for line in (issue.get("body") or "").splitlines():
-            match = PROVENANCE_MARKER.match(line)
-            if match:
-                found.setdefault(match[3], []).append(issue.get("number"))
+        lines = (issue.get("body") or "").splitlines()
+        match = PROVENANCE_MARKER.match(lines[0]) if lines else None
+        if not match:
+            continue
+        if project is not None and match[1] != project:
+            continue
+        found.setdefault(match[3], []).append(issue.get("number"))
     return found
+
+
+def neutralise(value):
+    """Escape HTML comment openers in untrusted text.
+
+    Proposal fields are rendered into a trusted issue body. Neutralising the
+    opener keeps untrusted text from ever looking like provenance or hiding
+    content from a reader.
+    """
+    return value.replace("<!--", "&lt;!--")
 
 
 def validate_proposal(proposal, backlog, max_proposals=MAX_PROPOSALS):
@@ -400,7 +442,7 @@ def validate_assessment(config, assessment, event, backlog, now):
     require(isinstance(proposals, list), "proposals must be a list")
     require(len(proposals) <= config["budgets"]["max_proposals"],
             f"At most {config['budgets']['max_proposals']} proposals are allowed")
-    known = existing_fingerprints(backlog)
+    known = existing_fingerprints(backlog, config["project"])
     seen = set()
     accepted, duplicates, denied = [], [], []
     for index, raw in enumerate(proposals):
@@ -420,9 +462,15 @@ def validate_assessment(config, assessment, event, backlog, now):
             continue
         seen.add(fingerprint)
         accepted.append({**proposal, "fingerprint": fingerprint})
+    summary = assessment.get("summary")
+    require(summary is None or isinstance(summary, str),
+            "summary must be a string")
+    no_op_reason = assessment.get("no_op_reason")
+    require(no_op_reason is None or (isinstance(no_op_reason, str) and
+                                    no_op_reason.strip()),
+            "no_op_reason must be a non-empty string")
     if not proposals:
-        require(isinstance(assessment.get("no_op_reason"), str) and
-                assessment["no_op_reason"].strip(),
+        require(no_op_reason,
                 "An empty assessment must explain why it is a no-op")
     if accepted:
         outcome = "published"
@@ -438,10 +486,10 @@ def validate_assessment(config, assessment, event, backlog, now):
         "event_key": key,
         "generated_at": format_time(now),
         "outcome": outcome,
-        "summary": (assessment.get("summary") or "")[:2_000],
-        "no_op_reason": assessment.get("no_op_reason"),
-        "next_action": assessment.get("next_action") or (
-            "trusted publication" if accepted else "none"),
+        "summary": (summary or "")[:2_000],
+        "no_op_reason": no_op_reason,
+        # Derived from the trusted classification, never from agent output.
+        "next_action": NEXT_ACTIONS[outcome],
         "accepted": accepted,
         "duplicates": duplicates,
         "denied": denied,
@@ -461,22 +509,23 @@ def issue_body(config, event, proposal):
         f"event={key} proposal={fingerprint} -->",
         f"Project intelligence proposal from `{config['project']}`.",
         "",
-        f"Source event: `{event['event']}.{event['action']}` "
-        f"({event.get('object', {}).get('kind', 'object')} "
-        f"{event.get('object', {}).get('id', '')}).",
+        f"Source event: `{neutralise(event['event'])}."
+        f"{neutralise(event['action'])}` "
+        f"({neutralise(str(event.get('object', {}).get('kind', 'object')))} "
+        f"{neutralise(str(event.get('object', {}).get('id', '')))}).",
         f"Priority: {proposal['priority']}.",
         "",
         "## Rationale",
         "",
-        proposal["rationale"],
+        neutralise(proposal["rationale"]),
         "",
         "## Evidence",
         "",
-        *[f"- {item}" for item in proposal["evidence"]],
+        *[f"- {neutralise(item)}" for item in proposal["evidence"]],
         "",
         "## Acceptance criteria",
         "",
-        *[f"- [ ] {item}" for item in proposal["acceptance_criteria"]],
+        *[f"- [ ] {neutralise(item)}" for item in proposal["acceptance_criteria"]],
     ]
     if proposal["dependencies"]:
         lines += ["", "## Dependencies", "",

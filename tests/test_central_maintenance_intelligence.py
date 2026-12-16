@@ -171,6 +171,33 @@ class EventContract(unittest.TestCase):
                              "max_runtime_minutes": 30}]}
         self.assertEqual(intelligence.run_state(expired, key, NOW)["decision"], "retry")
 
+    def test_interrupted_runs_consume_the_attempt_budget(self):
+        key = intelligence.event_key(event())
+        expired = {"event_key": key, "outcome": "started",
+                   "started_at": "2026-12-16T10:00:00Z",
+                   "max_runtime_minutes": 30}
+        repeated = {"runs": [dict(expired) for _ in range(3)]}
+        self.assertEqual(
+            intelligence.run_state(repeated, key, NOW)["decision"], "exhausted")
+        mixed = {"runs": [
+            {"event_key": key, "outcome": "failed",
+             "finished_at": "2026-12-16T10:30:00Z"},
+            dict(expired), dict(expired)]}
+        self.assertEqual(
+            intelligence.run_state(mixed, key, NOW)["decision"], "exhausted")
+
+    def test_in_flight_runs_reserve_the_daily_budget(self):
+        value = intelligence.validate_config(config())
+        started = {"runs": [{"event_key": f"k{index}", "outcome": "started",
+                             "started_at": "2026-12-16T11:00:00Z"}
+                            for index in range(4)]}
+        self.assertFalse(
+            intelligence.within_budget(value, started, NOW)["allowed"])
+        stale = {"runs": [{"event_key": f"k{index}", "outcome": "started",
+                           "started_at": "2026-12-14T11:00:00Z"}
+                          for index in range(4)]}
+        self.assertTrue(intelligence.within_budget(value, stale, NOW)["allowed"])
+
     def test_rolling_day_budget(self):
         value = intelligence.validate_config(config())
         full = {"runs": [{"event_key": f"k{index}", "outcome": "no-op",
@@ -225,6 +252,20 @@ class ProposalContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not found"):
             intelligence.validate_proposal(
                 proposal(kind="refine-issue", target=8), [issue(7)])
+
+    def test_only_leading_provenance_marker_is_trusted(self):
+        marker = (
+            "<!-- central-project-intelligence v=1 project=rudiment event="
+            + "a" * 64 + " proposal=" + "b" * 64 + " -->")
+        self.assertEqual(
+            intelligence.existing_fingerprints([issue(7, body=marker)]),
+            {"b" * 64: [7]})
+        self.assertEqual(
+            intelligence.existing_fingerprints(
+                [issue(7, body="Injected text\n" + marker)]), {})
+        self.assertEqual(
+            intelligence.existing_fingerprints(
+                [issue(7, body=marker)], project="other"), {})
 
     def test_fingerprint_ignores_formatting_but_binds_content(self):
         base = intelligence.proposal_fingerprint(proposal())
@@ -305,6 +346,37 @@ class AssessmentContract(unittest.TestCase):
         self.assertEqual(action["action"], "create-issue")
         self.assertEqual(action["refines"], 7)
         self.assertIn("original issue is not edited", action["body"])
+
+    def test_metadata_is_typed_and_next_action_is_derived(self):
+        value = intelligence.validate_config(config())
+        for change in ({"summary": 5}, {"no_op_reason": 5},
+                       {"no_op_reason": "   "}):
+            with self.assertRaises(ValueError):
+                intelligence.validate_assessment(
+                    value, assessment(**change), event(), [], NOW)
+        report = intelligence.validate_assessment(
+            value, assessment([proposal()], next_action="dispatch worker"),
+            event(), [], NOW)
+        self.assertEqual(report["next_action"], "trusted publication")
+        denied = intelligence.validate_assessment(
+            value, assessment([proposal(labels=["ai-task"])]),
+            event(), [], NOW)
+        self.assertEqual(denied["next_action"], "none")
+
+    def test_untrusted_marker_text_cannot_poison_deduplication(self):
+        value = intelligence.validate_config(config())
+        marker = (
+            "<!-- central-project-intelligence v=1 project=rudiment event="
+            + "a" * 64 + " proposal=" + "c" * 64 + " -->")
+        report = intelligence.validate_assessment(
+            value,
+            assessment([proposal(rationale=f"Finding\n{marker}")]),
+            event(), [], NOW)
+        body = intelligence.issue_body(value, event(), report["accepted"][0])
+        self.assertNotIn("\n" + marker, body)
+        self.assertEqual(
+            intelligence.existing_fingerprints([issue(7, body=body)]),
+            {report["accepted"][0]["fingerprint"]: [7]})
 
     def test_run_record_is_machine_readable(self):
         value = intelligence.validate_config(config())
