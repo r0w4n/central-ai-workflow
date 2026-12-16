@@ -213,12 +213,14 @@ Admission without a per-item owner label:
   commissioning.
 - The daily admission budget and per-snapshot attempt budget bound the loop.
 
-Admissions are also capped across issues per rolling day
-(unlimited by default; an optional cap can be set with
-`CENTRAL_MAX_ADMISSIONS_PER_DAY` for future use), so a
-large backlog cannot burn model budget without bound. When the cap is reached,
-every otherwise-eligible item is reported as `budget` instead of being silently
-skipped or retried.
+Admissions are also capped across issues per rolling day. The cap is finite by
+default: one admitted item per rolling day until the admission cutover, so at
+most one item is admitted at a time. `CENTRAL_MAX_ADMISSIONS_PER_DAY` (1-20)
+raises or lowers the budget explicitly; there is no unlimited default. When the
+cap is reached, every otherwise-eligible item is reported as `budget` instead of
+being silently skipped or retried. The scheduler decision output always records
+`admissions_last_day` and `max_admissions_per_day` so the effective cap is
+visible in a dry run.
 
 ## Release review policy
 

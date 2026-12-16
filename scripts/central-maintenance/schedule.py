@@ -33,6 +33,7 @@ PRIORITY_TITLE = re.compile(r"\[P([0-3])\]", re.I)
 PRIORITY_LABEL = re.compile(r"^(?:priority:\s*)?p([0-3])$", re.I)
 DEFAULT_PRIORITY = 2
 SEVERITY = ("P0", "P1", "P2", "P3")
+DEFAULT_MAX_ADMISSIONS_PER_DAY = 1
 
 
 def require(value, message):
@@ -138,7 +139,8 @@ def decide(backlog):
     limits = backlog.get("limits") or {}
     max_dispatch = limits.get("max_dispatch", 1)
     max_attempts = limits.get("max_attempts", 3)
-    max_admissions = limits.get("max_admissions_per_day")
+    max_admissions = limits.get("max_admissions_per_day",
+                                DEFAULT_MAX_ADMISSIONS_PER_DAY)
     recent_admissions = backlog.get("recent_admissions", 0)
     require(type(max_dispatch) is int and 1 <= max_dispatch <= 5,
             "max_dispatch must be between 1 and 5")

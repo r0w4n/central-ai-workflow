@@ -197,6 +197,20 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(backlog["recent_admissions"], 1)
         self.assertEqual(backlog["limits"]["max_admissions_per_day"], 2)
 
+    def test_default_admission_cap_is_finite(self):
+        backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]))
+        self.assertEqual(backlog["limits"]["max_admissions_per_day"], 1)
+
+    def test_default_cap_stops_a_second_admission(self):
+        runner = FakeRunner([node(1), node(2)], comments={
+            1: [claim_comment(node(1), NOW - timedelta(hours=3))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["max_admissions_per_day"], 1)
+        self.assertEqual(decision["admissions_last_day"], 1)
+        self.assertEqual(decision["selected"], [])
+        states = {item["number"]: item["state"] for item in decision["items"]}
+        self.assertEqual(states, {1: "budget", 2: "budget"})
+
 
     def test_owner_prioritised_issue_is_admitted_without_a_label(self):
         runner = FakeRunner([node(1, "[P1] fix", labels=())])
