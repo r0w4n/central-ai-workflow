@@ -1,0 +1,266 @@
+# Delivery liveness recovery hosted validation (#341)
+
+This is the operational acceptance record for
+[#239](https://github.com/r0w4n/central-ai-workflow/issues/239), tracked by
+[#341](https://github.com/r0w4n/central-ai-workflow/issues/341). It records what
+hosted evidence exists for the six required scenarios, what is still missing and
+whether #239's architecture capability can be declared complete.
+
+The record is deliberately separate from implementation acceptance. #239 was
+closed and its implementation merged as #302 (`a97bd2f`); neither proves that
+the capability works operationally. A scenario is only `passed` with its exact
+run ids, head/base and before/after obligation state.
+
+The embedded JSON record below is authoritative and is checked by
+`scripts/check-delivery-liveness-validation.py` and
+`tests/test_delivery_liveness_validation.py`. Prose cannot upgrade a status.
+
+## Platform limitation
+
+Native schedule delivery in this repository is **sporadic and delayed**, not
+absent and not dependable. Between 2026-12-15T17:02Z and 2026-12-16T12:28Z the
+liveness audit and observer crons (intended every 30 and 60 minutes) produced
+only four schedule runs, at times that do not match their crons:
+
+- liveness audit: [49607889383](https://github.com/r0w4n/central-ai-workflow/actions/runs/49607889383), [49751832160](https://github.com/r0w4n/central-ai-workflow/actions/runs/49751832160)
+- observer: [49597150263](https://github.com/r0w4n/central-ai-workflow/actions/runs/49597150263), [49750437420](https://github.com/r0w4n/central-ai-workflow/actions/runs/49750437420)
+
+A five-minute cadence therefore cannot be claimed from schedules. Event-driven
+wake-ups (push and workflow completion) are the supported equivalent, and a
+cadence can only bound detection, never recovery. A scheduler-level outage is
+still invisible to both the audit and the observer; an external monitor remains
+required.
+
+## Results at a glance
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Stranded admitted issue | blocked | Recovery caller is owner-dispatched only; dispatch cannot pass the issue number |
+| Lost dispatch | not run | Local tests only; zero hosted recovery runs |
+| Restart/interruption | not run | Local tests only; zero hosted recovery runs |
+| Event-driven wake-up | partial | Workflow-run triggered audit and reconciliation runs recorded; immediacy not measured |
+| Five-minute cadence | partial | Schedules observed as sporadic; event-driven equivalent recorded, cadence decision still to record |
+| Independent observation | partial | Observer opened and closed #305; no recovery outcome has ever been reported |
+
+## Outcome
+
+`architecture_complete` is **false**. #239 cannot be declared operationally
+complete: event-driven wake-ups and independent heartbeat alerting are partially
+evidenced, but no recovery pass has ever run in this repository
+(`central-ai-liveness-recovery.yml` and `delivery-watchdog-recovery.yml` both
+have zero runs). Stranded-issue, lost-dispatch and restart/interruption
+recovery, and the watchdog's recovery-outcome report, remain without hosted
+evidence.
+
+## Recording a hosted run
+
+1. Run the scenario against an exact Central revision and note the head/base.
+2. Capture the workflow run ids and URLs, the obligation id, and the state
+   before and after (stalled, durable dispatch, terminal outcome).
+3. Add an `evidence` row with `run_id`, full `head`, `event`, `conclusion` and a
+   short note; fill `before`/`after` before marking a scenario `passed`.
+4. Never flip a status from a merge, a green workflow conclusion alone or a
+   local test. Re-run the validator and its tests.
+
+<!-- delivery-liveness-validation:start -->
+```json
+{
+  "schema": 1,
+  "issue": 341,
+  "parent": 239,
+  "updated": "2026-12-16",
+  "candidate": {
+    "repository": "r0w4n/central-ai-workflow",
+    "sha": "a97bd2f13a46915ee934d03ef7371d4b4fb22f38"
+  },
+  "platform_limitations": [
+    "Native schedule delivery is sporadic and heavily delayed. Four schedule runs were observed in about nineteen hours across crons that intend 30- and 60-minute cadences, at times that do not match the cron. A five-minute cadence cannot be assumed.",
+    "A scheduler-level outage cannot be detected by the same scheduler. The observer is independent of the audit but shares GitHub's scheduler and API failure domain, so an external monitor is still required.",
+    "central-ai-liveness-recovery.yml is workflow_dispatch only, and both recovery workflows have zero runs, so no hosted recovery pass exists."
+  ],
+  "scenarios": [
+    {
+      "id": "stranded-admitted-issue",
+      "title": "An admitted ai-task issue with no in-progress implementation is detected and automatically recovered without an owner dispatch",
+      "status": "blocked",
+      "blocked_by": "The recovery caller is owner-dispatched only, and a dispatch sends only a ref: the implementation entry point needs the issue number, so the stranded-issue route cannot be re-driven end to end.",
+      "required_evidence": [
+        "Recovery run id and URL",
+        "Exact issue number and the exact head/base",
+        "Obligation state before (stalled) and after (durable dispatch or terminal outcome)",
+        "Proof that no owner dispatch started the worker"
+      ],
+      "evidence": [],
+      "limitations": [
+        "Local projection and routing tests cover the obligation row; they are not hosted recovery evidence."
+      ],
+      "next_action": "Event-trigger the recovery caller and let the implement dispatch carry the issue number; then execute and record the scenario."
+    },
+    {
+      "id": "lost-dispatch",
+      "title": "A workflow dispatch lost after a merge is reconciled by the event-driven wake-ups",
+      "status": "not-run",
+      "required_evidence": [
+        "Recovery run id and URL",
+        "Exact head/base at the lost dispatch",
+        "Durable dispatch intent before and after (attempt count and state)",
+        "Proof that a second worker was not created"
+      ],
+      "evidence": [],
+      "limitations": [
+        "Durable-intent and bounded-retry behaviour is covered by local tests only; no hosted recovery pass has run."
+      ],
+      "next_action": "Induce a lost dispatch in a hosted recovery pass and record the durable intent and the next audit."
+    },
+    {
+      "id": "restart-interruption",
+      "title": "A cancelled or interrupted worker is reconciled on the next wake-up with no duplicate worker",
+      "status": "not-run",
+      "required_evidence": [
+        "Both run ids (interrupted and reconciling)",
+        "Exact head/base",
+        "Worker count before and after",
+        "Durable record showing deduplication rather than a second POST"
+      ],
+      "evidence": [],
+      "limitations": [
+        "Restart deduplication is covered by local tests only; no hosted recovery pass has run."
+      ],
+      "next_action": "Cancel a hosted worker mid-recovery, let the next wake-up reconcile it, and record both runs."
+    },
+    {
+      "id": "event-driven-wakeup",
+      "title": "Reconciliation is immediate on task/review completion",
+      "status": "partial",
+      "required_evidence": [
+        "Source workflow completion time",
+        "Reconciliation run id and start time",
+        "Exact head/base",
+        "Obligation state before and after"
+      ],
+      "evidence": [
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49794120864",
+          "run_id": 49794120864,
+          "head": "72ed8c471d0e98bc0b53602d3f5fbda5767bf677",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "note": "Reconciliation woke from a workflow_run event."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49795089491",
+          "run_id": 49795089491,
+          "head": "ed2362c021fbef4af707e7c39799505c93d7e3fd",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "note": "Liveness audit woke from a workflow_run event."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49795111489",
+          "run_id": 49795111489,
+          "head": "ed2362c021fbef4af707e7c39799505c93d7e3fd",
+          "event": "workflow_run",
+          "conclusion": "cancelled",
+          "note": "A concurrent wake-up was cancelled by the concurrency policy; this is serialisation, not lost work."
+        }
+      ],
+      "limitations": [
+        "Event delivery is evidenced, but the delay from the source workflow's completion to the reconciling run is not recorded, so immediacy is not yet measured."
+      ],
+      "next_action": "Record the source run completion timestamp with the reconciliation run start for one task and one review completion."
+    },
+    {
+      "id": "five-minute-cadence",
+      "title": "The reconciliation cadence is documented and justified, or the event-driven equivalent is evidenced",
+      "status": "partial",
+      "required_evidence": [
+        "Configured cron or event trigger",
+        "Observed run timestamps against the intended cadence",
+        "Statement of what the cadence can and cannot bound"
+      ],
+      "evidence": [
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49607889383",
+          "run_id": 49607889383,
+          "head": "e127f603ae4bc387ae65453b02f81f8ec1b08709",
+          "event": "schedule",
+          "conclusion": "success",
+          "note": "Liveness audit schedule delivery, 2026-12-15T17:52Z."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49751832160",
+          "run_id": 49751832160,
+          "head": "a80aebfa66df4bf0f7e6fdb11ae5afdf7369922e",
+          "event": "schedule",
+          "conclusion": "success",
+          "note": "Liveness audit schedule delivery, 2026-12-16T08:17Z."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49597150263",
+          "run_id": 49597150263,
+          "head": "cd9ac5dbccb2877dd5ccaf5a49292b38a1faa5a4",
+          "event": "schedule",
+          "conclusion": "failure",
+          "note": "Observer schedule delivery, 2026-12-15T17:02Z; it opened #305."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49750437420",
+          "run_id": 49750437420,
+          "head": "a80aebfa66df4bf0f7e6fdb11ae5afdf7369922e",
+          "event": "schedule",
+          "conclusion": "success",
+          "note": "Observer schedule delivery, 2026-12-16T08:09Z; it closed #305."
+        }
+      ],
+      "limitations": [
+        "Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. A five-minute cadence is not delivered, so the event-driven equivalent is the only supported substitute. A cadence bounds detection, never recovery."
+      ],
+      "next_action": "Record the cadence decision explicitly: event-driven wake-ups as the supported equivalent, with the five-minute cadence retained only as a detection bound."
+    },
+    {
+      "id": "independent-observation",
+      "title": "The watchdog reports the recovery outcome, not just an alert",
+      "status": "partial",
+      "before": "Watchdog heartbeat missed; observer opened issue #305.",
+      "after": "Heartbeat healthy; observer closed issue #305. No recovery pass ran.",
+      "required_evidence": [
+        "Observer run id and URL",
+        "Alert issue URL",
+        "Recovery run id and URL",
+        "Recovery outcome recorded by the watchdog"
+      ],
+      "evidence": [
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49597150263",
+          "run_id": 49597150263,
+          "head": "cd9ac5dbccb2877dd5ccaf5a49292b38a1faa5a4",
+          "event": "schedule",
+          "conclusion": "failure",
+          "note": "Independent observer detected the missed/unknown heartbeat."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/issues/305",
+          "note": "One alert issue, opened 2026-12-15T17:02Z and closed 2026-12-16T08:09Z."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49750437420",
+          "run_id": 49750437420,
+          "head": "a80aebfa66df4bf0f7e6fdb11ae5afdf7369922e",
+          "event": "schedule",
+          "conclusion": "success",
+          "note": "Observer closed the alert after a healthy heartbeat."
+        }
+      ],
+      "limitations": [
+        "Alerting is evidenced, but the watchdog has never reported a recovery outcome in this repository because no recovery pass has run."
+      ],
+      "next_action": "Run a hosted recovery pass and attach its recovery_result (dispatched-verified, dispatched-unverified or a durable outcome) to this record."
+    }
+  ],
+  "outcome": {
+    "architecture_complete": false,
+    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups and independent heartbeat alerting are partially evidenced; zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent."
+  }
+}
+```
+<!-- delivery-liveness-validation:end -->

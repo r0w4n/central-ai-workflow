@@ -334,12 +334,15 @@ Per-criterion status and hosted run links:
   escalated, not merged (#228/PR #262), which leaves the owner a disposition.
 - Evidence-backed admission of bot-reported consumer failures remains gated
   on the hosted safeguards.
-- This repository has recorded **zero** `schedule` events, including for an
-  active 5-minute cron probe observed for over 20 minutes. Wake-ups are
-  therefore event-driven (issue activity, default-branch pushes and workflow
-  completion); detecting total silence needs an external monitor, as
-  [delivery-liveness.md](delivery-liveness.md) already documents for
-  scheduler-level outages.
+- Native schedule delivery is sporadic and delayed, not dependable. Four
+  schedule runs were observed in about nineteen hours across the liveness audit
+  and observer crons that intend 30- and 60-minute cadences, at times that do
+  not match the cron; an earlier 5-minute cron probe delivered nothing for over
+  20 minutes. Wake-ups are therefore event-driven (issue activity,
+  default-branch pushes and workflow completion); detecting total silence needs
+  an external monitor, as [delivery-liveness.md](delivery-liveness.md) already
+  documents for scheduler-level outages. The operational scenario record is
+  [delivery-liveness-validation.md](delivery-liveness-validation.md).
 - Hosted end-to-end consumer validation and hosted known-good recovery are
   missing; local tests do not substitute for them.
 

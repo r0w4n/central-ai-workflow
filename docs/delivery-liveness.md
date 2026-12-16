@@ -123,7 +123,8 @@ format instead of adding a new source of truth.
 Durable outcome writes, per-kind recovery routing and verified dispatch are
 implemented. Remaining gaps are caller-scheduled recovery with hosted evidence,
 and independent external monitoring for a GitHub-wide outage (#239 follow-on,
-#223).
+#223). The hosted scenario record and its residual limitations are in
+[delivery-liveness-validation.md](delivery-liveness-validation.md).
 
 ## Observation and environment interface
 
@@ -317,7 +318,11 @@ one actionable issue when a heartbeat is missed or unknown.
 
 The obligation inventory and routing are implemented in the watchdog, but
 whether recovery runs without an owner is a property of the caller trigger, not
-of the audit code. The three scenarios named by the acceptance criteria map as:
+of the audit code. The required hosted scenarios, the exact evidence each one
+needs and the current pass/fail record are kept in
+[delivery-liveness-validation.md](delivery-liveness-validation.md); no scenario
+is marked passed without its run ids, exact head/base and before/after
+obligation state. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
