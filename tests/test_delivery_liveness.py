@@ -767,6 +767,233 @@ class RecoveryHardening(unittest.TestCase):
         self.assertIn("surface threshold", body)
 
 
+def implementation_comment(cid=1, phase="in-progress", attempt=1, limit=3, run_id=77,
+                           issue=362, checkpoint="none", minutes_ago=20):
+    return comment(
+        cid, f"<!-- central-ai-implementation issue={issue} phase={phase} "
+             f"attempt={attempt} max={limit} head={HEAD} checkpoint={checkpoint} "
+             f"run={run_id} -->\n### Central AI implementation status", minutes_ago)
+
+
+def implementation_pr(run_row=None, **change):
+    row = {"head_ref": "ai/issue-362", "login": "central-ai-publisher[bot]",
+           "comments": [implementation_comment()], "runs": [run_row] if run_row else [],
+           "created": 40, "updated": 20}
+    row.update(change)
+    return pr(**row)
+
+
+class ImplementationContinuation(unittest.TestCase):
+    def project(self, p):
+        return liveness.audit({**observation(prs=[p]), "required_checks": []})
+
+    def plan(self, p):
+        return {row["obligation"]: row
+                for row in watchdog.recovery_plan(self.project(p))}
+
+    def test_cancelled_implementation_with_checkpoint_is_actionable(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
+        report = self.project(p)
+        row = rows(report)[f"implementation:{REPO}:260"]
+        self.assertEqual(row["kind"], "implementation")
+        self.assertEqual(row["state"], "orphaned")
+        self.assertEqual(row["issue_number"], 362)
+        self.assertIn("cancelled", row["blocker"]["detail"])
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["mechanism"], "implement")
+        self.assertEqual(planned["action"], "implement-existing-recovery")
+
+    def test_cancelled_implementation_without_checkpoint_dispatches_fresh_attempt(self):
+        # No checkpoint to resume, but the attempt budget remains: the fresh
+        # attempt is dispatched under a minted admission claim instead of
+        # stranding the work for the owner.
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "orphaned")
+        self.assertEqual(row["owner"], "automation")
+        self.assertTrue(row["eligible"])
+        self.assertTrue(row["requires_admission"])
+        self.assertEqual(row["attempt"], 1)
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["mechanism"], "implement")
+        self.assertEqual(planned["action"], "implement-existing-recovery")
+        self.assertTrue(planned["requires_admission"])
+
+    def test_active_implementation_run_keeps_the_obligation_in_flight(self):
+        active = run(77, 1, conclusion=None, status="in_progress",
+                     name="AI task issue #362")
+        p = implementation_pr(active, updated=1)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "in_flight")
+        self.assertNotIn(row["state"], liveness.ACTIONABLE)
+        self.assertNotIn(f"implementation:{REPO}:260", self.plan(p))
+
+    def test_exhausted_budget_escalates_once(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(attempt=3, limit=3)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertFalse(row["eligible"])
+        self.assertIn("exhausted", row["blocker"]["detail"])
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["action"], "escalate")
+
+    def test_completed_lifecycle_is_not_continued(self):
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="completed")])
+        self.assertNotIn(f"implementation:{REPO}:260", rows(self.project(p)))
+
+    def test_blocked_lifecycle_with_remaining_budget_escalates(self):
+        # A blocked marker is owner-terminal: it never authorises a bot resume,
+        # even when the attempt budget is not exhausted.
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertIn("recorded a blocker", row["blocker"]["detail"])
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
+
+    def test_blocked_lifecycle_with_a_successful_run_escalates_instead_of_dispatching(self):
+        # A blocked marker must be handled before the generic "completed but not
+        # failed" branch; otherwise it would be dispatched without authority.
+        p = implementation_pr(
+            run(77, 20, conclusion="success", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
+
+    def test_blocked_interruption_is_classified_as_transient(self):
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["blocker"]["class"], "transient")
+
+    def test_explicit_owner_hold_prevents_implementation_continuation(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, labels=[{"name": "ai-no-merge"}])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "held")
+        self.assertEqual(row["owner"], "owner")
+        self.assertIn("ai-no-merge", row["detail"])
+        self.assertNotIn(f"implementation:{REPO}:260", self.plan(p))
+
+    def test_draft_alone_is_not_an_implementation_hold(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, draft=True)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "orphaned")
+        self.assertTrue(row["requires_admission"])
+
+    def test_unobserved_run_requires_admission_without_a_checkpoint(self):
+        p = implementation_pr(None)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertTrue(row["requires_admission"])
+
+    def test_unobserved_checkpoint_resume_is_trusted(self):
+        p = implementation_pr(None, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertFalse(row.get("requires_admission"))
+
+    def test_successful_but_nonterminal_run_requires_admission(self):
+        p = implementation_pr(run(77, 20, conclusion="success",
+                                  name="AI task issue #362"))
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertTrue(row["requires_admission"])
+
+    def test_checkpoint_resume_keeps_the_checkpoint_evidence(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertIn(f"checkpoint {HEAD[:12]}", row["detail"])
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"],
+                         "implement-existing-recovery")
+
+    def test_implementation_dispatch_carries_the_full_payload(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        report = self.project(implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)]))
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh") as write:
+            watchdog.recover_live(report, "implement=opencode-ai-task.yml")
+        dispatches = [call for call in write.call_args_list
+                      if "opencode-ai-task.yml/dispatches" in call.args[0]]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[issue_number]=362", dispatches[0].args)
+        self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
+        self.assertIn("inputs[dry_run]=false", dispatches[0].args)
+
+    def test_fresh_implementation_dispatch_mints_an_admission_claim(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        report = self.project(implementation_pr(cancelled))
+        issue = {"number": 362, "state": "open", "title": "t", "body": "b",
+                 "labels": [{"name": "ai-task"}]}
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint == f"repos/{REPO}/issues/362":
+                return json.dumps(issue).encode()
+            if endpoint == f"repos/{REPO}/issues/362/comments" and "-X" in args:
+                return json.dumps({"id": 4242}).encode()
+            if endpoint == f"repos/{REPO}/issues/260/comments" and "-X" in args:
+                return b"{}"
+            if endpoint.endswith("opencode-ai-task.yml/dispatches"):
+                return b""
+            raise AssertionError((endpoint, args))
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+                                     "GITHUB_RUN_ID": "1234",
+                                     "GITHUB_SERVER_URL": "https://github.com"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh) as calls:
+            watchdog.recover_live(report, "implement=opencode-ai-task.yml")
+        claims = [call for call in calls.call_args_list
+                  if call.args[0] == f"repos/{REPO}/issues/362/comments"]
+        self.assertEqual(len(claims), 1)
+        dispatches = [call for call in calls.call_args_list
+                      if call.args[0].endswith("opencode-ai-task.yml/dispatches")]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[admission_comment_id]=4242", dispatches[0].args)
+        self.assertIn("inputs[issue_number]=362", dispatches[0].args)
+        self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
+        self.assertIn("inputs[dry_run]=false", dispatches[0].args)
+
+    def test_implementation_marker_links_its_run(self):
+        self.assertIn("77", liveness.linked_run_ids([implementation_comment()]))
+
+
 class ReportShape(unittest.TestCase):
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))
