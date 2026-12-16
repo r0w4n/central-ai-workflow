@@ -210,6 +210,72 @@ across later releases requires hosted evidence, which is recorded in
 6. The generated interleavings are finite (a five-event set, 120 orders plus
    fault replays). This is targeted evidence, not exhaustive model checking.
 
+## Review evidence: as-built mapping and remaining proof
+
+This section answers the 16 December architecture review explicitly. It links the
+existing artifacts above rather than duplicating them. It does not change the
+frozen #243 contract, and the live backlog having several active implementation
+PRs is not evidence of admission starvation; the convergence bottleneck to
+measure is review, validation and merge, not issue priority.
+
+### 1. As-built versus intended transitions and authority
+
+The as-built projection matches the intended table for the states it can derive,
+with these explicit differences:
+
+| Concern | Intended | As built | Evidence |
+| --- | --- | --- | --- |
+| Command lifecycle | terminal/held/in-flight/actionable from authoritative evidence | implemented in `project_command` in the documented precedence | `docs/delivery-liveness.md`, `tests/test_delivery_liveness.py` |
+| Holds and vetoes | a hold is never actionable and belongs to the owner | implemented by `hold_reason`; draft, `ai-no-merge`, change request, manual acceptance, owner assignee all project `held`/`owner` | harness `test_hold_is_never_actionable` |
+| Merge authority | merge only through the trusted gate after review and checks | **not** modelled by this harness; a merge is only a terminal projection event | `docs/native-auto-merge-assessment.md`, `tests/test_adversarial_review_merge.py` |
+| Non-command escalation | escalation should settle the obligation in the projection | escalation is durable and idempotent but is **not** folded back into `project_checks`/`project_sync`/`project_ai_pr` | known limitation 1 below |
+| #237 self-maintenance | admission, claim and dispatch owned by the scheduler | implemented outside this harness; mapped in the production table | `docs/central-maintenance.md`, `tests/test_central_maintenance*.py` |
+
+Authority remains as documented: automation owns recovery while eligible, the
+owner owns holds and escalated decisions, and only the trusted merge gate may
+merge.
+
+### 2. Production decision functions actually exercised
+
+Exercised by `tests/test_lifecycle_invariants.py` with no policy mocking:
+
+- `liveness.audit` and the projectors it calls (`discover`, `project_command`,
+  `project_checks`, `project_sync`, `project_ai_pr`, `project_issues`,
+  `hold_reason`, `progress_time`, `run_signature`, `summary`, `blocker`,
+  `trusted`, `outcome_for`, `escalation_for`);
+- `watchdog.recovery_plan`, `watchdog.execute_recovery` and
+  `watchdog.existing_outcome`.
+
+Merely documented, or covered only by other suites, not by this harness:
+
+- `watchdog.recover_live`: the harness's `dispatch` callable is a local stub, so
+  real dispatch idempotency is assumed, not executed;
+- the controller loops `reconcile`/`review` (`tests/test_review_event_recovery.py`);
+- the adversarial review, merge gate and branch-sync decisions
+  (`tests/test_adversarial_review*.py`, `tests/test_branch_lifecycle.py`);
+- real GitHub API, App permissions, webhook delivery and workflow dispatch.
+
+### 3. Outstanding hosted candidate-bound proof
+
+No hosted result is claimed. The catalogue candidate is pinned at
+`f2ad4cb7968b1f3c8f6a9a90ae03ee95745305fa` and is `blocked` on owner merge of
+[central-integration#7](https://github.com/r0w4n/central-integration/pull/7).
+The owning follow-up is the independently controlled #237 hosted validation path
+(`docs/central-maintenance.md`, `docs/release-recovery.md`), not a new
+controller in this PR. Hosted proof for live event delivery, App permissions,
+branch protection and scheduler outage remains unverified until that path runs
+against the exact candidate SHA.
+
+### 4. Remaining failure signatures
+
+| Signature | Status here | What remains |
+| --- | --- | --- |
+| #228 repeated identical failure reset the progress clock | reconstructed replay passes (`test_reconstructed_228_livelock_escalates`) | original artifacts are unavailable; this proves the clock rule, not the historical trace, and hosted recurrence is unverified |
+| lost event / eventual redelivery | one five-event set, one order, two lost events, redelivery converges | finite evidence; duplicate and order permutations are covered, arbitrary histories are not |
+| restart / crash | uncertain write retried by a fresh `execute_recovery` call without duplication | no full process or scheduler restart replay in this harness; claim/dispatch dedupe is covered by the #237 scheduler tests |
+| merge interleaving | a merge event is included in the 120 generated orders and merged work is asserted non-actionable | the merge gate's own decision logic is not exercised; it is covered by the adversarial review and merge suites |
+| deploy / defective candidate | not covered | depends on #240 and the #237 release path |
+
 ## Running
 
 ```sh
