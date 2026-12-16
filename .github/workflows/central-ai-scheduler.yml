@@ -78,6 +78,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUTHORISED_USER: r0w4n
+          # Read from the vars context: the REST variable endpoint is not
+          # readable with the workflow token, which made the owner-set limit
+          # silently ineffective.
+          CENTRAL_MAX_CONCURRENT_ADMISSIONS: ${{ vars.CENTRAL_MAX_CONCURRENT_ADMISSIONS }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

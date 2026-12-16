@@ -115,17 +115,26 @@ class Lifecycle(unittest.TestCase):
                            check=True)
             self.assertIn("app-token pr ready 42 --undo", calls.read_text())
 
-    def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
+    def test_discovery_parks_drafts_and_holds_but_keeps_provenance_rules(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
+                {**PR, "number": 46, "labels": [{"name": "ai-no-merge"}]},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
                 {**PR, "number": 45, "user": {"login": "other"}}]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
                    "GITHUB_OUTPUT": str(output)}
+            # Continuous wake-ups skip parked drafts and held PRs.
             with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42,43]", output.read_text())
+            self.assertIn("prs=[42]", output.read_text())
+            output.write_text("")
+            # A manual dispatch can still update parked work on demand, so the
+            # landing lane remains reachable without continuous synchronization.
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42,43,46]", output.read_text())
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
                                       "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
@@ -135,10 +144,11 @@ class Lifecycle(unittest.TestCase):
 
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
-                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "42"}), \
+                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "43"}), \
                     patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42]", output.read_text())
+            # An explicit ready-for-review handover is not a continuous wake-up.
+            self.assertIn("prs=[43]", output.read_text())
 
     def test_active_draft_is_deferred_without_mutation(self):
         draft = {**PR, "draft": True}
@@ -274,6 +284,39 @@ class Lifecycle(unittest.TestCase):
                     patch.object(sync.review, "pages", return_value=[[PR]]):
                 sync.discover()
             self.assertIn("prs=[42]", output.read_text())
+
+    def test_completion_event_targets_only_the_finished_branch(self):
+        other = copy.deepcopy(PR)
+        other["number"] = 43
+        other["head"]["ref"] = "ai/issue-4"
+        rows = [PR, other]
+        cases = [
+            ("AI review PR #43", "prs=[43]"),
+            ("AI task PR #42", "prs=[42]"),
+            ("Close AI CI remediation for PR #43", "prs=[43]"),
+            ("AI task issue #3", "prs=[42]"),
+            # An unattributable title keeps the conservative full sweep.
+            ("Some consumer workflow", "prs=[42,43]"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            event = Path(tmp) / "event.json"
+            env = {**ENV, "GITHUB_EVENT_NAME": "workflow_run", "EVENT_ACTION": "completed",
+                   "GITHUB_OUTPUT": str(output), "GITHUB_EVENT_PATH": str(event)}
+            for title, expected in cases:
+                with self.subTest(title=title):
+                    output.write_text("")
+                    event.write_text(json.dumps({"workflow_run": {"display_title": title}}))
+                    with patch.dict(os.environ, env), \
+                            patch.object(sync.review, "pages", return_value=[rows]):
+                        sync.discover()
+                    self.assertIn(expected, output.read_text())
+            output.write_text("")
+            event.write_text("{not json")
+            with patch.dict(os.environ, env), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42,43]", output.read_text())
 
     def test_recent_conflict_reservation_and_escalation_suppress_dispatch(self):
         from datetime import datetime, timezone

@@ -31,6 +31,11 @@ DISPATCH_GRACE_SECONDS = 900
 MAX_DISPATCHES_PER_CONFLICT = 3
 MAX_DISPATCHES_PER_HEAD = 6
 CONFLICT_STALE_SECONDS = 7200
+# Continuous wake-ups (default-branch pushes, schedules and completion events)
+# must not spend synchronization or conflict-remediation work on parked work.
+# A manual dispatch and the ready-for-review handover remain available so the
+# landing lane can still be updated on demand.
+CONTINUOUS_EVENTS = ("push", "schedule", "workflow_run")
 # Conflict markers are structural; their commit labels and the clean context
 # around them are not part of a retry identity.
 MARKER = re.compile(rb"^(<{7}|={7}|\|{7}|>{7})(?: .*)?$")
@@ -85,6 +90,66 @@ def valid(p):
             and p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"])
 
 
+WAKE_TITLE = re.compile(
+    r"^(?:AI review PR #|AI task PR #|Close AI CI remediation for PR #)([1-9][0-9]*)$")
+WAKE_ISSUE = re.compile(r"^AI task issue #([1-9][0-9]*)$")
+ISSUE_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)$")
+
+
+def completion_target():
+    """PRs a completed run can unblock, or None when it is not attributable.
+
+    A completion wakeup exists to resume work that the finished run deferred.
+    Fanning out every open AI PR for each completion multiplies no-op jobs in
+    the per-PR queues and delays the PR that actually needs to converge. Only
+    the run title, which Central itself sets, is trusted here; an unknown or
+    unreadable payload keeps the conservative full sweep so a missed parse
+    cannot strand a branch.
+    """
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    run = payload.get("workflow_run") if isinstance(payload, dict) else None
+    title = run.get("display_title") if isinstance(run, dict) else None
+    if not isinstance(title, str):
+        return None
+    title = title.strip()
+    match = WAKE_TITLE.fullmatch(title)
+    if match:
+        return {"prs": {int(match[1])}, "issues": set()}
+    match = WAKE_ISSUE.fullmatch(title)
+    if match:
+        return {"prs": set(), "issues": {int(match[1])}}
+    return None
+
+
+def woken(p, target):
+    """Whether this completion can affect the PR; None targets every PR."""
+    if target is None:
+        return True
+    if p["number"] in target["prs"]:
+        return True
+    match = ISSUE_BRANCH.fullmatch(p["head"]["ref"])
+    return bool(match and int(match[1]) in target["issues"])
+
+
+def parked(p):
+    """A draft or explicitly held pull request is parked awaiting the owner.
+
+    Drafts are holds by the maintenance policy and ``ai-no-merge`` is the owner
+    hold. Continuous synchronization skips them; a manual dispatch can still
+    update them when the owner wants to.
+    """
+    labels = {label.get("name") if isinstance(label, dict) else label
+              for label in p.get("labels") or []}
+    return bool(p.get("draft")) or "ai-no-merge" in labels
+
+
 def discover():
     base = os.environ["APPROVED_BASE"]
     event = os.environ["GITHUB_EVENT_NAME"]
@@ -97,10 +162,19 @@ def discover():
         review.require(event in ("schedule", "workflow_dispatch", "workflow_run"), "Unexpected sync event")
     if event == "workflow_run":
         review.require(os.environ.get("EVENT_ACTION") == "completed", "Unexpected workflow completion event")
+    target = completion_target() if event == "workflow_run" else None
     prs = [p for page in review.pages(f"{review.repo()}/pulls?state=open&base={base}&per_page=100") for p in page]
     numbers = []
     for p in prs:
         if event == "pull_request_target" and str(p["number"]) != os.environ["EVENT_PR"]:
+            continue
+        if not woken(p, target):
+            print(f"PR #{p['number']} skipped: the completed run did not target it")
+            continue
+        if event in CONTINUOUS_EVENTS and parked(p):
+            # Keep drafts and held PRs intact and quiet until the owner resumes
+            # them; manual dispatch and the ready handover remain available.
+            print(f"PR #{p['number']} skipped: parked draft or held pull request")
             continue
         if valid(p):
             numbers.append(p["number"])
