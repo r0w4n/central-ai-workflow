@@ -62,6 +62,24 @@ delivered. The 11 December audit used different cohorts and definitions;
 reconcile them before claiming any improvement. Escaped-defect rate and actual
 billing remain unknown.
 
+### Complexity cohorts
+
+Each issue also carries a small, versioned ordinal complexity band
+(`simple` < `medium` < `complex`) with its source, confidence and rationale.
+The band is read from the documented `ai-task-config` metadata and kept
+separate from priority. When a trusted issue claim exists, its frozen,
+digest-verified contract snapshot is the source and the classification is not
+retrospective; a difference from the current issue body is reported as
+`current_contract_changed` rather than silently relabelled. Without a claim,
+the current issue body is used and the classification is explicitly
+retrospective with lower confidence. Missing, duplicate, unclosed, unsupported
+or otherwise ambiguous metadata stays `unclassified`; complexity is never
+inferred from priority, elapsed time, retries or the final outcome, and an
+invalid claim does not fall back to the mutable body. The summary groups
+outcomes, merge rate, median/p95 time to merge, reviews, revisions and owner
+commands per band so like is compared with like. A small band is not evidence
+of an improvement.
+
 ## Interpret results
 
 Start both arms from the same base with identical issue text, model/variant, CI, workflow revision and review policy. Apply `no-graphify` only to the control and hold automatic merges on both, so human merge timing does not determine the result. Compare actual effective enablement and prompt availability, not just labels. The bounded-review revision caller currently does not opt in to Graphify; this change measures that existing policy rather than changing it. Verify each recorded attempt.

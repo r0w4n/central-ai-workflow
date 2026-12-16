@@ -1,7 +1,9 @@
 """Pure aggregation tests for the read-only reliability baseline."""
+import base64
 import importlib.util
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +19,21 @@ OWNER = {"login": "r0w4n", "type": "User"}
 
 def row(body, user=BOT):
     return {"user": user, "body": body}
+
+
+def claim_comment(body, number=7, repo="r0w4n/example", edited=False):
+    value = {"issue": number, "repository": repo, "title": "Task", "body": body,
+             "author": "r0w4n", "comments": [], "labels": [{"name": "ai-task"}]}
+    checksum = baseline.issue_contract.digest(value)
+    payload = base64.b64encode(
+        zlib.compress(baseline.issue_contract.canonical(value), 9)).decode()
+    created = "2026-12-01T00:00:00Z"
+    return {"user": BOT, "id": 5,
+            "issue_url": f"https://api.github.com/repos/{repo}/issues/{number}",
+            "created_at": created,
+            "updated_at": "2026-12-02T00:00:00Z" if edited else created,
+            "body": (f"<!-- central-ai-issue-claim v=1 issue={number} sha256={checksum} -->\n"
+                     f"<!-- payload={payload} -->\nnotice")}
 
 
 class BaselineTests(unittest.TestCase):
@@ -124,6 +141,9 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(report["cohorts"]["window"],
                          {"since": "2026-12-01", "until": "2026-12-12"})
         self.assertIn("Reliability baseline", baseline.markdown(report))
+        self.assertIn("Complexity cohorts", baseline.markdown(report))
+        self.assertEqual(list(report["complexity"]["bands"]), ["unclassified"])
+        self.assertEqual(report["complexity"]["bands"]["unclassified"]["retrospective_classifications"], 3)
         self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
         self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
 
@@ -203,6 +223,79 @@ class BaselineTests(unittest.TestCase):
             baseline.load_agent_metrics(["101=a", "101=b"])
         with self.assertRaises(ValueError):
             baseline.load_agent_metrics(["not-a-mapping"])
+
+    def test_complexity_parser_is_strict_and_never_guesses(self):
+        self.assertEqual(baseline.parse_complexity("<!-- ai-task-config\ncomplexity: simple\n-->"),
+                         ("simple", "declared in the issue contract"))
+        for body, reason in (
+                ("no metadata", "no ai-task-config block"),
+                ("<!-- ai-task-config\ncomplexity: medium\n-->\n"
+                 "<!-- ai-task-config\ncomplexity: simple\n-->",
+                 "duplicate ai-task-config blocks"),
+                ("<!-- ai-task-config\ncomplexity: medium", "unclosed ai-task-config block"),
+                ("<!-- ai-task-config\ncomplexity: medium\nmodel: x\n-->",
+                 "invalid ai-task-config line"),
+                ("<!-- ai-task-config\ncomplexity: medium\ncomplexity: simple\n-->",
+                 "complexity is specified more than once"),
+                ("<!-- ai-task-config\n-->", "no complexity field"),
+                ("<!-- ai-task-config\ncomplexity: huge\n-->", "unsupported complexity")):
+            self.assertEqual(baseline.parse_complexity(body), (None, reason))
+
+    def test_complexity_uses_the_frozen_claim_and_flags_contract_changes(self):
+        repo, number = "r0w4n/example", 7
+        comments = [claim_comment("<!-- ai-task-config\ncomplexity: medium\n-->")]
+        claim, revision, error = baseline.claimed_contract(comments, repo, number)
+        self.assertIsNone(error)
+        self.assertRegex(revision, r"^[0-9a-f]{64}$")
+        record = baseline.complexity_record(
+            "<!-- ai-task-config\ncomplexity: simple\n-->", claim, revision, error)
+        self.assertEqual((record["band"], record["ordinal"], record["source"]),
+                         ("medium", 2, "issue-claim"))
+        self.assertEqual(record["revision"], revision)
+        self.assertFalse(record["retrospective"])
+        self.assertEqual(record["confidence"], "high")
+        self.assertEqual(record["current_contract_band"], "simple")
+        self.assertTrue(record["current_contract_changed"])
+
+    def test_complexity_claim_errors_do_not_fall_back_to_the_current_body(self):
+        repo, number = "r0w4n/example", 7
+        claim, revision, error = baseline.claimed_contract(
+            [claim_comment("<!-- ai-task-config\ncomplexity: medium\n-->", edited=True)],
+            repo, number)
+        self.assertIsNone(claim)
+        self.assertIsNone(revision)
+        self.assertEqual(error, "issue claim is not a trusted unedited contract")
+        record = baseline.complexity_record(
+            "<!-- ai-task-config\ncomplexity: simple\n-->", claim, revision, error)
+        self.assertEqual((record["band"], record["source"], record["confidence"]),
+                         ("unclassified", "issue-claim-invalid", "unknown"))
+        self.assertEqual(record["current_contract_band"], "simple")
+
+    def test_complexity_without_a_claim_is_retrospective_and_unknown_stays_unknown(self):
+        record = baseline.complexity_record("<!-- ai-task-config\ncomplexity: simple\n-->")
+        self.assertEqual((record["band"], record["retrospective"], record["confidence"]),
+                         ("simple", True, "medium"))
+        missing = baseline.complexity_record("")
+        self.assertEqual((missing["band"], missing["source"], missing["confidence"]),
+                         ("unclassified", "unknown", "unknown"))
+
+    def test_complexity_cohorts_keep_bands_separate(self):
+        def record(band, merged, hours_value):
+            return {"pr": 1, "terminal_reason": "merged" if merged else "pending",
+                    "hours_to_merge": hours_value,
+                    "facts": {"claims": 2, "revision_attempts": 1, "owner_commands": 0},
+                    "complexity": {"band": band, "retrospective": band == "unclassified"}}
+        rows = [record("simple", True, 1.0), record("simple", True, 3.0),
+                record("medium", True, 10.0), record("medium", False, None),
+                record("unclassified", False, None)]
+        cohorts = baseline.complexity_cohorts(rows)
+        self.assertEqual(sorted(cohorts["bands"]), ["medium", "simple", "unclassified"])
+        self.assertEqual(cohorts["bands"]["simple"]["time_to_merge_hours"],
+                         {"count": 2, "median": 2.0, "p95": 2.9})
+        self.assertEqual(cohorts["bands"]["medium"]["merge_rate_of_terminal"], 1.0)
+        self.assertEqual(cohorts["bands"]["unclassified"]["merge_rate_of_terminal"], None)
+        self.assertEqual(cohorts["bands"]["unclassified"]["time_to_merge_hours"]["p95"], None)
+        self.assertEqual(cohorts["bands"]["unclassified"]["retrospective_classifications"], 1)
 
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))

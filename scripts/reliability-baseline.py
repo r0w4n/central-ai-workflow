@@ -30,6 +30,10 @@ TEST_SPEC = importlib.util.spec_from_file_location(
     "hosted_test_results", ROOT / "scripts/test-results.py")
 test_results = importlib.util.module_from_spec(TEST_SPEC)
 TEST_SPEC.loader.exec_module(test_results)
+CONTRACT_SPEC = importlib.util.spec_from_file_location(
+    "issue_contract", ROOT / "scripts/adversarial-review/issue_contract.py")
+issue_contract = importlib.util.module_from_spec(CONTRACT_SPEC)
+CONTRACT_SPEC.loader.exec_module(issue_contract)
 
 BOT = {"login": "github-actions[bot]", "type": "Bot"}
 CLAIM = re.compile(r"^<!-- central-ai-advisory-review comment=([1-9][0-9]*) -->$")
@@ -68,6 +72,132 @@ def percentile(values, fraction):
 
 
 OWNER_LOGIN = "r0w4n"
+
+# Versioned ordinal complexity band. It is deliberately separate from priority
+# and is never derived from elapsed time, retries or the final outcome.
+COMPLEXITY_SCHEMA = 1
+COMPLEXITY_ORDINAL = {"simple": 1, "medium": 2, "complex": 3}
+CONFIG_START = re.compile(r"^<!--\s*ai-task-config\s*$")
+CONFIG_END = re.compile(r"^\s*-->\s*$")
+
+
+def parse_complexity(body):
+    """Strictly read the documented complexity field from a contract body.
+
+    Mirrors the deterministic model-selection parser: one closed block, no
+    unknown fields and no duplicates. Anything ambiguous is unknown rather
+    than a guessed band.
+    """
+    lines = (body or "").splitlines()
+    starts = [index for index, line in enumerate(lines) if CONFIG_START.fullmatch(line)]
+    if len(starts) > 1:
+        return None, "duplicate ai-task-config blocks"
+    if not starts:
+        return None, "no ai-task-config block"
+    end = None
+    for index in range(starts[0] + 1, len(lines)):
+        if CONFIG_END.fullmatch(lines[index]):
+            end = index
+            break
+    if end is None:
+        return None, "unclosed ai-task-config block"
+    values = []
+    for line in lines[starts[0] + 1:end]:
+        if not line.strip():
+            continue
+        field, separator, value = line.partition(": ")
+        if not separator or field != "complexity":
+            return None, "invalid ai-task-config line"
+        values.append(value)
+    if len(values) > 1:
+        return None, "complexity is specified more than once"
+    if not values:
+        return None, "no complexity field"
+    if values[0] not in COMPLEXITY_ORDINAL:
+        return None, "unsupported complexity"
+    return values[0], "declared in the issue contract"
+
+
+def claimed_contract(comments, repo, number):
+    """The trusted pre-implementation contract snapshot, if one exists.
+
+    Returns (contract, revision, error). An invalid claim is an error, not a
+    reason to fall back to the mutable current issue body.
+    """
+    claims = [c for c in comments
+              if issue_contract.MARKER.fullmatch((c.get("body") or "").split("\n", 1)[0])]
+    if not claims:
+        return None, None, None
+    if len(claims) > 1:
+        return None, None, "multiple issue claims"
+    try:
+        value, checksum = issue_contract.decode(claims[0], repo, number)
+    except ValueError:
+        return None, None, "issue claim is not a trusted unedited contract"
+    return value, checksum, None
+
+
+def complexity_record(current_body, claim=None, revision=None, claim_error=None):
+    """One versioned classification with its source, confidence and unknowns."""
+    current, current_reason = parse_complexity(current_body)
+    record = {"schema": COMPLEXITY_SCHEMA, "band": "unclassified", "ordinal": None,
+              "source": "unknown", "revision": None, "retrospective": True,
+              "confidence": "unknown", "rationale": current_reason,
+              "current_contract_band": current or "unclassified",
+              "current_contract_rationale": current_reason,
+              "current_contract_changed": None}
+    if claim_error:
+        record.update(source="issue-claim-invalid", revision=revision, rationale=claim_error)
+        return record
+    if claim is not None:
+        band, reason = parse_complexity(claim.get("body"))
+        record.update(band=band or "unclassified", ordinal=COMPLEXITY_ORDINAL.get(band),
+                      source="issue-claim", revision=revision, retrospective=False,
+                      confidence="high" if band else "unknown", rationale=reason,
+                      current_contract_changed=(band or None) != (current or None))
+        return record
+    if current:
+        record.update(band=current, ordinal=COMPLEXITY_ORDINAL[current],
+                      source="issue-body", confidence="medium", rationale=current_reason)
+    return record
+
+
+def cohort_summary(records):
+    merged = [r for r in records if r["terminal_reason"] == "merged"]
+    terminal = [r for r in records if r["terminal_reason"] != "pending"]
+    times = [r["hours_to_merge"] for r in merged if r["hours_to_merge"] is not None]
+    return {
+        "issues": len(records),
+        "with_pr": sum(r["pr"] is not None for r in records),
+        "merged": len(merged),
+        "terminal": len(terminal),
+        "in_flight": sum(r["terminal_reason"] == "pending" for r in records),
+        "merge_rate_of_terminal": round(len(merged) / len(terminal), 4) if terminal else None,
+        "time_to_merge_hours": {"count": len(times), "median": percentile(times, 0.5),
+                                "p95": percentile(times, 0.95)},
+        "review_claims": sum(r["facts"]["claims"] for r in records),
+        "revision_attempts": sum(r["facts"]["revision_attempts"] for r in records),
+        "owner_commands": sum(r["facts"]["owner_commands"] for r in records),
+        "retrospective_classifications": sum(
+            (r.get("complexity") or {}).get("retrospective", True) for r in records),
+    }
+
+
+def complexity_cohorts(records):
+    """Compare like with like; an absent classification stays its own cohort."""
+    groups = collections.defaultdict(list)
+    for record in records:
+        complexity = record.get("complexity") or {}
+        groups[complexity.get("band") or "unclassified"].append(record)
+    return {
+        "schema": COMPLEXITY_SCHEMA,
+        "bands": {band: cohort_summary(rows) for band, rows in sorted(groups.items())},
+        "note": "Complexity comes from the frozen issue claim when one exists, otherwise "
+                "from the current issue body marked retrospective with lower confidence. "
+                "Missing, changed or ambiguous metadata stays unclassified and is never "
+                "inferred from priority, elapsed time, retries or outcome. Compare within "
+                "a band; small bands are not evidence of an improvement.",
+    }
 
 
 def owner_rows(comments):
@@ -363,6 +493,7 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                                 "merged_without_observed_owner_recovery_command": sum(
                                     not r["facts"]["owner_recovery_command_observed"] for r in merged)},
         "control_plane": workflow_minutes(runs, ai_pattern),
+        "complexity": complexity_cohorts(records),
         "unknown": {"escaped_defect_rate": None, "actual_billing": None,
                     "hosted_event_delivery": None},
         "records": records,
@@ -410,6 +541,19 @@ def markdown(report):
     lines += ["## Agent invocations",
               f"- Task workflow runs: {a['task_workflow_runs']}; review claims: {a['review_claims']}; revision markers: {a['revision_markers']}; remediation markers: {a['remediation_markers']}",
               f"- {a['note']}", ""]
+    complexity = report.get("complexity")
+    if complexity:
+        lines += ["## Complexity cohorts", "",
+                  "| Band | Issues | Merged | Terminal | Merge rate | Median h | p95 h "
+                  "| Reviews | Revisions | Owner commands | Retrospective |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for band, row in complexity["bands"].items():
+            t = row["time_to_merge_hours"]
+            lines.append(f"| {band} | {row['issues']} | {row['merged']} | {row['terminal']} | "
+                         f"{row['merge_rate_of_terminal']} | {t['median']} | {t['p95']} | "
+                         f"{row['review_claims']} | {row['revision_attempts']} | "
+                         f"{row['owner_commands']} | {row['retrospective_classifications']} |")
+        lines += ["", f"- {complexity['note']}", ""]
     p = report["control_plane"]
     lines += ["## Runner time (estimate)", f"- Total: {p['total_runner_minutes']} min",
               f"- AI-system: {p['ai_system_runner_minutes']} min",
@@ -480,6 +624,9 @@ def collect(repo, since, until, ai_pattern, limit):
     for issue in issues[:limit]:
         prs = compare.pages(f"repos/{repo}/pulls?state=all&head={owner}:ai/issue-{issue['number']}")
         pr = prs[0] if prs else None
+        issue_comments = compare.pages(f"repos/{repo}/issues/{issue['number']}/comments")
+        claim, revision, claim_error = claimed_contract(
+            issue_comments, repo, issue["number"])
         comments = compare.pages(f"repos/{repo}/issues/{pr['number']}/comments") if pr else []
         # Commands after a merge cannot have intervened in its delivery.
         merged_at = (pr or {}).get("merged_at")
@@ -493,7 +640,9 @@ def collect(repo, since, until, ai_pattern, limit):
             "pr_state": pr.get("state") if pr else None,
             "merged": bool(pr.get("merged_at")) if pr else False,
             "hours_to_merge": hours(issue.get("created_at"), pr.get("merged_at")) if pr else None,
-            "terminal_reason": terminal_reason(pr, facts), "facts": facts})
+            "terminal_reason": terminal_reason(pr, facts), "facts": facts,
+            "complexity": complexity_record(
+                issue.get("body"), claim, revision, claim_error)})
     runs = compare.pages(
         f"repos/{repo}/actions/runs?per_page=100&created={since}T00:00:00Z..{until}T23:59:59Z",
         "workflow_runs")
