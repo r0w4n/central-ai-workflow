@@ -277,6 +277,11 @@ class BoundedRecovery(unittest.TestCase):
             store.append(comment(9000 + len(store), body, 61, "github-actions[bot]", "Bot"))
 
         def dispatch(row):
+            # The dispatch boundary owns dispatch idempotency (see
+            # ``recover_live``): a durable request already exists, so a repeat
+            # scan asks again but creates no second worker.
+            if row["obligation"] in dispatched:
+                return "deduplicated-durable"
             dispatched.append(row["obligation"])
             return "dispatched"
 
@@ -298,9 +303,15 @@ class BoundedRecovery(unittest.TestCase):
             self.assertTrue(durable or row["obligation"] in dispatched
                             or state not in liveness.ACTIONABLE,
                             f"{row['obligation']} stayed silently actionable as {state}")
-        # A duplicate scan finds every outcome already durable.
-        self.assertEqual(watchdog.execute_recovery(
-            plan, read, write, dispatch, max_actions=10), [])
+        # A duplicate scan creates no new side effect: written outcomes are
+        # durable, and the dispatch boundary deduplicates an existing request.
+        writes_before, dispatched_before = len(writes), list(dispatched)
+        duplicate = watchdog.execute_recovery(
+            plan, read, write, dispatch, max_actions=10)
+        self.assertEqual(len(writes), writes_before)
+        self.assertEqual(dispatched, dispatched_before)
+        self.assertTrue(all(row["result"] == "deduplicated-durable"
+                            for row in duplicate))
         self.assertEqual(len(writes), len(set(writes)))
 
     def test_uncertain_write_is_retried_without_duplication(self):
