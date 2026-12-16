@@ -89,8 +89,12 @@ def recover():
         handover()
 
 
-def arm_native_auto_merge(sha, base):
+def arm_native_auto_merge(sha, base, auto_merge_flag, manual_acceptance):
     """Dormant Stage 4 hook; the direct merge executor remains authoritative."""
+    if auto_merge_flag != "1" or manual_acceptance:
+        # Only an authorised automatic handover may be armed. A manual
+        # acceptance or merge=0 handover belongs to the owner.
+        return
     if os.environ.get("NATIVE_AUTO_MERGE_ENABLED") != "true":
         return
     import auto_merge
@@ -115,7 +119,8 @@ def handover():
                    and re.fullmatch(r"[1-9][0-9]*", claim_id)
                    and auto_merge in ("0", "1"), "Invalid handover evidence")
     review.require(review.same_snapshot(p, sha, base), "PR changed after final review")
-    if review.manual_acceptance_criteria(issue):
+    manual_acceptance = bool(review.manual_acceptance_criteria(issue))
+    if manual_acceptance:
         review.require(auto_merge == "0", "Manual acceptance cannot authorize auto-merge")
         review.require(p.get("mergeable") is True, "Manual handover requires a mergeable PR")
     rows = comments_for(p)
@@ -169,7 +174,7 @@ def handover():
     updated = review.pr()
     review.require(review.same_snapshot(updated, sha, base) and updated.get("draft") is False,
                    "Handover result is uncertain")
-    arm_native_auto_merge(sha, base)
+    arm_native_auto_merge(sha, base, auto_merge, manual_acceptance)
     print("PR marked ready for human review")
 
 

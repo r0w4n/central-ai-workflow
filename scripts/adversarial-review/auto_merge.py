@@ -42,6 +42,7 @@ ARM_DETAIL = {
     "policy-check": "The AI-policy check has not passed on this head",
     "claim": "No current trusted review claim covers this snapshot",
     "hold": "An owner hold is present",
+    "manual-acceptance": "Owner-declared manual acceptance prevents automatic merge",
     "changes-requested": "A human review requests changes",
     "untrusted-author": "The pull request is not a same-repository AI App PR",
 }
@@ -103,6 +104,8 @@ def arm_decision(state):
         return False, "claim"
     if state.get("hold") is True or state.get("owner_draft_hold") is True:
         return False, "hold"
+    if state.get("manual_acceptance") is True:
+        return False, "manual-acceptance"
     if state.get("review_decision") == "CHANGES_REQUESTED":
         return False, "changes-requested"
     if state.get("trusted_author") is not True:
@@ -135,10 +138,14 @@ def invalidation(armed, current):
         return "owner-draft-hold"
     if current.get("hold") is True:
         return "hold"
+    if "manual_acceptance" not in armed or "manual_acceptance" not in current:
+        return "unknown-state"
     if current.get("manual_acceptance") != armed.get("manual_acceptance"):
         return "manual-acceptance-changed"
     if current.get("manual_acceptance") is True:
         return "manual-acceptance"
+    if "review_decision" not in armed or "review_decision" not in current:
+        return "unknown-state"
     if current.get("review_decision") != armed.get("review_decision"):
         return "review-verdict-changed"
     if current.get("review_decision") == "CHANGES_REQUESTED":
@@ -264,7 +271,7 @@ def snapshot(p, expected_head=None, expected_base=None):
         "hold": has_hold(p.get("labels")) or has_hold(issue.get("labels")),
         "owner_draft_hold": review.owner_draft_hold(p) is True,
         "review_decision": review_decision(p),
-        "manual_acceptance": review.manual_acceptance_criteria(issue),
+        "manual_acceptance": bool(review.manual_acceptance_criteria(issue)),
         "trusted_author": ((p.get("user") or {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"]
                            and (p.get("head") or {}).get("repo", {}).get("full_name")
                            == os.environ["GITHUB_REPOSITORY"]),
@@ -322,7 +329,7 @@ def native(p):
 def armed_marker(state):
     return (f"<!-- central-ai-auto-merge-armed head={state['head']} base={state['base']} "
             f"base_ref={state['base_ref']} policy={state['policy']} "
-            f"review={state['review_decision']} manual={int(state['manual_acceptance'])} "
+            f"review={state['review_decision']} manual={int(bool(state['manual_acceptance']))} "
             f"claim={state['claim']} -->")
 
 
@@ -405,10 +412,8 @@ def invalidate():
     armed = armed_record(comments, p)
     if armed is None:
         # No durable arming record: never guess what was authorised.
-        armed = {"head": state["head"], "base": state["base"],
-                 "base_ref": state["base_ref"], "policy": state["policy"],
-                 "review_decision": state["review_decision"],
-                 "manual_acceptance": state["manual_acceptance"]}
+        disarm(p, current, "unrecorded")
+        return
     reason = invalidation(armed, state)
     if not disarm_required(reason):
         print(f"Native auto-merge for PR #{p['number']} remains valid")
@@ -419,7 +424,7 @@ def invalidate():
 def closure():
     """Verify and perform at most one closure fallback under the merge actor."""
     p = review.pr()
-    issue = review.check_pr(p)
+    issue = review.check_pr(p, require_active=False)
     comments = comments_for(p)
     number = issue["number"]
     reserved = any(trusted(c, p) and CLOSURE.fullmatch(

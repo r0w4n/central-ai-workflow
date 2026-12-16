@@ -24,8 +24,8 @@ the native opt-in and the direct executor enabled, the armer declines with
 Arming requires a ready (non-draft), open, same-repository AI App PR whose
 exact head and base match the reviewed snapshot, whose AI-policy check passed,
 whose trusted review claim is current, which has no owner hold on the PR or
-linked issue, and which has no outstanding `CHANGES_REQUESTED` human review.
-The GraphQL mutation is:
+linked issue, no owner-declared manual acceptance, and which has no outstanding
+`CHANGES_REQUESTED` human review. The GraphQL mutation is:
 
 ```graphql
 enablePullRequestAutoMerge(input:{
@@ -46,13 +46,16 @@ policy-check loss or claim loss invalidates an armed request. The bot disarms
 rather than overriding an owner draft conversion. Because webhook delivery can
 be missed, reconciliation compares the durable armed record with live state
 for each open PR; an unreadable PR is disarmed rather than assumed eligible.
-A merged PR is terminal and is left for closure verification.
+An armed request without a durable trusted record is disarmed as `unrecorded`
+instead of being guessed from live state. A merged PR is terminal and is left
+for closure verification.
 
 ## Issue closure
 
 After a native auto-merge, the fallback verifies that the merge actor is the
-automation App. It does nothing when the consumer's completion policy is
-deployment-based (#240), when the issue is already closed, or when a trusted
+automation App. It authorises the merged PR's branch and claim without requiring
+the PR to still be open. It does nothing when the consumer's completion policy
+is deployment-based (#240), when the issue is already closed, or when a trusted
 reservation already exists for this PR and head. Otherwise it records one
 reservation before closing the issue and verifying the closed state.
 

@@ -33,7 +33,7 @@ def eligible(**changes):
              "draft": False, "head": HEAD, "expected_head": HEAD,
              "base": BASE, "expected_base": BASE, "base_ref": "main",
              "approved_base": "main", "policy": "success", "claim_current": True,
-             "hold": False, "owner_draft_hold": False,
+             "hold": False, "owner_draft_hold": False, "manual_acceptance": False,
              "review_decision": "APPROVED", "trusted_author": True, "claim": "51"}
     state.update(changes)
     return state
@@ -96,6 +96,7 @@ class ArmerTests(unittest.TestCase):
                                ({"claim_current": False}, "claim"),
                                ({"hold": True}, "hold"),
                                ({"owner_draft_hold": True}, "hold"),
+                               ({"manual_acceptance": True}, "manual-acceptance"),
                                ({"review_decision": "CHANGES_REQUESTED"}, "changes-requested"),
                                ({"trusted_author": False}, "untrusted-author"),
                                ({"base_ref": "release"}, "base-not-approved")):
@@ -223,6 +224,48 @@ class InvalidationTests(unittest.TestCase):
         self.assertIsNone(auto_merge.armed_record(
             [{**marker, "body": marker["body"].replace("claim=51", "claim=short")}], PR))
 
+    def test_real_snapshot_manual_acceptance_round_trips_and_invalidates(self):
+        issue = {"number": 42, "state": "open", "labels": [],
+                 "body": "- [ ] [manual] Owner must listen and approve"}
+        record = {"head": HEAD, "base": BASE, "claim": "51", "digest": "d" * 64}
+        env = {**ENV, "NATIVE_AUTO_MERGE_ENABLED": "true",
+               "DIRECT_MERGE_EXECUTOR_DISABLED": "true"}
+        with patch.dict(os.environ, env), \
+                patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge, "pending_handover", return_value=record), \
+                patch.object(auto_merge.review, "check_pr", return_value=issue), \
+                patch.object(auto_merge, "policy_state", return_value="success"), \
+                patch.object(auto_merge, "claim_current", return_value=True), \
+                patch.object(auto_merge.review, "owner_draft_hold", return_value=False), \
+                patch.object(auto_merge, "review_decision", return_value="APPROVED"):
+            state = auto_merge.snapshot(PR)
+        self.assertIs(state["manual_acceptance"], True)
+        marker = {"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                  "body": auto_merge.armed_marker(state) + "\nTrusted."}
+        armed_state = auto_merge.armed_record([marker], PR)
+        self.assertIs(armed_state["manual_acceptance"], True)
+        self.assertEqual(auto_merge.invalidation(armed_state, state), "manual-acceptance")
+        self.assertEqual(auto_merge.arm_decision(state), (False, "manual-acceptance"))
+
+    def test_missing_trusted_armed_record_disarms(self):
+        native = {"autoMergeRequest": {"enabledAt": "now"}}
+        with patch.dict(os.environ, ENV), \
+                patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge, "snapshot", return_value=current()), \
+                patch.object(auto_merge, "native", return_value=native), \
+                patch.object(auto_merge, "disarm") as disarm:
+            auto_merge.invalidate()
+        disarm.assert_called_once_with(PR, native, "unrecorded")
+
+    def test_reconcile_treats_an_incomplete_marker_as_unknown(self):
+        partial = armed()
+        del partial["manual_acceptance"]
+        self.assertEqual(auto_merge.reconcile([{"number": 1, **partial}],
+                                              [{"number": 1, **current()}]),
+                         [(1, "unknown-state")])
+
 
 class ClosureTests(unittest.TestCase):
     def base(self, **changes):
@@ -246,25 +289,50 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(auto_merge.closure_decision(self.base(completion_policy="deployment")),
                          "deployment-managed")
 
+    def test_closure_command_processes_a_merged_pr(self):
+        merged = {**PR, "state": "closed", "merged": True,
+                  "merged_by": {"login": "central-ai-publisher[bot]"},
+                  "head": {**PR["head"]}}
+        issue = {"number": 42, "state": "open"}
+        with patch.dict(os.environ, ENV), \
+                patch.object(auto_merge.review, "pr", return_value=merged), \
+                patch.object(auto_merge.review, "check_pr", return_value=issue) as checked, \
+                patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge.review, "gh") as gh, \
+                patch.object(auto_merge.review, "api", return_value={"state": "closed"}), \
+                patch("merge.patch_issue_closed") as close:
+            self.assertEqual(auto_merge.closure(), "closed")
+        checked.assert_called_once_with(merged, require_active=False)
+        close.assert_called_once_with(f"repos/{REPO}/issues/42")
+        self.assertIn("central-ai-auto-merge-closure", gh.call_args.args[-1])
+
 
 class HandoverIntegrationTests(unittest.TestCase):
     def test_hook_is_dormant_by_default(self):
         with patch.dict(os.environ, {}, clear=True), \
                 patch.object(auto_merge, "arm") as arm:
-            handover.arm_native_auto_merge(HEAD, BASE)
+            handover.arm_native_auto_merge(HEAD, BASE, "1", False)
             arm.assert_not_called()
 
     def test_hook_arms_with_exact_snapshot_only_when_opted_in(self):
         with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
                 patch.object(auto_merge, "arm") as arm:
-            handover.arm_native_auto_merge(HEAD, BASE)
+            handover.arm_native_auto_merge(HEAD, BASE, "1", False)
             arm.assert_called_once_with(HEAD, BASE)
+
+    def test_hook_never_arms_a_manual_acceptance_or_merge_zero_handover(self):
+        for merge_flag, manual in (("1", True), ("0", False)):
+            with self.subTest(merge_flag=merge_flag, manual=manual), \
+                    patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+                    patch.object(auto_merge, "arm") as arm:
+                handover.arm_native_auto_merge(HEAD, BASE, merge_flag, manual)
+                arm.assert_not_called()
 
     def test_hook_never_raises_from_a_policy_decline(self):
         with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
                 patch.object(auto_merge, "arm", side_effect=auto_merge.AutoMergeDeclined(
                     "executor-enabled", "executor enabled")):
-            handover.arm_native_auto_merge(HEAD, BASE)
+            handover.arm_native_auto_merge(HEAD, BASE, "1", False)
 
 
 class PolicyStateTests(unittest.TestCase):
