@@ -14,7 +14,7 @@ workflow was dispatched and no token was used.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Reproduce a historical baseline across Central, Rudiment, drum-converter and other registered consumers from previous data | PARTIAL | Merged AI PR history was reproduced for four consumers (table below), but only for merged PRs, only where the current issue body is retained, and with no complexity metadata (every issue is `unclassified`). |
-| Use #324's integration-queue trial (or another verified intervention) to compare baseline and trial on matched work | UNMET | [#324](https://github.com/r0w4n/central-ai-workflow/issues/324) is still **open**; no integration-queue implementation or matched trial runs were recorded. There is no verified intervention arm to compare. |
+| Use #324's integration-queue trial (or another verified intervention) to compare baseline and trial on matched work | UNMET | [#324](https://github.com/r0w4n/central-ai-workflow/issues/324) is still **open** (re-verified 2026-12-16, native status *In progress*); no integration-queue implementation or matched trial runs were recorded. There is no verified intervention arm to compare. |
 | Demonstrate a hosted end-to-end cycle where the data identifies a systemic inefficiency, a deduplicated proposal is admitted, implemented, validated and the improvement is measured | UNMET | No such hosted cycle is recorded. It needs an observed admission -> implementation -> validation -> measured improvement sequence, which this checkout cannot produce or observe. |
 
 ## Historical baseline (reproduced)
@@ -53,7 +53,11 @@ None is possible yet:
 - #324 is open. Its acceptance criteria include a matched hosted baseline
   versus trial with at least three concurrent clean PRs, a blocked/held case and
   recorded queue waiting, branch updates, CI executions and review calls. No
-  implementation or trial evidence exists in the repository.
+  implementation or trial evidence exists in the repository. Re-checked
+  2026-12-16: the issue is in native status *In progress* and was claimed by
+  Central maintenance for a single bounded implementation attempt
+  ([admission comment](https://github.com/r0w4n/central-ai-workflow/issues/324#issuecomment-7767101436));
+  a claim is not a trial and no baseline/trial runs were published.
 - Splitting the baseline at #324's creation time (2026-12-16T07:16:58Z) would
   compare 163 Rudiment PRs before with 2 after, 10 Central before with 6 after
   and 50 drum-converter before with 4 after. The post sample is too small, is
@@ -69,7 +73,8 @@ partial historical baseline is reproducible, but two of the three required
 hosted criteria have no evidence: the #324 intervention trial has not run, and
 no hosted end-to-end improvement cycle has been observed. The remaining work
 belongs to #324 (run the trial) and to a later cycle that measures it, not to a
-change in this repository.
+change in this repository. #377 therefore stays open until that hosted evidence
+exists; this record cannot be closed by editing documentation.
 
 ## Reproduce
 
