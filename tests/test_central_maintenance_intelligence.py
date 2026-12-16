@@ -296,6 +296,14 @@ class AssessmentContract(unittest.TestCase):
             intelligence.validate_assessment(
                 value, assessment(project="other"), event(), [], NOW)
 
+    def test_unsubscribed_event_is_rejected(self):
+        value = intelligence.validate_config(config())
+        odd = event(event="issues", action="closed")
+        with self.assertRaisesRegex(ValueError, "not subscribed"):
+            intelligence.validate_assessment(
+                value, assessment(event_key=intelligence.event_key(odd)),
+                odd, [], NOW)
+
     def test_proposal_limit_is_enforced(self):
         value = intelligence.validate_config(config())
         items = [proposal(title=f"Proposal number {index}") for index in range(4)]
@@ -436,6 +444,13 @@ class StateContract(unittest.TestCase):
         self.assertEqual([run["outcome"] for run in recovered["state"]["runs"]],
                          ["started", "started"])
 
+    def test_unsubscribed_event_does_not_reserve_a_run(self):
+        value = intelligence.validate_config(config())
+        started = intelligence.begin_run(
+            {}, value, event(event="issues", action="closed"), NOW)
+        self.assertEqual(started["decision"], "skip")
+        self.assertEqual(started["state"]["runs"], [])
+
     def test_daily_budget_blocks_a_reservation(self):
         value = intelligence.validate_config(config())
         full = {"runs": [{"event_key": f"k{index}", "outcome": "no-op",
@@ -548,6 +563,15 @@ class PromptAndPlanContract(unittest.TestCase):
         self.assertNotIn("ai-task", plan["capabilities"])
         self.assertNotIn("labels", plan)
 
+    def test_execution_plan_skips_an_unsubscribed_event(self):
+        value = intelligence.validate_config(config())
+        plan = intelligence.execution_plan(
+            value, event(event="issues", action="closed"), {}, NOW,
+            "a" * 40, "b" * 64)
+        self.assertFalse(plan["allowed"])
+        self.assertEqual(plan["decision"], "skip")
+        self.assertEqual(plan["reason"], "event is not subscribed")
+
     def test_execution_plan_requires_a_pinned_revision_and_digest(self):
         value = intelligence.validate_config(config())
         for revision, digest in (("main", "b" * 64), ("A" * 40, "b" * 64),
@@ -598,6 +622,33 @@ class PromptAndPlanContract(unittest.TestCase):
         self.assertEqual(contract["required_patterns"],
                          [".central-ai/intelligence/**"])
         self.assertEqual(contract["revision"], "pinned approved revision only")
+
+    def test_codeowners_patterns_come_from_the_pinned_revision(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / ".github/CODEOWNERS"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "# trust boundary\n"
+                ".central-ai/intelligence/ @owner\n"
+                "scripts/** @owner\n",
+                encoding="utf-8")
+            patterns = intelligence.codeowners_patterns(root)
+            self.assertEqual(patterns,
+                             [".central-ai/intelligence/", "scripts/**"])
+            evidence = intelligence.verify_prompt_protection(
+                intelligence.validate_config(config()), patterns)
+            self.assertTrue(evidence["verified"])
+            self.assertEqual(evidence["matched_patterns"],
+                             [".central-ai/intelligence/"])
+
+    def test_codeowners_patterns_fail_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, "CODEOWNERS"):
+                intelligence.codeowners_patterns(root)
+            path = Path(root) / "CODEOWNERS"
+            path.write_text("# only a comment\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "CODEOWNERS"):
+                intelligence.codeowners_patterns(root)
 
 
 

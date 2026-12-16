@@ -78,9 +78,12 @@ Prompt files are protected repository content. A consumer must cover
 approved revision, never from an arbitrary branch or an agent-written file.
 `verify_prompt_protection()` checks that the protection path patterns read from
 that revision cover the configured prompt (a directory pattern, a prefix or the
-exact file), and refuses to produce evidence otherwise:
+exact file), and refuses to produce evidence otherwise. Prefer
+`--prompt-root`, which reads the pinned checkout's `.github/CODEOWNERS`
+(or root/`docs` CODEOWNERS) itself instead of trusting patterns supplied by the
+caller; explicit `--patterns` remains available for a ruleset export:
 `python3 scripts/central-maintenance/intelligence.py verify-prompt-protection
---config <config> --patterns '.central-ai/intelligence/'`.
+--config <config> --prompt-root <pinned-checkout>`.
 `load_prompt()` resolves the real path before checking containment, so a
 symlink cannot escape the directory, and its sha256 digest is part of the
 invocation plan. A prompt change is therefore visible and reviewable, and even
@@ -92,7 +95,10 @@ from Central's allowlist.
 An event is a JSON object with `delivery`, `event`, `action`, `repository`,
 `actor`, `object` (`kind`, `id`) and an optional `ref`. `event_key()` hashes these
 fields, so a redelivery or workflow re-run reconciles to the same key while a
-genuinely new event gets a new key.
+genuinely new event gets a new key. The normalised `<event>.<action>` name must
+be one the project subscribed to: `begin_run()`, `execution_plan()` and
+`validate_assessment()` all refuse an unsubscribed event, so an unrelated
+repository event cannot reserve budget.
 
 `self_generated()` suppresses events caused by the automation identity or
 carrying the `project-intelligence` provenance label. A proposal therefore

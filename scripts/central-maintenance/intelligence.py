@@ -245,6 +245,26 @@ def event_key(event):
     })
 
 
+def event_name(event):
+    """Normalised ``<event>.<action>`` name used by the subscription contract."""
+    require(isinstance(event, dict), "Event must be an object")
+    for field in ("event", "action"):
+        require(isinstance(event.get(field), str) and event[field],
+                f"Event is missing {field}")
+    return f"{event['event']}.{event['action']}"
+
+
+def event_subscribed(config, event):
+    """Whether this project configured the delivered event.
+
+    The configured event list is the only wake-up authority. An event the
+    project did not subscribe to never reserves a run, produces a sandbox plan
+    or accepts an assessment, so an unrelated repository event cannot consume
+    the project's budget.
+    """
+    return event_name(event) in config["events"]
+
+
 def self_generated(event, actor, labels, automation_actor):
     """Prevent the intelligence agent from re-triggering itself.
 
@@ -357,6 +377,9 @@ def begin_run(state, config, event, now):
     """
     state = validate_state(state)
     key = event_key(event)
+    if not event_subscribed(config, event):
+        return {"decision": "skip", "reason": "event is not subscribed",
+                "state": state}
     decision = run_state(state, key, now)
     if decision["decision"] not in ("run", "retry"):
         return {**decision, "state": state}
@@ -503,6 +526,32 @@ def load_prompt(root, config):
     }
 
 
+CODEOWNERS_LOCATIONS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+
+
+def codeowners_patterns(root):
+    """Read path patterns from the pinned revision's CODEOWNERS file.
+
+    Prompt protection is evidence only when it comes from the same pinned
+    checkout as the prompt. The caller does not get to assert the patterns:
+    owner names and comments are discarded here, and a missing or empty file
+    fails closed. GitHub still enforces the protection; this only reports it.
+    """
+    root = Path(root)
+    path = next((root / candidate for candidate in CODEOWNERS_LOCATIONS
+                 if (root / candidate).is_file()), None)
+    require(path is not None,
+            "No CODEOWNERS file was found in the pinned revision")
+    patterns = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line.split()[0])
+    require(patterns, "CODEOWNERS contains no path patterns")
+    return patterns
+
+
 def prompt_protection(config):
     """The protection a consumer repository must apply to prompt content.
 
@@ -573,10 +622,13 @@ def execution_plan(config, event, state, now, revision, prompt_digest):
             "prompt_digest must be a sha256 hex digest")
     state = validate_state(state)
     key = event_key(event)
-    decision = run_state(state, key, now)
-    budget = within_budget(config, state, now)
-    if not budget["allowed"]:
-        decision = {"decision": "budget", "reason": budget["reason"]}
+    if not event_subscribed(config, event):
+        decision = {"decision": "skip", "reason": "event is not subscribed"}
+    else:
+        decision = run_state(state, key, now)
+        budget = within_budget(config, state, now)
+        if not budget["allowed"]:
+            decision = {"decision": "budget", "reason": budget["reason"]}
     return {
         "schema": SCHEMA,
         "project": config["project"],
@@ -740,6 +792,8 @@ def validate_assessment(config, assessment, event, backlog, now):
     require(assessment.get("project") == config["project"],
             "Assessment project does not match configuration")
     key = event_key(event)
+    require(event_subscribed(config, event),
+            "Assessment event is not subscribed by the configuration")
     require(assessment.get("event_key") == key,
             "Assessment is for a different event")
     proposals = assessment.get("proposals")
@@ -955,7 +1009,8 @@ def main(argv=None):
 
     protection_command = commands.add_parser("verify-prompt-protection")
     protection_command.add_argument("--config", required=True)
-    protection_command.add_argument("--patterns", action="append", required=True)
+    protection_command.add_argument("--patterns", action="append")
+    protection_command.add_argument("--prompt-root")
 
     plan_command = commands.add_parser("plan")
     plan_command.add_argument("--config", required=True)
@@ -974,6 +1029,9 @@ def main(argv=None):
     assess_command.add_argument("--plan", action="store_true")
 
     args = parser.parse_args(argv)
+    if (args.command == "verify-prompt-protection" and
+            not (args.patterns or args.prompt_root)):
+        parser.error("verify-prompt-protection needs --patterns or --prompt-root")
     try:
         if args.command == "validate-config":
             print(json.dumps(validate_config(load(args.config)),
@@ -1005,7 +1063,10 @@ def main(argv=None):
                 indent=2, sort_keys=True))
         elif args.command == "verify-prompt-protection":
             config = validate_config(load(args.config))
-            print(json.dumps(verify_prompt_protection(config, args.patterns),
+            patterns = list(args.patterns or [])
+            if args.prompt_root:
+                patterns = codeowners_patterns(args.prompt_root) + patterns
+            print(json.dumps(verify_prompt_protection(config, patterns),
                              indent=2, sort_keys=True))
         elif args.command == "plan":
             config = validate_config(load(args.config))
