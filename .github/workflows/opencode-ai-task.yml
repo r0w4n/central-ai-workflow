@@ -532,8 +532,9 @@ jobs:
               case "${IMPL_STATE}" in
                 fresh | resume) ;;
                 duplicate)
-                  # Applying an approved proposal reuses its inert placeholder PR.
-                  if [ "${APPLY}" = true ]; then
+                  # A proposal and its approved application reuse the inert
+                  # placeholder PR instead of starting a second worker.
+                  if [ "${APPLY}" = true ] || [ "${PROPOSAL}" = true ]; then
                     :
                   else
                     PROCEED=false
@@ -1397,6 +1398,12 @@ jobs:
           Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture.
           EOF
           fi
+          if [ "${PROPOSAL:-false}" = true ]; then
+            cat >>"${INSTRUCTIONS_FILE}" <<EOF
+
+          INERT PROTECTED PROPOSAL EXCEPTION: the authorised owner dispatched this task as a proposal. You may modify ONLY these existing workflow files: ${PROPOSAL_PATHS}. Do not execute them, do not modify any other protected path, do not weaken any gate, and do not attempt to publish or merge. Make the smallest change that satisfies the issue and leave it for trusted capture.
+          EOF
+          fi
           cat >>"${INSTRUCTIONS_FILE}" <<'GUIDANCE'
 
           If you discover a concrete defect outside this task's authorised scope, do not fix it and do not expand scope. You may report it once in your summary using this exact machine-readable block:
@@ -1635,6 +1642,8 @@ jobs:
       BASE_SHA: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
       PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
       RESUME_CHECKPOINT_SHA: ${{ needs.implement.result == 'success' && needs.prepare.outputs.checkpoint_head || '' }}
+      PROPOSAL: ${{ needs.authorise.outputs.proposal }}
+      PROPOSAL_PATHS: ${{ needs.authorise.outputs.proposal_paths }}
       TARGET_SHA: ${{ needs.authorise.outputs.target_sha }}
       PR_KIND: ${{ needs.authorise.outputs.pr_kind }}
       COMMENT_SHA256: ${{ needs.authorise.outputs.comment_sha256 }}
