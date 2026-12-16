@@ -159,6 +159,13 @@ API without a token, and only retained records are represented. They can be
 regenerated with `gh api --method GET` for the PR, its issue comments, commits
 and issue events, then passing the parsed objects to `reconstruct_pr`.
 
+### Hosted operational validation
+
+The partial hosted baseline reproduced for #326, the missing #324 intervention
+comparison and the outcome evaluation are recorded in
+[validation-326-operational.md](validation-326-operational.md). It does not
+declare #326 complete.
+
 ## Interpret results
 
 Start both arms from the same base with identical issue text, model/variant, CI, workflow revision and review policy. Apply `no-graphify` only to the control and hold automatic merges on both, so human merge timing does not determine the result. Compare actual effective enablement and prompt availability, not just labels. The bounded-review revision caller currently does not opt in to Graphify; this change measures that existing policy rather than changing it. Verify each recorded attempt.
