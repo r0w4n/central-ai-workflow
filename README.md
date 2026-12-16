@@ -842,8 +842,11 @@ forks are skipped. The App-authored update triggers the consumer's PR checks. Re
 reconciliation then requires a fresh verdict for the new head and base. Match
 the `workflow_run.workflows` names in the caller to the consumer's AI task and
 review router names. These completion events wake a deferred branch after
-active work ends; they carry no trusted code or authorization. An hourly
-schedule is a fallback for missed events, not the normal delivery path.
+active work ends and target only the PR named by the finished run's title
+(`AI task issue #N`, `AI task PR #N`, `AI review PR #N` or
+`Close AI CI remediation for PR #N`); an unattributable title keeps the full
+sweep. They carry no trusted code or authorization. An hourly schedule is a
+fallback for missed events, not the normal delivery path.
 
 A confirmed conflict records the exact PR head and base in a trusted PR
 comment and dispatches the existing bounded remediation route. That route
