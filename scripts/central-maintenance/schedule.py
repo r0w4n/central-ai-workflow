@@ -17,7 +17,10 @@ Selection policy, in order:
    Strict severity ordering is intentional: delivery outages and reliability
    defects take precedence over optional optimisation. FIFO inside a class
    prevents starvation among equal work.
-3. At most ``max_dispatch`` items are selected. Everything else is reported
+3. At most ``max_dispatch`` items are selected and at most
+   ``max_concurrent_admissions`` admitted items may be active at once. An item
+   that is already active (see :func:`wip_active`) occupies a slot until it
+   merges, closes or is parked awaiting the owner. Everything else is reported
    with its state and reason so blocked work is never silently dropped.
 
 The document is data, not authority: admission and the task workflow still
@@ -27,13 +30,21 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 PRIORITY_TITLE = re.compile(r"\[P([0-3])\]", re.I)
 PRIORITY_LABEL = re.compile(r"^(?:priority:\s*)?p([0-3])$", re.I)
 DEFAULT_PRIORITY = 2
 SEVERITY = ("P0", "P1", "P2", "P3")
-DEFAULT_MAX_ADMISSIONS_PER_DAY = 1
+# Work-in-progress limit for admitted items. One at a time by default; the
+# caller may raise it up to MAX_CONCURRENT. There is no daily admission cap:
+# once an item leaves the active set the next admission may happen the same day.
+DEFAULT_MAX_CONCURRENT = 1
+MAX_CONCURRENT = 5
+# An admitted item with no observable activity for this long is presumed parked
+# awaiting the owner and stops occupying a WIP slot. The lease guarantees that a
+# stalled or escalated draft can never deadlock all later admissions.
+WIP_IDLE = timedelta(hours=6)
 
 
 def require(value, message):
@@ -72,6 +83,45 @@ def has_priority(issue):
                 any(PRIORITY_LABEL.match(label) for label in labels(issue)))
 
 
+def wip_active(issue, now, idle=WIP_IDLE):
+    """Whether an admitted item still occupies a concurrent admission slot.
+
+    An item is admitted when it has an unexpired admission claim, an AI branch
+    or an open AI pull request. It stays *active* - and therefore counts against
+    the WIP limit - until it leaves the automated lifecycle:
+
+    - an unexpired claim is always active: automation is authorised right now;
+    - an explicit owner hold parks it: ``ai-no-merge`` on the issue or its pull
+      request, or an assignee on the issue;
+    - a ready (non-draft) pull request stays active until it merges or closes;
+    - a draft pull request is active only while it has observable activity
+      (its own update or an admission) within ``idle``. An idle draft is
+      presumed parked awaiting owner disposition;
+    - a branch without a pull request is active only while its latest
+      admission is within ``idle``.
+
+    The idle lease is deliberate: parked or escalated drafts must not block
+    every later admission forever, and the owner can always park an item
+    explicitly with a hold.
+    """
+    if issue.get("active_claim"):
+        return True
+    if (issue.get("held") or "ai-no-merge" in labels(issue)
+            or issue.get("assignees")):
+        return False
+    activity = None
+    for value in (issue.get("open_pr_updated_at"), issue.get("last_claim_at")):
+        if value:
+            parsed = parse_time(value)
+            activity = parsed if activity is None else max(activity, parsed)
+    fresh = activity is not None and now - activity < idle
+    if issue.get("open_pr"):
+        return not issue.get("open_pr_draft") or fresh
+    if issue.get("branch_exists"):
+        return fresh
+    return False
+
+
 def authorised(issue):
     """Explicit admission policy result, or the legacy ai-task marker."""
     explicit = issue.get("policy_authorised")
@@ -101,6 +151,9 @@ def validate(issue):
     if "policy_authorised" in issue:
         require(issue["policy_authorised"] in (True, False),
                 f"#{issue['number']}: invalid policy_authorised")
+    if "wip_active" in issue:
+        require(type(issue["wip_active"]) is bool,
+                f"#{issue['number']}: invalid wip_active")
 
 
 def assess(issue, max_attempts):
@@ -139,32 +192,24 @@ def decide(backlog):
     limits = backlog.get("limits") or {}
     max_dispatch = limits.get("max_dispatch", 1)
     max_attempts = limits.get("max_attempts", 3)
-    max_admissions = limits.get("max_admissions_per_day",
-                                DEFAULT_MAX_ADMISSIONS_PER_DAY)
-    recent_admissions = backlog.get("recent_admissions", 0)
+    max_concurrent = limits.get("max_concurrent_admissions",
+                               DEFAULT_MAX_CONCURRENT)
     require(type(max_dispatch) is int and 1 <= max_dispatch <= 5,
             "max_dispatch must be between 1 and 5")
     require(type(max_attempts) is int and 1 <= max_attempts <= 10,
             "max_attempts must be between 1 and 10")
-    require(type(recent_admissions) is int and recent_admissions >= 0,
-            "recent_admissions must be a non-negative integer")
-    if max_admissions is not None:
-        require(type(max_admissions) is int and 1 <= max_admissions <= 20,
-                "max_admissions_per_day must be between 1 and 20")
-    budget_exhausted = (max_admissions is not None and
-                        recent_admissions >= max_admissions)
+    require(type(max_concurrent) is int and 1 <= max_concurrent <= MAX_CONCURRENT,
+            f"max_concurrent_admissions must be between 1 and {MAX_CONCURRENT}")
 
-    items, seen = [], set()
+    items, seen, active_admissions = [], set(), 0
     for issue in backlog.get("issues") or []:
         validate(issue)
         require(issue["number"] not in seen,
                 f"Duplicate issue #{issue['number']}")
         seen.add(issue["number"])
+        if issue.get("wip_active") is True:
+            active_admissions += 1
         state, reason = assess(issue, max_attempts)
-        if state == "eligible" and budget_exhausted:
-            state = "budget"
-            reason = (f"daily admission budget exhausted "
-                      f"({recent_admissions}/{max_admissions})")
         rank = priority(issue)
         items.append({
             "number": issue["number"],
@@ -182,18 +227,24 @@ def decide(backlog):
         (item for item in items if item["state"] == "eligible"),
         key=lambda item: (item["_rank"], not item["bug"],
                           item["created_at"], item["number"]))
-    selected = eligible[:max_dispatch]
+    slots = max(0, max_concurrent - active_admissions)
+    selected = eligible[:min(max_dispatch, slots)]
     for item in selected:
         item["state"] = "selected"
         item["reason"] = "selected by priority"
+    if len(selected) >= slots:
+        for item in eligible[len(selected):]:
+            item["state"] = "wip"
+            item["reason"] = (f"concurrent admission limit reached "
+                              f"({active_admissions}/{max_concurrent} active)")
     for item in items:
         item.pop("_rank")
     return {
         "schema": 1,
         "repository": repository,
         "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "admissions_last_day": recent_admissions,
-        "max_admissions_per_day": max_admissions,
+        "active_admissions": active_admissions,
+        "max_concurrent_admissions": max_concurrent,
         "selected": [item["number"] for item in selected],
         "items": sorted(items, key=lambda item: item["number"]),
     }
@@ -205,6 +256,8 @@ def markdown(decision):
     lines.append("Selected: " + (", ".join(
         f"#{item['number']} [{item['priority']}] {item['title']}"
         for item in selected) if selected else "nothing eligible"))
+    lines.append(f"Work in progress: {decision['active_admissions']}/"
+                 f"{decision['max_concurrent_admissions']} active admission(s)")
     lines += ["", "| Issue | Priority | State | Reason |", "| --- | --- | --- | --- |"]
     for item in decision["items"]:
         lines.append(f"| #{item['number']} | {item['priority']} | "

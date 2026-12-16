@@ -16,7 +16,7 @@ NOW = "2026-12-14T12:00:00Z"
 
 def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z",
          state="OPEN", blocked_by=(), branch=False, pr=0, claim=False, attempts=0,
-         assignees=(), policy=None):
+         assignees=(), policy=None, wip_active=None):
     entry = {"number": number, "title": title or f"Issue {number}", "labels": list(labels),
              "assignees": list(assignees),
              "createdAt": created, "state": state, "blocked_by": list(blocked_by),
@@ -24,13 +24,16 @@ def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z"
              "attempts": attempts}
     if policy is not None:
         entry["policy_authorised"] = policy
+    if wip_active is not None:
+        entry["wip_active"] = wip_active
     return entry
 
 
-def backlog(issues, max_dispatch=1, max_attempts=3):
-    return {"repository": REPO, "now": NOW,
-            "limits": {"max_dispatch": max_dispatch, "max_attempts": max_attempts},
-            "issues": issues}
+def backlog(issues, max_dispatch=1, max_attempts=3, max_concurrent=None):
+    limits = {"max_dispatch": max_dispatch, "max_attempts": max_attempts}
+    if max_concurrent is not None:
+        limits["max_concurrent_admissions"] = max_concurrent
+    return {"repository": REPO, "now": NOW, "limits": limits, "issues": issues}
 
 
 def states(decision):
@@ -96,7 +99,7 @@ class BacklogSelection(unittest.TestCase):
     def test_bounded_selection_is_ordered_and_reports_the_rest(self):
         decision = schedule.decide(backlog([
             item(3, "[P2]"), item(1, "[P0]"), item(2, "[P1]"),
-        ], max_dispatch=2))
+        ], max_dispatch=2, max_concurrent=3))
         self.assertEqual(decision["selected"], [1, 2])
         self.assertEqual(states(decision)[3], "eligible")
 
@@ -128,48 +131,68 @@ class BacklogSelection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedule.decide(document)
 
-    def test_daily_admission_budget_stops_runaway_work(self):
+    def test_wip_limit_holds_admission_at_the_limit(self):
         decision = schedule.decide({
             "repository": REPO, "now": NOW,
             "limits": {"max_dispatch": 1, "max_attempts": 3,
-                       "max_admissions_per_day": 2},
-            "recent_admissions": 2, "issues": [item(1)]})
+                       "max_concurrent_admissions": 1},
+            "issues": [item(1, pr=9, wip_active=True), item(2)]})
         self.assertEqual(decision["selected"], [])
-        self.assertEqual(states(decision)[1], "budget")
-        self.assertEqual(decision["admissions_last_day"], 2)
-        self.assertEqual(decision["max_admissions_per_day"], 2)
+        self.assertEqual(states(decision)[2], "wip")
+        self.assertIn("concurrent admission limit",
+                      {entry["number"]: entry["reason"]
+                       for entry in decision["items"]}[2])
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["max_concurrent_admissions"], 1)
 
-    def test_missing_admission_cap_defaults_to_finite(self):
-        decision = schedule.decide({
-            "repository": REPO, "now": NOW,
-            "limits": {"max_dispatch": 1, "max_attempts": 3},
-            "recent_admissions": 1, "issues": [item(1)]})
-        self.assertEqual(decision["selected"], [])
-        self.assertEqual(states(decision)[1], "budget")
-        self.assertEqual(decision["max_admissions_per_day"], 1)
-
-    def test_explicit_none_disables_the_cap_for_direct_tool_callers(self):
+    def test_admission_is_allowed_below_the_wip_limit(self):
+        # Any number of admissions earlier the same day is irrelevant: only the
+        # live active set binds. One active item with a limit of two still admits.
         decision = schedule.decide({
             "repository": REPO, "now": NOW,
             "limits": {"max_dispatch": 1, "max_attempts": 3,
-                       "max_admissions_per_day": None},
-            "recent_admissions": 99, "issues": [item(1)]})
-        self.assertEqual(decision["selected"], [1])
-        self.assertIsNone(decision["max_admissions_per_day"])
+                       "max_concurrent_admissions": 2},
+            "issues": [item(1, pr=9, wip_active=True), item(2)]})
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(decision["active_admissions"], 1)
 
-    def test_daily_admission_budget_allows_work_below_the_cap(self):
-        decision = schedule.decide({
+    def test_admission_resumes_when_an_item_leaves_the_active_set(self):
+        document = {
             "repository": REPO, "now": NOW,
             "limits": {"max_dispatch": 1, "max_attempts": 3,
-                       "max_admissions_per_day": 2},
-            "recent_admissions": 1, "issues": [item(1)]})
-        self.assertEqual(decision["selected"], [1])
+                       "max_concurrent_admissions": 1},
+            "issues": [item(1, pr=9, wip_active=True), item(2)]}
+        self.assertEqual(schedule.decide(document)["selected"], [])
+        document["issues"][0]["wip_active"] = False
+        decision = schedule.decide(document)
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(decision["active_admissions"], 0)
 
-    def test_invalid_admission_budget_fails_closed(self):
-        for recent, cap in ((-1, 3), (0, 0), (0, 21), ("1", 3)):
+    def test_active_definition_counts_live_work_and_parks_idle_drafts(self):
+        now = schedule.parse_time(NOW)
+        fresh = "2026-12-14T11:00:00Z"
+        stale = "2026-12-13T00:00:00Z"
+        self.assertTrue(schedule.wip_active(item(1, claim=True), now))
+        self.assertTrue(schedule.wip_active(item(2, pr=9), now))
+        self.assertFalse(schedule.wip_active(
+            item(3, pr=9, assignees=("r0w4n",)), now))
+        self.assertFalse(schedule.wip_active(
+            item(4, pr=9, labels=("ai-task", "ai-no-merge")), now))
+        draft = item(5, pr=9)
+        draft.update({"open_pr_draft": True, "open_pr_updated_at": fresh})
+        self.assertTrue(schedule.wip_active(draft, now))
+        draft["open_pr_updated_at"] = stale
+        self.assertFalse(schedule.wip_active(draft, now))
+        branch = item(6, branch=True)
+        branch["last_claim_at"] = fresh
+        self.assertTrue(schedule.wip_active(branch, now))
+        branch["last_claim_at"] = stale
+        self.assertFalse(schedule.wip_active(branch, now))
+
+    def test_invalid_wip_limit_fails_closed(self):
+        for limit in (0, 6, "1"):
             document = backlog([item(1)])
-            document["limits"]["max_admissions_per_day"] = cap
-            document["recent_admissions"] = recent
+            document["limits"]["max_concurrent_admissions"] = limit
             with self.assertRaises(ValueError):
                 schedule.decide(document)
 

@@ -211,16 +211,36 @@ Admission without a per-item owner label:
   confers nothing; the recorded runs and the live obligation are re-read from
   GitHub. Degraded observability (P2) is owner triage, not automatic
   commissioning.
-- The daily admission budget and per-snapshot attempt budget bound the loop.
+- The concurrent work-in-progress limit and the per-snapshot attempt budget
+  bound the loop.
 
-Admissions are also capped across issues per rolling day. The cap is finite by
-default: one admitted item per rolling day until the admission cutover, so at
-most one item is admitted at a time. `CENTRAL_MAX_ADMISSIONS_PER_DAY` (1-20)
-raises or lowers the budget explicitly; there is no unlimited default. When the
-cap is reached, every otherwise-eligible item is reported as `budget` instead of
-being silently skipped or retried. The scheduler decision output always records
-`admissions_last_day` and `max_admissions_per_day` so the effective cap is
-visible in a dry run.
+Admission is also limited by concurrent work in progress (WIP): at most
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` admitted items (1-5, default 1) may be
+active at once. There is no daily admission cap, so the scheduler works on one
+admitted thing at a time by default without throttling the day: as soon as an
+item merges, closes or otherwise leaves the active lifecycle, the next
+admission may proceed the same day.
+
+An admitted item - one with an unexpired admission claim, an AI branch or an
+open AI pull request - is **active** unless it is parked awaiting the owner:
+
+- an unexpired claim is always active: automation is authorised right now;
+- an explicit hold parks it: `ai-no-merge` on the issue or its pull request, or
+  an assignee on the issue;
+- a ready (non-draft) pull request stays active until it merges or closes;
+- a draft pull request is active only while it has observable activity (its own
+  update or an admission) within six hours; an idle draft is presumed parked
+  awaiting owner disposition;
+- a branch without a pull request is active only while its latest admission is
+  within six hours.
+
+The six-hour idle lease is what keeps the existing stall - several escalated
+drafts awaiting disposition - from deadlocking all later admissions; the owner
+can park an item immediately with a hold. When the active count reaches the
+limit, every otherwise-eligible item is reported as `wip` instead of being
+silently skipped. The decision output records `active_admissions` and
+`max_concurrent_admissions`, and the markdown summary prints the WIP count, so a
+dry run shows the effective limit and why admission was held.
 
 ## Release review policy
 
@@ -282,8 +302,8 @@ provide this evidence; this bootstrap adds no second state store.
 ### Normal operation
 
 - The scheduler wakes on backlog issue events, default-branch pushes and task or
-  review completion. Each run admits at most one item, within the daily admission
-  budget and the per-snapshot attempt budget.
+  review completion. Each run admits at most one item, within the concurrent WIP
+  limit and the per-snapshot attempt budget.
 - The task workflow implements, validates and publishes a draft pull request. The
   bounded review chain reviews, revises at most twice and hands over. The trusted
   merge gate squash-merges only when its exact-head, review, check, protection and

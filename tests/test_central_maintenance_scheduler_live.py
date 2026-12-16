@@ -189,27 +189,47 @@ class Scheduler(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Backlog exceeds"):
             scheduler.collect(REPO, NOW, FakeRunner([], always_more=True))
 
-    def test_recent_admission_budget_is_counted_across_issues(self):
-        runner = FakeRunner([node(1), node(2)], comments={
-            1: [claim_comment(node(1), NOW - timedelta(hours=2))],
-            2: [claim_comment(node(2), NOW - timedelta(hours=30))]})
-        backlog = scheduler.collect(REPO, NOW, runner, max_admissions_per_day=2)
-        self.assertEqual(backlog["recent_admissions"], 1)
-        self.assertEqual(backlog["limits"]["max_admissions_per_day"], 2)
-
-    def test_default_admission_cap_is_finite(self):
+    def test_default_wip_limit_is_one_and_can_be_raised(self):
         backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]))
-        self.assertEqual(backlog["limits"]["max_admissions_per_day"], 1)
+        self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 1)
+        backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]),
+                                    max_concurrent_admissions=3)
+        self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 3)
 
-    def test_default_cap_stops_a_second_admission(self):
-        runner = FakeRunner([node(1), node(2)], comments={
-            1: [claim_comment(node(1), NOW - timedelta(hours=3))]})
+    def test_wip_limit_holds_a_second_admission(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": False,
+             "labels": [], "updatedAt": "2026-12-14T11:00:00Z"}])
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
-        self.assertEqual(decision["max_admissions_per_day"], 1)
-        self.assertEqual(decision["admissions_last_day"], 1)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["max_concurrent_admissions"], 1)
         self.assertEqual(decision["selected"], [])
         states = {item["number"]: item["state"] for item in decision["items"]}
-        self.assertEqual(states, {1: "budget", 2: "budget"})
+        self.assertEqual(states[2], "wip")
+
+    def test_active_claim_occupies_a_wip_slot(self):
+        runner = FakeRunner([node(1), node(2)], comments={
+            1: [claim_comment(node(1))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_parked_draft_does_not_deadlock_admission(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+             "labels": [], "updatedAt": "2026-12-12T00:00:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [2])
+
+    def test_held_draft_is_parked_and_does_not_block(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+             "labels": [{"name": "ai-no-merge"}],
+             "updatedAt": "2026-12-14T11:00:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [2])
 
 
     def test_owner_prioritised_issue_is_admitted_without_a_label(self):

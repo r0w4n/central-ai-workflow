@@ -28,10 +28,6 @@ import schedule  # noqa: E402
 TASK_WORKFLOW = "central-ai-task.yml"
 MAX_PAGES = 5
 OWNER = os.environ.get("AUTHORISED_USER", "r0w4n")
-# Finite by default: at most one admitted item per rolling day until the
-# admission cutover. An explicit CENTRAL_MAX_ADMISSIONS_PER_DAY (1-20) raises
-# the budget; there is no unlimited default.
-DEFAULT_MAX_ADMISSIONS_PER_DAY = 1
 TRUSTED_EVIDENCE_AUTHOR = "github-actions[bot]"
 EVIDENCE_MARKER = re.compile(
     r"^<!-- central-ai-maintenance-evidence v=1 fingerprint=([0-9a-f]{64}) source=delivery-watchdog -->$")
@@ -175,16 +171,16 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
 
 
 def collect(repository, now, runner=gh,
-            max_admissions_per_day=DEFAULT_MAX_ADMISSIONS_PER_DAY, owner=OWNER):
+            max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT, owner=OWNER):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
-    pull_requests = {entry["headRefName"]: entry["number"] for entry in
+    pull_requests = {entry["headRefName"]: entry for entry in
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
-                              "--limit", "100", "--json", "number,headRefName"],
+                              "--limit", "100",
+                              "--json", "number,headRefName,isDraft,labels,updatedAt"],
                              runner=runner)}
-    issues, recent_admissions = [], 0
-    cutoff = now - timedelta(days=1)
+    issues = []
     for node in nodes:
         node_labels = [label["name"] for label in node["labels"]["nodes"]]
         node_author = node["author"]["login"]
@@ -203,12 +199,12 @@ def collect(repository, now, runner=gh,
             f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
             runner)
         claims = admission.claim_list(comments, repository, node["number"], now)
-        recent_admissions += sum(
-            1 for claim in claims
-            if admission.parse_time(claim["created_at"]) >= cutoff)
         snapshot = admission.snapshot_sha256(node)
         branch = f"ai/issue-{node['number']}"
-        issues.append({
+        pull = pull_requests.get(branch)
+        pull_labels = [label["name"] if isinstance(label, dict) else label
+                       for label in (pull or {}).get("labels") or []]
+        entry = {
             "number": node["number"],
             "title": node["title"],
             "body": node["body"] or "",
@@ -222,15 +218,20 @@ def collect(repository, now, runner=gh,
             "state": node["state"],
             "blocked_by": node["blockedBy"]["nodes"],
             "branch_exists": branch in branches,
-            "open_pr": pull_requests.get(branch, 0),
+            "open_pr": (pull or {}).get("number", 0),
+            "open_pr_draft": bool((pull or {}).get("isDraft")),
+            "open_pr_updated_at": (pull or {}).get("updatedAt"),
+            "held": "ai-no-merge" in node_labels or "ai-no-merge" in pull_labels,
+            "last_claim_at": claims[-1]["created_at"] if claims else None,
             "active_claim": any(claim["active"] for claim in claims),
             "attempts": sum(1 for claim in claims
                             if claim["snapshot_sha256"] == snapshot),
-        })
+        }
+        entry["wip_active"] = schedule.wip_active(entry, now)
+        issues.append(entry)
     return {"repository": repository, "now": admission.format_time(now),
             "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
-                       "max_admissions_per_day": max_admissions_per_day},
-            "recent_admissions": recent_admissions,
+                       "max_concurrent_admissions": max_concurrent_admissions},
             "issues": issues}
 
 
@@ -269,10 +270,10 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
-        max_admissions_per_day=DEFAULT_MAX_ADMISSIONS_PER_DAY, owner=OWNER):
+        max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT, owner=OWNER):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
-    backlog = collect(repository, now, runner, max_admissions_per_day, owner)
+    backlog = collect(repository, now, runner, max_concurrent_admissions, owner)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -291,10 +292,10 @@ def main(argv=None):
     command.add_argument("--run-url")
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
-    configured_cap = os.environ.get("CENTRAL_MAX_ADMISSIONS_PER_DAY")
-    command.add_argument("--max-admissions-per-day", type=int,
-                         default=int(configured_cap) if configured_cap
-                         else DEFAULT_MAX_ADMISSIONS_PER_DAY)
+    configured_limit = os.environ.get("CENTRAL_MAX_CONCURRENT_ADMISSIONS")
+    command.add_argument("--max-concurrent-admissions", type=int,
+                         default=int(configured_limit) if configured_limit
+                         else schedule.DEFAULT_MAX_CONCURRENT)
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
@@ -303,7 +304,7 @@ def main(argv=None):
         decision = run(args.repository, now, args.apply, args.run_id,
                        args.run_url, args.ttl_minutes,
                        delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
-                       max_admissions_per_day=args.max_admissions_per_day)
+                       max_concurrent_admissions=args.max_concurrent_admissions)
     except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)
