@@ -68,8 +68,10 @@ introduced.
 `examples/consumer-bootstrap.json` is an optional convenience for that same
 contract, not a new runtime format: the helper renders the documented caller
 examples with one set of values so the consumer does not repeat them in five
-files. The callers remain the deployed interface and the checks above still
-validate them.
+files. It replaces each caller file with the rendered example rather than
+merging it, so an existing consumer must review the `--check` diff and re-apply
+its own opt-ins before `--write`. The callers remain the deployed interface and
+the checks above still validate them.
 
 ## Release model
 

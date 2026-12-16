@@ -18,7 +18,9 @@ native repository protection stay explicit owner actions, which the helper
 lists without their values.
 
 The optional ``watchdog_report`` field registers the consumer in the delivery
-watchdog's aggregation registry (the registry is data, not an allowlist).
+watchdog's aggregation registry (the registry is data, not an allowlist). Use
+``--prune-registry`` to remove that entry again; registry rollback is separate
+from reverting the consumer's caller files.
 """
 import argparse
 import json
@@ -31,6 +33,9 @@ TASK_CALLER = "opencode-ai-task.yml"
 REVIEW_CALLER = "adversarial-review.yml"
 REQUIRED_SECRETS = ("APP_ID", "APP_PRIVATE_KEY", "OPENCODE_GO_API_KEY")
 CENTRAL_REF = r"(r0w4n/central-ai-workflow/\.github/workflows/[A-Za-z0-9_.-]+\.yml)@[^\s]+"
+WORKFLOWS = re.compile(
+    r"^(?P<indent>\s*)workflows:\s*\[(?P<items>[^\]\n]*)\](?P<rest>[^\n]*)$", re.M)
+DECLARED_CHECKS = re.compile(r"^\s*required_checks\b", re.M)
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 FORBIDDEN_KEY = re.compile(r"secret|token|private|password|credential|api[_-]?key", re.I)
@@ -124,13 +129,41 @@ def substitute(text, pattern, replacement, source, label, required=True):
     return updated
 
 
+def yaml_scalar(value):
+    """A YAML-safe double-quoted scalar (JSON string syntax is valid YAML)."""
+    return json.dumps(value)
+
+
+def render_workflows(text, names, source):
+    """Replace the CI display-name item with the consumer's workflow names."""
+    quoted = [yaml_scalar(name) for name in names]
+
+    def replace(match):
+        items = [item.strip() for item in match["items"].split(",") if item.strip()]
+        if "CI" not in items:
+            return match[0]
+        rendered = []
+        for item in items:
+            rendered.extend(quoted if item == "CI" else [item])
+        return (f"{match['indent']}workflows: [{', '.join(rendered)}]"
+                f"{match['rest']}")
+
+    text = WORKFLOWS.sub(replace, text)
+    for match in WORKFLOWS.finditer(text):
+        if "CI" in [item.strip() for item in match["items"].split(",")]:
+            raise ValueError(f"{source}: could not apply workflow_run CI display name")
+    if re.search(r"^\s*-\s*CI\s*$", text, re.M):
+        raise ValueError(f"{source}: could not apply workflow_run CI display name")
+    return text
+
+
 def render(text, config, source):
     """Apply the single-source values to one documented example."""
     author = config["automation_pr_author"]
     base = config["approved_base"]
-    checks = json.dumps(config["required_checks"])
+    # YAML single-quoted style doubles an embedded apostrophe.
+    checks = json.dumps(config["required_checks"]).replace("'", "''")
     revision = config["central_revision"]
-    ci_names = ", ".join(config["ci_workflow_names"])
 
     text = substitute(text, CENTRAL_REF,
                       lambda match: f"{match[1]}@{revision}", source, "Central revision")
@@ -142,16 +175,15 @@ def render(text, config, source):
                       source, "approved base", required=False)
     text = substitute(text, r"^(\s*)required_checks:\s*.*$",
                       lambda match: f"{match[1]}required_checks: '{checks}'",
-                      source, "required_checks", required=False)
+                      source, "required_checks",
+                      required=bool(DECLARED_CHECKS.search(text)))
     text = substitute(text, r"^(\s*)caller_workflow:\s*.*$",
                       lambda match: f"{match[1]}caller_workflow: {TASK_CALLER}",
                       source, "caller_workflow", required=False)
     text = substitute(text, r"^(\s*)review_router:\s*.*$",
                       lambda match: f"{match[1]}review_router: {REVIEW_CALLER}",
                       source, "review_router", required=False)
-    text = substitute(text, r"workflows: \[CI(?=[,\]])",
-                      f"workflows: [{ci_names}", source,
-                      "workflow_run CI display name", required=False)
+    text = render_workflows(text, config["ci_workflow_names"], source)
     return text
 
 
@@ -166,11 +198,13 @@ def rendered(config, examples):
     return files
 
 
-def registry_document(path, config):
+def registry_document(path, config, prune=False):
     report = config["watchdog_report"]
-    if path is None or report is None:
+    if path is None or (report is None and not prune):
         return None
     path = Path(path)
+    if prune and not path.exists():
+        return None
     if path.exists():
         document = json.loads(path.read_text(encoding="utf-8"))
     else:
@@ -187,23 +221,30 @@ def registry_document(path, config):
         if entry["repository"] in consumers:
             raise ValueError(f"{path}: duplicate registry consumer {entry['repository']}")
         consumers[entry["repository"]] = entry
-    consumers[config["repository"]] = {
-        "repository": config["repository"], "report": report}
+    if prune:
+        if config["repository"] not in consumers:
+            return None
+        del consumers[config["repository"]]
+    else:
+        consumers[config["repository"]] = {
+            "repository": config["repository"], "report": report}
     return {"schema": 1, "consumers": [consumers[name] for name in sorted(consumers)]}
 
 
-def plan(config, target, examples=ROOT / "examples", registry=None):
+def plan(config, target, examples=ROOT / "examples", registry=None,
+         prune_registry=False):
     """Return (write plan, registry plan) without changing the filesystem."""
     target = Path(target)
     changes = []
-    for relative, content in rendered(config, examples).items():
-        path = target / relative
-        current = path.read_text(encoding="utf-8") if path.exists() else None
-        state = "unchanged" if current == content else ("update" if current is not None else "create")
-        changes.append({"path": path, "state": state, "content": content})
+    if not prune_registry:
+        for relative, content in rendered(config, examples).items():
+            path = target / relative
+            current = path.read_text(encoding="utf-8") if path.exists() else None
+            state = "unchanged" if current == content else ("update" if current is not None else "create")
+            changes.append({"path": path, "state": state, "content": content})
     registry_change = None
     if registry is not None:
-        document = registry_document(registry, config)
+        document = registry_document(registry, config, prune=prune_registry)
         if document is not None:
             path = Path(registry)
             content = json.dumps(document, indent=2) + "\n"
@@ -236,7 +277,10 @@ def owner_actions(config):
         "- enable Actions read/write permissions and pull-request creation",
     ]
     if config["watchdog_report"]:
-        lines.append("- publish the watchdog report to " + config["watchdog_report"])
+        lines.append("- install the delivery-watchdog callers and publish the report to "
+                     + config["watchdog_report"])
+        lines.append("- registering the report path alone does not provide discovery "
+                     "or recovery coverage")
     return lines
 
 
@@ -249,11 +293,15 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write", action="store_true", help="apply the plan")
     mode.add_argument("--check", action="store_true", help="fail when the plan is not empty")
+    parser.add_argument("--prune-registry", action="store_true",
+                        help="remove this consumer's entry from --registry instead of adding it")
     args = parser.parse_args(argv)
+    if args.prune_registry and not args.registry:
+        parser.error("--prune-registry requires --registry")
     try:
         config = load_config(args.config)
         changes, registry_change = plan(
-            config, args.target, args.examples, args.registry)
+            config, args.target, args.examples, args.registry, args.prune_registry)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"consumer-bootstrap: {exc}", file=sys.stderr)
         return 1

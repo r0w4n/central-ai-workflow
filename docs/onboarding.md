@@ -33,13 +33,39 @@ The helper is idempotent: a second run reports every file unchanged. It only
 writes the five caller files and, when `watchdog_report` is set, one registry
 entry. It never reads, writes or prints a secret value; it prints the secret
 names and native settings the owner must still configure. Omit `--write` to see
-the plan first. Deleting the generated callers (or reverting the bootstrap pull
-request) is the rollback.
+the plan first.
 
-Existing consumers need no migration: the helper regenerates the caller files
-they already deploy. Run it with `--check` against their checkout first and
-review the diff. A consumer that does not adopt the bootstrap keeps its current
-callers unchanged, because the reusable workflow interface does not change.
+Rollback has two independent parts. Reverting the bootstrap pull request (or
+deleting the generated callers) rolls back the consumer files. The
+delivery-watchdog registry entry lives outside the consumer checkout, so remove
+it separately:
+
+```sh
+python3 /tmp/central/scripts/consumer-config/bootstrap.py \
+  --config consumer-bootstrap.json --target . \
+  --registry ../delivery-registry.json --prune-registry --write
+```
+
+A stale registry entry is not harmless: the aggregate reports a consumer whose
+report is missing as degraded and unhealthy rather than omitting it. Use
+`--prune-registry --check` to preview the removal.
+
+Existing consumers are **not** automatically migrated. The helper renders each
+caller from the Central example and replaces the whole file; it does not merge
+with the consumer's current caller. Consumer-specific values such as
+`auto_merge`, `publish_native_statuses`, `remediation_max_attempts`, `setup`,
+extra jobs or extra triggers would be reset to the example defaults. Run
+`--check` against the consumer checkout, review the complete diff and re-apply
+every consumer-specific choice before `--write`. A consumer that does not adopt
+the bootstrap keeps its current callers unchanged, because the reusable
+workflow interface does not change.
+
+Registering the consumer in the registry is also not the same as covering it:
+aggregation only reads a report that the consumer's own delivery-watchdog
+callers must produce. Install `delivery-watchdog.yml` (and the observer when
+alerting is wanted), publish the report at `watchdog_report`, and only then is
+the entry a real liveness signal. Until the first report exists the aggregate
+shows the entry as degraded and unhealthy, not covered.
 
 ## Integration inventory
 
@@ -68,6 +94,13 @@ build, test, preview or deployment policy stays in the consumer.
 
 Central permissions are declared per caller in
 [compatibility.md](compatibility.md); grant only that interface level.
+
+This inventory covers Central's documented caller interface and every
+bootstrap field. The Rudiment and drum-converter checkouts were not available
+to this change, so their individual caller files and consumer-specific fields
+could not be diffed here. A consumer adopting the bootstrap must reconcile them
+in the reviewed `--check` diff described above; nothing in this table asserts
+that those two repositories currently match it.
 
 ## 1. Prerequisites
 

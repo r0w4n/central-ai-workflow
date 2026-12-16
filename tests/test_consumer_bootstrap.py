@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,10 +100,40 @@ class ConsumerBootstrapTests(unittest.TestCase):
             self.assertNotIn("@main", text)
         self.assertIn("required_checks: '[\"Integration tests\", \"Secondary integration tests\"]'",
                       self.workflow("adversarial-review.yml"))
-        self.assertIn("workflows: [Quality assurance, Secondary quality assurance]",
-                      self.workflow("ai-ci-remediation.yml"))
+        self.assertEqual(self.workflow_run_names("ai-ci-remediation.yml"),
+                         ["Quality assurance", "Secondary quality assurance"])
         self.assertIn("caller_workflow: opencode-ai-task.yml",
                       self.workflow("ai-branch-sync.yml"))
+
+    def workflow_run_names(self, name):
+        line = next(row for row in self.workflow(name).splitlines()
+                    if row.strip().startswith("workflows:"))
+        return yaml.safe_load(line.strip())["workflows"]
+
+    def caller_field(self, name, key):
+        line = next(row for row in self.workflow(name).splitlines()
+                    if row.strip().startswith(key + ":"))
+        return yaml.safe_load(line.strip())[key]
+
+    def test_required_checks_with_an_apostrophe_stay_valid_yaml(self):
+        self.render(config(required_checks=["O'Brien integration tests"]))
+        value = self.caller_field("adversarial-review.yml", "required_checks")
+        self.assertEqual(json.loads(value), ["O'Brien integration tests"])
+
+    def test_declared_required_checks_that_cannot_render_fails(self):
+        loaded = bootstrap.load_config(self.write_config())
+        source = ("uses: r0w4n/central-ai-workflow/.github/workflows/task.yml@main\n"
+                  "automation_pr_author: bot\n"
+                  "required_checks : '[\"CI\"]'\n")
+        with self.assertRaises(ValueError):
+            bootstrap.render(source, loaded, "example.yml")
+
+    def test_workflow_names_are_rendered_as_literal_yaml_items(self):
+        names = ["Build, test", r"Back\slash"]
+        self.render(config(ci_workflow_names=names))
+        self.assertEqual(self.workflow_run_names("ai-ci-remediation.yml"), names)
+        self.assertEqual(self.workflow_run_names("ai-review-reconciliation.yml"),
+                         names + ["OpenCode AI task"])
 
     def test_changed_configuration_updates_the_same_files(self):
         self.render()
@@ -151,6 +183,29 @@ class ConsumerBootstrapTests(unittest.TestCase):
             path = self.write_config()
             with self.subTest(consumers=consumers), self.assertRaises(ValueError):
                 bootstrap.plan(bootstrap.load_config(path), self.target, registry=self.registry)
+
+    def test_registry_entry_can_be_pruned_separately_from_the_callers(self):
+        self.registry.write_text(json.dumps({"schema": 1, "consumers": [
+            {"repository": "r0w4n/other", "report": "reports/other.json"}]}),
+            encoding="utf-8")
+        self.render()
+        callers = {path: path.read_bytes()
+                   for path in (self.target / ".github/workflows").iterdir()}
+        self.assertEqual(self.run_main("--prune-registry", "--check"), 1)
+        self.assertEqual(self.run_main("--prune-registry", "--write"), 0)
+        document = json.loads(self.registry.read_text(encoding="utf-8"))
+        self.assertEqual(document["consumers"],
+                         [{"repository": "r0w4n/other", "report": "reports/other.json"}])
+        self.assertEqual(callers, {path: path.read_bytes()
+                                   for path in (self.target / ".github/workflows").iterdir()})
+        before = self.registry.read_bytes()
+        self.assertEqual(self.run_main("--prune-registry", "--write"), 0)
+        self.assertEqual(before, self.registry.read_bytes())
+
+    def test_prune_registry_requires_a_registry(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bootstrap.main(["--config", str(self.write_config()),
+                            "--target", str(self.target), "--prune-registry"])
 
     def test_rendered_callers_pass_the_existing_contract_checks(self):
         loaded = self.render()

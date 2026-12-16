@@ -301,9 +301,16 @@ python3 scripts/consumer-config/bootstrap.py --config consumer-bootstrap.json \
   --target /path/to/consumer --registry registry.json --write
 ```
 
-Registration grants no repository access: the registry only tells the
-aggregate where a report is published. Each consumer keeps its own
-least-privilege caller permissions and native protection.
+Remove the entry with the same helper and `--prune-registry` (add `--check` to
+preview). Registry rollback is separate from reverting the consumer's caller
+files, because the registry lives outside the consumer checkout.
+
+Registration grants no repository access and is not by itself discovery or
+recovery coverage: the registry only tells the aggregate where a report is
+published. The consumer must install its delivery-watchdog callers and publish
+the report at that path; until then the aggregate shows the entry as degraded
+and unhealthy. Each consumer keeps its own least-privilege caller permissions
+and native protection.
 
 ## Deployment
 
