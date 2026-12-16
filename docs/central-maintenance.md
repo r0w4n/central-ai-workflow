@@ -334,10 +334,12 @@ Per-criterion status and hosted run links:
   escalated, not merged (#228/PR #262), which leaves the owner a disposition.
 - Evidence-backed admission of bot-reported consumer failures remains gated
   on the hosted safeguards.
-- This repository has recorded **zero** `schedule` events, including for an
-  active 5-minute cron probe observed for over 20 minutes. Wake-ups are
-  therefore event-driven (issue activity, default-branch pushes and workflow
-  completion); detecting total silence needs an external monitor, as
+- Scheduled workflows do run in this repository, but GitHub delays them
+  substantially: scheduled runs were observed with gaps of many hours even for
+  high-frequency crons. A 20-minute probe therefore saw none, and an earlier
+  "zero events" conclusion was premature. Prompt advancement is event-driven
+  (issue activity, default-branch pushes and workflow completion); an external
+  monitor is still required to detect total silence, as
   [delivery-liveness.md](delivery-liveness.md) already documents for
   scheduler-level outages.
 - Hosted end-to-end consumer validation and hosted known-good recovery are
