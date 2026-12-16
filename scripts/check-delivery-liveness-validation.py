@@ -30,7 +30,11 @@ SCENARIO_FIELDS = {
     "id", "title", "status", "required_evidence", "before", "after", "evidence",
     "blocked_by", "limitations", "next_action", "reported_outcome",
 }
-EVIDENCE_FIELDS = {"url", "run_id", "head", "event", "conclusion", "note"}
+EVIDENCE_FIELDS = {"url", "run_id", "head", "base", "role", "event", "conclusion", "note"}
+ROLES = ("recovery", "observer", "alert", "schedule", "wakeup")
+# Outcome vocabulary documented in docs/delivery-liveness-validation.md. A
+# detail suffix (``name:detail``) is allowed, for example ``durable:issue-341``.
+OUTCOMES = ("dispatched-verified", "dispatched-unverified", "terminal", "durable")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 GITHUB_URL = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:[/?#][^\s]*)?$")
@@ -45,6 +49,17 @@ def text(value):
 def strings(value, allow_empty=False):
     return (isinstance(value, list) and (allow_empty or bool(value))
             and all(text(row) for row in value))
+
+
+def sha(value):
+    return isinstance(value, str) and bool(SHA.fullmatch(value))
+
+
+def outcome(value):
+    if not text(value):
+        return False
+    name, separator, detail = value.partition(":")
+    return name in OUTCOMES and (not separator or bool(detail.strip()))
 
 
 def extract(document):
@@ -81,11 +96,24 @@ def validate_evidence(prefix, row, errors):
         need(type(row["run_id"]) is int and row["run_id"] > 0,
              f"{prefix}: run_id must be a positive integer")
     if "head" in row:
-        need(isinstance(row["head"], str) and SHA.fullmatch(row["head"]),
+        need(sha(row["head"]),
              f"{prefix}: head must be a full lowercase 40-character commit SHA")
+    if "base" in row:
+        need(sha(row["base"]),
+             f"{prefix}: base must be a full lowercase 40-character commit SHA")
+    if "role" in row:
+        need(row["role"] in ROLES,
+             f"{prefix}: role must be one of " + ", ".join(ROLES))
     for key in ("event", "conclusion", "note"):
         if key in row:
             need(text(row[key]), f"{prefix}: {key} must be nonempty text")
+    if row.get("role") == "recovery":
+        need(type(row.get("run_id")) is int and row["run_id"] > 0,
+             f"{prefix}: recovery evidence requires a run_id")
+        need(sha(row.get("head")),
+             f"{prefix}: recovery evidence requires a full head SHA")
+        need(sha(row.get("base")),
+             f"{prefix}: recovery evidence requires a full base SHA")
     return True
 
 
@@ -165,22 +193,31 @@ def validate(doc):
             need(text(row.get("after")), f"{prefix}: passed requires the after state")
             backed = [item for item in evidence
                       if isinstance(item, dict) and type(item.get("run_id")) is int
-                      and isinstance(item.get("head"), str) and SHA.fullmatch(item["head"])]
+                      and sha(item.get("head")) and sha(item.get("base"))]
             need(bool(backed),
-                 f"{prefix}: passed requires a run_id and exact head in evidence")
+                 f"{prefix}: passed requires a run_id with exact head/base in evidence")
             if identifier == "independent-observation":
-                need(text(row.get("reported_outcome")),
-                     f"{prefix}: passed requires the reported recovery outcome, not only an alert")
+                need(outcome(row.get("reported_outcome")),
+                     f"{prefix}: passed requires a reported recovery outcome "
+                     f"({', '.join(OUTCOMES)}), not only an alert")
+                recovery = [item for item in evidence
+                            if isinstance(item, dict)
+                            and item.get("role") == "recovery"
+                            and type(item.get("run_id")) is int
+                            and sha(item.get("head")) and sha(item.get("base"))]
+                need(bool(recovery),
+                     f"{prefix}: passed requires recovery evidence (role=recovery) "
+                     "with run_id, head and base, not only an alert")
 
     missing = [identifier for identifier in REQUIRED_SCENARIOS if identifier not in identifiers]
     need(not missing, "missing required scenario(s): " + ", ".join(missing))
 
-    outcome = doc.get("outcome")
-    need(isinstance(outcome, dict), "outcome is required")
-    if isinstance(outcome, dict):
-        complete = outcome.get("architecture_complete")
+    outcome_record = doc.get("outcome")
+    need(isinstance(outcome_record, dict), "outcome is required")
+    if isinstance(outcome_record, dict):
+        complete = outcome_record.get("architecture_complete")
         need(isinstance(complete, bool), "outcome.architecture_complete must be a boolean")
-        need(text(outcome.get("summary")), "outcome.summary must be nonempty text")
+        need(text(outcome_record.get("summary")), "outcome.summary must be nonempty text")
         if complete is True:
             unproven = [identifier for identifier, status in statuses.items()
                         if status != "passed"]

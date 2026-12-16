@@ -53,12 +53,30 @@ class DeliveryLivenessValidation(unittest.TestCase):
         errors = validation.validate(doc)
         self.assertTrue(any("before state" in error for error in errors))
         self.assertTrue(any("after state" in error for error in errors))
-        self.assertTrue(any("run_id and exact head" in error for error in errors))
+        self.assertTrue(any("head/base" in error for error in errors))
         row["before"], row["after"] = "stalled", "dispatched-verified"
         row["evidence"] = [{"url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/1",
                             "run_id": 1, "head": "a" * 40}]
         errors = validation.validate(doc)
+        self.assertTrue(any("head/base" in error for error in errors))
+        row["evidence"][0]["base"] = "b" * 40
+        errors = validation.validate(doc)
         self.assertFalse(any("lost-dispatch" in error for error in errors))
+
+    def test_base_is_a_full_sha_and_required_for_recovery_evidence(self):
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")["evidence"][0]
+        row["base"] = "main"
+        self.assertTrue(any("base must be a full lowercase" in error
+                            for error in validation.validate(doc)))
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")["evidence"][0]
+        row["role"] = "recovery"
+        errors = validation.validate(doc)
+        self.assertTrue(any("base SHA" in error for error in errors))
+        row["base"] = "b" * 40
+        self.assertFalse(any("recovery evidence requires" in error
+                             for error in validation.validate(doc)))
 
     def test_partial_requires_evidence_and_blocked_requires_a_reason(self):
         doc = load()
@@ -81,13 +99,21 @@ class DeliveryLivenessValidation(unittest.TestCase):
         self.assertTrue(any("full lowercase" in error for error in errors))
         self.assertTrue(any("positive integer" in error for error in errors))
 
-    def test_independent_observation_passed_needs_the_reported_outcome(self):
+    def test_independent_observation_passed_needs_a_recovery_run_and_outcome(self):
         doc = load()
         row = scenario(doc, "independent-observation")
         row["status"] = "passed"
         errors = validation.validate(doc)
         self.assertTrue(any("reported recovery outcome" in error for error in errors))
+        row["reported_outcome"] = "looks-fine"
+        self.assertTrue(any("reported recovery outcome" in error
+                            for error in validation.validate(doc)))
         row["reported_outcome"] = "dispatched-verified:123"
+        errors = validation.validate(doc)
+        self.assertTrue(any("recovery evidence" in error for error in errors))
+        row["evidence"].append({
+            "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/2",
+            "run_id": 2, "head": "a" * 40, "base": "b" * 40, "role": "recovery"})
         self.assertFalse(any("independent-observation" in error
                              for error in validation.validate(doc)))
 

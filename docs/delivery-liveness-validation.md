@@ -39,7 +39,7 @@ required.
 | Lost dispatch | not run | Local tests only; zero hosted recovery runs |
 | Restart/interruption | not run | Local tests only; zero hosted recovery runs |
 | Event-driven wake-up | partial | Workflow-run triggered audit and reconciliation runs recorded; immediacy not measured |
-| Five-minute cadence | partial | Schedules observed as sporadic; event-driven equivalent recorded, cadence decision still to record |
+| Five-minute cadence | partial | Decision: event-driven wake-ups are the supported equivalent; schedules only bound detection |
 | Independent observation | partial | Observer opened and closed #305; no recovery outcome has ever been reported |
 
 ## Outcome
@@ -57,10 +57,18 @@ evidence.
 1. Run the scenario against an exact Central revision and note the head/base.
 2. Capture the workflow run ids and URLs, the obligation id, and the state
    before and after (stalled, durable dispatch, terminal outcome).
-3. Add an `evidence` row with `run_id`, full `head`, `event`, `conclusion` and a
-   short note; fill `before`/`after` before marking a scenario `passed`.
+3. Add an `evidence` row with `run_id`, full `head`, full `base`, `event`,
+   `conclusion` and a short note. Mark recovery evidence with `role:
+   "recovery"`; the independent-observation scenario needs one such row, not
+   only observer/alert rows. Fill `before`/`after` and `reported_outcome` (one
+   of `dispatched-verified`, `dispatched-unverified`, `terminal` or `durable`,
+   optionally with a `:detail` suffix) before marking a scenario `passed`.
 4. Never flip a status from a merge, a green workflow conclusion alone or a
    local test. Re-run the validator and its tests.
+
+Older observer/schedule rows may omit `base` because it was not captured when
+they were recorded. It is mandatory for any row marked `role: recovery` and for
+any scenario marked `passed`, and is validated as a full SHA whenever present.
 
 <!-- delivery-liveness-validation:start -->
 ```json
@@ -213,9 +221,9 @@ evidence.
         }
       ],
       "limitations": [
-        "Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. A five-minute cadence is not delivered, so the event-driven equivalent is the only supported substitute. A cadence bounds detection, never recovery."
+        "Decision: event-driven wake-ups are the supported equivalent; the five-minute cadence is retained only as a detection bound. Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. A cadence bounds detection, never recovery."
       ],
-      "next_action": "Record the cadence decision explicitly: event-driven wake-ups as the supported equivalent, with the five-minute cadence retained only as a detection bound."
+      "next_action": "Measure the event-driven wake-up delay (source completion to reconciliation start) so the equivalent is evidenced, not only asserted."
     },
     {
       "id": "independent-observation",
