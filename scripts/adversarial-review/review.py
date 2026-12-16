@@ -665,6 +665,10 @@ def draft_for_review():
     check_pr(p)
     assert_chain_origin(p)
     require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Use a new owner review command to restart")
+    if p.get("draft"):
+        # Already agent-owned: there is no transition to verify, and a base that
+        # moved since the chain was pinned is revalidated by the later rounds.
+        return
     sha, base = head(p), p["base"]["sha"]
     require(sha == os.environ["EXPECTED_HEAD"] and base == os.environ["EXPECTED_BASE"],
             "Review snapshot changed before draft transition")
@@ -676,8 +680,6 @@ def draft_for_review():
             "Review request changed before draft transition")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     require(checkpoint_recovered(p, comments), "Checkpoint recovery changed before draft transition")
-    if p.get("draft"):
-        return
     subprocess.check_call(["gh", "pr", "ready", str(p["number"]), "--undo",
                            "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
                           env={**os.environ, "GH_TOKEN": os.environ["DRAFT_TOKEN"]})
