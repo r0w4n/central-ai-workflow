@@ -27,6 +27,6 @@ jobs:
       required_checks: '["CI"]'
       # Must match the installed caller filenames or the heartbeat is unknown.
       watchdog_workflow: delivery-watchdog.yml
-      reconciler_workflow: reconcile-review.yml
+      reconciler_workflow: ai-review-reconciliation.yml
       max_writes: ${{ fromJSON(inputs.max_writes) }}
       dispatch_workflow: ${{ inputs.dispatch_workflow }}
