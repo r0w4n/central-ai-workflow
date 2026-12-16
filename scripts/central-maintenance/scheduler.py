@@ -14,9 +14,11 @@ current issue snapshot.
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -61,9 +63,26 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 
 
-def gh(args, input_text=None):
-    return subprocess.run(["gh", *args], check=True, text=True, input=input_text,
-                          capture_output=True).stdout
+def gh(args, input_text=None, attempts=4):
+    """Read-only GitHub call with bounded retry.
+
+    Every call in this module is a read, so a transient API or rate-limit
+    failure is retried with backoff and never reported as a scheduling defect.
+    """
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(["gh", *args], text=True, input=input_text,
+                                capture_output=True)
+        if result.returncode == 0:
+            return result.stdout
+        detail = (result.stderr or "").strip()
+        if attempt == attempts:
+            raise RuntimeError(
+                f"gh {' '.join(args[:2])} failed after {attempts} attempts: {detail[:500]}")
+        delay = 10 * attempt + random.uniform(0, 3)
+        print(f"::warning::Transient GitHub read failure ({detail[:160]}); "
+              f"retrying in {delay:.0f}s", file=sys.stderr)
+        time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def gh_json(args, input_text=None, runner=None):

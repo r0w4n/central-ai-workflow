@@ -305,6 +305,22 @@ class Scheduler(unittest.TestCase):
         dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
         self.assertIn("admission_comment_id=555", dispatch)
 
+    def test_transient_api_reads_retry_with_backoff(self):
+        from unittest.mock import patch
+        import subprocess
+        failed = subprocess.CompletedProcess(["gh"], 1, "",
+                                             "HTTP 403: You have exceeded a secondary rate limit")
+        ok = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        with patch.object(scheduler.subprocess, "run", side_effect=[failed, ok]) as run, \
+                patch.object(scheduler.time, "sleep"):
+            self.assertEqual(scheduler.gh(["api", "repos/x"]), "[]")
+            self.assertEqual(run.call_count, 2)
+        with patch.object(scheduler.subprocess, "run", return_value=failed) as run, \
+                patch.object(scheduler.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "failed after 4 attempts"):
+                scheduler.gh(["api", "repos/x"])
+            self.assertEqual(run.call_count, 4)
+
     def test_evidence_issue_is_admitted_from_verified_runs(self):
         runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
