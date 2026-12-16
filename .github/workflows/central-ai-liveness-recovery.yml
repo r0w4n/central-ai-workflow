@@ -1,9 +1,15 @@
 name: Central AI liveness recovery
 
-# Owner-initiated bounded recovery over Central's own AI work (#237). Deliberately
-# not scheduled: the audit is the default and a write pass is an explicit
-# decision. The reusable workflow revalidates provenance and policy itself.
+# Bounded recovery over Central's own AI work (#237). It runs automatically
+# after each liveness audit and hourly as reconciliation, plus on owner
+# dispatch. The reusable workflow revalidates provenance and policy itself,
+# writes at most max_writes durable records and never merges.
 on:
+  workflow_run:
+    workflows: [Central AI liveness]
+    types: [completed]
+  schedule:
+    - cron: '47 * * * *'
   workflow_dispatch:
     inputs:
       max_writes:
@@ -27,5 +33,5 @@ jobs:
       owner: r0w4n
       automation_pr_author: central-ai-publisher[bot]
       required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
-      max_writes: ${{ fromJSON(inputs.max_writes) }}
-      dispatch_workflow: ${{ inputs.dispatch_workflow }}
+      max_writes: ${{ fromJSON(inputs.max_writes || '3') }}
+      dispatch_workflow: ${{ inputs.dispatch_workflow || 'central-ai-task.yml' }}
