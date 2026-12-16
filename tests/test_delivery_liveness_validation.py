@@ -133,7 +133,9 @@ class DeliveryLivenessValidation(unittest.TestCase):
         self.assertTrue(any("partial requires" in error
                             for error in validation.validate(doc)))
         doc = load()
-        scenario(doc, "stranded-admitted-issue").pop("blocked_by")
+        row = scenario(doc, "stranded-admitted-issue")
+        row["status"] = "blocked"
+        row.pop("blocked_by", None)
         self.assertTrue(any("blocked requires blocked_by" in error
                             for error in validation.validate(doc)))
 

@@ -31,27 +31,26 @@ cadence can only bound detection, never recovery. A scheduler-level outage is
 still invisible to both the audit and the observer; an external monitor remains
 required.
 
-## Open implementation gaps
+## Open evidence gaps
 
-The three recovery scenarios need changes that this record cannot make:
+The automatic recovery path now exists in the caller and the watchdog:
 
-- `.github/workflows/central-ai-liveness-recovery.yml` is `workflow_dispatch`
-  only. There is no event or schedule trigger, so no automatic recovery pass
-  exists.
-- The watchdog dispatch sends only `ref`
-  (`scripts/adversarial-review/watchdog.py`), while
-  `.github/workflows/opencode-ai-task.yml` requires a numeric `issue_number` and
-  its trigger gate also needs a trusted admission or a verified checkpoint
-  resume. A dispatch carrying only an issue number would still be rejected for
-  an ordinary stranded issue.
-- `scripts/opencode-ai-task/publish-pr.sh` appends a canonical `Closes #N`
-  footer to implementation pull requests. A pull request carrying this record
-  must not close #341; the trusted publisher or the owner has to remove that
-  reference.
+- `.github/workflows/central-ai-liveness-recovery.yml` runs on completion of
+  the Central AI liveness audit, hourly as reconciliation, and on owner
+  dispatch. The audit stays read-only; the write pass is bounded and
+  serialised.
+- The watchdog's implementation dispatch sends the full non-dry-run payload
+  (`issue_number`, `task_mode=implementation`, `dry_run=false`) and mints a
+  single-attempt admission claim when there is no trusted checkpoint resume
+  (`scripts/adversarial-review/watchdog.py`).
 
-These are trusted-workflow and implementation changes. Until they land, the
-scenarios stay `blocked` or `not-run` rather than being marked passed from
-local tests.
+Having the path is not evidence that it recovered anything. No hosted recovery
+run has been recorded yet, so the three recovery scenarios stay `not-run` with
+no run id, exact head/base or before/after obligation state. They become
+`passed` only when such a run is captured. `scripts/opencode-ai-task/publish-pr.sh`
+also appends a canonical `Closes #N` footer to implementation pull requests; a
+pull request carrying this record must not close #341, so the trusted publisher
+or the owner has to remove that reference.
 
 ## Wake-up delay
 
@@ -83,7 +82,7 @@ event. Wake-up, schedule, observer and alert rows therefore record the exact
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
-| Stranded admitted issue | blocked | Recovery caller is owner-dispatched only; dispatch cannot pass the issue number |
+| Stranded admitted issue | not run | Automatic caller and full dispatch payload exist; no hosted recovery run recorded |
 | Lost dispatch | not run | Local tests only; zero hosted recovery runs |
 | Restart/interruption | not run | Local tests only; zero hosted recovery runs |
 | Event-driven wake-up | partial | Workflow-run wake-ups recorded; 2s delay measured for one task and one review completion; obligation state not captured |
@@ -142,14 +141,13 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
   "platform_limitations": [
     "Native schedule delivery is sporadic and heavily delayed. Four schedule runs were observed in about nineteen hours across crons that intend 30- and 60-minute cadences, at times that do not match the cron. A five-minute cadence cannot be assumed.",
     "A scheduler-level outage cannot be detected by the same scheduler. The observer is independent of the audit but shares GitHub's scheduler and API failure domain, so an external monitor is still required.",
-    "central-ai-liveness-recovery.yml is workflow_dispatch only, and both recovery workflows have zero runs, so no hosted recovery pass exists."
+    "central-ai-liveness-recovery.yml runs after each Central AI liveness audit, hourly as reconciliation and on owner dispatch, but both recovery workflows still have zero recorded runs, so no hosted recovery pass has been evidenced."
   ],
   "scenarios": [
     {
       "id": "stranded-admitted-issue",
       "title": "An admitted ai-task issue with no in-progress implementation is detected and automatically recovered without an owner dispatch",
-      "status": "blocked",
-      "blocked_by": "The recovery caller is owner-dispatched only, and a dispatch sends only a ref: the implementation entry point needs the issue number and a trusted admission or verified checkpoint resume, so the stranded-issue route cannot be re-driven end to end. The trigger and dispatch changes are trusted-workflow changes (see Open implementation gaps).",
+      "status": "not-run",
       "required_evidence": [
         "Recovery run id and URL",
         "Exact issue number and the exact head/base",
@@ -158,9 +156,10 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
       ],
       "evidence": [],
       "limitations": [
+        "The caller now runs on liveness completion, hourly and on owner dispatch, and the implement dispatch carries issue_number, task_mode=implementation and dry_run=false, but no hosted recovery run has been recorded. Run id, head/base and before/after obligation state are therefore unavailable.",
         "Local projection and routing tests cover the obligation row; they are not hosted recovery evidence."
       ],
-      "next_action": "Land the recovery-caller trigger and an implementation dispatch that carries the issue number and admission provenance; then execute and record the scenario with a hosted run."
+      "next_action": "Execute and record the scenario with a hosted recovery run: capture the run id/URL, exact head/base, the stalled obligation before and the durable dispatch or terminal outcome after, and proof that no owner dispatch started it."
     },
     {
       "id": "lost-dispatch",
@@ -357,7 +356,7 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
   ],
   "outcome": {
     "architecture_complete": false,
-    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups are measured at 2-4s across task and review completions and independent heartbeat alerting is partially evidenced; zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent. #341 must stay open until all six scenarios are evidenced."
+    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups are measured at 2-4s across task and review completions and independent heartbeat alerting is partially evidenced. The recovery caller now runs on liveness completion, hourly and on owner dispatch, and the implement dispatch carries the issue number and a non-dry-run payload, but zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent. #341 must stay open until all six scenarios are evidenced."
   }
 }
 ```
