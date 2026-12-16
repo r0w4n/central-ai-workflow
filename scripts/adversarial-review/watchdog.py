@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,7 +65,8 @@ def read_heartbeat(api, endpoint):
             ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
-            page = api(f"{endpoint}/actions/workflows/{workflow}/runs?status=success&per_page=1")
+            page = api(f"{endpoint}/actions/workflows/{workflow}/runs"
+                       f"?status=success&per_page={HEARTBEAT_PAGE_SIZE}")
             runs = page.get("workflow_runs") or []
             heartbeat[key] = runs[0].get("updated_at") if runs else None
         except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError) as exc:
@@ -114,11 +116,11 @@ def collect(limit=50, api=None, pages=None):
         unknowns.append(f"pull request discovery truncated at {limit}")
     recent_runs = []
     try:
-        run_page = api(f"{endpoint}/actions/runs?per_page=100")
+        run_page = api(f"{endpoint}/actions/runs?per_page={RUN_PAGE_SIZE}")
         recent_runs = [row for row in run_page.get("workflow_runs") or []
                        if isinstance(row, dict)]
         if (run_page.get("total_count") or 0) > len(recent_runs):
-            unknowns.append("workflow run index truncated to the latest 100")
+            unknowns.append(f"workflow run index truncated to the latest {RUN_PAGE_SIZE}")
     except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
         unknowns.append("workflow run index unavailable")
     runs_by_id = {str(run.get("id")): run for run in recent_runs}
@@ -134,9 +136,9 @@ def collect(limit=50, api=None, pages=None):
             unknowns.append(f"comments unavailable for PR #{number}")
         trusted = liveness.trusted_comments(row["comments"], repository, number)
         linked = liveness.linked_run_ids(trusted)
-        if len(linked) > 20:
+        if len(linked) > LINKED_RUN_LIMIT:
             unknowns.append(f"linked run evidence truncated for PR #{number}")
-        for run_id in sorted(linked, key=int)[-20:]:
+        for run_id in sorted(linked, key=int)[-LINKED_RUN_LIMIT:]:
             if run_id in runs_by_id:
                 row["runs"].append(runs_by_id[run_id])
                 continue
@@ -153,7 +155,7 @@ def collect(limit=50, api=None, pages=None):
         # required to see all-skipped successes. Unavailable detail is unknown.
         newest = sorted(row["runs"], key=lambda r: liveness.run_time(r)
                         or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
-        for run_row in newest[:10]:
+        for run_row in newest[:JOB_DETAIL_LIMIT]:
             if run_row.get("jobs") is not None or not run_row.get("id"):
                 continue
             try:
@@ -166,7 +168,7 @@ def collect(limit=50, api=None, pages=None):
                     unknowns.append(f"job detail truncated for run {run_row['id']}")
             except (ValueError, OSError, review.subprocess.SubprocessError):
                 unknowns.append(f"jobs unavailable for run {run_row['id']}")
-        if len(row["runs"]) > 10:
+        if len(row["runs"]) > JOB_DETAIL_LIMIT:
             unknowns.append(f"job detail truncated for PR #{number}")
         try:
             row["reviews"] = flatten_pages(pages(
@@ -205,6 +207,18 @@ def collect(limit=50, api=None, pages=None):
             if not issue.get("pull_request")]
     except (ValueError, OSError, review.subprocess.SubprocessError):
         unknowns.append("ai-task issue discovery unavailable")
+    # Durable dispatch/outcome records for an issue stranded before PR creation
+    # live on the issue itself, so its comments are read by obligation identity.
+    for issue in issues:
+        number = issue.get("number")
+        issue["comments"] = []
+        if type(number) is not int:
+            continue
+        try:
+            issue["comments"] = flatten_pages(pages(
+                f"{endpoint}/issues/{number}/comments?per_page=100"))
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            unknowns.append(f"comments unavailable for issue #{number}")
     heartbeat = read_heartbeat(api, endpoint)
     return {"repository": repository, "owner": owner, "automation_author": automation,
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
@@ -213,6 +227,74 @@ def collect(limit=50, api=None, pages=None):
 
 
 WRITE_CAP = 3
+# Bounded evidence reads. Heartbeats are one call per component, linked runs are
+# capped by obligation identity, and job detail is read only for the newest
+# runs. Anything beyond these bounds is recorded as unknown, never as healthy.
+HEARTBEAT_PAGE_SIZE = 1
+RUN_PAGE_SIZE = 100
+LINKED_RUN_LIMIT = 20
+JOB_DETAIL_LIMIT = 10
+DISPATCH_RUN_PAGE_SIZE = 20
+# A durable intent record is written before the POST, so a restart cannot
+# duplicate a worker whose run is not yet visible. Retries stay bounded: one
+# more attempt only after the backoff window, up to the attempt cap.
+DISPATCH_VERIFY_ATTEMPTS = 3
+DISPATCH_VERIFY_DELAY_SECONDS = 5
+DISPATCH_MAX_ATTEMPTS = 3
+DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
+RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
+
+
+def detection_body(obligation, detected):
+    """Durable first-detection evidence, separate from the dispatch intent."""
+    if "-->" in obligation or "\n" in obligation:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
+    return f"<!-- central-ai-obligation-detected obligation={obligation} at={detected} -->"
+
+
+def dispatch_body(obligation, workflow, state, detected=None, attempt=None, run=None):
+    """Encode durable dispatch evidence; never instructions."""
+    if "-->" in obligation or "\n" in obligation:
+        raise ValueError("Obligation id cannot be encoded in a durable marker")
+    parts = [f"<!-- central-ai-obligation-dispatch obligation={obligation} "
+             f"workflow={workflow} state={state}"]
+    if detected:
+        parts.append(f" detected={detected}")
+    if attempt is not None:
+        parts.append(f" attempt={attempt}")
+    if run is not None:
+        parts.append(f" run={run}")
+    return "".join(parts) + " -->"
+
+
+def parse_dispatch_targets(value):
+    """Resolve ``--dispatch-workflow`` to mechanism -> workflow.
+
+    A bare workflow name routes the reconcile mechanism (historical default).
+    ``mechanism=workflow.yml`` routes one mechanism, ``*=workflow.yml`` is an
+    explicit wildcard, and an obligation ``kind=workflow.yml`` is accepted
+    because kinds are the documented inventory. Invalid or conflicting entries
+    are rejected, never ignored.
+    """
+    aliases = {"*": "*"}
+    for kind, mechanism in liveness.RECOVERY_MECHANISMS.items():
+        aliases[kind] = mechanism
+        aliases[mechanism] = mechanism
+    targets = {}
+    for token in [part.strip() for part in (value or "").split(",") if part.strip()]:
+        key, separator, workflow = token.partition("=")
+        if not separator:
+            key, workflow = "reconcile", key
+        key, workflow = key.strip(), workflow.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
+            raise ValueError("Invalid dispatch workflow: " + workflow)
+        if key not in aliases:
+            raise ValueError("Unknown dispatch target: " + key)
+        mechanism = aliases[key]
+        if mechanism in targets and targets[mechanism] != workflow:
+            raise ValueError("Conflicting dispatch target for " + mechanism)
+        targets[mechanism] = workflow
+    return targets
 
 
 def load_registry(registry, root="."):
@@ -305,20 +387,29 @@ def render_aggregate_markdown(aggregate):
 
 
 def recovery_plan(report):
-    """Bounded, idempotent actions for the authorised recovery pass."""
+    """Bounded, idempotent actions for the authorised recovery pass.
+
+    Each obligation kind is routed to the existing authorised mechanism that
+    owns it. Only actionable rows are planned, so an intentional hold (draft,
+    ``ai-no-merge``, veto, manual acceptance, owner clarification) is never
+    recovered. The plan requests a mechanism; it does not decide for it.
+    """
     plan = []
     for row in report["obligations"]:
         if row["state"] not in liveness.ACTIONABLE:
             continue
+        mechanism = liveness.RECOVERY_MECHANISMS.get(row["kind"], "escalate")
         if row["kind"] == "command" and not row["eligible"]:
             action = "acknowledge-terminal-outcome"
-        elif row["kind"] in ("command", "pr") and row["eligible"]:
-            action = "reconcile-existing-recovery"
+        elif mechanism in liveness.DISPATCH_ACTIONS and row["eligible"]:
+            action = liveness.DISPATCH_ACTIONS[mechanism]
         else:
             action = "escalate"
         plan.append({"obligation": row["id"], "action": action, "kind": row["kind"],
+                     "mechanism": mechanism if action != "escalate" else "escalate",
                      "repository": row["repository"], "number": row["number"],
                      "owner": row["owner"], "state": row["state"],
+                     "progress_at": row.get("progress_at"),
                      "next_action": row["next_action"], "evidence": row["evidence"],
                      "blocker": row["blocker"], "idempotency_key": row["id"]})
     return sorted(plan, key=lambda row: row["obligation"])
@@ -379,11 +470,12 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
             break
         state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
                  else "escalated")
-        intended = None if row["action"] == "reconcile-existing-recovery" else state
+        dispatchable = row["action"] in RECOVERY_DISPATCH_ACTIONS
+        intended = None if dispatchable else state
         try:
             if existing_outcome(read_comments(row), row["obligation"], intended):
                 continue
-            if row["action"] == "reconcile-existing-recovery" and dispatch is not None:
+            if dispatchable and dispatch is not None:
                 outcome = dispatch(row)
             else:
                 write(row, outcome_body(row, state))
@@ -419,25 +511,100 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
 
     dispatch = None
     if dispatch_workflow:
-        dispatched = set()
+        try:
+            targets = parse_dispatch_targets(dispatch_workflow)
+            target_error = ""
+        except ValueError as exc:
+            # Report a bad target per obligation instead of aborting the whole
+            # bounded pass; nothing is dispatched for it.
+            targets, target_error = {}, review.diagnostic(exc)
+        dispatched = {}
 
         def dispatch(row):
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", dispatch_workflow):
+            if target_error:
+                raise ValueError(target_error)
+            workflow = targets.get(row.get("mechanism")) or targets.get("*")
+            if not workflow:
+                raise ValueError("No dispatch workflow configured for "
+                                 + str(row.get("mechanism")))
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
                 raise ValueError("Invalid dispatch workflow")
-            if dispatch_workflow in dispatched:
-                return "deduplicated-this-run"
             if row["repository"] != repository:
                 raise ValueError("Recovery target is outside this repository")
+            now = datetime.now(timezone.utc)
+            comments = read_comments(row)
+            record = liveness.recovery_records(
+                {row["number"]: comments}, repository,
+                numbers=[row["number"]]).get(row["obligation"]) or {}
+            if record.get("resolved_at") is not None:
+                # A terminal outcome closes the cycle; the next one starts fresh.
+                record = {}
+            detected = liveness.parse_time(record.get("detected_at"))
+            requested = liveness.parse_time(record.get("dispatched_at"))
+            attempt = record.get("dispatch_attempt") or 0
+
+            def note_detection():
+                """Record first detection before a deferred dispatch.
+
+                A pass that observes an actionable obligation but cannot (or
+                must not) dispatch it still leaves durable evidence, so a later
+                dispatch carries the earlier detection time instead of making
+                detection and dispatch the same instant.
+                """
+                nonlocal detected
+                if detected is None:
+                    detected = now
+                    write(row, detection_body(row["obligation"], liveness.iso(now)))
+                return detected
+
+            if requested is not None:
+                age = (now - requested).total_seconds()
+                if attempt >= DISPATCH_MAX_ATTEMPTS:
+                    note_detection()
+                    return "dispatch-attempts-exhausted"
+                if age < DISPATCH_RETRY_AFTER_SECONDS:
+                    # A durable request already exists and no run has been
+                    # proven absent for long enough: never create a second
+                    # worker after a restart or an ambiguous POST.
+                    note_detection()
+                    dispatched[workflow] = "durable"
+                    return "deduplicated-durable"
+            if workflow in dispatched:
+                note_detection()
+                return "deduplicated-this-run"
             runs = workflow_runs(review.pages(
-                f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/runs?per_page=20"))
+                f"repos/{row['repository']}/actions/workflows/{workflow}"
+                f"/runs?per_page={DISPATCH_RUN_PAGE_SIZE}"))
             if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+                note_detection()
+                dispatched[workflow] = "active"
                 return "deduplicated-active"
-            # Record intent before the POST: an ambiguous response must not
-            # cause a second dispatch later in the same run.
-            dispatched.add(dispatch_workflow)
-            review.gh(f"repos/{row['repository']}/actions/workflows/{dispatch_workflow}/dispatches",
+            seen = {str(run.get("id")) for run in runs if run.get("id") is not None}
+            # Record intent (with first detection) before the POST. This is the
+            # durable evidence a restarted process consults; the run list alone
+            # is not enough while a just-created run is still invisible.
+            write(row, dispatch_body(row["obligation"], workflow, "requested",
+                                     liveness.iso(detected or now), attempt + 1))
+            dispatched[workflow] = "requested"
+            review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
                       "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
-            return "dispatched"
+            for poll in range(DISPATCH_VERIFY_ATTEMPTS):
+                if poll and DISPATCH_VERIFY_DELAY_SECONDS:
+                    time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
+                try:
+                    after = workflow_runs(review.pages(
+                        f"repos/{row['repository']}/actions/workflows/{workflow}"
+                        f"/runs?per_page={DISPATCH_RUN_PAGE_SIZE}"))
+                except (ValueError, KeyError, TypeError, OSError,
+                        review.subprocess.SubprocessError):
+                    return "dispatched-unverified"
+                fresh = [run for run in after if str(run.get("id")) not in seen]
+                if fresh:
+                    dispatched[workflow] = "verified"
+                    return f"dispatched-verified:{fresh[0].get('id')}"
+            # The POST succeeded but no run is visible yet. This is a dispatch,
+            # not a verified recovery; the next audit decides.
+            return "dispatched-unverified"
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 
@@ -457,7 +624,8 @@ def main(argv=None):
                         help="recover: perform the bounded writes instead of only reporting")
     parser.add_argument("--max-writes", type=int, default=WRITE_CAP)
     parser.add_argument("--dispatch-workflow", default="",
-                        help="recover: existing workflow to request for eligible orphaned work")
+                        help="recover: existing workflow to request, or comma-separated "
+                             "mechanism=workflow.yml routes for eligible orphaned work")
     parser.add_argument("--registry", help="aggregate: consumer registry JSON file")
     parser.add_argument("--registry-root", default=".",
                         help="aggregate: root for relative report paths")
