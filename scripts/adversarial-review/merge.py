@@ -415,6 +415,17 @@ def remove_label(number, label):
               "-X", "DELETE")
 
 
+def deployment_completion_recorded(events, number):
+    """A prior deployment-mode delivery left this issue awaiting evidence.
+
+    The status comment is durable per-issue state. Reconciliation that runs
+    without COMPLETION_POLICY (the default merge mode) must resume the
+    deployment policy rather than close the issue at protected merge.
+    """
+    prefix = f"<!-- central-ai-deployment-status issue={number} "
+    return any((event.get("body") or "").startswith(prefix) for event in events)
+
+
 def deployment_status(number, commit, state, detail):
     """One durable issue status; repeated reconciliation is a no-op."""
     marker = (f"<!-- central-ai-deployment-status issue={number} commit={commit} "
@@ -428,8 +439,8 @@ def deployment_status(number, commit, state, detail):
               "Completion is recorded only from trusted merge and deployment evidence.")
 
 
-def deployment_snapshot(number, commit, merged_at):
-    config = completion_policy()
+def deployment_snapshot(number, commit, merged_at, config=None):
+    config = config or completion_policy()
     repository = policy.repo()
     deployments = [row for page in policy.pages(f"{repository}/deployments?per_page=100")
                    for row in page]
@@ -571,10 +582,11 @@ def apply_deployment_plan(plan, existing, fix_forwards):
             release_hold(action.get("issue"))
 
 
-def complete_deployment_issue(p, number, commit, body_digest, issue):
+def complete_deployment_issue(p, number, commit, body_digest, issue, config=None):
     """Keep the issue open until trusted deployment evidence covers this merge."""
     endpoint = f"{policy.repo()}/issues/{number}"
-    evidence, deployments = deployment_snapshot(number, commit, p.get("merged_at"))
+    config = config or completion_policy()
+    evidence, deployments = deployment_snapshot(number, commit, p.get("merged_at"), config)
     incidents = open_incidents()
     plan = completion.plan(os.environ["GITHUB_REPOSITORY"], evidence, incidents, deployments)
     reopened_native = False
@@ -648,8 +660,9 @@ def complete_issue(p, number, commit, body_digest):
     require(linked_issue_number(current, issue) == number
             and policy.trusted_issue_author(issue["user"]["login"]),
             "Issue is not the authorised linked issue")
-    if completion_policy()["mode"] == "deployment":
-        return complete_deployment_issue(p, number, commit, body_digest, issue)
+    config = completion_policy()
+    if config["mode"] == "deployment":
+        return complete_deployment_issue(p, number, commit, body_digest, issue, config)
     if issue["state"] == "closed":
         return "already closed"
     if os.environ.get("NATIVE_CLOSURE_GRACE") == "true":
@@ -666,6 +679,14 @@ def complete_issue(p, number, commit, body_digest):
     require(not any(e.get("event") == "reopened"
                     and (e.get("created_at") or "") >= current["merged_at"] for e in events),
             "Issue was deliberately reopened after merge")
+    if deployment_completion_recorded(events, number):
+        # A deployment-mode delivery recorded its status before this scan. The
+        # caller did not pass COMPLETION_POLICY (the hourly reconciliation keeps
+        # the merge default), so resume the recorded deployment policy with the
+        # declared or default environment instead of closing at merge.
+        return complete_deployment_issue(
+            p, number, commit, body_digest, issue,
+            completion.parse_policy("deployment", os.environ.get("COMPLETION_ENVIRONMENTS")))
     updated = patch_issue_closed(endpoint)
     require(updated.get("state") == "closed" and updated.get("state_reason") == "completed",
             "GitHub did not confirm issue closure")

@@ -284,6 +284,27 @@ class MergeGateTests(unittest.TestCase):
             close.assert_not_called()
             self.assertEqual(status.call_args.args[2], "awaiting-deployment")
 
+    def test_merge_mode_reconciliation_resumes_recorded_deployment_policy(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        marker = {"event": "commented",
+                  "body": f"<!-- central-ai-deployment-status issue=3 commit={COMMIT} "
+                          "state=awaiting-deployment -->\n### Merged; awaiting-deployment"}
+        evidence = {"state": "awaiting", "issues": {3: "await"}, "close_issues": []}
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[[marker]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])) as snapshot, \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "deployment_status"), \
+             patch.object(merge, "patch_issue_closed") as close:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")), "merged; awaiting deployment")
+            close.assert_not_called()
+            self.assertEqual(snapshot.call_args.args[3]["environments"], ("production",))
+
     def test_verified_deployment_closes_and_recovers_the_incident(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,

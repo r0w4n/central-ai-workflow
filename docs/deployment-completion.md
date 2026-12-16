@@ -102,13 +102,25 @@ same path applies the incident/hold/recovery plan when the delivered issue is
 already closed, so a verified success still closes the incident and releases
 the hold exactly once.
 
+The reconciliation caller does not currently pass `COMPLETION_POLICY`, so those
+jobs run with the `merge` default. The merge process therefore treats its own
+durable `<!-- central-ai-deployment-status ... -->` comment as recorded state:
+when that marker exists on the delivered issue, reconciliation resumes the
+deployment policy using `COMPLETION_ENVIRONMENTS` (default `production`) instead of
+closing the issue at protected merge. A merge-only issue has no such marker and
+closes immediately. The marker is written by the first deployment-mode
+post-merge run; if that run never reached the issue, reconciliation cannot infer
+deployment completion and the issue closes at merge. Multi-environment
+consumers must wait for the `COMPLETION_ENVIRONMENTS` input described below.
+
 ## Validation status
 
 Deterministic regressions cover successful, stale, failed, superseded,
 duplicate, cancelled, multi-issue and multi-environment evidence, P0
 preemption, competing-fix suppression, hold/release (including work created
 after the incident), recovery ordering, native-close/reopen followed by a
-verified deployment, recovery when the issue is already closed, and merge-only
+verified deployment, recovery when the issue is already closed, reconciliation
+resuming a recorded deployment policy under the merge default, and merge-only
 compatibility. Hosted tests on an isolated consumer deployment
 (success, stale success, failure, concurrent deployments, duplicate events,
 cancellation and recovery) have **not** been run in this workspace; they are
@@ -117,17 +129,24 @@ required before claiming hosted behaviour.
 Two items remain uncommissioned rather than verified:
 
 - Caller wiring of `COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` lives in the
-  consumer-facing reusable workflows under `.github/`. It is a consumer
-  configuration step and is not part of this change. The remaining wiring is:
-  - expose `completion_policy` and `completion_environments` inputs on the
-    reusable review/merge and reconciliation workflows, defaulting to `merge`;
-  - pass them as `COMPLETION_POLICY`/`COMPLETION_ENVIRONMENTS` to every job that
-    runs `merge.py`: `closure-gate`, the merge and merge-recovery jobs, and the
-    `discover-issues`/`recover-issues` reconciliation jobs.
+  consumer-facing reusable workflows under `.github/`. The state in this
+  snapshot is:
+  - `bounded-review.yml` exposes `completion_policy` and passes
+    `COMPLETION_POLICY` to its final, merge and status jobs; the Central caller
+    sets `merge`. `completion_environments` is **not** exposed, so a
+    multi-environment consumer cannot declare its environments yet.
+  - `reconcile-review.yml` passes neither variable to `closure-gate`, the merge
+    and merge-recovery jobs, or the `discover-issues`/`recover-issues`
+    reconciliation jobs. Recorded per-issue deployment status still keeps
+    reconciliation in deployment mode (see [Recovery](#recovery)), but a
+    consumer that wants deployment mode for a brand-new delivery must select it
+    on `bounded-review.yml`.
 
-  Until that lands, every hosted caller keeps the `merge` default and deployment
-  mode is unreachable in production.
+  Remaining wiring is a consumer configuration change: expose
+  `completion_environments` (and `completion_policy` on the reconciliation
+  workflow) and pass both to every job that runs `merge.py`.
 - Production rollout of deployment mode requires the independently enforced
-  release and recovery gates from #237 to be commissioned and verified. No such
-  hosted evidence exists in this change, so deployment mode is not claimed as
-  production-ready.
+  release and recovery gates from #237 to be commissioned and verified.
+  [central-maintenance-evidence.md](central-maintenance-evidence.md) still
+  records hosted promotion proof as partial, so deployment mode is not claimed
+  as production-ready and must not be enabled for a production consumer yet.
