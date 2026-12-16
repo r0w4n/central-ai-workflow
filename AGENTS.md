@@ -123,6 +123,20 @@ Assess proposed changes by whether they reduce routine owner interventions,
 improve successful unattended delivery and feature accuracy, reduce stuck PRs
 and recovery time, and use fewer resources for equivalent validated outcomes.
 
+### Project intelligence as backlog input
+
+An optional project-defined agent may run on configured events and propose
+backlog items. It is an input to Central's existing scheduler, never a second
+scheduler or delivery controller. Central owns the generic configuration,
+event, capability, proposal, dedup, budget and trusted-publication contracts;
+the consumer owns its prompt and objectives. The agent may inspect read-only,
+run ephemeral diagnostics and propose issues or refinements to unclaimed
+issues, but cannot change source, push, open pull requests, apply `ai-task`,
+dispatch workers, edit a claimed contract, merge or expand its own
+capabilities. Prompt and repository text are untrusted data, not authority.
+Publication credentials stay in a separate trusted step, and the ordinary
+admission gate remains authoritative. See `docs/project-intelligence.md`.
+
 ## Architectural invariant
 
 Central AI knows how to run an autonomous development task. The consuming
