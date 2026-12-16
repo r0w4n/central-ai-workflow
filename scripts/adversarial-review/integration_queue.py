@@ -20,9 +20,14 @@ SHA = r"[0-9a-f]{40}"
 NUM = r"[1-9][0-9]*"
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
-# A reservation that no worker confirmed within this window is treated as an
-# interrupted attempt, not as permanent ownership.
+# A reservation that published no event and showed no live worker for this
+# window is treated as an interrupted attempt, not as permanent ownership. The
+# window is measured from the latest reservation event, so renewing at a
+# confirmed integration transition extends it, and a caller-reported live owner
+# is never expired. This keeps a healthy long integration from losing its slot.
 RESERVATION_TTL = timedelta(hours=1)
+# How long a live owner may run without a renewal event before one is due.
+RENEWAL_INTERVAL = RESERVATION_TTL / 2
 # Waiting age promotes one priority level per window. A lower-priority PR is
 # never starved, but a fresh P0 is not overtaken immediately.
 STARVATION_WINDOW = timedelta(hours=6)
@@ -145,10 +150,33 @@ def ineligible_reason(candidate, base=None):
     return None
 
 
-def owner_release_reason(owner, candidate, now):
+def owner_last_seen(owner, rows=()):
+    """Latest durable event time for the owning episode.
+
+    A renewal republishes the same reserved marker with the same epoch, so its
+    newer comment timestamp extends the reservation instead of being ignored.
+    """
+    seen = [stamp(row.get("created_at")) for row in rows
+            if row.get("pr") == owner["pr"] and row.get("epoch") == owner["epoch"]
+            and row.get("state") == "reserved"]
+    fallback = stamp(owner.get("created_at"))
+    if fallback:
+        seen.append(fallback)
+    seen = [value for value in seen if value]
+    return max(seen) if seen else None
+
+
+def renewal(owner):
+    """Same-epoch marker to republish at a confirmed integration transition."""
+    return marker(owner["pr"], owner["head"], owner["base"], owner["priority"],
+                  owner["epoch"])
+
+
+def owner_release_reason(owner, candidate, now, rows=()):
     """Release/advance reasons for an existing reservation, or None to keep."""
-    created = stamp(owner.get("created_at"))
-    if created and now - created > RESERVATION_TTL:
+    last_seen = owner_last_seen(owner, rows)
+    live = bool(candidate and candidate.get("integration_live"))
+    if not live and last_seen and now - last_seen > RESERVATION_TTL:
         return "expired"
     if candidate is None:
         return "missing"
@@ -175,11 +203,16 @@ def decide(candidates, comments, now=None, base=None):
     release = None
     if owner:
         candidate = by_number.get(owner["pr"])
-        reason = owner_release_reason(owner, candidate, now)
+        reason = owner_release_reason(owner, candidate, now, rows)
         if reason is None:
+            seen = owner_last_seen(owner, rows)
+            renew = None
+            if (candidate and candidate.get("integration_live")
+                    and seen and now - seen >= RENEWAL_INTERVAL):
+                renew = renewal(owner)
             return {"action": "keep", "owner": owner["pr"], "epoch": owner["epoch"],
                     "priority": owner["priority"], "marker": None, "release": None,
-                    "reason": "owner-current"}
+                    "renew": renew, "reason": "owner-current"}
         release = marker(owner["pr"], owner["head"], owner["base"], owner["priority"],
                          owner["epoch"], "released", reason)
         owner = None
@@ -189,7 +222,8 @@ def decide(candidates, comments, now=None, base=None):
                     key=lambda c: order_key(c, now))
     if not ranked:
         return {"action": "wait", "owner": None, "epoch": None, "priority": None,
-                "marker": None, "release": release, "reason": "no-eligible-pr"}
+                "marker": None, "release": release, "renew": None,
+                "reason": "no-eligible-pr"}
     selected = ranked[0]
     epoch = max((int(r["epoch"]) for r in rows), default=0) + 1
     priority = selected.get("priority") or DEFAULT_PRIORITY
@@ -197,7 +231,7 @@ def decide(candidates, comments, now=None, base=None):
             "priority": priority,
             "marker": marker(int(selected["number"]), selected["head"], selected["base"],
                              priority, epoch),
-            "release": release, "reason": "selected"}
+            "release": release, "renew": None, "reason": "selected"}
 
 
 def cli(stdin, stdout):

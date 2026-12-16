@@ -44,6 +44,13 @@ pattern as Central's review and conflict reservations:
   is still eligible. A confirmed merge, closed PR, draft, `ai-no-merge` hold,
   human veto, conflict, genuine CI/review blocker, active competing writer,
   changed snapshot or an expired reservation releases or advances the slot.
+- **A live integration is not mistaken for an interrupted one.** The one-hour
+  idle timeout is measured from the latest reservation event, and a renewal
+  republishes the same epoch so it extends the window instead of creating a
+  competing reservation. A caller that reports `integration_live` for the
+  owning run prevents expiry entirely, and `decide` returns a `renew` marker
+  once half the window has elapsed. Only an owner with no renewal and no live
+  evidence is released as `expired`.
 - **Holds do not block.** A held pull request retains branch maintenance, CI,
   impact review and bounded remediation, but cannot take or hold the delivery
   slot for other work.

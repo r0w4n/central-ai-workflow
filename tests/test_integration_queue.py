@@ -27,6 +27,10 @@ def comment(row, ident):
     return {"id": ident, "body": row, "created_at": NOW.isoformat()}
 
 
+def comment_at(row, ident, when):
+    return {"id": ident, "body": row, "created_at": when.isoformat()}
+
+
 class IntegrationQueueTests(unittest.TestCase):
     def test_priority_labels_default_and_order(self):
         self.assertEqual(queue.parse_priority([]), "P2")
@@ -99,6 +103,42 @@ class IntegrationQueueTests(unittest.TestCase):
         self.assertEqual(result["owner"], 1)  # reselected with a new epoch
         self.assertEqual(result["epoch"], 2)
         self.assertIn("reason=expired", result["release"])
+
+    def test_live_owner_past_ttl_keeps_the_slot(self):
+        old = comment_at(queue.marker(1, HEAD_A, BASE, "P2", 1), 10,
+                         NOW - timedelta(hours=3))
+        live = queue.decide([candidate(1, HEAD_A, integration_live=True),
+                             candidate(2, HEAD_B)], [old], now=NOW)
+        self.assertEqual(live["action"], "keep")
+        self.assertEqual(live["owner"], 1)
+        self.assertIsNone(live["release"])
+        dead = queue.decide([candidate(1, HEAD_A), candidate(2, HEAD_B)],
+                            [old], now=NOW)
+        self.assertEqual(dead["owner"], 1)
+        self.assertIn("reason=expired", dead["release"])
+
+    def test_renewal_extends_the_reservation(self):
+        original = comment_at(queue.marker(1, HEAD_A, BASE, "P2", 1), 10,
+                              NOW - timedelta(hours=3))
+        renewed = comment_at(queue.marker(1, HEAD_A, BASE, "P2", 1), 11,
+                             NOW - timedelta(minutes=10))
+        result = queue.decide([candidate(1, HEAD_A), candidate(2, HEAD_B)],
+                              [original, renewed], now=NOW)
+        self.assertEqual(result["action"], "keep")
+        self.assertEqual(result["owner"], 1)
+
+    def test_live_owner_gets_a_renewal_before_the_ttl(self):
+        old = comment_at(queue.marker(1, HEAD_A, BASE, "P2", 1), 10,
+                         NOW - timedelta(minutes=45))
+        result = queue.decide([candidate(1, HEAD_A, integration_live=True)],
+                              [old], now=NOW)
+        self.assertEqual(result["action"], "keep")
+        self.assertEqual(result["renew"], queue.marker(1, HEAD_A, BASE, "P2", 1))
+        # A fresh owner is not renewed yet.
+        fresh = comment_at(queue.marker(1, HEAD_A, BASE, "P2", 1), 10,
+                           NOW - timedelta(minutes=5))
+        self.assertIsNone(queue.decide(
+            [candidate(1, HEAD_A, integration_live=True)], [fresh], now=NOW)["renew"])
 
     def test_held_conflicting_and_blocked_prs_cannot_take_or_block_the_slot(self):
         rows = [candidate(1, HEAD_A, held=True), candidate(2, HEAD_B, mergeable=False,
