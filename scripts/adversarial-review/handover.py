@@ -89,6 +89,19 @@ def recover():
         handover()
 
 
+def arm_native_auto_merge(sha, base):
+    """Dormant Stage 4 hook; the direct merge executor remains authoritative."""
+    if os.environ.get("NATIVE_AUTO_MERGE_ENABLED") != "true":
+        return
+    import auto_merge
+    try:
+        auto_merge.arm(sha, base)
+    except auto_merge.AutoMergeDeclined as exc:
+        # A conflicting executor configuration must be visible, but the
+        # handover itself is already verified and must not be undone.
+        print(f"Native auto-merge not armed: {exc}")
+
+
 def handover():
     p = review.pr()
     issue = review.check_pr(p)
@@ -156,6 +169,7 @@ def handover():
     updated = review.pr()
     review.require(review.same_snapshot(updated, sha, base) and updated.get("draft") is False,
                    "Handover result is uncertain")
+    arm_native_auto_merge(sha, base)
     print("PR marked ready for human review")
 
 
