@@ -253,11 +253,13 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
 - a branch without a pull request is active only while its latest admission is
   within six hours.
 
-Branch synchronization is not yet restricted to the landing lane: it still
-updates parked drafts and refreshes their pull-request timestamp. Restricting it
-is an owner trust-path change in the workflow and sync policy, not something a
-revision agent may make, so the idle lease simply ignores that timestamp. Manual
-dispatch remains available for the landing lane.
+Continuous branch synchronization (default-branch pushes, schedules and
+completion wake-ups) skips parked drafts and pull requests held with
+`ai-no-merge`, so parked work keeps its branch and history without spending sync
+or conflict-remediation runs on it. A manual `workflow_dispatch` and the
+explicit ready-for-review handover still synchronise them, which keeps the
+landing lane updatable on demand. The idle lease above is independent of this
+and still ignores the pull-request timestamp that synchronization refreshes.
 
 The six-hour idle lease is what keeps the existing stall - several escalated
 drafts awaiting disposition - from deadlocking all later admissions; the owner
