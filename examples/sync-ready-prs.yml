@@ -10,8 +10,9 @@ on:
     types: [completed]
   schedule:
     # Recovery fallback if an event is missed; normal delivery is event driven.
-    # A ready/draft transition converges here because pull_request_target is
-    # not usable on public repositories.
+    # A ready transition converges here because pull_request_target is not
+    # usable on public repositories. Parked drafts and held PRs are skipped by
+    # continuous wake-ups; update them with a manual dispatch when resuming.
     - cron: '17 * * * *'
   workflow_dispatch:
 permissions: {}
