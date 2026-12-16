@@ -92,6 +92,25 @@ the GitHub API: Rudiment `main` at
 `14a2f68beff0d861b3e3450a18823d59bb383de6` and drum-converter `main` at
 `e84f9c0c4aa232614de4108f8a681a04cce0e254`. No consumer checkout was modified.
 
+The per-consumer **field** rows below are explicitly **unverified**: the API
+read is not committed with this repository and no consumer checkout was
+available, so a reviewer cannot reproduce them from this snapshot. Re-read each
+consumer before relying on a row. The caller **filenames** at those SHAs were
+also read through the contents API and are recorded in the migration table
+below; they are a point-in-time read, not a committed artifact.
+
+### Recheck record (2026-12-16)
+
+- Central `main` was `8d981094677495edfc9f57719acda55e11972efe`
+  (`git/ref/heads/main`), identical to this pull request's base, so no newer
+  Central delivery was being duplicated by this revision.
+- Issue #246 was open with status `In progress`, labels `enhancement` and
+  `ai-task`, two comments and `updated_at` `2026-12-16T10:30:21Z`.
+- Pull request #338 was the active delivery: open, draft, head
+  `61a566591af6bf29fe5879aee568001ba988aed6`, ten changed files.
+- No hosted workflow result is claimed from that recheck; hosted evidence
+  remains unverified.
+
 ### Caller entry points and fields
 
 Each caller remains a separate file because it is a native GitHub event and
@@ -160,13 +179,32 @@ after Central's reusable interface.
 - Watchdog: `required_checks: ["CI"]` and `reconciler_workflow:
   reconcile-review.yml`, matching its local file.
 
-**Migration limitation:** drum-converter names its callers
-`reconcile-review.yml`, `sync-ready-prs.yml` and `ci-remediation.yml`, while the
-bootstrap writes `ai-review-reconciliation.yml`, `ai-branch-sync.yml` and
-`ai-ci-remediation.yml`. The bootstrap replaces files; it does not delete the
-old names, and `--check` does not show deletions. An adopting consumer must
-rename or remove the old callers in the same reviewed pull request, or it will
-run duplicate orchestration. Rudiment already uses the bootstrap names.
+**Migration:** drum-converter names its callers `reconcile-review.yml`,
+`sync-ready-prs.yml` and `ci-remediation.yml`, while the bootstrap writes
+`ai-review-reconciliation.yml`, `ai-branch-sync.yml` and `ai-ci-remediation.yml`.
+The bootstrap now recognises exactly those three legacy names: `--check` reports
+each as `delete` and `--write` removes it in the same reviewed pull request, so
+the migrated caller set is the bootstrap set and duplicate orchestration is not
+left behind. Other workflow files are never touched. Rudiment already uses the
+bootstrap names, so no legacy file is reported for it.
+
+The bootstrap still replaces each caller wholesale: review the complete diff and
+re-apply consumer-specific values (`auto_merge`, `publish_native_statuses`,
+`remediation_max_attempts`, `setup`, extra jobs or triggers) before `--write`.
+
+Caller filenames read from each consumer's `.github/workflows` at the pinned SHA
+(contents API, 2026-12-16):
+
+| Consumer | Central callers present | After bootstrap |
+| --- | --- | --- |
+| Rudiment `14a2f68` | `opencode-ai-task.yml`, `adversarial-review.yml`, `ai-review-reconciliation.yml`, `ai-branch-sync.yml`, `ai-ci-remediation.yml`, `delivery-watchdog.yml`, `delivery-watchdog-observer.yml`, `delivery-watchdog-recovery.yml` | Same names; no legacy deletion |
+| drum-converter `e84f9c0` | `opencode-ai-task.yml`, `adversarial-review.yml`, `reconcile-review.yml`, `sync-ready-prs.yml`, `ci-remediation.yml`, `delivery-watchdog.yml`, `delivery-watchdog-observer.yml`, `delivery-watchdog-recovery.yml` | Three legacy files deleted; `ai-review-reconciliation.yml`, `ai-branch-sync.yml`, `ai-ci-remediation.yml` created |
+
+Validation of the rendered set is deterministic and Central-owned
+(`tests/test_consumer_bootstrap.py`, including legacy deletion and idempotency,
+and `scripts/check-caller-compatibility.py`). No consumer checkout or consumer
+CI was run for this revision, so the live migration result for either consumer
+remains **unverified**; the table records the expected set, not a hosted result.
 
 No consumer-specific field above is duplicated Central policy: each is either a
 native event value, a local filename, native-protection metadata, an owner risk

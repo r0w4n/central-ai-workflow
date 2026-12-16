@@ -70,8 +70,11 @@ contract, not a new runtime format: the helper renders the documented caller
 examples with one set of values so the consumer does not repeat them in five
 files. It replaces each caller file with the rendered example rather than
 merging it, so an existing consumer must review the `--check` diff and re-apply
-its own opt-ins before `--write`. The callers remain the deployed interface and
-the checks above still validate them.
+its own opt-ins before `--write`. Known legacy lifecycle filenames
+(`reconcile-review.yml`, `sync-ready-prs.yml`, `ci-remediation.yml`) are
+reported as `delete` in the plan and removed by `--write`; unrelated workflow
+files are untouched. The callers remain the deployed interface and the checks
+above still validate them.
 
 ## Release model
 

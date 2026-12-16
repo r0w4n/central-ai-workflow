@@ -23,6 +23,11 @@ registry is data, not an allowlist). ``--publish-report`` copies one hosted
 audit report to that registry-relative path so the aggregate can assess it. Use
 ``--prune-registry`` to remove the entry again; registry rollback is separate
 from reverting the consumer's caller files.
+
+A consumer that installed the lifecycle callers under the reusable workflow's
+own name must not keep both sets: the plan reports the known legacy files as
+``delete`` and ``--write`` removes them. Unrelated workflow files are never
+touched.
 """
 import argparse
 import json
@@ -43,6 +48,15 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 FORBIDDEN_KEY = re.compile(r"secret|token|private|password|credential|api[_-]?key", re.I)
 SECRET_VALUE = re.compile(r"\$\{\{\s*secrets\.|-----BEGIN|gh[pousr]_|github_pat_|sk-[A-Za-z0-9]")
 DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
+# Consumers previously installed a lifecycle caller under the reusable
+# workflow's own name. Rendering the documented consumer name beside it would
+# run the same orchestration twice, so a migration reports and removes the
+# legacy file. Only these exact names are recognised.
+LEGACY_CALLERS = {
+    "reconcile-review.yml": "ai-review-reconciliation.yml",
+    "sync-ready-prs.yml": "ai-branch-sync.yml",
+    "ci-remediation.yml": "ai-ci-remediation.yml",
+}
 
 DEFAULTS = {
     "schema": 1,
@@ -275,11 +289,17 @@ def plan(config, target, examples=ROOT / "examples", registry=None,
     target = Path(target)
     changes = []
     if not prune_registry:
-        for relative, content in rendered(config, examples).items():
+        files = rendered(config, examples)
+        for relative, content in files.items():
             path = target / relative
             current = path.read_text(encoding="utf-8") if path.exists() else None
             state = "unchanged" if current == content else ("update" if current is not None else "create")
             changes.append({"path": path, "state": state, "content": content})
+        generated = {path.name for path in files}
+        for legacy, replacement in sorted(LEGACY_CALLERS.items()):
+            path = target / ".github/workflows" / legacy
+            if replacement in generated and path.is_file():
+                changes.append({"path": path, "state": "delete", "content": None})
         if publish_report is not None:
             changes.append(report_publication(config, publish_report, registry))
     registry_change = None
@@ -298,6 +318,10 @@ def write(changes, registry_change):
     changed = 0
     for change in changes + ([registry_change] if registry_change else []):
         if change["state"] == "unchanged":
+            continue
+        if change["state"] == "delete":
+            change["path"].unlink()
+            changed += 1
             continue
         change["path"].parent.mkdir(parents=True, exist_ok=True)
         change["path"].write_text(change["content"], encoding="utf-8")

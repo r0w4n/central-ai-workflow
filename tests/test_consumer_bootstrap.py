@@ -162,6 +162,39 @@ class ConsumerBootstrapTests(unittest.TestCase):
         self.assertEqual(self.run_main("--write"), 0)
         self.assertEqual(self.run_main("--check"), 0)
 
+    def test_legacy_caller_names_are_reported_and_removed(self):
+        workflows = self.target / ".github/workflows"
+        workflows.mkdir(parents=True)
+        legacy = {
+            "reconcile-review.yml": "ai-review-reconciliation.yml",
+            "sync-ready-prs.yml": "ai-branch-sync.yml",
+            "ci-remediation.yml": "ai-ci-remediation.yml",
+        }
+        for name in legacy:
+            (workflows / name).write_text("name: legacy\n", encoding="utf-8")
+        (workflows / "quality.yml").write_text("name: quality\n", encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = bootstrap.main([
+                "--config", str(self.write_config()), "--target", str(self.target),
+                "--registry", str(self.registry), "--check"])
+        self.assertEqual(code, 1)
+        for name in legacy:
+            self.assertIn(f"delete: {workflows / name}", output.getvalue())
+        self.assertEqual(self.run_main("--write"), 0)
+        for name, replacement in legacy.items():
+            self.assertFalse((workflows / name).exists())
+            self.assertTrue((workflows / replacement).exists())
+        self.assertTrue((workflows / "quality.yml").exists())
+        self.assertEqual(self.run_main("--check"), 0)
+
+    def test_prune_registry_leaves_legacy_callers_alone(self):
+        self.render()
+        workflows = self.target / ".github/workflows"
+        (workflows / "sync-ready-prs.yml").write_text("name: legacy\n", encoding="utf-8")
+        self.assertEqual(self.run_main("--prune-registry", "--write"), 0)
+        self.assertTrue((workflows / "sync-ready-prs.yml").exists())
+
     def test_credentials_are_refused(self):
         for bad in (config(APP_PRIVATE_KEY="value"),
                     config(token="value"),
