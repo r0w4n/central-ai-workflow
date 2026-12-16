@@ -19,18 +19,18 @@ run() { ISSUE_LABELS_FILE="$tmp/labels.json" REVIEW_MODEL_CONFIG="${1:-$config}"
 
 labels ai-task
 OUT="$(run)"
-grep -qx 'model=opencode-go/muse-ember-1.1-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
+grep -qx 'model=opencode-go/subq-savant-1.4-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
   && grep -qx 'reviewer_label=none' <<<"$OUT" \
   && ok "no reviewer label selects the central default" \
   || ko "no reviewer label selects the central default [$OUT]"
 
 labels ai-task
 OUT="$(run)"
-grep -qx 'fallback=opencode-go/subq-savant-1.4-free' <<<"$OUT" \
+grep -qx 'fallback=opencode-go/glm-5.3' <<<"$OUT" \
   && ok "the approved fallback reviewer is published for the final attempt" \
   || ko "the approved fallback reviewer is published for the final attempt [$OUT]"
 
-labels ai-task reviewer:savant
+labels ai-task reviewer:glm
 OUT="$(run)"
 if grep -q '^fallback=' <<<"$OUT"; then ko "no fallback when the selected model is the fallback"; else
   ok "no fallback when the selected model is the fallback"; fi
