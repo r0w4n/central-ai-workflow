@@ -315,7 +315,18 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                     and re.search(r"(?i)opencode|\bai task\b", r.get("name") or ""))
     reasons = collections.Counter(r["terminal_reason"] for r in records)
     return {
+        "schema": 1, "tool": "reliability-baseline",
         "repo": repo, "since": since, "until": until,
+        "coverage": {
+            "collection": "Every eligible ai-task issue in the window is enumerated through "
+                          "read-only GitHub API pagination; no sampling is applied.",
+            "permissions": "Read access to issues, pull requests, comments, workflow runs and "
+                           "checks in the target repository.",
+            "retention": "GitHub API history and comment markers available at collection time; "
+                         "expired logs or artifacts are unavailable, not zero.",
+            "limits": ["Private local agent history is not accessed.",
+                       "Job logs are not read here; per-model review validity is unknown.",
+                       "Runner minutes are wall-clock estimates, not billing."]},
         "cohort": {"eligible_issues": len(records),
                    "with_pr": sum(r["pr"] is not None for r in records),
                    "without_pr": sum(r["pr"] is None for r in records)},
