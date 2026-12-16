@@ -15,8 +15,8 @@ on:
     workflows: [Central AI task, Central AI review]
     types: [completed]
   push:
-    # Scheduled triggers have not fired in this repository (no schedule events
-    # ever recorded), so every default-branch change is also a bounded wake-up.
+    # GitHub delivers scheduled triggers in this repository only with long
+    # delays, so every default-branch change is also a bounded wake-up.
     branches: [main]
   issues:
     # Backlog changes are wake-ups: a new or reopened authorised issue, a hold
