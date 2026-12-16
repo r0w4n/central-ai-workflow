@@ -26,6 +26,49 @@ independently enforced inert proposal transport, exact-head approval and
 safe hosted execution before enabling any protected workflow publication.
 The existing trusted release/approval path remains mandatory.
 
+## Proposal scope contract
+
+`scripts/central-maintenance/proposal.py` is the pure policy for the next
+offline step. It keeps the authority document separate from the candidate
+metadata:
+
+- `trusted_scope` is built by a trusted caller from protected state only:
+  repository, issue number, frozen issue-contract digest, exact base and head,
+  owner login, exact-head owner approval id and the explicit workflow path
+  allowlist. `issue_contract_sha256` binds the digest to the repository and the
+  issue title, body and sorted labels.
+- `parse_scope` and `parse_candidate` read untrusted JSON but keep only known
+  structural keys. Fields such as `authorised`, `execute`, `release` or
+  `validated` have no effect.
+- `authorise` compares a presented scope with the trusted scope and returns the
+  trusted value, never the presented one. A different repository, issue,
+  contract, base, head, owner, approval or allowlist fails closed.
+- `verify_candidate` checks the complete diff against the allowlist: every path
+  must be present exactly once, only as a modification of a regular
+  non-executable file, with a matching patch digest and a caller-supplied
+  ancestry decision. Checkpoints (no changes), renames, deletions, symlinks,
+  submodules, executables and partial diffs are rejected.
+- `revise` requires a new exact-head owner approval, so a stale approval cannot
+  follow a revision.
+- `inert_record` is the only presentation form. It is always marked
+  non-executable, non-publishable, non-validated and non-releasable, and names
+  the existing trusted merge gate as the release authority.
+
+The candidate is still never executed or published. Current output is an inert
+record for review; the existing protected PR, independent validation, native
+protection and trusted merge gate remain the release path.
+
+### Remaining owner action and residual risk
+
+Enabling a hosted transport still needs an owner-approved change to the
+trusted callers and credentials, plus independent hosted proof. The owner must
+approve the exact reviewed head of that change. This increment itself enables
+no hosted caller, so it needs no new owner action. Residual risks are that
+the policy module is not yet wired to a caller, that an allowlisted workflow
+may contain unsafe semantics, and that the trust-path merge gate still needs
+the owner's exact-head approval for any change to this boundary. Do not declare
+the bootstrap complete while that hosted evidence is missing.
+
 ## Independent review corrections
 
 The normal validator, its shared helper, exporter, validated-artifact
