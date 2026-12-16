@@ -205,9 +205,11 @@ def decide(backlog):
             f"max_concurrent_admissions must be between 1 and {MAX_CONCURRENT}")
     require(max_concurrent_source is None
             or max_concurrent_source in ("argument", "environment",
-                                         "repository-variable", "default"),
+                                         "repository-variable",
+                                         "repository-variable-unreadable",
+                                         "default"),
             "max_concurrent_source must be argument, environment, "
-            "repository-variable or default")
+            "repository-variable, repository-variable-unreadable or default")
 
     items, seen, active_admissions = [], set(), 0
     for issue in backlog.get("issues") or []:

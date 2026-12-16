@@ -221,11 +221,23 @@ the limit from `--max-concurrent-admissions`, then the
 `CENTRAL_MAX_CONCURRENT_ADMISSIONS` environment variable, then the repository
 variable of the same name read through the GitHub API, and finally the default.
 The decision output records `max_concurrent_source` (`argument`, `environment`,
-`repository-variable` or `default`), so a dry run shows whether an owner-set
-repository variable was effective or whether the finite default applied.
+`repository-variable`, `repository-variable-unreadable` or `default`), so a dry
+run shows whether an owner-set repository variable was effective, could not be
+read, or whether the finite default applied. Only a confirmed 404 is reported as
+`default` (unset); a permission or transport failure is reported as
+`repository-variable-unreadable` and still falls back to the finite default.
 There is no daily admission cap, so as soon as an item merges, closes or
 otherwise leaves the active lifecycle, the next admission may proceed the same
 day.
+
+The hosted scheduler exports `GH_TOKEN` but not the `vars` context, so the
+repository variable reaches it only through the API read above. Whether the
+workflow token is allowed to read repository variables is not demonstrated by
+this repository: treat the hosted override as unverified until a hosted dry run
+reports `max_concurrent_source=repository-variable`, or the workflow exports the
+variable explicitly. Passing `--max-concurrent-admissions` or exporting the
+environment variable is authoritative, and Gate A/owner confirmation of the
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` value is still required.
 
 An admitted item - one with an unexpired admission claim, an AI branch or an
 open AI pull request - is **active** unless it is parked awaiting the owner:
@@ -242,9 +254,10 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
   within six hours.
 
 Branch synchronization is not yet restricted to the landing lane: it still
-updates parked drafts and refreshes their pull-request timestamp. Restricting
-it is an owner trust-path change in the workflow, so the idle lease simply
-ignores that timestamp.
+updates parked drafts and refreshes their pull-request timestamp. Restricting it
+is an owner trust-path change in the workflow and sync policy, not something a
+revision agent may make, so the idle lease simply ignores that timestamp. Manual
+dispatch remains available for the landing lane.
 
 The six-hour idle lease is what keeps the existing stall - several escalated
 drafts awaiting disposition - from deadlocking all later admissions; the owner

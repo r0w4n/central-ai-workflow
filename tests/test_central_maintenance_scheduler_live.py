@@ -215,13 +215,23 @@ class Scheduler(unittest.TestCase):
                 {"CENTRAL_MAX_CONCURRENT_ADMISSIONS": "2"}),
             (2, "environment"))
 
-        def missing(args, input_text=None):
-            raise scheduler.subprocess.CalledProcessError(1, args)
+        def unset(args, input_text=None):
+            raise scheduler.subprocess.CalledProcessError(
+                1, args, stderr="HTTP 404: Not Found")
 
-        self.assertEqual(scheduler.concurrent_limit(REPO, missing, {}),
+        def forbidden(args, input_text=None):
+            raise scheduler.subprocess.CalledProcessError(
+                1, args, stderr="HTTP 403: Resource not accessible by integration")
+
+        self.assertEqual(scheduler.concurrent_limit(REPO, unset, {}),
                          (1, "default"))
-        self.assertEqual(scheduler.concurrent_limit("", missing, {}),
+        self.assertEqual(scheduler.concurrent_limit("", unset, {}),
                          (1, "default"))
+        # A permission or transport failure is not proof that the variable is
+        # unset, so it is reported distinctly while still using the finite
+        # default.
+        self.assertEqual(scheduler.concurrent_limit(REPO, forbidden, {}),
+                         (1, "repository-variable-unreadable"))
         with self.assertRaisesRegex(ValueError, "integer"):
             scheduler.concurrent_limit(REPO, variable("many"), {})
         with self.assertRaisesRegex(ValueError, "between 1 and"):

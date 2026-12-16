@@ -171,13 +171,23 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
     return "trusted-evidence"
 
 
+def _error_detail(exc):
+    """Static diagnostic text from a failed command, never model prose."""
+    detail = exc.stderr
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", "replace")
+    return (detail or "").strip()
+
+
 def concurrent_limit(repository, runner=gh, environ=None):
     """Resolve the WIP limit and report where the effective value came from.
 
     An explicit environment value (or CLI argument, resolved by the caller)
     wins. Otherwise the owner-set repository variable is read through the
-    GitHub API, so it also reaches the hosted scheduler. When neither is set
-    the finite default applies.
+    GitHub API. A confirmed 404 means the variable is unset and the finite
+    default applies; any other failure (for example a token permission error)
+    is reported as unreadable instead of being silently called unset, and the
+    same finite default still bounds admission.
     """
     environ = os.environ if environ is None else environ
     value = environ.get(MAX_CONCURRENT_VARIABLE)
@@ -189,8 +199,14 @@ def concurrent_limit(repository, runner=gh, environ=None):
             try:
                 value = runner(["variable", "get", MAX_CONCURRENT_VARIABLE,
                                 "--repo", repository], None).strip()
-            except subprocess.CalledProcessError:
-                # Unset or unreadable: the bounded default still applies.
+            except subprocess.CalledProcessError as exc:
+                detail = _error_detail(exc)
+                if "404" not in detail:
+                    print(f"::warning::{MAX_CONCURRENT_VARIABLE} could not be "
+                          f"read ({detail or 'no diagnostic'}); using the "
+                          f"finite default", file=sys.stderr)
+                    return (schedule.DEFAULT_MAX_CONCURRENT,
+                            "repository-variable-unreadable")
                 value = None
         if not value:
             return schedule.DEFAULT_MAX_CONCURRENT, "default"

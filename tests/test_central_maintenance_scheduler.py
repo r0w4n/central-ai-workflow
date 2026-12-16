@@ -152,6 +152,11 @@ class BacklogSelection(unittest.TestCase):
         decision = schedule.decide(document)
         self.assertEqual(decision["max_concurrent_source"], "environment")
         self.assertIn("limit source: environment", schedule.markdown(decision))
+        document["limits"]["max_concurrent_source"] = \
+            "repository-variable-unreadable"
+        self.assertEqual(
+            schedule.decide(document)["max_concurrent_source"],
+            "repository-variable-unreadable")
         document["limits"]["max_concurrent_source"] = "guess"
         with self.assertRaisesRegex(ValueError, "max_concurrent_source"):
             schedule.decide(document)
