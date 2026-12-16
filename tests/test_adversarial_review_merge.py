@@ -305,6 +305,32 @@ class MergeGateTests(unittest.TestCase):
             close.assert_not_called()
             self.assertEqual(snapshot.call_args.args[3]["environments"], ("production",))
 
+    def test_merge_mode_reconciliation_resumes_after_central_native_reopen(self):
+        issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
+        merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,
+                  "merged_at": "2026-12-06T19:24:07Z"}
+        repo = {"default_branch": "main"}
+        marker = {"event": "commented",
+                  "body": f"<!-- central-ai-deployment-status issue=3 commit={COMMIT} "
+                          "state=awaiting-deployment -->\n### Merged; awaiting-deployment"}
+        central_reopen = {"event": "reopened", "created_at": "2026-12-06T19:30:00Z",
+                          "actor": {"login": ENV["AUTOMATION_PR_AUTHOR"], "type": "Bot"}}
+        evidence = {"state": "satisfied", "issues": {3: "close"}, "close_issues": [3]}
+        closed = {**issue, "state": "closed", "state_reason": "completed"}
+        with patch.dict(os.environ, {"ISSUE_CLOSURE_TOKEN": "closure-only"}), \
+             patch.object(review, "api", side_effect=[merged, repo, issue]), \
+             patch.object(review, "pages", return_value=[[marker, central_reopen]]), \
+             patch.object(merge, "deployment_snapshot", return_value=(evidence, [])), \
+             patch.object(merge, "open_incidents", return_value=[]), \
+             patch.object(merge, "open_fix_forwards", return_value={}), \
+             patch.object(merge, "deployment_status"), \
+             patch.object(merge, "apply_deployment_plan"), \
+             patch.object(merge, "patch_issue_closed", return_value=closed) as close:
+            self.assertEqual(merge.complete_issue(
+                PR, 3, COMMIT, merge.issue_body_digest("spec")),
+                "closed as completed after verified deployment")
+            close.assert_called_once()
+
     def test_verified_deployment_closes_and_recovers_the_incident(self):
         issue = {"number": 3, "state": "open", "user": {"login": review.OWNER}, "body": "spec"}
         merged = {**PR, "merged": True, "merge_commit_sha": COMMIT,

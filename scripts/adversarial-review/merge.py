@@ -676,8 +676,7 @@ def complete_issue(p, number, commit, body_digest):
     require(issue["state"] == "open" and delivery_body_digest(current, issue) == body_digest,
             "Issue contract changed after review")
     events = [e for page in policy.pages(endpoint + "/timeline?per_page=100") for e in page]
-    require(not any(e.get("event") == "reopened"
-                    and (e.get("created_at") or "") >= current["merged_at"] for e in events),
+    require(not deliberate_reopen(events, current.get("merged_at")),
             "Issue was deliberately reopened after merge")
     if deployment_completion_recorded(events, number):
         # A deployment-mode delivery recorded its status before this scan. The
