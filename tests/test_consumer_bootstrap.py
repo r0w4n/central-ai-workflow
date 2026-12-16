@@ -1,0 +1,214 @@
+"""The single-source consumer bootstrap stays idempotent and credential-free."""
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+bootstrap = load("consumer_bootstrap", ROOT / "scripts/consumer-config/bootstrap.py")
+consumer_config = load("consumer_config", ROOT / "scripts/consumer-config/check.py")
+compatibility = load("caller_compatibility", ROOT / "scripts/check-caller-compatibility.py")
+
+BASE = "${{ github.event.repository.default_branch }}"
+CHECKS = ["Integration tests", "Secondary integration tests"]
+
+
+def config(**overrides):
+    value = {
+        "schema": 1,
+        "repository": "r0w4n/central-integration",
+        "automation_pr_author": "central-ai-publisher[bot]",
+        "approved_base": BASE,
+        "required_checks": list(CHECKS),
+        "ci_workflow_names": ["Quality assurance", "Secondary quality assurance"],
+        "central_revision": "main",
+        "watchdog_report": "reports/central-integration.json",
+    }
+    value.update(overrides)
+    return value
+
+
+class ConsumerBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.target = self.dir / "consumer"
+        self.registry = self.dir / "registry.json"
+
+    def write_config(self, value=None):
+        path = self.dir / "consumer.json"
+        path.write_text(json.dumps(value or config()), encoding="utf-8")
+        return path
+
+    def run_main(self, *extra):
+        with redirect_stdout(io.StringIO()):
+            return bootstrap.main([
+                "--config", str(self.write_config()), "--target", str(self.target),
+                "--registry", str(self.registry), *extra])
+
+    def render(self, value=None):
+        path = self.write_config(value)
+        loaded = bootstrap.load_config(path)
+        with redirect_stdout(io.StringIO()):
+            bootstrap.write(*bootstrap.plan(loaded, self.target, registry=self.registry))
+        return loaded
+
+    def workflow(self, name):
+        return (self.target / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def test_renders_every_caller_and_a_second_run_is_a_no_op(self):
+        self.assertEqual(self.run_main("--write"), 0)
+        names = sorted(path.name for path in (self.target / ".github/workflows").iterdir())
+        self.assertEqual(names, ["adversarial-review.yml", "ai-branch-sync.yml",
+                                 "ai-ci-remediation.yml", "ai-review-reconciliation.yml",
+                                 "opencode-ai-task.yml"])
+        self.assertTrue(self.registry.exists())
+        first = {path: (self.target / path).read_bytes()
+                 for path in (self.target / ".github/workflows").iterdir()}
+        self.assertEqual(self.run_main("--check"), 0)
+        self.assertEqual(self.run_main("--write"), 0)
+        second = {path: (self.target / path).read_bytes()
+                  for path in (self.target / ".github/workflows").iterdir()}
+        self.assertEqual(first, second)
+
+    def test_shared_values_are_rendered_from_one_source(self):
+        revision = "a" * 40
+        self.render(config(central_revision=revision))
+        for name in ("opencode-ai-task.yml", "adversarial-review.yml",
+                     "ai-review-reconciliation.yml", "ai-branch-sync.yml",
+                     "ai-ci-remediation.yml"):
+            text = self.workflow(name)
+            self.assertIn("automation_pr_author: central-ai-publisher[bot]", text)
+            self.assertIn(f"@{revision}", text)
+            self.assertNotIn("@main", text)
+        self.assertIn("required_checks: '[\"Integration tests\", \"Secondary integration tests\"]'",
+                      self.workflow("adversarial-review.yml"))
+        self.assertIn("workflows: [Quality assurance, Secondary quality assurance]",
+                      self.workflow("ai-ci-remediation.yml"))
+        self.assertIn("caller_workflow: opencode-ai-task.yml",
+                      self.workflow("ai-branch-sync.yml"))
+
+    def test_changed_configuration_updates_the_same_files(self):
+        self.render()
+        before = set((self.target / ".github/workflows").iterdir())
+        self.render(config(automation_pr_author="other-publisher[bot]",
+                           required_checks=["CI"]))
+        self.assertEqual(before, set((self.target / ".github/workflows").iterdir()))
+        self.assertIn("automation_pr_author: other-publisher[bot]",
+                      self.workflow("opencode-ai-task.yml"))
+        self.assertIn("required_checks: '[\"CI\"]'", self.workflow("ai-review-reconciliation.yml"))
+
+    def test_check_reports_drift(self):
+        self.render()
+        path = self.target / ".github/workflows/opencode-ai-task.yml"
+        path.write_text(path.read_text(encoding="utf-8") + "# local drift\n", encoding="utf-8")
+        self.assertEqual(self.run_main("--check"), 1)
+        self.assertEqual(self.run_main("--write"), 0)
+        self.assertEqual(self.run_main("--check"), 0)
+
+    def test_credentials_are_refused(self):
+        for bad in (config(APP_PRIVATE_KEY="value"),
+                    config(token="value"),
+                    config(approved_base="${{ secrets.APPROVED_BASE }}"),
+                    config(extra={"nested": {"api_key": "value"}})):
+            path = self.write_config(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bootstrap.load_config(path)
+
+    def test_registry_registration_merges_and_stays_idempotent(self):
+        self.registry.write_text(json.dumps({"schema": 1, "consumers": [
+            {"repository": "r0w4n/other", "report": "reports/other.json"}]}),
+            encoding="utf-8")
+        self.render()
+        document = json.loads(self.registry.read_text(encoding="utf-8"))
+        self.assertEqual([row["repository"] for row in document["consumers"]],
+                         ["r0w4n/central-integration", "r0w4n/other"])
+        before = self.registry.read_bytes()
+        self.render()
+        self.assertEqual(before, self.registry.read_bytes())
+
+    def test_invalid_registry_is_rejected(self):
+        for consumers in ([{"repository": "r0w4n/a"}, {"repository": "r0w4n/a"}],
+                          [{"repository": "r0w4n/a"}, "not-an-object"],
+                          [{"repository": ""}]):
+            self.registry.write_text(json.dumps({"schema": 1, "consumers": consumers}),
+                                     encoding="utf-8")
+            path = self.write_config()
+            with self.subTest(consumers=consumers), self.assertRaises(ValueError):
+                bootstrap.plan(bootstrap.load_config(path), self.target, registry=self.registry)
+
+    def test_rendered_callers_pass_the_existing_contract_checks(self):
+        loaded = self.render()
+        callers = sorted(str(path) for path in (self.target / ".github/workflows").iterdir())
+        ruleset = {"rules": [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": name} for name in loaded["required_checks"]]}}]}
+        _, problems = consumer_config.check(callers, "main", ruleset)
+        self.assertEqual(problems, [])
+        for caller in callers:
+            with self.subTest(caller=caller):
+                self.assertEqual(compatibility.check(ROOT, caller), [])
+
+    def test_advisory_review_mode_uses_the_advisory_example(self):
+        self.render(config(review_mode="advisory"))
+        text = self.workflow("adversarial-review.yml")
+        self.assertIn("adversarial-review.yml@main", text)
+        self.assertNotIn(
+            "uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml", text)
+
+    def test_invalid_configuration_is_rejected(self):
+        cases = (
+            {key: value for key, value in config().items() if key != "repository"},
+            config(repository="not-a-repository"),
+            config(central_revision="a-branch"),
+            config(required_checks=[]),
+            config(required_checks=["a", "a"]),
+            config(ci_workflow_names=[""]),
+            config(review_mode="unknown"),
+            config(watchdog_report="../outside.json"),
+            config(unknown_field=True),
+        )
+        for value in cases:
+            path = self.write_config(value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                bootstrap.load_config(path)
+
+    def test_owner_actions_name_secrets_without_values(self):
+        lines = "\n".join(bootstrap.owner_actions(bootstrap.load_config(self.write_config())))
+        for name in ("APP_ID", "APP_PRIVATE_KEY", "OPENCODE_GO_API_KEY"):
+            self.assertIn(name, lines)
+        self.assertNotIn("-----BEGIN", lines)
+
+    def test_documented_bootstrap_example_is_valid(self):
+        loaded = bootstrap.load_config(ROOT / "examples/consumer-bootstrap.json")
+        self.assertEqual(loaded["schema"], 1)
+        self.assertEqual(loaded["review_mode"], "bounded")
+
+    def test_cli_failure_is_a_clean_diagnostic(self):
+        path = self.dir / "bad.json"
+        path.write_text("{not json", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/consumer-config/bootstrap.py"),
+             "--config", str(path), "--target", str(self.target)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("consumer-bootstrap:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

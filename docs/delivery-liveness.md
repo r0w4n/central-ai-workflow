@@ -202,6 +202,18 @@ explicit unknown; it is never omitted or assumed healthy. Duplicate consumers
 and invalid entries are rejected. Each report's own repository is checked
 against its registry entry.
 
+Register a consumer by adding that entry (the bootstrap helper does it
+idempotently from `watchdog_report`):
+
+```sh
+python3 scripts/consumer-config/bootstrap.py --config consumer-bootstrap.json \
+  --target /path/to/consumer --registry registry.json --write
+```
+
+Registration grants no repository access: the registry only tells the
+aggregate where a report is published. Each consumer keeps its own
+least-privilege caller permissions and native protection.
+
 ## Deployment
 
 Three independent reusable workflows, each with a caller in `examples/`:

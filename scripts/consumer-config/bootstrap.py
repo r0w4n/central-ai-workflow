@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Render a consumer's Central callers from one declarative bootstrap file.
+
+The onboarding guide documents several caller workflows because GitHub needs a
+concrete event entry point and permission set per lifecycle stage. Their shared
+values (automation identity, approved base, required checks, Central revision)
+were repeated in every file. This helper keeps those values in one file and
+renders the documented examples idempotently:
+
+  python3 scripts/consumer-config/bootstrap.py \
+      --config consumer-bootstrap.json --target /path/to/consumer
+  python3 scripts/consumer-config/bootstrap.py \
+      --config consumer-bootstrap.json --target /path/to/consumer --write
+
+Without ``--write`` it prints the plan; ``--check`` exits non-zero when a file
+would change. It never reads, writes or prints a secret value. Secrets and
+native repository protection stay explicit owner actions, which the helper
+lists without their values.
+
+The optional ``watchdog_report`` field registers the consumer in the delivery
+watchdog's aggregation registry (the registry is data, not an allowlist).
+"""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TASK_CALLER = "opencode-ai-task.yml"
+REVIEW_CALLER = "adversarial-review.yml"
+REQUIRED_SECRETS = ("APP_ID", "APP_PRIVATE_KEY", "OPENCODE_GO_API_KEY")
+CENTRAL_REF = r"(r0w4n/central-ai-workflow/\.github/workflows/[A-Za-z0-9_.-]+\.yml)@[^\s]+"
+REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA = re.compile(r"^[0-9a-f]{40}$")
+FORBIDDEN_KEY = re.compile(r"secret|token|private|password|credential|api[_-]?key", re.I)
+SECRET_VALUE = re.compile(r"\$\{\{\s*secrets\.|-----BEGIN|gh[pousr]_|github_pat_|sk-[A-Za-z0-9]")
+DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
+
+DEFAULTS = {
+    "schema": 1,
+    "central_revision": "main",
+    "review_mode": "bounded",
+    "watchdog_report": None,
+}
+REQUIRED = ("repository", "automation_pr_author", "approved_base",
+            "required_checks", "ci_workflow_names")
+
+
+def caller_sources(review_mode):
+    """Consumer file -> documented Central example for each lifecycle stage."""
+    review = "bounded-review.yml" if review_mode == "bounded" else "adversarial-review.yml"
+    return {
+        TASK_CALLER: "generic-opencode-ai-task.yml",
+        REVIEW_CALLER: review,
+        "ai-review-reconciliation.yml": "reconcile-review.yml",
+        "ai-branch-sync.yml": "sync-ready-prs.yml",
+        "ai-ci-remediation.yml": "ci-remediation.yml",
+    }
+
+
+def reject_credentials(value, where="config"):
+    """Fail closed if the bootstrap tries to carry a credential value."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if FORBIDDEN_KEY.search(str(key)):
+                raise ValueError(
+                    f"{where}.{key}: credentials are not bootstrap configuration; "
+                    "set them as repository secrets")
+            reject_credentials(item, f"{where}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            reject_credentials(item, f"{where}[{index}]")
+    elif isinstance(value, str) and SECRET_VALUE.search(value):
+        raise ValueError(
+            f"{where}: looks like a credential value; set it as a repository secret instead")
+
+
+def load_config(path):
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("bootstrap configuration must be one JSON object")
+    reject_credentials(config)
+    unknown = sorted(set(config) - set(REQUIRED) - set(DEFAULTS))
+    if unknown:
+        raise ValueError("unknown bootstrap field(s): " + ", ".join(unknown))
+    missing = [key for key in REQUIRED if key not in config]
+    if missing:
+        raise ValueError("missing bootstrap field(s): " + ", ".join(missing))
+    merged = {**DEFAULTS, **config}
+    if merged["schema"] != 1:
+        raise ValueError("unsupported bootstrap schema")
+    if not REPOSITORY.fullmatch(merged["repository"]):
+        raise ValueError("repository must be owner/name")
+    for key in ("automation_pr_author", "approved_base"):
+        if not isinstance(merged[key], str) or not merged[key].strip():
+            raise ValueError(f"{key} must be a non-empty string")
+    if (merged["approved_base"].startswith("${{") and
+            merged["approved_base"] != DEFAULT_BRANCH):
+        raise ValueError(f"approved_base expression must be {DEFAULT_BRANCH}")
+    for key in ("required_checks", "ci_workflow_names"):
+        value = merged[key]
+        if (not isinstance(value, list) or not value or
+                not all(isinstance(item, str) and item.strip() for item in value) or
+                len(set(value)) != len(value)):
+            raise ValueError(f"{key} must be a non-empty list of unique strings")
+    revision = merged["central_revision"]
+    if revision != "main" and not SHA.fullmatch(revision):
+        raise ValueError("central_revision must be protected main or a full commit SHA")
+    if merged["review_mode"] not in ("bounded", "advisory"):
+        raise ValueError("review_mode must be bounded or advisory")
+    report = merged["watchdog_report"]
+    if report is not None:
+        path = Path(report)
+        if path.is_absolute() or ".." in path.parts or not report.strip():
+            raise ValueError("watchdog_report must be a relative path inside the registry root")
+    return merged
+
+
+def substitute(text, pattern, replacement, source, label, required=True):
+    updated, count = re.subn(pattern, replacement, text, flags=re.M)
+    if required and count == 0:
+        raise ValueError(f"{source}: could not apply {label}")
+    return updated
+
+
+def render(text, config, source):
+    """Apply the single-source values to one documented example."""
+    author = config["automation_pr_author"]
+    base = config["approved_base"]
+    checks = json.dumps(config["required_checks"])
+    revision = config["central_revision"]
+    ci_names = ", ".join(config["ci_workflow_names"])
+
+    text = substitute(text, CENTRAL_REF,
+                      lambda match: f"{match[1]}@{revision}", source, "Central revision")
+    text = substitute(text, r"^(\s*)automation_pr_author:\s*.*$",
+                      lambda match: f"{match[1]}automation_pr_author: {author}",
+                      source, "automation_pr_author")
+    text = substitute(text, r"^(\s*)approved_base(_branch)?:\s*.*$",
+                      lambda match: f"{match[1]}approved_base{match[2] or ''}: {base}",
+                      source, "approved base", required=False)
+    text = substitute(text, r"^(\s*)required_checks:\s*.*$",
+                      lambda match: f"{match[1]}required_checks: '{checks}'",
+                      source, "required_checks", required=False)
+    text = substitute(text, r"^(\s*)caller_workflow:\s*.*$",
+                      lambda match: f"{match[1]}caller_workflow: {TASK_CALLER}",
+                      source, "caller_workflow", required=False)
+    text = substitute(text, r"^(\s*)review_router:\s*.*$",
+                      lambda match: f"{match[1]}review_router: {REVIEW_CALLER}",
+                      source, "review_router", required=False)
+    text = substitute(text, r"workflows: \[CI(?=[,\]])",
+                      f"workflows: [{ci_names}", source,
+                      "workflow_run CI display name", required=False)
+    return text
+
+
+def rendered(config, examples):
+    files = {}
+    for target, source in caller_sources(config["review_mode"]).items():
+        path = Path(examples) / source
+        if not path.is_file():
+            raise ValueError(f"missing Central example {path}")
+        files[Path(".github/workflows") / target] = render(
+            path.read_text(encoding="utf-8"), config, str(path))
+    return files
+
+
+def registry_document(path, config):
+    report = config["watchdog_report"]
+    if path is None or report is None:
+        return None
+    path = Path(path)
+    if path.exists():
+        document = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        document = {"schema": 1, "consumers": []}
+    if (not isinstance(document, dict) or document.get("schema") != 1 or
+            not isinstance(document.get("consumers"), list)):
+        raise ValueError(f"{path}: not a schema-1 delivery-watchdog registry")
+    consumers = {}
+    for entry in document["consumers"]:
+        if (not isinstance(entry, dict) or
+                not isinstance(entry.get("repository"), str) or
+                not entry["repository"]):
+            raise ValueError(f"{path}: every registry consumer must be one object with a repository")
+        if entry["repository"] in consumers:
+            raise ValueError(f"{path}: duplicate registry consumer {entry['repository']}")
+        consumers[entry["repository"]] = entry
+    consumers[config["repository"]] = {
+        "repository": config["repository"], "report": report}
+    return {"schema": 1, "consumers": [consumers[name] for name in sorted(consumers)]}
+
+
+def plan(config, target, examples=ROOT / "examples", registry=None):
+    """Return (write plan, registry plan) without changing the filesystem."""
+    target = Path(target)
+    changes = []
+    for relative, content in rendered(config, examples).items():
+        path = target / relative
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        state = "unchanged" if current == content else ("update" if current is not None else "create")
+        changes.append({"path": path, "state": state, "content": content})
+    registry_change = None
+    if registry is not None:
+        document = registry_document(registry, config)
+        if document is not None:
+            path = Path(registry)
+            content = json.dumps(document, indent=2) + "\n"
+            current = path.read_text(encoding="utf-8") if path.exists() else None
+            state = "unchanged" if current == content else ("update" if current is not None else "create")
+            registry_change = {"path": path, "state": state, "content": content}
+    return changes, registry_change
+
+
+def write(changes, registry_change):
+    changed = 0
+    for change in changes + ([registry_change] if registry_change else []):
+        if change["state"] == "unchanged":
+            continue
+        change["path"].parent.mkdir(parents=True, exist_ok=True)
+        change["path"].write_text(change["content"], encoding="utf-8")
+        changed += 1
+    return changed
+
+
+def owner_actions(config):
+    checks = ", ".join(config["required_checks"])
+    base = config["approved_base"]
+    protected = "the default branch" if base == DEFAULT_BRANCH else base
+    lines = [
+        "Owner actions (never performed by this helper):",
+        "- add repository secrets: " + ", ".join(REQUIRED_SECRETS),
+        "- install the automation GitHub App on " + config["repository"],
+        f"- protect {protected} with a ruleset requiring: {checks}",
+        "- enable Actions read/write permissions and pull-request creation",
+    ]
+    if config["watchdog_report"]:
+        lines.append("- publish the watchdog report to " + config["watchdog_report"])
+    return lines
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--target", required=True, help="consumer checkout to render into")
+    parser.add_argument("--examples", default=str(ROOT / "examples"))
+    parser.add_argument("--registry", help="delivery-watchdog aggregation registry JSON")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="apply the plan")
+    mode.add_argument("--check", action="store_true", help="fail when the plan is not empty")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        changes, registry_change = plan(
+            config, args.target, args.examples, args.registry)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"consumer-bootstrap: {exc}", file=sys.stderr)
+        return 1
+    rows = changes + ([registry_change] if registry_change else [])
+    for row in rows:
+        print(f"{row['state']}: {row['path']}")
+    pending = [row for row in rows if row["state"] != "unchanged"]
+    if args.write:
+        changed = write(changes, registry_change)
+        print(f"consumer-bootstrap: wrote {changed} file(s)")
+    else:
+        print(f"consumer-bootstrap: {len(pending)} file(s) would change, "
+              f"{len(rows) - len(pending)} unchanged")
+    for line in owner_actions(config):
+        print(line)
+    return 1 if args.check and pending else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

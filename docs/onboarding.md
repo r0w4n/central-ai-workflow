@@ -9,6 +9,66 @@ Read [compatibility.md](compatibility.md) for the caller interface and
 [integration-testing.md](integration-testing.md) before claiming hosted
 validation.
 
+## Single-source bootstrap (recommended)
+
+The callers remain separate files because each one is a native GitHub event and
+permission entry point. They do not contain duplicated delivery policy: the
+reusable workflows own that. What was duplicated was their shared configuration.
+Keep it in one file and render every caller:
+
+```sh
+git clone --depth 1 https://github.com/r0w4n/central-ai-workflow /tmp/central
+cp /tmp/central/examples/consumer-bootstrap.json .
+# Edit repository, automation_pr_author, required_checks, ci_workflow_names,
+# central_revision and (optionally) watchdog_report.
+python3 /tmp/central/scripts/consumer-config/bootstrap.py \
+  --config consumer-bootstrap.json --target . \
+  --registry ../delivery-registry.json --write
+python3 /tmp/central/scripts/consumer-config/bootstrap.py \
+  --config consumer-bootstrap.json --target . \
+  --registry ../delivery-registry.json --check
+```
+
+The helper is idempotent: a second run reports every file unchanged. It only
+writes the five caller files and, when `watchdog_report` is set, one registry
+entry. It never reads, writes or prints a secret value; it prints the secret
+names and native settings the owner must still configure. Omit `--write` to see
+the plan first. Deleting the generated callers (or reverting the bootstrap pull
+request) is the rollback.
+
+Existing consumers need no migration: the helper regenerates the caller files
+they already deploy. Run it with `--check` against their checkout first and
+review the diff. A consumer that does not adopt the bootstrap keeps its current
+callers unchanged, because the reusable workflow interface does not change.
+
+## Integration inventory
+
+Every remaining consumer field is justified below. Anything that is application
+build, test, preview or deployment policy stays in the consumer.
+
+| Caller | Why it remains a consumer file | Owner configuration |
+| --- | --- | --- |
+| `opencode-ai-task.yml` | Native `issues`, `issue_comment` and `workflow_dispatch` entry point for implementation, revision and remediation | App author, base, task caller name, permissions |
+| `adversarial-review.yml` | Native `issue_comment` entry point for the bounded review chain (or the advisory-only alternative) | App author, base, required checks, review opt-ins |
+| `ai-review-reconciliation.yml` | Native `workflow_run`, `push`, schedule and dispatch entry point for missed-event recovery | App author, base, required checks, review router, native-status opt-in |
+| `ai-branch-sync.yml` | Native `workflow_run`, `push`, schedule and dispatch entry point for base synchronisation | App author, base, task caller name |
+| `ai-ci-remediation.yml` | Native `workflow_run` entry point for CI failure routing and the green-episode handover | App author, base, task caller name, attempt budget |
+| `quality.yml` (consumer CI) | The consumer owns its build, browser, preview and deployment checks | Application commands and their check contexts |
+
+| Bootstrap field | Owner | Why it cannot be inferred by Central |
+| --- | --- | --- |
+| `repository` | Consumer | Registry identity for watchdog aggregation; Central has no global allowlist |
+| `automation_pr_author` | Consumer | The installed GitHub App's bot login differs per App installation |
+| `approved_base` | Consumer (native) | Default branch metadata, or an explicitly approved base |
+| `required_checks` | Consumer | Native protection contexts are consumer policy and may change |
+| `ci_workflow_names` | Consumer | Workflow **display names** that produce those contexts differ from the contexts |
+| `central_revision` | Consumer | Follow protected `main` or pin one reviewed full SHA |
+| `review_mode` | Consumer | Bounded composite review or the advisory-only caller |
+| `watchdog_report` | Consumer | Registry location for the published liveness report |
+
+Central permissions are declared per caller in
+[compatibility.md](compatibility.md); grant only that interface level.
+
 ## 1. Prerequisites
 
 - `gh` authenticated as the repository owner (`gh auth status`).
@@ -282,3 +342,21 @@ trial, its candidate SHA and its check/review/merge evidence before claiming
 any scenario passed. Unverified steps must stay marked as such in
 [integration-testing.md](integration-testing.md) and
 [`integration/scenarios.json`](../integration/scenarios.json).
+
+### Enrolment timing evidence
+
+The proposed target is approximately five minutes of **active owner setup**,
+excluding external provisioning (repository creation, App installation
+approval) and hosted CI wait. No greenfield enrolment has been recorded
+against this guide revision, so the target is not yet proven. Record both
+timings when it is:
+
+| Date | Consumer | Active owner time | Hosted wait | Total elapsed | Unavoidable authorisation steps | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| _unrecorded_ | | | | | App installation, secrets, native protection approval | |
+
+Active time covers editing the bootstrap file, adding secrets and approving
+native protection. Waiting for the first hosted run is reported separately and
+is not charged to the owner. A subsequent issue must still be delivered without
+manual labels, assignment, review or merge under the consumer's approved
+policy; record its run and PR links with the timings.

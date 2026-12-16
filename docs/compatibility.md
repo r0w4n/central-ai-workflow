@@ -33,6 +33,7 @@ or native repository settings.
 
 | Value | Owner | Mechanism | Validation |
 | --- | --- | --- | --- |
+| Bootstrap source | Consumer | Optional `consumer-bootstrap.json` rendered by `scripts/consumer-config/bootstrap.py` | The helper rejects unknown fields and any credential-shaped key, then the checks below validate the rendered callers |
 | Automation PR author | Consumer | Literal `automation_pr_author` in every Central caller | Must be identical everywhere; a mismatch fails the configuration check |
 | Approved base branch | Consumer (native) | `github.event.repository.default_branch` | Literal-base drift is a configuration-check failure |
 | Required check names | Consumer | Repository variable `AI_REQUIRED_CHECKS` with a documented literal fallback while the variable is unset | Every caller must agree; the check compares them with the native ruleset contexts |
@@ -61,7 +62,14 @@ list.
 Minimal onboarding for a new consumer is therefore: default branch configured,
 one automation App identity, one repository variable (or explicit input) for the
 required checks, explicit review/merge opt-ins, and caller permissions that
-match the interface table above. No new configuration format is introduced.
+match the interface table above. No new runtime configuration format is
+introduced.
+
+`examples/consumer-bootstrap.json` is an optional convenience for that same
+contract, not a new runtime format: the helper renders the documented caller
+examples with one set of values so the consumer does not repeat them in five
+files. The callers remain the deployed interface and the checks above still
+validate them.
 
 ## Release model
 
