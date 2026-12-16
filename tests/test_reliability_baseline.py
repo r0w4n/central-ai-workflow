@@ -131,7 +131,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(report["cohort"], {"eligible_issues": 3, "with_pr": 2, "without_pr": 1})
         self.assertEqual(report["outcomes"]["terminal_denominator"], 2)
         self.assertEqual(report["outcomes"]["merge_rate_of_terminal"], 0.5)
-        self.assertEqual(report["time_to_merge_hours"], {"count": 1, "median": 2.0, "p95": 2.0})
+        self.assertEqual(report["time_to_merge_hours"],
+                         {"count": 1, "missing": 0, "median": 2.0, "p95": 2.0})
         self.assertEqual(report["review"]["incomplete_rate"], 0.4)
         self.assertEqual(report["review"]["claims_observed"], 5)
         self.assertIsNone(report["review"]["valid_rate_by_model"])
@@ -229,7 +230,7 @@ class BaselineTests(unittest.TestCase):
 
     def test_complexity_parser_is_strict_and_never_guesses(self):
         self.assertEqual(baseline.parse_complexity("<!-- ai-task-config\ncomplexity: simple\n-->"),
-                         ("simple", "declared in the issue contract"))
+                         ("simple", None))
         for body, reason in (
                 ("no metadata", "no ai-task-config block"),
                 ("<!-- ai-task-config\ncomplexity: medium\n-->\n"
@@ -243,6 +244,76 @@ class BaselineTests(unittest.TestCase):
                 ("<!-- ai-task-config\n-->", "no complexity field"),
                 ("<!-- ai-task-config\ncomplexity: huge\n-->", "unsupported complexity")):
             self.assertEqual(baseline.parse_complexity(body), (None, reason))
+
+    def test_complexity_rationale_summarises_the_contract_not_the_source(self):
+        body = ("# Add retries to the publisher\n\n"
+                "Depends on #12. Risk: duplicate publication.\n\n"
+                "## Acceptance criteria\n- [ ] retry once\n- [x] log the reason\n\n"
+                "Validate with tests.\n"
+                "<!-- ai-task-config\ncomplexity: medium\n-->")
+        record = baseline.complexity_record(body)
+        self.assertEqual(record["band"], "medium")
+        rationale = record["rationale"]
+        self.assertIn("declared medium", rationale)
+        self.assertIn("Add retries to the publisher", rationale)
+        self.assertIn("2 acceptance criteria", rationale)
+        for signal in ("dependencies described", "risk described", "validation described"):
+            self.assertIn(signal, rationale)
+        self.assertNotEqual(rationale, "declared in the issue contract")
+        unknown = baseline.complexity_record("")
+        self.assertTrue(unknown["rationale"].startswith("unknown: no ai-task-config block"))
+
+    def test_overlapping_runs_are_deduplicated_for_wall_clock(self):
+        runs = [
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"},
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:30:00Z", "updated_at": "2026-12-01T01:30:00Z"},
+            {"name": "Quality assurance", "status": "completed",
+             "run_started_at": "2026-12-01T00:45:00Z", "updated_at": "2026-12-01T02:00:00Z"},
+        ]
+        totals = baseline.workflow_minutes(runs, baseline.AI_WORKFLOW)
+        self.assertEqual(totals["total_runner_minutes"], 195.0)
+        self.assertEqual(totals["ai_system_runner_minutes"], 120.0)
+        self.assertEqual(totals["total_wall_clock_minutes"], 120.0)
+        self.assertEqual(totals["ai_system_wall_clock_minutes"], 90.0)
+        self.assertTrue(totals["complete"])
+
+    def test_missing_or_expired_run_evidence_is_unknown_not_zero(self):
+        runs = [
+            {"name": "OpenCode AI task", "status": "in_progress",
+             "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T09:00:00Z"},
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:00:00Z"},
+        ]
+        totals = baseline.workflow_minutes(runs, baseline.AI_WORKFLOW)
+        self.assertIsNone(totals["total_runner_minutes"])
+        self.assertIsNone(totals["ai_system_runner_minutes"])
+        self.assertIsNone(totals["total_wall_clock_minutes"])
+        self.assertEqual((totals["runs_observed"], totals["runs_counted"],
+                          totals["runs_unknown"]), (2, 0, 2))
+        self.assertFalse(totals["complete"])
+        empty = baseline.workflow_minutes([], baseline.AI_WORKFLOW)
+        self.assertIsNone(empty["total_runner_minutes"])
+        self.assertFalse(empty["complete"])
+        attribution = baseline.attribute_test_evidence(
+            {"tests": [{"test": "a::b", "project": "p", "labels": [], "final": "failed",
+                        "classification": "shared-failure"}]},
+            [], [], baseline.AI_WORKFLOW, {})
+        self.assertIsNone(attribution["unattributed_ai_runner_minutes"])
+
+    def test_missing_merge_timestamps_stay_unknown(self):
+        record = {"issue": 1, "pr": 10, "terminal_reason": "merged", "hours_to_merge": None,
+                  "facts": {"claims": 0, "revision_attempts": 0, "remediation_attempts": 0,
+                            "review_outcomes": {}, "owner_comments": 0, "owner_commands": 0,
+                            "owner_review_commands": 0, "owner_revise_commands": 0,
+                            "owner_recovery_command_observed": False}}
+        report = baseline.summarise([record], [], baseline.AI_WORKFLOW,
+                                    "2026-12-01", "2026-12-02", "r0w4n/example")
+        self.assertEqual(report["time_to_merge_hours"],
+                         {"count": 0, "missing": 1, "median": None, "p95": None})
+        self.assertIsNone(baseline.hours(None, "2026-12-01T00:00:00Z"))
+        self.assertIsNone(baseline.hours("2026-12-01T00:00:00Z", None))
 
     def test_complexity_uses_the_frozen_claim_and_flags_contract_changes(self):
         repo, number = "r0w4n/example", 7
@@ -294,7 +365,7 @@ class BaselineTests(unittest.TestCase):
         cohorts = baseline.complexity_cohorts(rows)
         self.assertEqual(sorted(cohorts["bands"]), ["medium", "simple", "unclassified"])
         self.assertEqual(cohorts["bands"]["simple"]["time_to_merge_hours"],
-                         {"count": 2, "median": 2.0, "p95": 2.9})
+                         {"count": 2, "missing": 0, "median": 2.0, "p95": 2.9})
         self.assertEqual(cohorts["bands"]["medium"]["merge_rate_of_terminal"], 1.0)
         self.assertEqual(cohorts["bands"]["unclassified"]["merge_rate_of_terminal"], None)
         self.assertEqual(cohorts["bands"]["unclassified"]["time_to_merge_hours"]["p95"], None)

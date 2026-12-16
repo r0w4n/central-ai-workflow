@@ -49,9 +49,13 @@ eligible `ai-task` issue cohort (including issues with no PR), delivery outcomes
 and terminal reasons, median/p95 time to merge, review outcomes and incomplete
 rate, reviews/revisions/remediations per PR, owner interventions, agent-run
 markers, and estimated runner minutes split between AI-system and all
-workflows. Workflow names are
-classified by an overridable regex, so the control-plane share is an estimate,
-not billing. Per-model validity needs job logs and is reported as unknown here;
+workflows. Runner minutes sum each completed run because parallel jobs use
+separate runners, while wall-clock minutes are the union of run intervals so
+concurrent work is counted once. Incomplete runs, expired logs and missing
+timestamps stay unknown rather than zero, and a merged change without
+timestamps is reported as missing rather than a zero-hour merge. Workflow names
+are classified by an overridable regex, so the control-plane share is an
+estimate, not billing. Per-model validity needs job logs and is reported as unknown here;
 use the paired comparison with retained logs. The Markdown summary is printed
 and the full JSON (with issue/PR links) is written to `--output`. The JSON is a
 versioned audit snapshot (`schema` 1) with an explicit `coverage` block for
@@ -70,10 +74,14 @@ billing remain unknown.
 Each issue also carries a small, versioned ordinal complexity band
 (`simple` < `medium` < `complex`) with its source, confidence and rationale.
 The band is read from the documented `ai-task-config` metadata and kept
-separate from priority. When a trusted issue claim exists, its frozen,
-digest-verified contract snapshot is the source and the classification is not
-retrospective; a difference from the current issue body is reported as
-`current_contract_changed` rather than silently relabelled. Without a claim,
+separate from priority. The rationale is a brief summary drawn from the
+contract, not the source label: the scope title, the number of acceptance
+criteria and whether dependencies, risk and validation are described. When the
+contract gives no usable text the rationale is `unknown` with the reason. It is
+never derived from elapsed time, retries or the final outcome. When a trusted
+issue claim exists, its frozen, digest-verified contract snapshot is the source
+and the classification is not retrospective; a difference from the current issue
+body is reported as `current_contract_changed` rather than silently relabelled. Without a claim,
 the current issue body is used and the classification is explicitly
 retrospective with lower confidence. Missing, duplicate, unclosed, unsupported
 or otherwise ambiguous metadata stays `unclassified`; complexity is never

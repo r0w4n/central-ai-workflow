@@ -115,7 +115,35 @@ def parse_complexity(body):
         return None, "no complexity field"
     if values[0] not in COMPLEXITY_ORDINAL:
         return None, "unsupported complexity"
-    return values[0], "declared in the issue contract"
+    return values[0], None
+
+
+CRITERION = re.compile(r"(?m)^\s*[-*]\s*\[[ xX]\]\s+")
+RATIONALE_SIGNALS = (
+    ("dependencies", re.compile(r"(?i)\bdependenc(?:y|ies)\b|\bdepends on\b|\bblocked by\b")),
+    ("risk", re.compile(r"(?i)\brisks?\b|\bsecurity\b|\bfail(?:s|ed)?[- ]closed\b")),
+    ("validation", re.compile(r"(?i)\bvalidat(?:e|ed|ion)\b|\btests?\b|\btesting\b|\bCI\b")),
+)
+
+
+def contract_rationale(body, band):
+    """A brief rationale from the contract, never from time, retries or outcome.
+
+    The contract declares only the band, so the rationale summarises the scope,
+    acceptance criteria and whether dependencies, risk and validation are
+    described. It is descriptive evidence, not a second classification.
+    """
+    text = body or ""
+    title = next((line.lstrip("#").strip() for line in text.splitlines()
+                  if line.startswith("#") and line.lstrip("#").strip()), None)
+    criteria = len(CRITERION.findall(text))
+    scope = f"scope '{title}'" if title else "scope not titled"
+    acceptance = (f"{criteria} acceptance criteria" if criteria
+                  else "acceptance criteria not itemised")
+    signals = "; ".join(
+        f"{name} {'described' if pattern.search(text) else 'not described'}"
+        for name, pattern in RATIONALE_SIGNALS)
+    return f"declared {band}: {scope}; {acceptance}; {signals}"
 
 
 def claimed_contract(comments, repo, number):
@@ -140,25 +168,30 @@ def claimed_contract(comments, repo, number):
 def complexity_record(current_body, claim=None, revision=None, claim_error=None):
     """One versioned classification with its source, confidence and unknowns."""
     current, current_reason = parse_complexity(current_body)
+    current_rationale = (contract_rationale(current_body, current) if current
+                         else f"unknown: {current_reason}")
     record = {"schema": COMPLEXITY_SCHEMA, "band": "unclassified", "ordinal": None,
               "source": "unknown", "revision": None, "retrospective": True,
-              "confidence": "unknown", "rationale": current_reason,
+              "confidence": "unknown", "rationale": current_rationale,
               "current_contract_band": current or "unclassified",
-              "current_contract_rationale": current_reason,
+              "current_contract_rationale": current_rationale,
               "current_contract_changed": None}
     if claim_error:
-        record.update(source="issue-claim-invalid", revision=revision, rationale=claim_error)
+        record.update(source="issue-claim-invalid", revision=revision,
+                      rationale=f"unknown: {claim_error}")
         return record
     if claim is not None:
         band, reason = parse_complexity(claim.get("body"))
         record.update(band=band or "unclassified", ordinal=COMPLEXITY_ORDINAL.get(band),
                       source="issue-claim", revision=revision, retrospective=False,
-                      confidence="high" if band else "unknown", rationale=reason,
+                      confidence="high" if band else "unknown",
+                      rationale=(contract_rationale(claim.get("body"), band) if band
+                                 else f"unknown: {reason}"),
                       current_contract_changed=(band or None) != (current or None))
         return record
     if current:
         record.update(band=current, ordinal=COMPLEXITY_ORDINAL[current],
-                      source="issue-body", confidence="medium", rationale=current_reason)
+                      source="issue-body", confidence="medium")
     return record
 
 
@@ -173,7 +206,8 @@ def cohort_summary(records):
         "terminal": len(terminal),
         "in_flight": sum(r["terminal_reason"] == "pending" for r in records),
         "merge_rate_of_terminal": round(len(merged) / len(terminal), 4) if terminal else None,
-        "time_to_merge_hours": {"count": len(times), "median": percentile(times, 0.5),
+        "time_to_merge_hours": {"count": len(times), "missing": len(merged) - len(times),
+                                "median": percentile(times, 0.5),
                                 "p95": percentile(times, 0.95)},
         "review_claims": sum(r["facts"]["claims"] for r in records),
         "revision_attempts": sum(r["facts"]["revision_attempts"] for r in records),
@@ -295,18 +329,57 @@ def run_minutes(run):
     return None if duration is None else duration * 60
 
 
+def run_span(run):
+    """A completed run's interval, or None when its evidence is unavailable."""
+    if run.get("status") != "completed":
+        return None
+    start = stamp(run.get("run_started_at") or run.get("created_at"))
+    end = stamp(run.get("updated_at"))
+    if not start or not end or end < start:
+        return None
+    return start, end
+
+
+def union_minutes(spans):
+    """Wall-clock minutes covered by at least one interval, counted once."""
+    total = 0.0
+    start = end = None
+    for lower, upper in sorted(spans):
+        if end is None or lower > end:
+            if end is not None:
+                total += (end - start).total_seconds() / 60
+            start, end = lower, upper
+        elif upper > end:
+            end = upper
+    if end is not None:
+        total += (end - start).total_seconds() / 60
+    return total
+
+
 def workflow_minutes(runs, ai_pattern):
-    total, ai = 0.0, 0.0
+    total_spans, ai_spans = [], []
+    unknown = 0
     for run in runs:
-        minutes = run_minutes(run)
-        if minutes is None:
+        span = run_span(run)
+        if span is None:
+            unknown += 1
             continue
-        total += minutes
+        total_spans.append(span)
         if ai_pattern.search(run.get("name") or ""):
-            ai += minutes
-    return {"total_runner_minutes": round(total, 1),
-            "ai_system_runner_minutes": round(ai, 1),
-            "control_plane_share": round(ai / total, 4) if total else None}
+            ai_spans.append(span)
+    total = sum((end - start).total_seconds() / 60 for start, end in total_spans)
+    ai = sum((end - start).total_seconds() / 60 for start, end in ai_spans)
+    return {"total_runner_minutes": round(total, 1) if total_spans else None,
+            "ai_system_runner_minutes": round(ai, 1) if ai_spans else None,
+            "total_wall_clock_minutes": round(union_minutes(total_spans), 1) if total_spans else None,
+            "ai_system_wall_clock_minutes": round(union_minutes(ai_spans), 1) if ai_spans else None,
+            "control_plane_share": round(ai / total, 4) if total else None,
+            "runs_observed": len(runs), "runs_counted": len(total_spans),
+            "runs_unknown": unknown, "complete": bool(total_spans) and unknown == 0,
+            "note": "Runner minutes sum each completed run because parallel jobs use "
+                    "separate runners; wall-clock minutes are the union of run intervals, "
+                    "so concurrent work is counted once. Incomplete runs, expired logs and "
+                    "missing timestamps stay unknown, never zero."}
 
 
 TASK_TITLE = re.compile(r"^AI task (issue|PR) #([1-9][0-9]*)$")
@@ -360,10 +433,11 @@ def attribute_test_evidence(evidence, records, runs, ai_pattern, mapping):
                      "remediation_attempts": attempts,
                      "ai_runner_minutes": round(minutes, 1),
                      "classification": test["classification"]})
-    total_ai = workflow_minutes(runs, ai_pattern)["ai_system_runner_minutes"] or 0
+    total_ai = workflow_minutes(runs, ai_pattern)["ai_system_runner_minutes"]
     return {"per_test": rows,
             "attributed_ai_runner_minutes": round(attributed_minutes, 1),
-            "unattributed_ai_runner_minutes": round(max(0, total_ai - attributed_minutes), 1),
+            "unattributed_ai_runner_minutes": (
+                None if total_ai is None else round(max(0, total_ai - attributed_minutes), 1)),
             "attributed_remediation_attempts": attributed_attempts,
             "note": "Label-to-PR mapping is caller supplied; minutes are wall-clock estimates, "
                     "not billing. Co-occurrence is not causation, and unattributed time is separate."}
@@ -477,7 +551,7 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                     "window": {"since": since, "until": until},
                     "note": "Cohorts are reported separately with the request window; "
                             "in-flight work is not part of the terminal denominator."},
-        "time_to_merge_hours": {"count": len(time_to_merge),
+        "time_to_merge_hours": {"count": len(time_to_merge), "missing": len(merged) - len(time_to_merge),
                                 "median": percentile(time_to_merge, 0.5),
                                 "p95": percentile(time_to_merge, 0.95)},
         "review": {"claims_observed": claims,
@@ -533,7 +607,9 @@ def markdown(report):
               f"- Merge rate of terminal: {o['merge_rate_of_terminal']}", "",
               "Terminal reasons: " + ", ".join(f"{k}={v}" for k, v in report["terminal_reasons"].items()), ""]
     t = report["time_to_merge_hours"]
-    lines += ["## Time to merge (hours)", f"- n={t['count']}, median={t['median']}, p95={t['p95']}", ""]
+    lines += ["## Time to merge (hours)",
+              f"- n={t['count']}, missing={t['missing']}, median={t['median']}, p95={t['p95']}",
+              "- A merged change without timestamps is missing, not zero.", ""]
     r = report["review"]
     lines += ["## Review validity",
               f"- Claims observed: {r['claims_observed']}; incomplete/timed out: {r['incomplete_or_timed_out']}; rate: {r['incomplete_rate']}",
@@ -568,8 +644,12 @@ def markdown(report):
     p = report["control_plane"]
     lines += ["## Runner time (estimate)", f"- Total: {p['total_runner_minutes']} min",
               f"- AI-system: {p['ai_system_runner_minutes']} min",
+              f"- Wall clock (union of intervals): total {p['total_wall_clock_minutes']} min; "
+              f"AI-system {p['ai_system_wall_clock_minutes']} min",
               f"- Control-plane share: {p['control_plane_share']}",
-              "- Workflow names are classified by regex; durations are wall-clock runner minutes, not billing.", ""]
+              f"- Runs observed: {p['runs_observed']}; counted: {p['runs_counted']}; "
+              f"unknown: {p['runs_unknown']}; complete: {p['complete']}",
+              f"- {p['note']}", ""]
     evidence = report.get("test_evidence")
     if evidence:
         s = evidence["summary"]
