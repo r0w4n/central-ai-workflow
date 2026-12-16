@@ -320,6 +320,23 @@ class Scheduler(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "failed after 4 attempts"):
                 scheduler.gh(["api", "repos/x"])
             self.assertEqual(run.call_count, 4)
+        # A permanent permission error is not retried.
+        denied = subprocess.CompletedProcess(
+            ["gh"], 1, "", "HTTP 403: Resource not accessible by integration")
+        with patch.object(scheduler.subprocess, "run", return_value=denied) as run, \
+                patch.object(scheduler.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "403"):
+                scheduler.gh(["variable", "get", "X", "--repo", "r"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_unreadable_wip_limit_falls_back_to_the_finite_default(self):
+        def runner(args, _):
+            raise RuntimeError("gh variable get failed: HTTP 403: Resource not accessible")
+
+        self.assertEqual(scheduler.concurrent_limit("r0w4n/central-ai-workflow",
+                                                    runner=runner, environ={}),
+                         (scheduler.schedule.DEFAULT_MAX_CONCURRENT,
+                          "repository-variable-unreadable"))
 
     def test_evidence_issue_is_admitted_from_verified_runs(self):
         runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)

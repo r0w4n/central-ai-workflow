@@ -75,7 +75,10 @@ def gh(args, input_text=None, attempts=4):
         if result.returncode == 0:
             return result.stdout
         detail = (result.stderr or "").strip()
-        if attempt == attempts:
+        # A permission or validation error is permanent: do not retry it.
+        permanent = (re.search(r"HTTP (?:400|401|403|404|422)\b", detail)
+                     and not re.search(r"rate limit", detail, re.I))
+        if permanent or attempt == attempts:
             raise RuntimeError(
                 f"gh {' '.join(args[:2])} failed after {attempts} attempts: {detail[:500]}")
         delay = 10 * attempt + random.uniform(0, 3)
@@ -192,7 +195,9 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
 
 def _error_detail(exc):
     """Static diagnostic text from a failed command, never model prose."""
-    detail = exc.stderr
+    detail = getattr(exc, "stderr", None)
+    if detail is None:
+        detail = str(exc)
     if isinstance(detail, bytes):
         detail = detail.decode("utf-8", "replace")
     return (detail or "").strip()
@@ -218,7 +223,7 @@ def concurrent_limit(repository, runner=gh, environ=None):
             try:
                 value = runner(["variable", "get", MAX_CONCURRENT_VARIABLE,
                                 "--repo", repository], None).strip()
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, RuntimeError) as exc:
                 detail = _error_detail(exc)
                 if "404" not in detail:
                     print(f"::warning::{MAX_CONCURRENT_VARIABLE} could not be "
