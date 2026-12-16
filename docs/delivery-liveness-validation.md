@@ -31,6 +31,25 @@ cadence can only bound detection, never recovery. A scheduler-level outage is
 still invisible to both the audit and the observer; an external monitor remains
 required.
 
+## Wake-up delay
+
+The workflow-run wake-ups on 2026-12-16 were measured from the public Actions
+API. The source is the unique completed run of a triggering workflow
+(`Central AI task` or `Central AI review`) between the previous liveness run and
+the wake-up; the delay is the wake-up run's creation time minus the source run's
+completion time.
+
+| Source (completed) | Wake-up (created) | Delay |
+| --- | --- | --- |
+| [49795078643](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078643) task, 12:20:00Z | [49795089491](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795089491) 12:20:02Z | 2s |
+| [49795078897](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078897) review, 12:20:06Z | [49795111489](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795111489) 12:20:08Z | 2s |
+
+Both delays are two seconds, so "immediate" is measured for one task and one
+review completion rather than asserted. The second wake-up was cancelled by the
+concurrency policy, which serialises reconciliation but does not discard the
+wake-up. The obligation state before and after is still not captured, so the
+scenario remains partial.
+
 ## Results at a glance
 
 | Scenario | Status | Evidence |
@@ -38,7 +57,7 @@ required.
 | Stranded admitted issue | blocked | Recovery caller is owner-dispatched only; dispatch cannot pass the issue number |
 | Lost dispatch | not run | Local tests only; zero hosted recovery runs |
 | Restart/interruption | not run | Local tests only; zero hosted recovery runs |
-| Event-driven wake-up | partial | Workflow-run triggered audit and reconciliation runs recorded; immediacy not measured |
+| Event-driven wake-up | partial | Workflow-run wake-ups recorded; 2s delay measured for one task and one review completion; obligation state not captured |
 | Five-minute cadence | partial | Decision: event-driven wake-ups are the supported equivalent; schedules only bound detection |
 | Independent observation | partial | Observer opened and closed #305; no recovery outcome has ever been reported |
 
@@ -52,6 +71,9 @@ have zero runs). Stranded-issue, lost-dispatch and restart/interruption
 recovery, and the watchdog's recovery-outcome report, remain without hosted
 evidence.
 
+This record is not acceptance: #341 stays open until the six scenarios are
+evidenced, even if the implementation pull request merges.
+
 ## Recording a hosted run
 
 1. Run the scenario against an exact Central revision and note the head/base.
@@ -60,9 +82,12 @@ evidence.
 3. Add an `evidence` row with `run_id`, full `head`, full `base`, `event`,
    `conclusion` and a short note. Mark recovery evidence with `role:
    "recovery"`; the independent-observation scenario needs one such row, not
-   only observer/alert rows. Fill `before`/`after` and `reported_outcome` (one
-   of `dispatched-verified`, `dispatched-unverified`, `terminal` or `durable`,
-   optionally with a `:detail` suffix) before marking a scenario `passed`.
+   only observer/alert rows. For a wake-up, record `source_run_id`,
+   `source_completed_at`, `started_at` and `wakeup_delay_seconds` together; the
+   validator recomputes the delay from the timestamps. Fill `before`/`after` and
+   `reported_outcome` (one of `dispatched-verified`, `dispatched-unverified`,
+   `terminal` or `durable`, optionally with a `:detail` suffix) before marking a
+   scenario `passed`.
 4. Never flip a status from a merge, a green workflow conclusion alone or a
    local test. Re-run the validator and its tests.
 
@@ -161,7 +186,11 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
           "head": "ed2362c021fbef4af707e7c39799505c93d7e3fd",
           "event": "workflow_run",
           "conclusion": "success",
-          "note": "Liveness audit woke from a workflow_run event."
+          "source_run_id": 49795078643,
+          "source_completed_at": "2026-12-16T12:20:00Z",
+          "started_at": "2026-12-16T12:20:02Z",
+          "wakeup_delay_seconds": 2,
+          "note": "Liveness audit woke from the Central AI task completion (unique triggering run since the previous liveness run); delay measured from the public Actions API."
         },
         {
           "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49795111489",
@@ -169,13 +198,17 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
           "head": "ed2362c021fbef4af707e7c39799505c93d7e3fd",
           "event": "workflow_run",
           "conclusion": "cancelled",
-          "note": "A concurrent wake-up was cancelled by the concurrency policy; this is serialisation, not lost work."
+          "source_run_id": 49795078897,
+          "source_completed_at": "2026-12-16T12:20:06Z",
+          "started_at": "2026-12-16T12:20:08Z",
+          "wakeup_delay_seconds": 2,
+          "note": "Woke from the Central AI review completion (unique triggering run in that interval) and was cancelled by the concurrency policy; this is serialisation, not lost work."
         }
       ],
       "limitations": [
-        "Event delivery is evidenced, but the delay from the source workflow's completion to the reconciling run is not recorded, so immediacy is not yet measured."
+        "The wake-up delay is measured (2s) for one task and one review completion, but the obligation state before/after and the exact base are not captured, so the scenario is not passed."
       ],
-      "next_action": "Record the source run completion timestamp with the reconciliation run start for one task and one review completion."
+      "next_action": "Capture the obligation state before/after and the exact base for a wake-up, then attach a recovery run that reports its outcome."
     },
     {
       "id": "five-minute-cadence",
@@ -221,9 +254,9 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
         }
       ],
       "limitations": [
-        "Decision: event-driven wake-ups are the supported equivalent; the five-minute cadence is retained only as a detection bound. Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. A cadence bounds detection, never recovery."
+        "Decision: event-driven wake-ups are the supported equivalent; the five-minute cadence is retained only as a detection bound. Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. The event-driven equivalent now has a measured 2s wake-up delay for one task and one review completion (see event-driven-wakeup). A cadence bounds detection, never recovery."
       ],
-      "next_action": "Measure the event-driven wake-up delay (source completion to reconciliation start) so the equivalent is evidenced, not only asserted."
+      "next_action": "Keep the event-driven equivalent as the supported path; a five-minute schedule is not claimed until the platform delivers it."
     },
     {
       "id": "independent-observation",

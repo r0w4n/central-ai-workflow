@@ -12,6 +12,7 @@ Nothing here proves a hosted result. It only rejects an unsupported claim.
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 SCHEMA = 1
@@ -30,7 +31,14 @@ SCENARIO_FIELDS = {
     "id", "title", "status", "required_evidence", "before", "after", "evidence",
     "blocked_by", "limitations", "next_action", "reported_outcome",
 }
-EVIDENCE_FIELDS = {"url", "run_id", "head", "base", "role", "event", "conclusion", "note"}
+EVIDENCE_FIELDS = {
+    "url", "run_id", "head", "base", "role", "event", "conclusion", "note",
+    "source_run_id", "source_completed_at", "started_at", "wakeup_delay_seconds",
+}
+# A wake-up delay is only meaningful with the source run, its completion time
+# and the wake-up start. All four are recorded together or not at all.
+WAKEUP_FIELDS = ("source_run_id", "source_completed_at", "started_at",
+                 "wakeup_delay_seconds")
 ROLES = ("recovery", "observer", "alert", "schedule", "wakeup")
 # Outcome vocabulary documented in docs/delivery-liveness-validation.md. A
 # detail suffix (``name:detail``) is allowed, for example ``durable:issue-341``.
@@ -53,6 +61,16 @@ def strings(value, allow_empty=False):
 
 def sha(value):
     return isinstance(value, str) and bool(SHA.fullmatch(value))
+
+
+def timestamp(value):
+    """Parse the exact UTC form recorded in the document, or return None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
 
 
 def outcome(value):
@@ -107,6 +125,24 @@ def validate_evidence(prefix, row, errors):
     for key in ("event", "conclusion", "note"):
         if key in row:
             need(text(row[key]), f"{prefix}: {key} must be nonempty text")
+    present = [key for key in WAKEUP_FIELDS if key in row]
+    if present:
+        need(len(present) == len(WAKEUP_FIELDS),
+             f"{prefix}: wake-up timing requires " + ", ".join(WAKEUP_FIELDS))
+        need(type(row.get("source_run_id")) is int and row["source_run_id"] > 0,
+             f"{prefix}: source_run_id must be a positive integer")
+        source = timestamp(row.get("source_completed_at"))
+        started = timestamp(row.get("started_at"))
+        need(source is not None,
+             f"{prefix}: source_completed_at must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)")
+        need(started is not None,
+             f"{prefix}: started_at must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)")
+        delay = row.get("wakeup_delay_seconds")
+        need(type(delay) is int and delay >= 0,
+             f"{prefix}: wakeup_delay_seconds must be a non-negative integer")
+        if source is not None and started is not None and type(delay) is int:
+            need(int((started - source).total_seconds()) == delay,
+                 f"{prefix}: wakeup_delay_seconds must equal started_at minus source_completed_at")
     if row.get("role") == "recovery":
         need(type(row.get("run_id")) is int and row["run_id"] > 0,
              f"{prefix}: recovery evidence requires a run_id")

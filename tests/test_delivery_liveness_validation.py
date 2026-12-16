@@ -78,6 +78,29 @@ class DeliveryLivenessValidation(unittest.TestCase):
         self.assertFalse(any("recovery evidence requires" in error
                              for error in validation.validate(doc)))
 
+    def test_wakeup_timing_is_complete_and_consistent(self):
+        doc = load()
+        rows = [row for row in scenario(doc, "event-driven-wakeup")["evidence"]
+                if "wakeup_delay_seconds" in row]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            measured = int((validation.timestamp(row["started_at"])
+                            - validation.timestamp(row["source_completed_at"])).total_seconds())
+            self.assertEqual(row["wakeup_delay_seconds"], measured)
+        rows[0]["wakeup_delay_seconds"] = 3
+        self.assertTrue(any("wakeup_delay_seconds must equal" in error
+                            for error in validation.validate(doc)))
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")["evidence"][1]
+        row.pop("source_run_id")
+        self.assertTrue(any("wake-up timing requires" in error
+                            for error in validation.validate(doc)))
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")["evidence"][1]
+        row["started_at"] = "yesterday"
+        self.assertTrue(any("started_at must be a UTC timestamp" in error
+                            for error in validation.validate(doc)))
+
     def test_partial_requires_evidence_and_blocked_requires_a_reason(self):
         doc = load()
         scenario(doc, "event-driven-wakeup")["evidence"] = []
