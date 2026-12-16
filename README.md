@@ -136,7 +136,11 @@ Copy [`examples/generic-graphify.yml`](examples/generic-graphify.yml) into a con
 
 For agent integration, set `graphify: true` in the reusable `opencode-ai-task.yml` caller's `with:` block (default `false`). Central installs the same pinned Graphify package and generates a fresh code-only graph from the actual clean checkout immediately before the agent runs. To run a baseline A/B comparison, create and apply the exact `no-graphify` label to the original issue before triggering the task. For newly claimed tasks, Central resolves the label from the claim snapshot once per agent job, overriding caller opt-in and skipping Graphify installation, extraction, prompt instructions, and local retry rebuilds. Revisions and remediation reuse the claim; legacy PRs still consult the live issue. The job summary records the effective policy and reason. Dependabot work without an original issue retains the caller default. No artifact lookup or persistent cache is used. Continuation attempts rebuild after their trusted checkpoints only when enabled. The graph and CLI are kept outside the target checkout and mounted read-only during OpenCode execution. The agent uses bounded graph queries for unclear or cross-component work, not simple known-file edits. If the source changes, a query refuses the stale graph; the agent continues using source inspection. Installation/extraction errors and conflict workspaces produce an explicit fallback notice. Build duration and advisory query count appear in the job summary; compare end-to-end duration, model tokens (where reported by the provider), QA outcomes and remediation count against matched graph-disabled tasks. No savings are assumed. Independent reviewers are unchanged.
 
-## Architecture and trust boundaries
+## Optional project intelligence agents
+
+A consumer may register a project-defined, event-driven intelligence agent that feeds the existing backlog. It is an input to Central's scheduler, not a second scheduler: it can inspect read-only, run ephemeral diagnostics and propose evidenced issues or refinements to unclaimed issues, but it cannot change source, push, open pull requests, apply `ai-task`, dispatch workers, edit a claimed contract, merge or expand its own capabilities. Commit `.central-ai/intelligence/<project>.json` plus a prompt; Central validates the configuration, closed capability allowlist, structured proposals, deduplication and budgets, and a separate trusted step publishes under owner-approved policy. Prompts and repository/browser content are untrusted data. See [project-intelligence.md](docs/project-intelligence.md) and the two examples in [`examples/project-intelligence/`](examples/project-intelligence).
+
+
 
 ```text
 authorise (trusted API gate) -> prepare (branch + draft PR + status)
@@ -842,8 +846,11 @@ forks are skipped. The App-authored update triggers the consumer's PR checks. Re
 reconciliation then requires a fresh verdict for the new head and base. Match
 the `workflow_run.workflows` names in the caller to the consumer's AI task and
 review router names. These completion events wake a deferred branch after
-active work ends; they carry no trusted code or authorization. An hourly
-schedule is a fallback for missed events, not the normal delivery path.
+active work ends and target only the PR named by the finished run's title
+(`AI task issue #N`, `AI task PR #N`, `AI review PR #N` or
+`Close AI CI remediation for PR #N`); an unattributable title keeps the full
+sweep. They carry no trusted code or authorization. An hourly schedule is a
+fallback for missed events, not the normal delivery path.
 
 A confirmed conflict records the exact PR head and base in a trusted PR
 comment and dispatches the existing bounded remediation route. That route
