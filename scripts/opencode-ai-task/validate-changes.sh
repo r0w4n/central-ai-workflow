@@ -52,12 +52,23 @@ fail() { echo "::error::$1" >&2; exit 1; }
 # It cannot produce a publication artifact and cannot be used for checkpoints,
 # conflict reconstruction or remediation. Its success is NOT release approval.
 INSPECT_PROPOSAL=false
+APPLY_PROPOSAL=false
 PROPOSAL_PATHS=()
 if [ "$#" -ne 0 ]; then
-  [ "$1" = "--inspect-protected-proposal" ] || fail "unknown validation option"
+  case "$1" in
+    --inspect-protected-proposal) INSPECT_PROPOSAL=true ;;
+    --apply-protected-proposal) INSPECT_PROPOSAL=true; APPLY_PROPOSAL=true ;;
+    *) fail "unknown validation option" ;;
+  esac
   shift
   [ "$#" -gt 0 ] || fail "explicit proposal path allowlist is required"
-  [ -z "$VALIDATED_OUT" ] || fail "proposal inspection cannot export a publication artifact"
+  if [ "$APPLY_PROPOSAL" = true ]; then
+    [ -n "$VALIDATED_OUT" ] || fail "proposal application requires a validated export"
+    [ "${PROPOSAL_APPROVED:-}" = true ] ||
+      fail "proposal application requires an independently verified owner approval"
+  else
+    [ -z "$VALIDATED_OUT" ] || fail "proposal inspection cannot export a publication artifact"
+  fi
   [ "$TASK_MODE" != remediation ] || fail "proposal inspection does not authorise remediation"
   [ "${PR_KIND:-ai}" = ai ] || fail "proposal inspection requires an AI task"
   [ -z "${RESUME_CHECKPOINT_SHA:-}" ] || fail "proposal inspection cannot resume checkpoints"
@@ -65,7 +76,6 @@ if [ "$#" -ne 0 ]; then
     [[ "$path" =~ ^\.github/workflows/[a-zA-Z0-9_-]+\.ya?ml$ ]] || fail "proposal path must be an exact workflow filename"
     PROPOSAL_PATHS+=("$path")
   done
-  INSPECT_PROPOSAL=true
 fi
 
 require_numeric "${ISSUE_NUMBER}" || fail "issue number is not numeric"
