@@ -77,6 +77,38 @@ def run(identifier, conclusion, minutes, jobs=("browser",)):
             "jobs": [{"name": name, "conclusion": conclusion} for name in jobs]}
 
 
+def aged(row, minutes):
+    row["created_at"] = row["updated_at"] = stamp(minutes)
+    return row
+
+
+def reservation(identifier, attempt, work, head=HEAD, base=BASE, minutes=120):
+    return aged(comment(identifier,
+        f"<!-- central-ai-chain-recovery run=10 attempt={attempt} head={head} base={base} "
+        f"signature={work['signature']} scope={work['scope']} -->"), minutes)
+
+
+def failed_review(identifier, head=HEAD):
+    row = comment(identifier,
+        "<!-- central-ai-advisory-review comment=6 -->\n"
+        "### Independent AI review: incomplete\n"
+        f"Reviewed commit: `{head}`.\n\n"
+        "Review validation failed at review result schema: Invalid review schema. "
+        "No code-quality verdict was accepted.")
+    row["html_url"] = f"https://github.com/{REPO}/pull/400#issuecomment-{identifier}"
+    return row
+
+
+def passing_review(identifier, head=HEAD, base=BASE):
+    return comment(identifier,
+        "<!-- central-ai-advisory-review comment=6 -->\n"
+        "### Independent AI review: pass\n"
+        f"Reviewed commit: `{head}` (base `{base}`).\n\n"
+        "```text\nCoverage: 1 file\n```\n"
+        f"<!-- central-ai-review-ready head={head} base={base} round=1 "
+        f"digest={'d' * 64} merge=0 -->")
+
+
 class CheckpointResumeTests(unittest.TestCase):
     """A preserved checkpoint resumes only from a trusted completed record."""
 
@@ -136,6 +168,75 @@ class ProgressClockTests(unittest.TestCase):
         skipped["jobs"] = [{"name": "browser", "conclusion": "skipped"}]
         self.assertTrue(liveness.run_skipped(skipped))
         self.assertEqual(liveness.progress_time(moment(60), [], [skipped]), moment(60))
+
+
+class RepeatedSyncTests(unittest.TestCase):
+    """Repeated sync and duplicate workers cannot extend a stalled delivery."""
+
+    def test_sync_and_duplicate_workers_do_not_extend_the_budget(self):
+        work = recovery.work_identity("d" * 40, "e" * 64, "f" * 40)
+        rows = [failed_review(1), reservation(10, 1, work), reservation(11, 2, work)]
+        state = recovery.budget(rows, pr(""), work)
+        self.assertEqual((state["used"], state["total"]), (2, 2))
+        # A duplicate worker reservation for the same attempt is not a new one.
+        rows.append(reservation(12, 2, work))
+        self.assertEqual(recovery.budget(rows, pr(""), work)["used"], 2)
+        # Branch sync advances the base but never resets the durable budget.
+        for index, base in enumerate(("1" * 40, "2" * 40, "3" * 40), start=1):
+            synced = pr(f"<!-- central-ai-branch-sync pr=400 base={base} -->")
+            synced["base"]["sha"] = base
+            rows.append(comment(100 + index,
+                                f"<!-- central-ai-branch-sync pr=400 head={HEAD} -->"))
+            self.assertEqual(recovery.budget(rows, synced, work)["used"], 2)
+            self.assertEqual(recovery.decide(synced, rows, [], NOW, work=work),
+                             ("exhausted", 2))
+
+    def test_only_a_fresh_remediation_worker_owns_the_branch(self):
+        fresh = aged(comment(20, remediation("in_progress")), 30)
+        stale = aged(comment(21, remediation("in_progress")), 9000)
+        self.assertTrue(recovery.remediation_active([fresh], pr(""), NOW))
+        self.assertFalse(recovery.remediation_active([stale], pr(""), NOW))
+        self.assertFalse(recovery.remediation_active([], pr(""), NOW))
+
+
+class TerminalDispositionTests(unittest.TestCase):
+    """An exhausted obligation ends in one explicit, actionable record."""
+
+    def test_exhaustion_publishes_one_actionable_disposition(self):
+        work = recovery.work_identity("d" * 40, "e" * 64, "f" * 40)
+        rows = [failed_review(1), reservation(10, 1, work), reservation(11, 2, work)]
+        state = recovery.budget(rows, pr(""), work)
+        self.assertEqual(recovery.exhaustion_reason(state), "signature")
+        text = recovery.escalation(HEAD, BASE, work, state, "signature")
+        markers = [line for line in text.splitlines()
+                   if line.startswith("<!-- central-ai-chain-recovery-escalated ")]
+        self.assertEqual(len(markers), 1)
+        self.assertIn("- Smallest next step:", text)
+        self.assertIn("No further automatic review starts", text)
+        # Publishing the record is terminal; a later event cannot duplicate it.
+        self.assertEqual(
+            recovery.decide(pr(""), rows + [comment(90, markers[0])], [], NOW, work=work),
+            ("escalated", 0))
+
+
+class CheckpointFreshValidationTests(unittest.TestCase):
+    """A resumed checkpoint still needs exact-snapshot validation."""
+
+    def test_base_advance_requires_fresh_exact_head_status_and_review(self):
+        old_head, new_head = "a" * 40, "c" * 40
+        body = "<!-- central-ai-generated-pr -->\n<!-- central-ai-implementation-pending -->"
+        completed = comment(1, implementation("completed", head=old_head))
+        self.assertTrue(recovery.checkpoint_recovered(pr(body, head=old_head), [completed]))
+        moved = pr(body, head=new_head)
+        # The preserved checkpoint alone is not fresh validation for the moved
+        # snapshot: neither the status nor the earlier passing review carries.
+        self.assertFalse(recovery.checkpoint_recovered(moved, [completed]))
+        self.assertIsNone(recovery.pending_handover(
+            moved, [passing_review(80, old_head, BASE)]))
+        self.assertTrue(recovery.checkpoint_recovered(
+            moved, [completed, comment(2, implementation("completed", head=new_head))]))
+        self.assertIsNotNone(recovery.pending_handover(
+            moved, [passing_review(80, new_head, BASE)]))
 
 
 if __name__ == "__main__":
