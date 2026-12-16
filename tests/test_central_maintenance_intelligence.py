@@ -1,6 +1,7 @@
 """Generic project-intelligence backlog input contract (#251)."""
 import importlib.util
 import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -387,6 +388,139 @@ class AssessmentContract(unittest.TestCase):
         self.assertEqual(record["outcome"], "published")
         self.assertEqual(record["event_key"], intelligence.event_key(event()))
         self.assertEqual(record["next_action"], "trusted publication")
+
+
+class StateContract(unittest.TestCase):
+    def test_reservation_and_terminal_outcome_are_idempotent(self):
+        value = intelligence.validate_config(config())
+        started = intelligence.begin_run({}, value, event(), NOW)
+        self.assertEqual(started["decision"], "run")
+        self.assertEqual(started["state"]["runs"][0]["outcome"], "started")
+        replay = intelligence.begin_run(started["state"], value, event(),
+                                        NOW + timedelta(minutes=1))
+        self.assertEqual(replay["decision"], "skip")
+        self.assertEqual(len(replay["state"]["runs"]), 1)
+        done = intelligence.finish_run(started["state"], event(), "published",
+                                       NOW + timedelta(minutes=5),
+                                       published_issues=1)
+        self.assertTrue(done["recorded"])
+        self.assertEqual(done["state"]["runs"][0]["outcome"], "published")
+        again = intelligence.finish_run(done["state"], event(), "no-op",
+                                        NOW + timedelta(minutes=6))
+        self.assertFalse(again["recorded"])
+        self.assertEqual(again["state"], done["state"])
+
+    def test_failed_attempts_remain_retryable_until_exhausted(self):
+        value = intelligence.validate_config(config())
+        state = {}
+        for attempt in range(3):
+            begun = intelligence.begin_run(state, value,
+                                           event(), NOW + timedelta(minutes=attempt))
+            self.assertIn(begun["decision"], ("run", "retry"))
+            state = intelligence.finish_run(
+                begun["state"], event(), "failed",
+                NOW + timedelta(minutes=attempt, seconds=30))["state"]
+        final = intelligence.begin_run(state, value, event(),
+                                       NOW + timedelta(minutes=10))
+        self.assertEqual(final["decision"], "exhausted")
+        self.assertEqual(len(final["state"]["runs"]), 3)
+
+    def test_expired_reservation_is_recovered_as_a_bounded_retry(self):
+        value = intelligence.validate_config(config())
+        stale = {"runs": [{"event_key": intelligence.event_key(event()),
+                           "outcome": "started",
+                           "started_at": "2026-12-16T10:00:00Z",
+                           "max_runtime_minutes": 30}]}
+        recovered = intelligence.begin_run(stale, value, event(), NOW)
+        self.assertEqual(recovered["decision"], "retry")
+        self.assertEqual([run["outcome"] for run in recovered["state"]["runs"]],
+                         ["started", "started"])
+
+    def test_daily_budget_blocks_a_reservation(self):
+        value = intelligence.validate_config(config())
+        full = {"runs": [{"event_key": f"k{index}", "outcome": "no-op",
+                          "finished_at": "2026-12-16T11:00:00Z"}
+                         for index in range(4)]}
+        blocked = intelligence.begin_run(full, value, event(), NOW)
+        self.assertEqual(blocked["decision"], "budget")
+        self.assertEqual(blocked["state"]["runs"], full["runs"])
+
+    def test_malformed_state_fails_closed(self):
+        for broken in ({"runs": "nope"},
+                       {"unknown": 1},
+                       {"runs": [{"event_key": "k", "outcome": "merged",
+                                  "finished_at": "2026-12-16T11:00:00Z"}]},
+                       {"runs": [{"event_key": "k", "outcome": "no-op"}]}):
+            with self.assertRaises(ValueError):
+                intelligence.validate_state(broken)
+
+
+class PromptAndPlanContract(unittest.TestCase):
+    def test_prompt_is_bound_to_the_pinned_revision(self):
+        with tempfile.TemporaryDirectory() as root:
+            prompt = Path(root) / ".central-ai/intelligence/prompt.md"
+            prompt.parent.mkdir(parents=True)
+            prompt.write_text("first", encoding="utf-8")
+            value = intelligence.validate_config(config())
+            first = intelligence.load_prompt(root, value)
+            prompt.write_text("second", encoding="utf-8")
+            second = intelligence.load_prompt(root, value)
+            self.assertNotEqual(first["sha256"], second["sha256"])
+            self.assertEqual(len(first["sha256"]), 64)
+
+    def test_prompt_symlink_cannot_escape_the_project_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / ".central-ai/intelligence"
+            directory.mkdir(parents=True)
+            secret = Path(root) / "secret.md"
+            secret.write_text("secret", encoding="utf-8")
+            (directory / "escape.md").symlink_to(secret)
+            value = intelligence.validate_config(
+                config(prompt=".central-ai/intelligence/escape.md"))
+            with self.assertRaisesRegex(ValueError, "inside"):
+                intelligence.load_prompt(root, value)
+
+    def test_execution_plan_is_read_only_and_credential_free(self):
+        value = intelligence.validate_config(
+            config(capabilities=["shell", "browser"], network_domains=[]))
+        plan = intelligence.execution_plan(
+            value, event(), {}, NOW, "a" * 40, "b" * 64)
+        self.assertTrue(plan["allowed"])
+        self.assertEqual(plan["revision"], "a" * 40)
+        self.assertEqual(plan["prompt_digest"], "b" * 64)
+        self.assertEqual(plan["workspace"], "ephemeral")
+        self.assertEqual(plan["repository_access"], "read-only")
+        self.assertEqual(plan["publication_credentials"], [])
+        self.assertEqual(plan["capabilities"], ["shell", "browser"])
+        for denied in ("push-source", "create-pull-request", "apply-ai-task",
+                       "dispatch-worker", "edit-claimed-issue", "merge"):
+            self.assertIn(denied, plan["denied_operations"])
+        self.assertNotIn("ai-task", plan["capabilities"])
+        self.assertNotIn("labels", plan)
+
+    def test_execution_plan_requires_a_pinned_revision_and_digest(self):
+        value = intelligence.validate_config(config())
+        for revision, digest in (("main", "b" * 64), ("A" * 40, "b" * 64),
+                                 ("a" * 40, "short")):
+            with self.assertRaises(ValueError):
+                intelligence.execution_plan(value, event(), {}, NOW,
+                                            revision, digest)
+
+    def test_execution_plan_respects_run_state_and_budget(self):
+        value = intelligence.validate_config(config())
+        running = {"runs": [{"event_key": intelligence.event_key(event()),
+                             "outcome": "started",
+                             "started_at": "2026-12-16T11:50:00Z",
+                             "max_runtime_minutes": 30}]}
+        self.assertFalse(intelligence.execution_plan(
+            value, event(), running, NOW, "a" * 40, "b" * 64)["allowed"])
+        full = {"runs": [{"event_key": f"k{index}", "outcome": "no-op",
+                          "finished_at": "2026-12-16T11:00:00Z"}
+                         for index in range(4)]}
+        plan = intelligence.execution_plan(
+            value, event(), full, NOW, "a" * 40, "b" * 64)
+        self.assertFalse(plan["allowed"])
+        self.assertEqual(plan["decision"], "budget")
 
 
 if __name__ == "__main__":

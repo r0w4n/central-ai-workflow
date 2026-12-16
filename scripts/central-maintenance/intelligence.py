@@ -10,6 +10,10 @@ performs the deterministic, trusted-side work:
 - validate the consumer configuration (capabilities are a closed allowlist and
   a prompt or repository file can never expand them),
 - derive a stable event key and suppress self-triggered or replayed events,
+- reserve and finish durable run records so an interrupted invocation resumes
+  inside its bounded attempt and daily budgets,
+- bind a run to a pinned revision and the exact prompt digest, and describe the
+  ephemeral sandbox the hosted caller may provide,
 - validate the structured assessment and its issue proposals,
 - deduplicate proposals against open issues and within one assessment,
 - refuse refinements of claimed, assigned, frozen or in-progress issues,
@@ -28,6 +32,7 @@ import json
 import re
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 SCHEMA = 1
 PROVENANCE_LABEL = "project-intelligence"
@@ -70,6 +75,19 @@ MAX_RUNS_PER_DAY = 20
 MAX_ATTEMPTS = 3
 MAX_TITLE = 120
 MAX_BODY = 60_000
+# Operations the hosted sandbox must deny. The list is Central-owned policy and
+# is never taken from a prompt or a project configuration.
+DENIED_OPERATIONS = (
+    "push-source",
+    "create-pull-request",
+    "apply-ai-task",
+    "dispatch-worker",
+    "edit-claimed-issue",
+    "merge",
+    "change-permissions",
+    "write-production",
+)
+STATE_FIELDS = {"schema", "runs"}
 
 # Fields an agent proposal may contain. Anything else is a denied attempt to
 # change labels, permissions, state or another issue's frozen contract.
@@ -290,6 +308,156 @@ def within_budget(config, state, now):
         return {"allowed": False,
                 "reason": f"daily issue budget exhausted ({published}/{issue_limit})"}
     return {"allowed": True, "reason": "within budget"}
+
+
+def validate_state(state):
+    """Validate a persisted run-state document.
+
+    The hosted caller owns durability (an artifact, a state issue or a small
+    committed document); this function only defines the shape and fails closed
+    on unknown fields or malformed records.
+    """
+    require(isinstance(state, dict), "State must be an object")
+    unknown = sorted(set(state) - STATE_FIELDS)
+    require(not unknown, f"Unknown state fields: {', '.join(unknown)}")
+    require(state.get("schema", SCHEMA) == SCHEMA, f"schema must be {SCHEMA}")
+    runs = state.get("runs") or []
+    require(isinstance(runs, list), "state runs must be a list")
+    normalised = []
+    for run in runs:
+        require(isinstance(run, dict), "Each state run must be an object")
+        require(isinstance(run.get("event_key"), str) and run["event_key"],
+                "State run is missing event_key")
+        outcome = run.get("outcome")
+        require(outcome in OUTCOMES or outcome == "started",
+                f"Unsupported state outcome: {outcome}")
+        if outcome == "started":
+            parse_time(run.get("started_at"))
+            if "max_runtime_minutes" in run:
+                _bounded_int(run["max_runtime_minutes"], 1, MAX_RUNTIME_MINUTES,
+                             "max_runtime_minutes")
+        else:
+            parse_time(run.get("finished_at"))
+            if "published_issues" in run:
+                _bounded_int(run["published_issues"], 0, 10,
+                             "published_issues")
+        normalised.append(dict(run))
+    return {"schema": SCHEMA, "runs": normalised}
+
+
+def begin_run(state, config, event, now):
+    """Reserve one run and return the decision plus the updated state.
+
+    A reservation is written before any agent work starts, so a crash leaves an
+    expiring ``started`` record instead of a silent gap. Replayed events and
+    exhausted budgets reserve nothing. The caller persists ``state``.
+    """
+    state = validate_state(state)
+    key = event_key(event)
+    decision = run_state(state, key, now)
+    if decision["decision"] not in ("run", "retry"):
+        return {**decision, "state": state}
+    budget = within_budget(config, state, now)
+    if not budget["allowed"]:
+        return {"decision": "budget", "reason": budget["reason"],
+                "state": state}
+    run = {
+        "event_key": key,
+        "outcome": "started",
+        "started_at": format_time(now),
+        "max_runtime_minutes": config["budgets"]["max_runtime_minutes"],
+    }
+    return {"decision": decision["decision"], "reason": decision["reason"],
+            "state": {"schema": SCHEMA, "runs": [*state["runs"], run]}}
+
+
+def finish_run(state, event, outcome, now, published_issues=0):
+    """Record a terminal outcome for the reserved run.
+
+    Recording is idempotent: a replay after a terminal outcome changes nothing.
+    A failed attempt stays retryable until the bounded attempt budget is spent.
+    """
+    state = validate_state(state)
+    require(outcome in OUTCOMES, f"Unsupported outcome: {outcome}")
+    require(type(published_issues) is int and published_issues >= 0,
+            "published_issues must be a non-negative integer")
+    key = event_key(event)
+    runs = [dict(run) for run in state["runs"]]
+    if any(run["event_key"] == key and run["outcome"] in OUTCOMES and
+           run["outcome"] != "failed" for run in runs):
+        return {"recorded": False, "reason": "event already has a terminal outcome",
+                "state": state}
+    reserved = [index for index, run in enumerate(runs)
+                if run["event_key"] == key and run["outcome"] == "started"]
+    if not reserved:
+        return {"recorded": False, "reason": "no reserved run for this event",
+                "state": state}
+    run = runs[reserved[-1]]
+    run["outcome"] = outcome
+    run["finished_at"] = format_time(now)
+    if published_issues:
+        run["published_issues"] = published_issues
+    return {"recorded": True, "reason": "recorded",
+            "state": {"schema": SCHEMA, "runs": runs}}
+
+
+def load_prompt(root, config):
+    """Read the project prompt from the pinned approved checkout.
+
+    The real path is resolved before the containment check, so a symlink cannot
+    escape `.central-ai/intelligence/`. The digest binds provenance to the exact
+    prompt revision; capability authority still comes only from Central's
+    allowlist, never from the prompt text.
+    """
+    base = (Path(root) / ".central-ai/intelligence").resolve()
+    path = (Path(root) / config["prompt"]).resolve()
+    require(path.is_file(), "prompt file was not found in the pinned revision")
+    require(path == base or base in path.parents,
+            "prompt must stay inside .central-ai/intelligence")
+    text = path.read_text(encoding="utf-8")
+    return {
+        "path": config["prompt"],
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "text": text,
+    }
+
+
+def execution_plan(config, event, state, now, revision, prompt_digest):
+    """Describe the bounded sandbox for one event; it grants nothing itself.
+
+    The hosted caller must be allowed to act only when ``allowed`` is true, must
+    check out exactly ``revision``, must run with read-only repository access,
+    no publication credentials and the listed capabilities/domains, and must
+    deny every operation in ``denied_operations``.
+    """
+    require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision),
+            "revision must be a full lowercase 40-character commit SHA")
+    require(isinstance(prompt_digest, str) and
+            re.fullmatch(r"[0-9a-f]{64}", prompt_digest),
+            "prompt_digest must be a sha256 hex digest")
+    state = validate_state(state)
+    key = event_key(event)
+    decision = run_state(state, key, now)
+    budget = within_budget(config, state, now)
+    if not budget["allowed"]:
+        decision = {"decision": "budget", "reason": budget["reason"]}
+    return {
+        "schema": SCHEMA,
+        "project": config["project"],
+        "event_key": key,
+        "decision": decision["decision"],
+        "reason": decision["reason"],
+        "allowed": decision["decision"] in ("run", "retry"),
+        "revision": revision,
+        "prompt_digest": prompt_digest,
+        "workspace": "ephemeral",
+        "repository_access": "read-only",
+        "capabilities": list(config["capabilities"]),
+        "network_domains": list(config["network_domains"]),
+        "max_runtime_minutes": config["budgets"]["max_runtime_minutes"],
+        "publication_credentials": [],
+        "denied_operations": list(DENIED_OPERATIONS),
+    }
 
 
 def _labels(issue):
@@ -623,6 +791,27 @@ def main(argv=None):
     state_command.add_argument("--event", required=True)
     state_command.add_argument("--now", required=True)
 
+    begin_command = commands.add_parser("begin-run")
+    begin_command.add_argument("--state", required=True)
+    begin_command.add_argument("--config", required=True)
+    begin_command.add_argument("--event", required=True)
+    begin_command.add_argument("--now", required=True)
+
+    finish_command = commands.add_parser("finish-run")
+    finish_command.add_argument("--state", required=True)
+    finish_command.add_argument("--event", required=True)
+    finish_command.add_argument("--outcome", required=True, choices=OUTCOMES)
+    finish_command.add_argument("--now", required=True)
+    finish_command.add_argument("--published-issues", type=int, default=0)
+
+    plan_command = commands.add_parser("plan")
+    plan_command.add_argument("--config", required=True)
+    plan_command.add_argument("--event", required=True)
+    plan_command.add_argument("--state", required=True)
+    plan_command.add_argument("--now", required=True)
+    plan_command.add_argument("--revision", required=True)
+    plan_command.add_argument("--prompt-root", required=True)
+
     assess_command = commands.add_parser("assess")
     assess_command.add_argument("--config", required=True)
     assess_command.add_argument("--assessment", required=True)
@@ -641,6 +830,22 @@ def main(argv=None):
         elif args.command == "run-state":
             print(json.dumps(run_state(load(args.state), event_key(load(args.event)),
                                        parse_time(args.now)), sort_keys=True))
+        elif args.command == "begin-run":
+            config = validate_config(load(args.config))
+            print(json.dumps(begin_run(load(args.state), config, load(args.event),
+                                       parse_time(args.now)),
+                             indent=2, sort_keys=True))
+        elif args.command == "finish-run":
+            print(json.dumps(finish_run(load(args.state), load(args.event),
+                                        args.outcome, parse_time(args.now),
+                                        args.published_issues),
+                             indent=2, sort_keys=True))
+        elif args.command == "plan":
+            config = validate_config(load(args.config))
+            prompt = load_prompt(args.prompt_root, config)
+            print(json.dumps(execution_plan(
+                config, load(args.event), load(args.state), parse_time(args.now),
+                args.revision, prompt["sha256"]), indent=2, sort_keys=True))
         else:
             config = validate_config(load(args.config))
             event = load(args.event)

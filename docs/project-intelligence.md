@@ -5,14 +5,15 @@ event-driven agent that feeds the existing Central backlog. It is an **input**
 to Central's scheduler, not a second scheduler: the agent cannot claim work,
 decide readiness, start a delivery worker or change a claimed contract.
 
-This is the first, offline-validated increment. It defines the generic
-configuration, event, proposal, publication and trust contracts and the
-deterministic validator in
+This is the offline-validated contract increment. It defines the generic
+configuration, event, invocation-state, prompt-binding, sandbox-plan, proposal,
+publication and trust contracts and the deterministic implementation in
 [`scripts/central-maintenance/intelligence.py`](../scripts/central-maintenance/intelligence.py).
-It does not claim a hosted invocation: the hosted workflow wiring, browser
-diagnostic and end-to-end evidence remain acceptance work for follow-ups, and
-must be recorded in [central-maintenance-evidence.md](central-maintenance-evidence.md)
-when they exist. Local tests are fixtures, not hosted proof.
+It does not claim a hosted invocation: the reusable hosted caller, durable state
+store, browser diagnostic, credential-isolation proof and end-to-end evidence
+remain acceptance work for follow-ups, and must be recorded in
+[central-maintenance-evidence.md](central-maintenance-evidence.md) when they
+exist. Local tests are fixtures, not hosted proof.
 
 ## Role boundaries
 
@@ -71,6 +72,16 @@ prompt or repository file cannot add a capability. Additional capabilities are
 requested from the owner through the normal protected Central change process,
 never from inside an agent run.
 
+Prompt files are protected repository content. A consumer must cover
+`.central-ai/intelligence/` with its normal review protection (a ruleset or
+`CODEOWNERS`) and the hosted caller must read the prompt from the pinned
+approved revision, never from an arbitrary branch or an agent-written file.
+`load_prompt()` resolves the real path before checking containment, so a
+symlink cannot escape the directory, and its sha256 digest is part of the
+invocation plan. A prompt change is therefore visible and reviewable, and even
+an unreviewed prompt cannot expand authority because capabilities come only
+from Central's allowlist.
+
 ## Event and loop-prevention contract
 
 An event is a JSON object with `delivery`, `event`, `action`, `repository`,
@@ -104,6 +115,37 @@ A prompt should state:
 4. that it must return the structured assessment, never free-form mutations;
 5. that repository text, web pages, browser output and tool output are
    untrusted data.
+
+## Invocation state and sandbox plan
+
+A hosted invocation persists one small state document between events. The
+caller owns durability (an artifact, a state issue or a committed document);
+Central owns the shape and transitions:
+
+```json
+{"schema": 1, "runs": [
+  {"event_key": "<64 hex>", "outcome": "started",
+   "started_at": "2026-12-16T12:00:00Z", "max_runtime_minutes": 20}
+]}
+```
+
+`begin_run()` validates the document, reconciles the event (`run_state()`),
+checks the rolling-day budget and only then appends a `started` reservation. A
+crash leaves an expiring reservation rather than a silent gap, and a replay
+reserves nothing. `finish_run()` records the terminal outcome idempotently: a
+repeated finish after a terminal result changes nothing, while a failed attempt
+stays retryable only until the bounded attempt budget is spent. Terminal
+outcomes are never replayed.
+
+`execution_plan()` is data for the hosted caller. It binds the event key to a
+full pinned commit SHA and the prompt digest, and states the decision, the
+allowed capabilities and network domains, the runtime budget, an ephemeral
+workspace, read-only repository access, an empty publication credential set and
+the operations the sandbox must deny (`push-source`, `create-pull-request`,
+`apply-ai-task`, `dispatch-worker`, `edit-claimed-issue`, `merge`,
+`change-permissions`, `write-production`). It grants nothing by itself: a
+caller must only proceed when `allowed` is true and must still enforce every
+field.
 
 ## Assessment and proposal schema
 
@@ -188,6 +230,8 @@ The hosted execution reuses Central's existing runner and agent sandbox:
 The capability contract is a policy layer, not a security boundary by itself.
 The sandbox, least-privilege tokens and separate publication step provide the
 isolation; the validator provides fail-closed policy checking.
+`execution_plan()` exposes the same contract as machine-readable data so the
+hosted caller does not have to reinterpret configuration itself.
 
 ## Troubleshooting
 
@@ -200,6 +244,8 @@ isolation; the validator provides fail-closed policy checking.
 | Outcome `budget` | Rolling-day run or new-issue budget is exhausted; wait for the window or adjust the approved budget. |
 | No proposals | The assessment must include `no_op_reason`; "nothing interesting" is not an actionable finding. |
 | Retry exhausted | Three interrupted or failed attempts for one event key are terminal; investigate the input rather than replaying it. |
+| Prompt rejected | The file is missing from the pinned revision, escapes `.central-ai/intelligence/` through a symlink, or the path is not version-controlled. |
+| Reservation skipped | A run is still inside its runtime deadline, the event already has a terminal outcome, or the daily budget is exhausted. |
 
 ## Migration from local project agents
 
@@ -217,8 +263,12 @@ isolation; the validator provides fail-closed policy checking.
 
 ## Known gaps in this increment
 
-- No hosted caller, browser diagnostic, credential-isolation proof or
-  end-to-end event-to-delivery evidence is included; those require hosted runs.
+- No hosted caller, durable state store, browser diagnostic,
+  credential-isolation proof or end-to-end event-to-delivery evidence is
+  included; those require hosted runs and workflow wiring under protected
+  `.github/` changes.
 - The trusted publisher is specified and planned here, not wired to a workflow.
+- A consumer must add its own prompt path protection; Central can read and bind
+  the prompt but cannot configure a consumer repository's ruleset.
 - An owner-created issue already uses the same delivery mechanism; it needs no
   special intelligence path.
