@@ -170,7 +170,7 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
     return "trusted-evidence"
 
 
-def collect(repository, now, runner=gh, max_admissions_per_day=3, owner=OWNER):
+def collect(repository, now, runner=gh, max_admissions_per_day=None, owner=OWNER):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
@@ -264,7 +264,7 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
-        max_admissions_per_day=3, owner=OWNER):
+        max_admissions_per_day=None, owner=OWNER):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
     backlog = collect(repository, now, runner, max_admissions_per_day, owner)
@@ -286,8 +286,10 @@ def main(argv=None):
     command.add_argument("--run-url")
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
+    # Unlimited by default; an explicit cap remains available for future use.
+    configured_cap = os.environ.get("CENTRAL_MAX_ADMISSIONS_PER_DAY")
     command.add_argument("--max-admissions-per-day", type=int,
-                         default=int(os.environ.get("CENTRAL_MAX_ADMISSIONS_PER_DAY", "3")))
+                         default=int(configured_cap) if configured_cap else None)
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
