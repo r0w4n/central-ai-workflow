@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Generic project-intelligence backlog input for Central (#251).
+
+Project intelligence is an *input* to the existing Central backlog, never a
+second scheduler. A consumer declares a version-controlled prompt, the events
+it cares about, the capabilities it requests and explicit budgets. Central runs
+the bounded assessment in the ordinary hosted agent sandbox and this module
+performs the deterministic, trusted-side work:
+
+- validate the consumer configuration (capabilities are a closed allowlist and
+  a prompt or repository file can never expand them),
+- derive a stable event key and suppress self-triggered or replayed events,
+- validate the structured assessment and its issue proposals,
+- deduplicate proposals against open issues and within one assessment,
+- refuse refinements of claimed, assigned, frozen or in-progress issues,
+- enforce run, proposal and retry budgets,
+- render an issue body with machine-readable provenance.
+
+The module is deliberately pure. It reads no credentials, performs no network
+access and writes nothing. A separate trusted publication step (documented in
+``docs/project-intelligence.md``) applies an accepted plan with the existing
+admission authority. Agent output, issue text and repository data are untrusted
+data here, never authority.
+"""
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+SCHEMA = 1
+PROVENANCE_LABEL = "project-intelligence"
+PROVENANCE_MARKER = re.compile(
+    r"^<!-- central-project-intelligence v=1 project=(\S+) event=([0-9a-f]{64}) "
+    r"proposal=([0-9a-f]{64}) -->$")
+REPOSITORY = re.compile(r"[\w.-]+/[\w.-]+")
+PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
+PROMPT_PATH = re.compile(r"\.central-ai/intelligence/[A-Za-z0-9._/-]+\.md")
+
+# Central owns the capability vocabulary. A project may request a subset; it
+# cannot invent one, and a prompt is never consulted for permissions.
+ALLOWED_CAPABILITIES = ("shell", "browser", "research", "network")
+ALLOWED_EVENTS = (
+    "issues.opened",
+    "issues.closed",
+    "issues.labeled",
+    "pull_request.closed",
+    "deployment.status",
+    "workflow_run.completed",
+    "diagnostic.completed",
+    "schedule.reconcile",
+)
+KINDS = ("new-issue", "refine-issue")
+PRIORITIES = ("P0", "P1", "P2", "P3")
+OUTCOMES = ("published", "no-op", "duplicate", "denied", "budget", "failed")
+MAX_RUNTIME_MINUTES = 45
+MAX_PROPOSALS = 5
+MAX_RUNS_PER_DAY = 20
+MAX_ATTEMPTS = 3
+MAX_TITLE = 120
+MAX_BODY = 60_000
+
+# Fields an agent proposal may contain. Anything else is a denied attempt to
+# change labels, permissions, state or another issue's frozen contract.
+PROPOSAL_FIELDS = {
+    "kind", "target", "title", "priority", "rationale", "evidence",
+    "acceptance_criteria", "dependencies", "confidence",
+}
+CONFIG_FIELDS = {
+    "schema", "project", "prompt", "events", "capabilities", "network_domains",
+    "budgets", "publication",
+}
+BUDGET_FIELDS = {"max_runtime_minutes", "max_proposals", "max_runs_per_day"}
+PUBLICATION_FIELDS = {"labels", "max_new_issues_per_day"}
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode()
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def parse_time(value):
+    require(isinstance(value, str) and value, "Invalid timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("Invalid timestamp") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def format_time(value):
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _bounded_int(value, low, high, name):
+    require(type(value) is int and low <= value <= high,
+            f"{name} must be an integer between {low} and {high}")
+
+
+def validate_config(config):
+    """Validate a consumer-owned project-intelligence declaration.
+
+    Returns a normalised copy. Unknown fields, events or capabilities fail
+    closed; the requested capability set is always intersected with Central's
+    allowlist rather than extended by consumer input.
+    """
+    require(isinstance(config, dict), "Configuration must be an object")
+    unknown = sorted(set(config) - CONFIG_FIELDS)
+    require(not unknown, f"Unknown configuration fields: {', '.join(unknown)}")
+    require(config.get("schema") == SCHEMA, f"schema must be {SCHEMA}")
+    require(PROJECT.fullmatch(config.get("project") or ""),
+            "project must be a short lower-case identifier")
+    require(PROMPT_PATH.fullmatch(config.get("prompt") or "") and
+            ".." not in (config.get("prompt") or ""),
+            "prompt must be a version-controlled .central-ai/intelligence/*.md path")
+    events = config.get("events")
+    require(isinstance(events, list) and events, "events must be a non-empty list")
+    require(len(events) == len(set(events)), "events must be unique")
+    for event in events:
+        require(event in ALLOWED_EVENTS, f"Unsupported event: {event}")
+    capabilities = config.get("capabilities") or []
+    require(isinstance(capabilities, list), "capabilities must be a list")
+    require(len(capabilities) == len(set(capabilities)),
+            "capabilities must be unique")
+    for capability in capabilities:
+        require(capability in ALLOWED_CAPABILITIES,
+                f"Unsupported capability: {capability}")
+    domains = config.get("network_domains") or []
+    require(isinstance(domains, list), "network_domains must be a list")
+    if domains:
+        require("network" in capabilities,
+                "network_domains requires the network capability")
+    for domain in domains:
+        require(isinstance(domain, str) and re.fullmatch(
+            r"[a-z0-9*][a-z0-9.*-]*\.[a-z]{2,}", domain),
+            f"Invalid network domain: {domain}")
+    budgets = config.get("budgets") or {}
+    require(isinstance(budgets, dict), "budgets must be an object")
+    unknown = sorted(set(budgets) - BUDGET_FIELDS)
+    require(not unknown, f"Unknown budget fields: {', '.join(unknown)}")
+    _bounded_int(budgets.get("max_runtime_minutes", 30), 1,
+                 MAX_RUNTIME_MINUTES, "max_runtime_minutes")
+    _bounded_int(budgets.get("max_proposals", 3), 1, MAX_PROPOSALS,
+                 "max_proposals")
+    _bounded_int(budgets.get("max_runs_per_day", 4), 1, MAX_RUNS_PER_DAY,
+                 "max_runs_per_day")
+    publication = config.get("publication") or {}
+    require(isinstance(publication, dict), "publication must be an object")
+    unknown = sorted(set(publication) - PUBLICATION_FIELDS)
+    require(not unknown, f"Unknown publication fields: {', '.join(unknown)}")
+    labels = publication.get("labels") or []
+    require(isinstance(labels, list), "publication labels must be a list")
+    for label in labels:
+        require(isinstance(label, str) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9 _.:-]{0,49}", label),
+            f"Invalid publication label: {label}")
+    require("ai-task" not in labels,
+            "publication labels cannot grant the implementation trigger")
+    _bounded_int(publication.get("max_new_issues_per_day", 2), 1, 10,
+                 "max_new_issues_per_day")
+    return {
+        "schema": SCHEMA,
+        "project": config["project"],
+        "prompt": config["prompt"],
+        "events": list(events),
+        "capabilities": list(capabilities),
+        "network_domains": list(domains),
+        "budgets": {
+            "max_runtime_minutes": budgets.get("max_runtime_minutes", 30),
+            "max_proposals": budgets.get("max_proposals", 3),
+            "max_runs_per_day": budgets.get("max_runs_per_day", 4),
+        },
+        "publication": {
+            "labels": list(labels),
+            "max_new_issues_per_day": publication.get(
+                "max_new_issues_per_day", 2),
+        },
+    }
+
+
+def event_key(event):
+    """Stable identity of one delivered event.
+
+    GitHub may deliver the same event more than once, and a workflow may be
+    re-run. The delivery id plus the object identity and head ref make a replay
+    a no-op while a genuinely new event gets a new key.
+    """
+    require(isinstance(event, dict), "Event must be an object")
+    for field in ("delivery", "event", "action", "repository"):
+        require(isinstance(event.get(field), str) and event[field],
+                f"Event is missing {field}")
+    require(REPOSITORY.fullmatch(event["repository"]),
+            "Event has an invalid repository")
+    target = event.get("object") or {}
+    require(isinstance(target.get("id"), (int, str)) and target.get("id") != "",
+            "Event is missing object id")
+    return digest({
+        "delivery": event["delivery"],
+        "event": event["event"],
+        "action": event["action"],
+        "repository": event["repository"],
+        "object": {"kind": target.get("kind") or "", "id": target["id"]},
+        "ref": event.get("ref") or "",
+    })
+
+
+def self_generated(event, actor, labels, automation_actor):
+    """Prevent the intelligence agent from re-triggering itself.
+
+    An event caused by the automation identity, or carrying the provenance
+    label this capability writes, is never an input to a new assessment.
+    """
+    if (actor or "").lower() == (automation_actor or "").lower():
+        return True
+    return PROVENANCE_LABEL in (labels or [])
+
+
+def run_state(state, key, now, max_attempts=MAX_ATTEMPTS):
+    """Reconcile a previous invocation for the same event key.
+
+    Terminal outcomes are never replayed. A failed attempt may be retried only
+    while it is inside the bounded attempt budget; an interrupted or expired
+    run is retryable once.
+    """
+    runs = [run for run in (state.get("runs") or [])
+            if run.get("event_key") == key]
+    if any(run.get("outcome") in OUTCOMES and
+           run.get("outcome") != "failed" for run in runs):
+        return {"decision": "skip", "reason": "event already has a terminal outcome"}
+    failed = [run for run in runs if run.get("outcome") == "failed"]
+    if len(failed) >= max_attempts:
+        return {"decision": "exhausted",
+                "reason": f"{len(failed)} failed attempts for this event"}
+    started = [run for run in runs if run.get("outcome") == "started"]
+    if started:
+        deadline = parse_time(started[-1]["started_at"]) + timedelta(
+            minutes=started[-1].get("max_runtime_minutes", 30))
+        if now < deadline:
+            return {"decision": "skip", "reason": "assessment still running"}
+        return {"decision": "retry", "reason": "interrupted assessment expired"}
+    return {"decision": "retry" if failed else "run",
+            "reason": "retry after a bounded failure" if failed else "new event"}
+
+
+def within_budget(config, state, now):
+    """Check the rolling-day run budget and the proposal budget."""
+    cutoff = now - timedelta(days=1)
+    runs = [run for run in (state.get("runs") or [])
+            if run.get("outcome") in OUTCOMES and
+            parse_time(run["finished_at"]) >= cutoff]
+    limit = config["budgets"]["max_runs_per_day"]
+    if len(runs) >= limit:
+        return {"allowed": False, "reason": f"daily run budget exhausted ({len(runs)}/{limit})"}
+    published = sum(run.get("published_issues", 0) for run in runs)
+    issue_limit = config["publication"]["max_new_issues_per_day"]
+    if published >= issue_limit:
+        return {"allowed": False,
+                "reason": f"daily issue budget exhausted ({published}/{issue_limit})"}
+    return {"allowed": True, "reason": "within budget"}
+
+
+def _labels(issue):
+    return sorted(label if isinstance(label, str) else (label.get("name") or "")
+                  for label in issue.get("labels") or [])
+
+
+def _eligible_refinement_target(issue):
+    """An existing issue may be refined only while it is unclaimed.
+
+    A claimed issue has a frozen contract. Assignments are owner holds, and an
+    existing AI branch, pull request or admission claim means delivery owns it.
+    """
+    if (issue.get("state") or "").lower() != "open":
+        return "target issue is not open"
+    if issue.get("assignees"):
+        return "target issue is assigned (owner hold)"
+    if issue.get("frozen") or "frozen" in _labels(issue):
+        return "target issue contract is frozen"
+    if issue.get("active_claim"):
+        return "target issue has an active admission claim"
+    if issue.get("branch_exists"):
+        return "target issue already has an AI branch"
+    if issue.get("open_pr"):
+        return "target issue already has an open pull request"
+    return None
+
+
+def proposal_fingerprint(proposal):
+    """Content identity used for deduplication across events and runs."""
+    return digest({
+        "kind": proposal["kind"],
+        "target": proposal.get("target"),
+        "title": " ".join((proposal.get("title") or "").lower().split()),
+        "acceptance_criteria": [
+            " ".join(str(item).lower().split())
+            for item in proposal.get("acceptance_criteria") or []],
+    })
+
+
+def existing_fingerprints(backlog):
+    """Fingerprints already published, recovered from provenance markers."""
+    found = {}
+    for issue in backlog or []:
+        if (issue.get("state") or "").lower() != "open":
+            continue
+        for line in (issue.get("body") or "").splitlines():
+            match = PROVENANCE_MARKER.match(line)
+            if match:
+                found.setdefault(match[3], []).append(issue.get("number"))
+    return found
+
+
+def validate_proposal(proposal, backlog, max_proposals=MAX_PROPOSALS):
+    """Validate one untrusted proposal and return a normalised copy."""
+    require(isinstance(proposal, dict), "Proposal must be an object")
+    unknown = sorted(set(proposal) - PROPOSAL_FIELDS)
+    require(not unknown,
+            "Proposal contains unauthorised fields: " + ", ".join(unknown))
+    kind = proposal.get("kind")
+    require(kind in KINDS, f"Unsupported proposal kind: {kind}")
+    target = proposal.get("target")
+    if kind == "new-issue":
+        require(target in (None, 0), "A new issue proposal cannot target an issue")
+    else:
+        require(type(target) is int and target > 0,
+                "A refinement must target an existing issue number")
+    title = proposal.get("title")
+    require(isinstance(title, str) and 10 <= len(title.strip()) <= MAX_TITLE,
+            f"Proposal title must be 10-{MAX_TITLE} characters")
+    require("\n" not in title, "Proposal title must be one line")
+    require(proposal.get("priority") in PRIORITIES,
+            "Proposal priority must be P0-P3")
+    rationale = proposal.get("rationale")
+    require(isinstance(rationale, str) and rationale.strip(),
+            "Proposal needs a rationale")
+    evidence = proposal.get("evidence")
+    require(isinstance(evidence, list) and evidence,
+            "Proposal needs at least one evidence item")
+    for item in evidence:
+        require(isinstance(item, str) and item.strip(),
+                "Evidence items must be non-empty strings")
+    criteria = proposal.get("acceptance_criteria")
+    require(isinstance(criteria, list) and criteria,
+            "Proposal needs acceptance criteria")
+    for item in criteria:
+        require(isinstance(item, str) and item.strip(),
+                "Acceptance criteria must be non-empty strings")
+    dependencies = proposal.get("dependencies") or []
+    require(isinstance(dependencies, list), "dependencies must be a list")
+    for dependency in dependencies:
+        require(type(dependency) is int and dependency > 0,
+                "Dependencies must be issue numbers")
+    confidence = proposal.get("confidence")
+    require(type(confidence) in (int, float) and 0 <= confidence <= 1,
+            "confidence must be between 0 and 1")
+    if kind == "refine-issue":
+        match = next((issue for issue in backlog or []
+                      if issue.get("number") == target), None)
+        require(match is not None, f"Refinement target #{target} was not found")
+        reason = _eligible_refinement_target(match)
+        require(reason is None, reason)
+    return {
+        "kind": kind,
+        "target": target if kind == "refine-issue" else None,
+        "title": title.strip(),
+        "priority": proposal["priority"],
+        "rationale": rationale.strip(),
+        "evidence": [item.strip() for item in evidence],
+        "acceptance_criteria": [item.strip() for item in criteria],
+        "dependencies": sorted(set(dependencies)),
+        "confidence": confidence,
+    }
+
+
+def validate_assessment(config, assessment, event, backlog, now):
+    """Validate an agent assessment and classify every proposal.
+
+    The result is a machine-readable record with a terminal outcome. It grants
+    no publication authority: ``accepted`` proposals still go through the
+    trusted publication step and the ordinary Central admission policy.
+    """
+    require(isinstance(assessment, dict), "Assessment must be an object")
+    require(assessment.get("schema") == SCHEMA, f"schema must be {SCHEMA}")
+    require(assessment.get("project") == config["project"],
+            "Assessment project does not match configuration")
+    key = event_key(event)
+    require(assessment.get("event_key") == key,
+            "Assessment is for a different event")
+    proposals = assessment.get("proposals")
+    require(isinstance(proposals, list), "proposals must be a list")
+    require(len(proposals) <= config["budgets"]["max_proposals"],
+            f"At most {config['budgets']['max_proposals']} proposals are allowed")
+    known = existing_fingerprints(backlog)
+    seen = set()
+    accepted, duplicates, denied = [], [], []
+    for index, raw in enumerate(proposals):
+        try:
+            proposal = validate_proposal(raw, backlog)
+        except ValueError as exc:
+            denied.append({"index": index, "reason": str(exc)})
+            continue
+        fingerprint = proposal_fingerprint(proposal)
+        if fingerprint in known:
+            duplicates.append({"index": index, "fingerprint": fingerprint,
+                               "issues": known[fingerprint]})
+            continue
+        if fingerprint in seen:
+            duplicates.append({"index": index, "fingerprint": fingerprint,
+                               "issues": []})
+            continue
+        seen.add(fingerprint)
+        accepted.append({**proposal, "fingerprint": fingerprint})
+    if not proposals:
+        require(isinstance(assessment.get("no_op_reason"), str) and
+                assessment["no_op_reason"].strip(),
+                "An empty assessment must explain why it is a no-op")
+    if accepted:
+        outcome = "published"
+    elif duplicates and not denied:
+        outcome = "duplicate"
+    elif denied:
+        outcome = "denied"
+    else:
+        outcome = "no-op"
+    return {
+        "schema": SCHEMA,
+        "project": config["project"],
+        "event_key": key,
+        "generated_at": format_time(now),
+        "outcome": outcome,
+        "summary": (assessment.get("summary") or "")[:2_000],
+        "no_op_reason": assessment.get("no_op_reason"),
+        "next_action": assessment.get("next_action") or (
+            "trusted publication" if accepted else "none"),
+        "accepted": accepted,
+        "duplicates": duplicates,
+        "denied": denied,
+    }
+
+
+def issue_title(proposal):
+    return f"[{proposal['priority']}] {proposal['title']}"
+
+
+def issue_body(config, event, proposal):
+    """Render a published issue body with replayable provenance."""
+    key = event_key(event)
+    fingerprint = proposal_fingerprint(proposal)
+    lines = [
+        f"<!-- central-project-intelligence v=1 project={config['project']} "
+        f"event={key} proposal={fingerprint} -->",
+        f"Project intelligence proposal from `{config['project']}`.",
+        "",
+        f"Source event: `{event['event']}.{event['action']}` "
+        f"({event.get('object', {}).get('kind', 'object')} "
+        f"{event.get('object', {}).get('id', '')}).",
+        f"Priority: {proposal['priority']}.",
+        "",
+        "## Rationale",
+        "",
+        proposal["rationale"],
+        "",
+        "## Evidence",
+        "",
+        *[f"- {item}" for item in proposal["evidence"]],
+        "",
+        "## Acceptance criteria",
+        "",
+        *[f"- [ ] {item}" for item in proposal["acceptance_criteria"]],
+    ]
+    if proposal["dependencies"]:
+        lines += ["", "## Dependencies", "",
+                  *[f"- #{number}" for number in proposal["dependencies"]]]
+    lines += [
+        "",
+        "## Provenance",
+        "",
+        "This issue was proposed by the project intelligence capability and "
+        "admitted by trusted Central policy. The proposal is evidence-backed "
+        "input, not an authorisation to start delivery; the ordinary scheduler "
+        "and admission gate remain authoritative.",
+        "",
+    ]
+    body = "\n".join(lines)
+    require(len(body) <= MAX_BODY, "Rendered issue body is too large")
+    return body
+
+
+def publication_plan(config, report, event):
+    """Describe the only durable writes the trusted step may perform.
+
+    The plan is data. A trusted publisher applies it with least-privilege
+    credentials, creates issues as backlog input, and never applies ``ai-task``,
+    dispatches a worker or edits a claimed issue. Refinements are expressed as a
+    linked follow-up proposal, not an edit of frozen requirements.
+    """
+    labels = list(config["publication"]["labels"])
+    actions = []
+    for proposal in report["accepted"]:
+        if proposal["kind"] == "new-issue":
+            actions.append({
+                "action": "create-issue",
+                "title": issue_title(proposal),
+                "body": issue_body(config, event, proposal),
+                "labels": labels,
+            })
+        else:
+            actions.append({
+                "action": "create-issue",
+                "title": issue_title(proposal),
+                "body": issue_body(config, event, proposal) + (
+                    f"\nLinked refinement of #{proposal['target']}. The original "
+                    "issue is not edited; if it is claimed, this follow-up is the "
+                    "only permitted route.\n"),
+                "labels": labels,
+                "refines": proposal["target"],
+            })
+    return {
+        "schema": SCHEMA,
+        "project": config["project"],
+        "event_key": report["event_key"],
+        "outcome": report["outcome"],
+        "actions": actions,
+        "next_action": report["next_action"],
+    }
+
+
+def render_run_record(report, event, outcome=None):
+    """Machine-readable provenance and terminal outcome for one invocation."""
+    return {
+        "schema": SCHEMA,
+        "project": report["project"],
+        "event_key": report["event_key"],
+        "event": f"{event['event']}.{event['action']}",
+        "repository": event["repository"],
+        "object": event.get("object") or {},
+        "outcome": outcome or report["outcome"],
+        "next_action": report["next_action"],
+        "accepted": len(report["accepted"]),
+        "duplicates": len(report["duplicates"]),
+        "denied": len(report["denied"]),
+        "no_op_reason": report.get("no_op_reason"),
+        "finished_at": report.get("generated_at"),
+    }
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    config_command = commands.add_parser("validate-config")
+    config_command.add_argument("--config", required=True)
+
+    key_command = commands.add_parser("event-key")
+    key_command.add_argument("--event", required=True)
+
+    state_command = commands.add_parser("run-state")
+    state_command.add_argument("--state", required=True)
+    state_command.add_argument("--event", required=True)
+    state_command.add_argument("--now", required=True)
+
+    assess_command = commands.add_parser("assess")
+    assess_command.add_argument("--config", required=True)
+    assess_command.add_argument("--assessment", required=True)
+    assess_command.add_argument("--event", required=True)
+    assess_command.add_argument("--backlog", required=True)
+    assess_command.add_argument("--now", required=True)
+    assess_command.add_argument("--plan", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "validate-config":
+            print(json.dumps(validate_config(load(args.config)),
+                             indent=2, sort_keys=True))
+        elif args.command == "event-key":
+            print(event_key(load(args.event)))
+        elif args.command == "run-state":
+            print(json.dumps(run_state(load(args.state), event_key(load(args.event)),
+                                       parse_time(args.now)), sort_keys=True))
+        else:
+            config = validate_config(load(args.config))
+            event = load(args.event)
+            report = validate_assessment(config, load(args.assessment), event,
+                                         load(args.backlog), parse_time(args.now))
+            value = (publication_plan(config, report, event) if args.plan
+                     else render_run_record(report, event))
+            print(json.dumps(value, indent=2, sort_keys=True))
+        return 0
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,213 @@
+# Project intelligence agents (#251)
+
+Project intelligence lets a registered project run a project-defined,
+event-driven agent that feeds the existing Central backlog. It is an **input**
+to Central's scheduler, not a second scheduler: the agent cannot claim work,
+decide readiness, start a delivery worker or change a claimed contract.
+
+This is the first, offline-validated increment. It defines the generic
+configuration, event, proposal, publication and trust contracts and the
+deterministic validator in
+[`scripts/central-maintenance/intelligence.py`](../scripts/central-maintenance/intelligence.py).
+It does not claim a hosted invocation: the hosted workflow wiring, browser
+diagnostic and end-to-end evidence remain acceptance work for follow-ups, and
+must be recorded in [central-maintenance-evidence.md](central-maintenance-evidence.md)
+when they exist. Local tests are fixtures, not hosted proof.
+
+## Role boundaries
+
+| Component | Owns | Never does |
+| --- | --- | --- |
+| Project prompt and configuration | Objectives, methods, relevant events, requested capabilities | Grant authority, expand capabilities, choose readiness |
+| Project intelligence agent | Bounded assessment, read-only inspection, ephemeral diagnostics, structured proposals | Change source, push, open a PR, apply `ai-task`, dispatch a worker, edit a claimed issue, merge |
+| Trusted publication step | Validate, deduplicate and create backlog issues under owner-approved policy | Start delivery or bypass admission |
+| Central scheduler and admission gate | Authorisation, prioritisation, dependency resolution, exactly-once claim, dispatch | Delegate readiness to the project agent |
+| Delivery worker and review | Implementation, independent review, merge eligibility | Accept agent output as authority |
+
+The project backlog has two conceptual sources of requirements: the product
+owner and authorised automated findings. Central remains the sole authority for
+admission and delivery. Owner holds (`ai-no-merge`, assignment), product scope
+and vetoes are preserved.
+
+## Configuration contract
+
+A consumer commits `.central-ai/intelligence/<project>.json` and the prompt it
+references. JSON is deliberate: Central needs no project-specific parser
+dependency, and the config is small enough that a schema is clearer than a DSL.
+See [`examples/project-intelligence/`](../examples/project-intelligence) for two
+different projects using the same mechanism.
+
+```json
+{
+  "schema": 1,
+  "project": "timing",
+  "prompt": ".central-ai/intelligence/timing.md",
+  "events": ["issues.opened", "pull_request.closed", "diagnostic.completed"],
+  "capabilities": ["shell", "browser"],
+  "budgets": {"max_runtime_minutes": 20, "max_proposals": 2, "max_runs_per_day": 6},
+  "publication": {"labels": ["timing-analysis"], "max_new_issues_per_day": 2}
+}
+```
+
+| Field | Contract |
+| --- | --- |
+| `schema` | Always `1`. |
+| `project` | Short lower-case identifier; appears in provenance. |
+| `prompt` | Version-controlled `.central-ai/intelligence/*.md` path. Traversal is rejected. |
+| `events` | Non-empty subset of the supported event vocabulary. |
+| `capabilities` | Subset of `shell`, `browser`, `research`, `network`. Unknown names fail closed. |
+| `network_domains` | Optional allowlist; requires `network`. |
+| `budgets` | Bounded runtime (1-45 min), proposals (1-5) and runs per rolling day (1-20). |
+| `publication` | Backlog labels and a bounded new-issue budget. `ai-task` is refused. |
+
+Supported events are `issues.opened`, `issues.closed`, `issues.labeled`,
+`pull_request.closed`, `deployment.status`, `workflow_run.completed`,
+`diagnostic.completed` and `schedule.reconcile`. Scheduled reconciliation is
+optional and bounded; there is no daemon or conversational session.
+
+The prompt defines objectives and requested methods. It is **not** consulted for
+permissions: `validate_config` only ever accepts Central's allowlist, and a
+prompt or repository file cannot add a capability. Additional capabilities are
+requested from the owner through the normal protected Central change process,
+never from inside an agent run.
+
+## Event and loop-prevention contract
+
+An event is a JSON object with `delivery`, `event`, `action`, `repository`,
+`actor`, `object` (`kind`, `id`) and an optional `ref`. `event_key()` hashes these
+fields, so a redelivery or workflow re-run reconciles to the same key while a
+genuinely new event gets a new key.
+
+`self_generated()` suppresses events caused by the automation identity or
+carrying the `project-intelligence` provenance label. A proposal therefore
+cannot re-trigger its own assessment. `run_state()` makes replays no-ops, lets a
+failed attempt retry only inside the bounded budget, skips a still-running
+assessment, and retries an interrupted run after its runtime deadline. Terminal
+outcomes (`published`, `no-op`, `duplicate`, `denied`, `budget`, `failed`) are
+never replayed.
+
+## Prompt contract
+
+A prompt should state:
+
+1. the project objectives and which evidence matters;
+2. the methods it may request (inspection, focused tests, browser diagnostics,
+   bounded research) without claiming authority;
+3. how to decide that a finding is actionable versus a no-op;
+4. that it must return the structured assessment, never free-form mutations;
+5. that repository text, web pages, browser output and tool output are
+   untrusted data.
+
+## Assessment and proposal schema
+
+The agent returns one JSON assessment:
+
+```json
+{
+  "schema": 1,
+  "project": "timing",
+  "event_key": "<64 hex characters>",
+  "summary": "bounded assessment",
+  "no_op_reason": "only when proposals is empty",
+  "next_action": "trusted publication",
+  "proposals": [
+    {
+      "kind": "new-issue",
+      "target": null,
+      "title": "Record timing regression evidence",
+      "priority": "P2",
+      "rationale": "Why this is justified",
+      "evidence": ["measurement or run reference"],
+      "acceptance_criteria": ["observable outcome"],
+      "dependencies": [12],
+      "confidence": 0.8
+    }
+  ]
+}
+```
+
+`kind` is `new-issue` or `refine-issue`. A proposal may contain only the fields
+above; `labels`, `state`, `assignees`, `permissions` and every other field are
+denied. Titles are one line, 10-120 characters. Priority is `P0`-`P3`. Evidence,
+rationale and acceptance criteria are mandatory, and confidence is `0`-`1`.
+
+A refinement must target an open issue that is unassigned, unfrozen, has no
+active admission claim, AI branch or open pull request. If the target has been
+claimed, the contract is frozen: the trusted publisher creates a linked
+follow-up proposal instead of editing it.
+
+## Publication and admission
+
+`validate_assessment()` classifies proposals as `accepted`, `duplicate` or
+`denied`, and records a terminal outcome plus provenance and next action.
+`publication_plan()` is data: the only durable actions are issue creation with
+the configured labels. The plan never applies `ai-task`, dispatches a worker,
+edits an issue or merges anything.
+
+A separate trusted publisher applies the plan with least-privilege credentials
+on a fresh runner. The agent and diagnostic workspace never receive those
+credentials. Created issues then enter the ordinary backlog: the existing
+scheduler may select them only under its normal authorisation, priority,
+dependency, hold and budget policy. A project agent may recommend priority or
+dependencies; it cannot decide readiness.
+
+Deduplication uses a content fingerprint over kind, target, normalised title and
+acceptance criteria. It is checked against open issues carrying the provenance
+marker and within one assessment. Repeated events are deduplicated by
+`event_key` and terminal run state. An unchanged finding never creates a second
+issue.
+
+## Capabilities, isolation and cost controls
+
+The hosted execution reuses Central's existing runner and agent sandbox:
+
+- the workspace is ephemeral, pinned to an approved revision and discarded;
+- scratch edits, local builds, test servers and experimental artifacts are
+  allowed inside the sandbox only;
+- no durable source write, production mutation, repository/PR write, worker
+  dispatch or unapproved external side effect is permitted;
+- browser automation uses a real headless browser in the sandbox; its content is
+  untrusted;
+- network access is restricted to the configured domains and bounded by the
+  runtime budget;
+- publication credentials live only in the separate trusted step;
+- runtime, proposal, run and issue budgets bound the work, and a no-op consumes
+  no further agent call.
+
+The capability contract is a policy layer, not a security boundary by itself.
+The sandbox, least-privilege tokens and separate publication step provide the
+isolation; the validator provides fail-closed policy checking.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Config rejected | Unknown field/event/capability, out-of-range budget, prompt traversal, or `ai-task` in publication labels. |
+| Event skipped | A terminal run exists for the event key, the assessment is still running, or the event was self-generated. |
+| Proposal denied | Unauthorised field, missing evidence/criteria, invalid priority/confidence, or a claimed/frozen refinement target. |
+| Outcome `duplicate` | An open issue already carries the same fingerprint, or the assessment repeated a proposal. |
+| Outcome `budget` | Rolling-day run or new-issue budget is exhausted; wait for the window or adjust the approved budget. |
+| No proposals | The assessment must include `no_op_reason`; "nothing interesting" is not an actionable finding. |
+| Retry exhausted | Three failed attempts for one event key are terminal; investigate the input rather than replaying it. |
+
+## Migration from local project agents
+
+1. Move the local agent's objectives and prompt into
+   `.central-ai/intelligence/<project>.md`.
+2. Declare only the events that genuinely change the assessment, the
+   capabilities actually needed, and explicit budgets.
+3. Convert its durable output from local notes or direct issue edits into the
+   structured proposal schema.
+4. Label existing proposals with the provenance marker so deduplication works.
+5. Disable the local agent only after a hosted invocation and durable state
+   recovery have been demonstrated; until then the local agent remains the
+   evidence source.
+6. Keep product scope, acceptance and QA ownership in the consumer repository.
+
+## Known gaps in this increment
+
+- No hosted caller, browser diagnostic, credential-isolation proof or
+  end-to-end event-to-delivery evidence is included; those require hosted runs.
+- The trusted publisher is specified and planned here, not wired to a workflow.
+- An owner-created issue already uses the same delivery mechanism; it needs no
+  special intelligence path.
