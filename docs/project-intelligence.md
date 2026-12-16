@@ -254,6 +254,30 @@ isolation; the validator provides fail-closed policy checking.
 `execution_plan()` exposes the same contract as machine-readable data so the
 hosted caller does not have to reinterpret configuration itself.
 
+## Operational validation status (#379)
+
+Issue #379 separates implementation acceptance (#339, commit `acccdef`) from
+hosted operational validation. A demonstration counts only when it is real
+hosted execution in a consumer repository. The unit tests in
+[`tests/test_central_maintenance_intelligence.py`](../tests/test_central_maintenance_intelligence.py)
+are fixtures and never upgrade a demonstration, however comprehensive they are.
+
+| Required hosted demonstration | Evidence that would establish it | Current outcome |
+| --- | --- | --- |
+| At least one real event-triggered invocation, distinguished from synthetic fixtures | A consumer event delivery starts a hosted intelligence run: run URL, delivery id and derived event key | **FAIL - not demonstrated.** No hosted caller is wired, so no such run exists. |
+| Durable state recovery across invocations | Hosted runs sharing a persisted state document: a replay is a no-op, an interrupted reservation retries only after its deadline, and a terminal outcome is not replayed | **FAIL - not demonstrated.** The transitions are implemented and tested with a state file, but no hosted invocation used a durable store. |
+| Read-only repository inspection and ephemeral diagnostics | A hosted run reads the pinned revision, runs a bounded diagnostic in the ephemeral workspace and discards it, with the log and plan showing no durable write | **FAIL - not demonstrated.** |
+| Full cycle: event -> analysis/diagnostic -> evidence-backed proposal -> trusted backlog publication/admission -> Central delivery | One linked chain from a hosted event to a published issue and then to Central admission and delivery, with run, issue and PR URLs for every link | **FAIL - not demonstrated.** The trusted publisher is specified but not wired to a workflow. |
+| Scope limits and credential isolation hold (no privileged writes from the agent; deduplicated proposals; bounded runs) | Hosted logs or artifacts showing the assessment step holds no publication credential, denies the listed operations, deduplicates a repeated proposal and stops at its runtime, run and issue budgets | **FAIL - not demonstrated.** Only the offline policy contract and its tests exist. |
+
+Outcome: none of the required demonstrations has passed, so **#251's capability
+cannot be declared complete**. The implementation contract is accepted;
+operational validation is still open. This record adds no infrastructure and
+changes no workflow, protection or credential configuration. When hosted
+evidence exists, record the exact candidate revision and run links in
+[central-maintenance-evidence.md](central-maintenance-evidence.md) and update a
+row only then.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -288,7 +312,9 @@ hosted caller does not have to reinterpret configuration itself.
   credential-isolation proof or end-to-end event-to-delivery evidence is
   included; those require hosted runs and workflow wiring under protected
   `.github/` changes. The durable state transition and prompt-protection
-  verification exist as deterministic contracts only.
+  verification exist as deterministic contracts only. The per-demonstration
+  outcome is recorded in [Operational validation status](#operational-validation-status-379)
+  and remains incomplete.
 - The trusted publisher is specified and planned here, not wired to a workflow.
 - A consumer must add its own prompt path protection and supply its patterns to
   `verify_prompt_protection()`; Central can verify coverage but cannot configure
