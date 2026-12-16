@@ -87,6 +87,7 @@ jobs:
       review_router: central-ai-review.yml
       handover_recovery: true
       publish_native_statuses: true
+      completion_policy: merge
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
