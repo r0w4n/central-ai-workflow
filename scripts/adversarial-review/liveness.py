@@ -193,7 +193,11 @@ def progress_time(command_at, comments, runs):
             stamp = run_time(run)
             if stamp:
                 stamps.append(stamp)
-    failures = sorted((r for r in runs if run_failed(r)),
+    # A success whose every job was skipped is not progress and is not a new
+    # failure either. Counting it here would stamp its time as the head of a
+    # failure streak, so a stream of no-op sync-triggered runs could keep a
+    # genuinely stalled delivery looking fresh.
+    failures = sorted((r for r in runs if run_failed(r) and not run_skipped(r)),
                       key=lambda r: run_time(r) or command_at or datetime.min.replace(
                           tzinfo=timezone.utc))
     if failures:
