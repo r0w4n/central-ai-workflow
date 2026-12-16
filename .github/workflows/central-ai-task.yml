@@ -57,6 +57,14 @@ on:
         description: Trusted admission comment ID for an autonomous maintenance dispatch
         required: false
         type: string
+      proposal_paths:
+        description: Exact workflow filenames for an owner-dispatched inert protected proposal
+        required: false
+        type: string
+      apply_proposal:
+        description: Owner approval comment ID applying a presented protected proposal
+        required: false
+        type: string
       conflict_head:
         description: Exact PR head for a confirmed sync conflict
         required: false
@@ -97,6 +105,8 @@ jobs:
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       remediation_run_id: ${{ inputs.remediation_run_id || '' }}
       admission_comment_id: ${{ inputs.admission_comment_id || '' }}
+      proposal_paths: ${{ inputs.proposal_paths || '' }}
+      apply_proposal: ${{ inputs.apply_proposal || '' }}
       conflict_head: ${{ inputs.conflict_head || '' }}
       conflict_base: ${{ inputs.conflict_base || '' }}
       caller_workflow: central-ai-task.yml
