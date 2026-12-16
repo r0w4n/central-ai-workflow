@@ -17,10 +17,12 @@ import itertools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import time
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 STATE_VERSION = 1
 MAX_STATE_BYTES = 200_000
@@ -846,6 +848,613 @@ def reconcile(args):
     return commit_records(args, incoming)
 
 
+# --- Read-only delivery diagnosis -------------------------------------------
+
+DIAG_SCHEMA = 1
+MAX_DIAG_BYTES = 512_000
+MAX_RETAINED_BYTES = 2_000_000
+DEFAULT_RETENTION_DAYS = 30
+MAX_DIAG_TRANSITIONS = 80
+MAX_DIAG_FAILURES = 20
+MAX_DIAG_LINKS = 40
+TARGET_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)")
+EVIDENCE_URL_RE = re.compile(r"https://(?:github\.com|api\.github\.com)/[A-Za-z0-9_.\-/]+")
+PRIVATE_PATTERNS = (
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+     "[redacted-token]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[redacted-key]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted-key]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [redacted]"),
+    (re.compile(r"(?i)\b(token|secret|password|authorization)\s*[:=]\s*\S+"),
+     r"\1=[redacted]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+     "[redacted-email]"),
+)
+KNOWN_CAUSES = ("owner-hold", "human-veto", "checks", "review", "timeout", "cancelled",
+                "conflict", "signature", "base", "publication", "validation",
+                "permission", "capacity", "queue", "merge")
+
+
+def redact(value, limit=MAX_REASON):
+    """Bounded single-line text with credentials and addresses removed."""
+    text = clean(value, max(limit * 4, limit))
+    for pattern, replacement in PRIVATE_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text.replace("@", "[at]")[:limit]
+
+
+def safe_evidence_url(value):
+    if not isinstance(value, str):
+        return ""
+    url = value.strip().split("#", 1)[0].split("?", 1)[0]
+    return url[:300] if EVIDENCE_URL_RE.fullmatch(url) else ""
+
+
+def parse_target(value=None, repo=None, kind=None, number=None):
+    """Accept an issue/PR URL or an explicit repository and number."""
+    if value:
+        match = TARGET_RE.fullmatch(clean(value, 300))
+        if match:
+            return {"repository": match[1],
+                    "kind": "issue" if match[2] == "issues" else "pr",
+                    "number": int(match[3])}
+        raise ValueError("Expected a GitHub issue or pull request URL")
+    if (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            and kind in ("issue", "pr") and type(number) is int and number > 0):
+        return {"repository": repo, "kind": kind, "number": number}
+    raise ValueError("Provide an issue/PR URL or --repo with --pr/--issue")
+
+
+def trusted_comment(comment):
+    user = comment.get("user") or {}
+    body = comment.get("body")
+    return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
+            and isinstance(body, str) and body.startswith("<!-- central-ai-"))
+
+
+def owner_comment(comment):
+    user = comment.get("user") or {}
+    return (user.get("type") in ("User", "Organization")
+            and user.get("login") not in (None, "github-actions[bot]")
+            and isinstance(comment.get("body"), str))
+
+
+def marker_facts(comments):
+    """Structured lifecycle facts from trusted markers only; no raw bodies."""
+    facts = {"revisions": [], "remediations": [], "merge_declined": [],
+             "merge_deferred": [], "reviews": [], "recovery_escalated": 0,
+             "chain_status": []}
+    seen = set()
+    for comment in comments:
+        if not trusted_comment(comment):
+            continue
+        body = comment["body"]
+        if body in seen:
+            continue
+        seen.add(body)
+        line = body.partition("\n")[0]
+        url = safe_evidence_url(comment.get("html_url"))
+        match = re.fullmatch(
+            r"<!-- central-ai-revision comment=(\d+) status=([a-z-]+) run=(\d+) -->", line)
+        if match:
+            facts["revisions"].append({"comment": int(match[1]), "status": match[2],
+                                       "run": int(match[3]), "evidence": url})
+        match = re.fullmatch(
+            r"<!-- central-ai-remediation pr=(\d+) episode=([0-9a-f]{40}) attempt=(\d+) "
+            r"max=(\d+) status=([a-z_-]+) run=(\d+).*", line)
+        if match:
+            facts["remediations"].append({"attempt": int(match[3]), "max": int(match[4]),
+                                          "status": match[5], "run": int(match[6]),
+                                          "evidence": url})
+        match = re.search(r"\breason=([a-z-]+)", line)
+        if line.startswith("<!-- central-ai-merge-declined "):
+            facts["merge_declined"].append(match[1] if match else "unavailable")
+        if line.startswith("<!-- central-ai-merge-deferred "):
+            facts["merge_deferred"].append(match[1] if match else "unavailable")
+        if re.match(r"<!-- central-ai-chain-status ", line):
+            heading = re.search(r"^###\s*(.+)$", body, re.M)
+            run_match = re.search(r"\brun=(\d+)", line)
+            facts["chain_status"].append({"run": int(run_match[1]) if run_match else None,
+                "outcome": redact(heading[1], 160) if heading else "unavailable",
+                "evidence": url})
+        if line.startswith("<!-- central-ai-chain-recovery-escalated "):
+            facts["recovery_escalated"] += 1
+        verdict = re.search(r"^### Independent AI review:\s*([^\n]+)", body, re.M)
+        if verdict:
+            reviewed = re.search(r"^Reviewed commit:\s*`?([0-9a-f]{40})", body, re.M)
+            counts = {p: len(re.findall(r"^\s*" + p + r"\b", body, re.M))
+                      for p in ("P0", "P1", "P2", "P3")}
+            facts["reviews"].append({
+                "at": comment.get("created_at"), "outcome": redact(verdict[1].strip(), 80),
+                "head": reviewed[1] if reviewed else None,
+                "findings": counts, "evidence": url})
+    facts["reviews"].sort(key=lambda row: row.get("at") or "")
+    return facts
+
+
+def owner_facts(comments):
+    commands = []
+    for comment in comments:
+        if not owner_comment(comment):
+            continue
+        body = comment.get("body") or ""
+        for command in re.findall(r"(?m)^\s*(/ai\s+[a-z-]+)", body):
+            commands.append({"command": redact(command, 40),
+                             "evidence": safe_evidence_url(comment.get("html_url"))})
+    return {"commands": commands, "holds": sum(
+        c["command"] == "/ai no-merge" or c["command"] == "/ai hold" for c in commands)}
+
+
+def _moment(value=None):
+    parsed = parse_iso(value) if isinstance(value, str) else value
+    if parsed is None:
+        parsed = datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _seconds(start, end):
+    if start is None or end is None:
+        return None
+    value = int((end - start).total_seconds())
+    return value if value >= 0 else None
+
+
+def _transition(record):
+    return {"at": record.get("updated_at") or None, "stage": record["stage"],
+            "status": record["status"], "run": int(record.get("run_id") or 0),
+            "attempt": int(record.get("attempt") or 0),
+            "workflow": redact(record.get("workflow"), 120),
+            "job": redact(record.get("job"), 120),
+            "source": record.get("source") or "unavailable",
+            "model": redact(record["model"], MAX_MODEL) if record.get("model") else None,
+            "duration_seconds": (record.get("duration")
+                                 if type(record.get("duration")) is int
+                                 and record["duration"] >= 0 else
+                                 duration_seconds(record.get("started_at"),
+                                                  record.get("completed_at"))),
+            "reason": redact(record.get("reason")) if record.get("reason") else None,
+            "next": redact(record.get("next")) if record.get("next") else None,
+            "evidence": safe_evidence_url(record.get("job_url"))
+            or safe_evidence_url(record.get("run_url"))}
+
+
+def _cause_kind(reason):
+    lowered = (reason or "").lower()
+    return next((known for known in KNOWN_CAUSES if known in lowered), "other")
+
+
+def diagnose(repo, pr, state, comments=(), issue=None, now=None):
+    """Reconstruct one delivery from existing records, without new authority.
+
+    Missing evidence is null with an ``unavailable`` provenance, never zero or
+    success. This function only reads supplied evidence and returns data.
+    """
+    moment = _moment(now)
+    comments = [c for c in comments if isinstance(c, dict)]
+    records = [r for r in (state or {}).get("records", []) if isinstance(r, dict)]
+    state_available = state is not None
+    pr = pr if isinstance(pr, dict) else None
+    pr_number = (pr or {}).get("number") or (state or {}).get("pr")
+    if state_available and pr_number is not None and state.get("pr") not in (None, pr_number):
+        state_available, records = False, []
+    unique_map = {}
+    for row in records:
+        key = record_key(row)
+        if key not in unique_map or record_priority(row) > record_priority(unique_map[key]):
+            unique_map[key] = row
+    unique = list(unique_map.values())
+    latest = latest_per_stage(unique)
+    stale, fresh = [], []
+    for row in unique:
+        current = latest.get(row["stage"])
+        (stale if current is not None and run_key(row) < run_key(current) else fresh).append(row)
+    fresh.sort(key=lambda r: (r.get("updated_at") or "", run_key(r),
+                              int(r.get("sequence") or 0)))
+    transitions = [_transition(row) for row in fresh]
+    truncated_transitions = len(transitions) > MAX_DIAG_TRANSITIONS
+    transitions = transitions[-MAX_DIAG_TRANSITIONS:]
+    head = ((pr or {}).get("head") or {}).get("sha")
+    base = ((pr or {}).get("base") or {}).get("sha")
+    branch = ((pr or {}).get("head") or {}).get("ref")
+    pr_number = (pr or {}).get("number") or ((state or {}).get("pr") if state_available else None)
+    issue_match = re.fullmatch(r"ai/issue-([1-9][0-9]*)", branch or "")
+    runs = sorted({(int(r.get("run_id") or 0), int(r.get("attempt") or 0))
+                   for r in fresh if int(r.get("run_id") or 0)})
+    correlation = {
+        "issue": int(issue_match[1]) if issue_match else None,
+        "pr": pr_number, "head": head or None, "base": base or None,
+        "runs": [{"run": run, "attempt": attempt} for run, attempt in runs],
+        "central_revision": None,
+        "central_revision_provenance": "unavailable",
+        "snapshot_scoped": True,
+    }
+    stable_key = f"{repo}#{pr_number or 'pr-unavailable'}@{head or 'head-unavailable'}"
+    lifecycle = marker_facts(comments)
+    owner = owner_facts(comments)
+
+    blockers = sorted(unresolved_blockers(unique), key=record_priority, reverse=True)
+    blockers_out = [{"stage": row["stage"], "status": row["status"],
+                     "run": int(row.get("run_id") or 0),
+                     "attempt": int(row.get("attempt") or 0),
+                     "reason": redact(row.get("reason")) if row.get("reason") else None,
+                     "next": redact(row.get("next")) if row.get("next") else None,
+                     "evidence": safe_evidence_url(row.get("job_url"))
+                     or safe_evidence_url(row.get("run_url"))} for row in blockers]
+    stage_rows = [{"stage": name, "status": latest[name]["status"],
+                   "run": int(latest[name].get("run_id") or 0),
+                   "attempt": int(latest[name].get("attempt") or 0),
+                   "at": latest[name].get("updated_at") or None,
+                   "provenance": "observed"} for name in sorted(latest)]
+    merged_at = parse_iso((pr or {}).get("merged_at"))
+    closed_at = parse_iso((pr or {}).get("closed_at"))
+    if pr is None:
+        terminal = {"value": None, "provenance": "unavailable",
+                    "basis": "Pull request metadata was not supplied."}
+    elif (pr.get("merged") or merged_at):
+        terminal = {"value": "merged", "provenance": "observed",
+                    "basis": "GitHub pull request merged state."}
+    elif pr.get("state") == "closed":
+        terminal = {"value": "closed_without_merge", "provenance": "observed",
+                    "basis": "GitHub pull request closed state."}
+    else:
+        terminal = {"value": "open", "provenance": "observed",
+                    "substate": "blocked" if blockers_out else "pending",
+                    "basis": "GitHub pull request open state; merge is not implied."}
+
+    if blockers_out:
+        first = blockers_out[0]
+        next_action = {"action": first["next"] or
+                       f"Inspect the {first['stage']} stage evidence and its workflow run.",
+                       "owner": "automation", "stage": first["stage"],
+                       "provenance": "observed" if first["next"] else "inferred"}
+    elif terminal["value"] == "merged":
+        next_action = {"action": None, "owner": "none", "stage": "merge",
+                       "provenance": "observed"}
+    elif terminal["value"] == "closed_without_merge":
+        next_action = {"action": "Owner decision: reopen or close the related issue.",
+                       "owner": "owner", "stage": "merge", "provenance": "observed"}
+    elif terminal["provenance"] == "unavailable":
+        next_action = {"action": "Unavailable: inspect the pull request runs directly.",
+                       "owner": "automation", "stage": None, "provenance": "unavailable"}
+    elif state_available:
+        next_action = {"action": "Inspect the latest nonterminal stage; no explicit blocker is recorded.",
+                       "owner": "automation", "stage": stage_rows[-1]["stage"] if stage_rows else None,
+                       "provenance": "inferred"}
+    else:
+        next_action = {"action": "Unavailable: the delivery-status state is missing or unreadable.",
+                       "owner": "automation", "stage": None, "provenance": "unavailable"}
+
+    failures, seen = [], set()
+    for row in blockers:
+        reason = row.get("reason") or ""
+        signature = f"{row['stage']}:blocked:{_cause_kind(reason)}"
+        if signature not in seen:
+            seen.add(signature)
+            failures.append({"signature": signature, "stage": row["stage"],
+                             "classification": "observed", "cause": redact(reason) or None,
+                             "hypothesis": None,
+                             "related_issues": [f"#{n}" for n in
+                                                sorted(set(re.findall(r"#([0-9]{1,7})", reason)))],
+                             "next": redact(row.get("next")) if row.get("next") else None,
+                             "evidence": safe_evidence_url(row.get("job_url"))
+                             or safe_evidence_url(row.get("run_url"))})
+    for stage_name, row in latest.items():
+        if row.get("status") not in ("failed", "cancelled"):
+            continue
+        reason = row.get("reason") or ""
+        signature = f"{stage_name}:{row['status']}:{_cause_kind(reason)}"
+        if signature in seen:
+            continue
+        seen.add(signature)
+        failures.append({"signature": signature, "stage": stage_name,
+                         "classification": "observed" if row.get("source") == "explicit"
+                         else "inferred", "cause": redact(reason) or None,
+                         "hypothesis": None if row.get("source") == "explicit" else
+                         "Terminal job state; the underlying cause is not retained.",
+                         "related_issues": [f"#{n}" for n in
+                                            sorted(set(re.findall(r"#([0-9]{1,7})", reason)))],
+                         "next": redact(row.get("next")) if row.get("next") else None,
+                         "evidence": safe_evidence_url(row.get("job_url"))
+                         or safe_evidence_url(row.get("run_url"))})
+    truncated_failures = len(failures) > MAX_DIAG_FAILURES
+    failures = failures[:MAX_DIAG_FAILURES]
+
+    stage_names = list(dict.fromkeys([*STAGES, *(r["stage"] for r in unique)]))
+    attempts, durations = {}, {}
+    for name in stage_names:
+        rows = [r for r in unique if r["stage"] == name]
+        attempts[name] = {"records": len(rows),
+                          "runs": len({run_key(r) for r in rows}),
+                          "provenance": "observed" if rows else "unavailable"}
+        known = [r["duration"] if type(r.get("duration")) is int and r["duration"] >= 0
+                 else duration_seconds(r.get("started_at"), r.get("completed_at"))
+                 for r in rows]
+        known = [value for value in known if value is not None]
+        durations[name] = {"observed_seconds": sum(known) if known else None,
+                           "records": len(rows), "with_duration": len(known),
+                           "complete": bool(rows) and len(known) == len(rows)}
+    starts = [parse_iso(r.get("started_at") or r.get("updated_at")) for r in fresh]
+    starts = [value for value in starts if value is not None]
+    start = min(starts) if starts else None
+    end = merged_at or closed_at or (moment if pr and pr.get("state") == "open" else None)
+    delivery_seconds = _seconds(start, end)
+
+    models = [r["model"] for r in unique if isinstance(r.get("model"), str) and r["model"]]
+    model_values = sorted({redact(value, MAX_MODEL) for value in models})
+    links = []
+    for value in ([r.get("run_url") for r in unique] + [r.get("job_url") for r in unique]
+                  + [c.get("html_url") for c in comments]):
+        url = safe_evidence_url(value)
+        if url and url not in links:
+            links.append(url)
+    truncated_links = len(links) > MAX_DIAG_LINKS
+    links = links[:MAX_DIAG_LINKS]
+
+    def provenance(observed, inferred=False):
+        return "observed" if observed else "inferred" if inferred else "unavailable"
+
+    provenance_map = {
+        "pr_identity": provenance(pr is not None),
+        "state": provenance(state_available),
+        "transitions": provenance(bool(fresh)),
+        "models": provenance(bool(unique)),
+        "attempts": provenance(bool(unique)),
+        "durations": provenance(any(row["observed_seconds"] is not None
+                                    for row in durations.values())),
+        "causal_failures": provenance(state_available),
+        "next_action": next_action["provenance"],
+        "terminal_disposition": terminal["provenance"],
+        "reliability_metrics": provenance(bool(comments) or bool(unique), True),
+    }
+    observed = [k for k, v in provenance_map.items() if v == "observed"]
+    inferred = [k for k, v in provenance_map.items() if v == "inferred"]
+    unavailable = [k for k, v in provenance_map.items() if v == "unavailable"]
+    completeness = {"score": round(len(observed) / len(provenance_map), 3),
+                    "observed": observed, "inferred": inferred, "unavailable": unavailable}
+
+    intervention_count = (len(owner["commands"]) + len(lifecycle["merge_declined"])
+                          + lifecycle["recovery_escalated"])
+    issue_created = parse_iso((issue or {}).get("created_at"))
+    orphan_age = _seconds(issue_created, moment) if issue_created and pr is None else None
+    reliability = {
+        "manual_intervention_count": intervention_count,
+        "manual_intervention_denominator": {"pull_requests": 1 if pr else 0,
+                                            "comments_observed": len(comments)},
+        "orphan_age_seconds": orphan_age,
+        "orphan_age_provenance": "observed" if orphan_age is not None else "unavailable",
+        "delivery_seconds": delivery_seconds,
+        "delivery_seconds_provenance": "observed" if delivery_seconds is not None else "unavailable",
+        "attempts_per_pr": round(len(unique) / max(1, len({r["stage"] for r in unique})), 3)
+        if unique else None,
+        "coverage": "Trusted delivery state and bot markers plus fetched owner comments; "
+                    "uncommented interventions and expired artifacts are unavailable.",
+    }
+
+    warnings = []
+    if not state_available:
+        warnings.append("Delivery-status state is missing or unreadable; transitions and "
+                        "attempts are unavailable, not zero.")
+    if len(records) > len(unique):
+        warnings.append(f"{len(records) - len(unique)} duplicate delivery record(s) merged.")
+    if stale:
+        warnings.append(f"{len(stale)} stale delivery record(s) from older runs ignored.")
+    if any(row["head"] is None for row in lifecycle["reviews"]):
+        warnings.append("A review outcome has no reviewed head; rejected-review evidence "
+                        "is incomplete (see the #215 regression case).")
+    if truncated_transitions or truncated_failures or truncated_links:
+        warnings.append("Diagnostic lists were truncated to their bounded size.")
+    if pr is not None and pr_number is None:
+        warnings.append("Pull request number is unavailable; correlation is incomplete.")
+    if not comments:
+        warnings.append("No comments were supplied; lifecycle markers and owner "
+                        "interventions are unavailable.")
+
+    return {
+        "schema": DIAG_SCHEMA,
+        "generated_at": now_iso(moment),
+        "target": {"repository": repo, "kind": "pr" if pr_number else "issue",
+                   "number": pr_number,
+                   "url": f"https://github.com/{repo}/pull/{pr_number}" if pr_number
+                   else f"https://github.com/{repo}/issues/{(issue or {}).get('number')}"
+                   if (issue or {}).get("number") else None},
+        "stable_key": stable_key,
+        "correlation": correlation,
+        "state": {"available": state_available, "stages": stage_rows,
+                  "blockers": blockers_out,
+                  "latest_activity": transitions[-1] if transitions else None},
+        "next_action": next_action,
+        "transitions": transitions,
+        "ignored_events": {"duplicates": len(records) - len(unique), "stale": len(stale)},
+        "models": {"observed": model_values,
+                   "records_without_model": len(unique) - len(models),
+                   "provenance": provenance(bool(unique))},
+        "attempts": {"by_stage": attempts, "observed_total": len(unique),
+                     "provenance": provenance(bool(unique))},
+        "durations": {"by_stage": durations, "delivery_seconds": delivery_seconds,
+                      "delivery_seconds_provenance": reliability["delivery_seconds_provenance"]},
+        "causal_failures": failures,
+        "lifecycle": lifecycle,
+        "evidence_links": links,
+        "terminal_disposition": terminal,
+        "provenance": provenance_map,
+        "completeness": completeness,
+        "reliability_metrics": reliability,
+        "warnings": warnings,
+        "truncated": truncated_transitions or truncated_failures or truncated_links,
+    }
+
+
+def bounded_diagnosis(record, limit=MAX_DIAG_BYTES):
+    """Keep one retained record bounded without inventing omitted evidence."""
+    if len(json.dumps(record, sort_keys=True)) <= limit:
+        return record
+    result = json.loads(json.dumps(record))
+    result["truncated"] = True
+    for key, cap in (("transitions", 20), ("causal_failures", 5), ("evidence_links", 10)):
+        if isinstance(result.get(key), list) and len(result[key]) > cap:
+            result[key] = result[key][-cap:] if key == "transitions" else result[key][:cap]
+    while len(json.dumps(result, sort_keys=True)) > limit and result.get("transitions"):
+        rows = result["transitions"]
+        result["transitions"] = rows[len(rows) // 2:] if len(rows) > 1 else []
+    omitted = []
+    runs = (result.get("correlation") or {}).get("runs")
+    if isinstance(runs, list) and len(runs) > 10:
+        omitted.append(f"correlation.runs[{len(runs) - 10}:]")
+        result["correlation"]["runs"] = runs[-10:]
+    for section in ("attempts", "durations"):
+        mapping = (result.get(section) or {}).get("by_stage")
+        if isinstance(mapping, dict) and len(mapping) > 20:
+            omitted.append(f"{section}.by_stage[{len(mapping) - 20}:]")
+            result[section]["by_stage"] = {k: mapping[k] for k in list(mapping)[:20]}
+    if omitted:
+        result.setdefault("omitted", []).extend(omitted)
+    if len(json.dumps(result, sort_keys=True)) > limit:
+        essential = ("schema", "generated_at", "target", "stable_key", "correlation",
+                     "terminal_disposition", "next_action", "provenance", "completeness",
+                     "retention")
+        compact = {key: result[key] for key in essential if key in result}
+        compact["truncated"] = True
+        compact["omitted"] = ["detail sections removed to fit the retention limit"]
+        result = compact
+    return result
+
+
+def retain(record, directory, now=None, max_age_days=DEFAULT_RETENTION_DAYS):
+    """Write one private, expiring diagnostic record outside ephemeral temp."""
+    moment = _moment(now)
+    require(type(max_age_days) is int and 1 <= max_age_days <= 365,
+            "Retention days must be between 1 and 365")
+    folder = os.path.abspath(directory)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    require(not os.path.islink(folder), "Retention directory must not be a symlink")
+    require(os.path.isdir(folder), "Retention path is not a directory")
+    info = os.stat(folder)
+    require(info.st_uid == os.getuid(), "Retention directory has an unexpected owner")
+    require(not info.st_mode & 0o022,
+            "Retention directory must not be group or world writable")
+    expires = moment + timedelta(days=max_age_days)
+    stored = {**record, "retention": {
+        "created_at": now_iso(moment), "expires_at": now_iso(expires),
+        "max_age_days": max_age_days}}
+    payload = json.dumps(bounded_diagnosis(stored), sort_keys=True, indent=2).encode()
+    require(len(payload) <= MAX_RETAINED_BYTES, "Diagnostic record exceeds the retention limit")
+    target = record.get("target") or {}
+    repository = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(target.get("repository") or "unknown"))
+    number = re.sub(r"[^0-9]+", "", str(target.get("number") or "unknown")) or "unknown"
+    path = os.path.join(folder, "delivery-diagnosis-"
+                       f"{repository}-{number}-{moment.strftime('%Y%m%dT%H%M%SZ')}"
+                       f"-{zlib.crc32(payload):08x}.json")
+    temporary = path + ".tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    os.chmod(path, 0o600)
+    return path, stored["retention"]
+
+
+def read_retained(path, now=None):
+    """Read only a private, unexpired record; return (record, None) or (None, reason)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None, "missing"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None, "unsafe file type"
+    if info.st_uid != os.getuid():
+        return None, "unexpected owner"
+    if info.st_mode & 0o077:
+        return None, "unsafe permissions"
+    if info.st_size > MAX_RETAINED_BYTES:
+        return None, "oversized"
+    try:
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read(MAX_RETAINED_BYTES + 1))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "unreadable"
+    if not isinstance(data, dict) or data.get("schema") != DIAG_SCHEMA:
+        return None, "unsupported schema"
+    retention = data.get("retention") or {}
+    expires = parse_iso(retention.get("expires_at"))
+    if expires is None:
+        return None, "missing expiry"
+    if expires <= _moment(now):
+        return None, "expired"
+    return data, None
+
+
+def resolve_pr(repo, target):
+    if target["kind"] == "pr":
+        return target["number"]
+    owner = repo.split("/")[0]
+    rows = api_pages(f"repos/{repo}/pulls?state=all&per_page=100&head={owner}:ai/issue-{target['number']}")
+    candidates = [row for row in rows if isinstance(row, dict)
+                  and ((row.get("head") or {}).get("ref") == f"ai/issue-{target['number']}")]
+    if not candidates:
+        raise ValueError("No pull request found for the issue")
+    candidates.sort(key=lambda row: (row.get("state") == "open", row.get("number") or 0))
+    return candidates[-1]["number"]
+
+
+def diagnose_command(args):
+    started = time.monotonic()
+    if args.input:
+        with open(args.input, "rb") as handle:
+            raw = handle.read(MAX_RETAINED_BYTES + 1)
+        require(len(raw) <= MAX_RETAINED_BYTES, "Diagnostic fixture is oversized")
+        data = json.loads(raw)
+        require(isinstance(data, dict), "Diagnostic fixture must be a JSON object")
+        repo = args.repo or data.get("repo")
+        require(isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo),
+                "Diagnostic fixture needs a repository")
+        pr = data.get("pr") if isinstance(data.get("pr"), dict) else None
+        pr_number = args.pr or (pr or {}).get("number") or data.get("pr_number")
+        state = data.get("state")
+        if isinstance(data.get("state_body"), str) and pr_number:
+            state = parse_state(data["state_body"], int(pr_number))
+        comments = data.get("comments") or []
+        issue = data.get("issue")
+        now = args.now or data.get("now")
+    else:
+        target = parse_target(args.target, args.repo,
+                              "pr" if args.pr else "issue" if args.issue else None,
+                              args.pr or args.issue)
+        repo = target["repository"]
+        pr_number = resolve_pr(repo, target)
+        pr = api_json(f"repos/{repo}/pulls/{pr_number}")
+        comments = api_pages(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+        existing = load_comment(repo, pr_number)
+        state = parse_state(existing.get("body"), pr_number) if existing else None
+        issue = None
+        now = args.now
+    result = diagnose(repo, pr, state, comments, issue, now)
+    result = bounded_diagnosis(result, args.limit)
+    if not args.input:
+        result["diagnosis_duration_seconds"] = round(time.monotonic() - started, 3)
+    if args.retain_dir:
+        path, retention = retain(result, args.retain_dir, now, args.max_age_days)
+        result["retention"] = {**retention, "stored": True, "file": os.path.basename(path)}
+    payload = json.dumps(result, indent=2, sort_keys=True)
+    if args.output:
+        descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                             0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+        os.chmod(args.output, 0o600)
+    else:
+        print(payload)
+    return 0
+
+
 # --- CLI ---------------------------------------------------------------------
 
 def parser():
@@ -876,11 +1485,29 @@ def parser():
     stage_cmd.add_argument("--status", required=True)
     sub = subs.add_parser("reconcile", parents=[common])
     sub.add_argument("--status", default="")
+    diag = subs.add_parser("diagnose")
+    diag.add_argument("target", nargs="?")
+    diag.add_argument("--repo")
+    diag.add_argument("--pr", type=int)
+    diag.add_argument("--issue", type=int)
+    diag.add_argument("--input", help="Replayable JSON evidence fixture")
+    diag.add_argument("--output")
+    diag.add_argument("--retain-dir")
+    diag.add_argument("--max-age-days", type=int, default=DEFAULT_RETENTION_DAYS)
+    diag.add_argument("--now")
+    diag.add_argument("--limit", type=int, default=MAX_DIAG_BYTES)
     return root
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "diagnose":
+        try:
+            return diagnose_command(args)
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError,
+                subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            print(f"Delivery diagnosis unavailable: {redact(exc, 300)}", file=sys.stderr)
+            return 1
     try:
         if args.command == "reconcile":
             return reconcile(args)

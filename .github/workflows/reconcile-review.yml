@@ -26,6 +26,10 @@ on:
         description: Reconcile exact-head review and delivery commit statuses
         type: boolean
         default: false
+      completion_policy:
+        description: Release completion policy for closure and merge recovery (merge or deployment)
+        type: string
+        default: ''
     secrets:
       APP_ID:
         required: false
@@ -164,6 +168,7 @@ jobs:
           PR_NUMBER: ${{ matrix.pr }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "${{ job.workflow_sha }}"
           python3 automation/scripts/adversarial-review/merge.py closure-gate
@@ -191,6 +196,7 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
@@ -338,6 +344,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
@@ -360,6 +367,7 @@ jobs:
           RECOVERY_PRS: ${{ steps.discover.outputs.prs }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
+          COMPLETION_POLICY: ${{ inputs.completion_policy }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
