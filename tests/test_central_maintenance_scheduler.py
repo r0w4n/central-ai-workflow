@@ -196,10 +196,17 @@ class BacklogSelection(unittest.TestCase):
             item(4, pr=9, labels=("ai-task", "ai-no-merge")), now))
         draft = item(5, pr=9)
         draft.update({"open_pr_draft": True, "open_pr_updated_at": fresh})
-        # Branch synchronization refreshes the pull request's updated timestamp,
-        # so it must not keep a parked draft in a WIP slot.
+        # Continuous branch synchronization skips drafts, so a fresh pull
+        # request update is real activity (review or revision), not sync noise.
+        self.assertTrue(schedule.wip_active(draft, now))
+        draft["open_pr_updated_at"] = stale
         self.assertFalse(schedule.wip_active(draft, now))
+        # A stale admission must not hide a review that is still active.
+        draft["last_claim_at"] = stale
+        draft["open_pr_updated_at"] = fresh
+        self.assertTrue(schedule.wip_active(draft, now))
         draft["last_claim_at"] = fresh
+        draft["open_pr_updated_at"] = stale
         self.assertTrue(schedule.wip_active(draft, now))
         draft["last_claim_at"] = stale
         self.assertFalse(schedule.wip_active(draft, now))

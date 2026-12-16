@@ -94,11 +94,11 @@ def wip_active(issue, now, idle=WIP_IDLE):
     - an explicit owner hold parks it: ``ai-no-merge`` on the issue or its pull
       request, or an assignee on the issue;
     - a ready (non-draft) pull request stays active until it merges or closes;
-    - a draft pull request is active only while its latest admission is within
-      ``idle``. Its own updated timestamp is deliberately ignored: branch
-      synchronization pushes to the head branch and refreshes it, so a parked
-      draft would otherwise keep a slot forever. An idle draft is presumed
-      parked awaiting owner disposition;
+    - a draft pull request is active only while its latest observable activity
+      - the newest admission or pull-request update - is within ``idle``.
+      Continuous branch synchronization skips drafts, so a draft's update
+      reflects real work (revision pushes, review comments) rather than sync
+      noise. An idle draft is presumed parked awaiting owner disposition;
     - a branch without a pull request is active only while its latest
       admission is within ``idle``.
 
@@ -111,12 +111,15 @@ def wip_active(issue, now, idle=WIP_IDLE):
     if (issue.get("held") or "ai-no-merge" in labels(issue)
             or issue.get("assignees")):
         return False
-    # Only admission activity counts. Branch synchronization refreshes a pull
-    # request's updated timestamp, so it cannot distinguish a parked draft from
-    # active work.
+    # Activity is the latest admission or, when one is known, the pull request's
+    # update. Review and revision runs comment on or push to the pull request,
+    # while continuous synchronization leaves drafts alone, so the timestamp
+    # distinguishes active review from a parked draft.
     claim = issue.get("last_claim_at")
-    admitted = parse_time(claim) if claim else None
-    fresh = admitted is not None and now - admitted < idle
+    updated = issue.get("open_pr_updated_at")
+    observed = [parse_time(value) for value in (claim, updated) if value]
+    latest = max(observed) if observed else None
+    fresh = latest is not None and now - latest < idle
     if issue.get("open_pr"):
         return not issue.get("open_pr_draft") or fresh
     if issue.get("branch_exists"):

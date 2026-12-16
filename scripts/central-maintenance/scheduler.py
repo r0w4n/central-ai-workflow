@@ -230,7 +230,7 @@ def collect(repository, now, runner=gh,
     pull_requests = {entry["headRefName"]: entry for entry in
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
                               "--limit", "100",
-                              "--json", "number,headRefName,isDraft,labels"],
+                              "--json", "number,headRefName,isDraft,labels,updatedAt"],
                              runner=runner)}
     issues = []
     for node in nodes:
@@ -272,6 +272,7 @@ def collect(repository, now, runner=gh,
             "branch_exists": branch in branches,
             "open_pr": (pull or {}).get("number", 0),
             "open_pr_draft": bool((pull or {}).get("isDraft")),
+            "open_pr_updated_at": (pull or {}).get("updatedAt"),
             "held": "ai-no-merge" in node_labels or "ai-no-merge" in pull_labels,
             "last_claim_at": claims[-1]["created_at"] if claims else None,
             "active_claim": any(claim["active"] for claim in claims),

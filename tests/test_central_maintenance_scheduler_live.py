@@ -264,16 +264,27 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(decision["active_admissions"], 0)
         self.assertEqual(decision["selected"], [2])
 
-    def test_synced_parked_draft_does_not_block_admission(self):
-        # Branch synchronization refreshes a draft's updated timestamp. Only an
-        # admission may count as activity, so a synced parked draft frees the
-        # WIP slot.
+    def test_active_review_draft_holds_the_slot(self):
+        # Continuous branch synchronization skips drafts, so a recent pull
+        # request update means the draft is still being reviewed or revised.
         runner = FakeRunner([node(1), node(2)], prs=[
             {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
              "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}])
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
-        self.assertEqual(decision["active_admissions"], 0)
-        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_stale_admission_with_active_review_keeps_the_slot(self):
+        # Review and revision runs do not post admission claims; a stale claim
+        # must not free the slot while the draft is still active.
+        runner = FakeRunner(
+            [node(1), node(2)],
+            prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+                  "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}],
+            comments={1: [claim_comment(node(1), NOW - timedelta(hours=7))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
 
     def test_held_draft_is_parked_and_does_not_block(self):
         runner = FakeRunner([node(1), node(2)], prs=[

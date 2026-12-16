@@ -246,10 +246,11 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
 - an explicit hold parks it: `ai-no-merge` on the issue or its pull request, or
   an assignee on the issue;
 - a ready (non-draft) pull request stays active until it merges or closes;
-- a draft pull request is active only while its latest admission is within six
-  hours; an idle draft is presumed parked awaiting owner disposition. The pull
-  request's own updated timestamp is not used because branch synchronization
-  pushes to the head branch and refreshes it;
+- a draft pull request is active only while its latest observable activity -
+  the newest admission or pull-request update - is within six hours; an idle
+  draft is presumed parked awaiting owner disposition. Continuous branch
+  synchronization skips drafts, so a draft's update reflects real work
+  (revision pushes, review comments) rather than sync noise;
 - a branch without a pull request is active only while its latest admission is
   within six hours.
 
@@ -258,8 +259,9 @@ completion wake-ups) skips parked drafts and pull requests held with
 `ai-no-merge`, so parked work keeps its branch and history without spending sync
 or conflict-remediation runs on it. A manual `workflow_dispatch` and the
 explicit ready-for-review handover still synchronise them, which keeps the
-landing lane updatable on demand. The idle lease above is independent of this
-and still ignores the pull-request timestamp that synchronization refreshes.
+landing lane updatable on demand. A manual synchronization is an owner action,
+so its refresh of the pull-request timestamp still counts as activity for the
+idle lease above.
 
 The six-hour idle lease is what keeps the existing stall - several escalated
 drafts awaiting disposition - from deadlocking all later admissions; the owner
