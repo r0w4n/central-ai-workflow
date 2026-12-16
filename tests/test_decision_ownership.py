@@ -100,8 +100,11 @@ class DecisionOwnership(unittest.TestCase):
         audit = (WORKFLOWS / "delivery-watchdog.yml").read_text(encoding="utf-8")
         self.assertNotIn(": write", audit)
         recovery = (WORKFLOWS / "central-ai-liveness-recovery.yml").read_text(encoding="utf-8")
+        # Owner policy: recovery may be invoked automatically, but the audit
+        # stays read-only and the write pass remains bounded and dispatchable.
         self.assertIn("workflow_dispatch:", recovery)
-        self.assertNotIn("schedule:", recovery)
+        self.assertIn("max_writes", recovery)
+        self.assertIn("dispatch_workflow", recovery)
         watchdog = self.sources["scripts/adversarial-review/watchdog.py"]
         self.assertIn('args.mode == "recover" and args.confirm', watchdog)
 
