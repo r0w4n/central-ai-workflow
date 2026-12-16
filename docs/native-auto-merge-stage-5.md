@@ -217,14 +217,31 @@ Unexplained disagreements block ACK-B.
 
 | Field | Value |
 | --- | --- |
-| Candidate SHA | _fill_ |
-| All scenarios passed or accepted residual risk? | _yes/no_ |
-| Residual risks accepted (with #356 sign-off) | _fill_ |
-| Shadow parity disagreements | _none / listed_ |
-| Broken-main threshold recorded and met? | _yes/no_ |
-| Rollback drill rehearsed in the mandated order? | _yes/no_ |
-| Recommendation | _go / no-go_ |
-| Reviewer / owner ACK-B | _fill_ |
+| Candidate SHA | _none pinned: hosted execution is blocked by #361_ |
+| All scenarios passed or accepted residual risk? | no - every scenario is `untested` |
+| Residual risks accepted (with #356 sign-off) | none accepted |
+| Shadow parity disagreements | none recorded (no hosted runs) |
+| Broken-main threshold recorded and met? | no - the threshold is not yet recorded from #356 |
+| Rollback drill rehearsed in the mandated order? | no |
+| Recommendation | **no-go** |
+| Reviewer / owner ACK-B | pending |
+
+**Written recommendation (current): no-go.** ACK-B on #357 must not be granted
+because:
+
+1. #361 (the armer) and #360 (the source-pinned AI-policy check) are not
+   delivered in this candidate, so no scenario can execute hosted.
+2. Every scenario in this catalogue is `untested`; none is passed and none is
+   recorded as an accepted residual risk signed off on #356.
+3. The broken-main failure threshold from #356 is not yet recorded as a number,
+   and the ~23 s status-invalidation lag is a single prior sample, not a
+   measured distribution.
+4. The rollback drill has not been rehearsed on the canary, and no shadow
+   parity comparison exists to explain.
+
+The recommendation becomes **go** only when the acceptance condition below is
+met; this record is then updated with the exact candidate, head, base and run
+IDs.
 
 Acceptance is only when every scenario passes hosted on the exact head/base/run
 IDs, or is recorded as an accepted residual risk signed off on #356, with all
