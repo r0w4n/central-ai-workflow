@@ -29,6 +29,7 @@ watchdog's own prior report.
 | `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run | Existing CI remediation |
 | `sync:<repo>:<pr>` | Admitted PR behind the approved base or conflicted | Base tip and mergeability | Existing branch sync |
 | `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR | Existing task/admission path |
+| `implementation:<repo>:<pr>` | Trusted implementation lifecycle marker on an AI draft PR | Marker attempt/limit/run plus that run's conclusion | Existing implementation workflow (bounded continuation) |
 
 The mechanism column is an inventory of who owns the next step, not a second
 policy. The watchdog requests a mechanism and revalidates afterwards; the
@@ -43,8 +44,8 @@ recorded; they are never replayed.
 
 Durable evidence markers consumed by the projection include the delivery
 status, review claim, acceptance assessment, chain handoff, recovery
-reservation, recovery escalation, remediation, revision status and the
-watchdog outcome/escalation records. Only comments authored by
+reservation, recovery escalation, remediation, revision status, implementation
+lifecycle and the watchdog outcome/escalation records. Only comments authored by
 `github-actions[bot]` on the exact issue/PR URL are trusted.
 
 ## State projection
@@ -196,13 +197,14 @@ maximum 10):
   Invalid or conflicting targets are reported per obligation and never
   dispatched.
 
-The dispatch API only starts a workflow that declares `workflow_dispatch`, and
-the watchdog currently sends just the base `ref`, so the target must do its own
-discovery (as the reconciliation and branch-sync entry points do). Entry points
-that require obligation inputs (for example a task or CI-remediation workflow
-that needs an issue or pull request number) are not yet addressable by this
-route; naming them would start a run without the target or fail validation.
-Check the target's declared inputs before configuring a route.
+The dispatch API only starts a workflow that declares `workflow_dispatch`. The
+watchdog sends the base `ref` and, for the `implement` mechanism, the task
+inputs `issue_number`, `task_mode=implementation` and `dry_run=false`: the task
+entry point defaults a dispatch to authorisation-only, so a continuation that
+omitted `dry_run=false` would not implement anything. Other targets must do
+their own discovery (as the reconciliation and branch-sync entry points do) or
+declare the inputs they need. Check the target's declared inputs before
+configuring a route.
 
 A dispatch is requested only when the target workflow has no active run. A pass
 that observes an actionable obligation but defers the dispatch (an active run,
@@ -321,20 +323,27 @@ of the audit code. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
-| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Bounded, but the implement entry point needs the issue number and the current dispatch sends only a ref, so this route is not yet usable; the durable intent still lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires; the durable intent lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
+| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. Every other dispatched attempt (unobserved, stalled or interrupted before checkpoint publication) carries a minted single-attempt admission claim because the gate has no trusted resume to accept. An exhausted budget escalates to the owner. A blocked marker also escalates to the owner: the protected task gate only retries a blocked implementation for the authorised owner, so a bot continuation would be denied. An explicit owner hold (`ai-no-merge`, change-request veto, clarification or manual acceptance) keeps the row held, while the expected draft PR state is not itself a hold. | No: same caller |
 | Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
 | Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
 
-The blocker for all three is that `central-ai-liveness-recovery.yml` is
-`workflow_dispatch` only. Scheduling or event-triggering that caller is a
-repository-configuration change, and the five-minute reconciliation cadence is
-a caller decision that would only bound detection, not recovery. The
-stranded-issue route has a second blocker: the dispatch sends only a ref, while
-the implementation entry point needs the issue number, so even a scheduled
-caller could not yet re-drive that scenario end to end. Until both are
-configured, an actionable row is still escalated durably (the observer opens or
-updates one issue) instead of being silently dropped, and no hosted end-to-end
-evidence of automatic recovery can exist.
+`central-ai-liveness-recovery.yml` now runs after each liveness audit,
+hourly as reconciliation and on owner dispatch. The audit itself stays
+read-only; the write pass is bounded by `max_writes`, serialised by its
+concurrency group and revalidates provenance and policy before every write.
+Native schedule delivery is delayed, so the audit-completion trigger is the
+prompt path and the schedule is only a fallback. The watchdog's
+implement dispatch now sends the full non-dry-run payload (`issue_number`,
+`task_mode=implementation`, `dry_run=false`), so a scheduled or event-driven
+caller could re-drive a checkpoint resume. A fresh attempt without a checkpoint
+mints the same single-attempt admission claim the maintenance scheduler uses
+(reusing `admission.py`), so the gate's existing admission authority authorises
+the bot dispatch; the claim binds the live issue snapshot and expires, and the
+task workflow revalidates it before dispatch. Until the
+caller exists, an actionable row is still escalated durably (the observer opens
+or updates one issue) instead of being silently dropped, and no hosted
+end-to-end evidence of automatic recovery can exist.
 
 **What is not guaranteed:** both the watchdog and the observer run on GitHub's
 scheduler. If that scheduler is out, neither can detect it. Configure an
