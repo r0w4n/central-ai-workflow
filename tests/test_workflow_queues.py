@@ -23,6 +23,11 @@ class QueueSchemaTests(unittest.TestCase):
             queues.validate(text)
             self.assertIn("  queue: max\n", text)
 
+    def test_recovery_passes_coalesce(self):
+        text = (ROOT / ".github/workflows/delivery-watchdog-recovery.yml").read_text()
+        queues.validate(text)
+        self.assertIn("  queue: single\n", text)
+
     def test_reconciliation_coalesces_redundant_wakeups(self):
         text = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         queues.validate(text)
