@@ -2242,6 +2242,187 @@
         "https://github.com/r0w4n/central-integration/actions/runs/49253445464"
       ],
       "notes": "A separate dispatch defect (undeclared remediation_run_id) was found and fixed as Central #195 before correlation could be observed."
+    },
+    {
+      "id": "INT-QUEUE-001",
+      "area": "branch-management",
+      "title": "Concurrent eligible PRs reserve exactly one integration slot",
+      "purpose": "Final synchronisation, CI and review are not repeated for overtaken PRs.",
+      "preconditions": [
+        "Two or more clean eligible AI PRs",
+        "Integration queue enabled in the isolated trial"
+      ],
+      "trigger": "Simultaneous delivery events",
+      "inputs": {
+        "queue": "enabled"
+      },
+      "expected": [
+        "One PR owns a trusted reservation comment",
+        "Other PRs keep implementing, validating and reviewing in parallel",
+        "The owner is unchanged on duplicate events"
+      ],
+      "success": [
+        "One effective reservation with a stable epoch",
+        "No second final-integration writer for the same slot"
+      ],
+      "failure": [
+        "Competing reservations for one slot",
+        "All PRs serialise globally"
+      ],
+      "evidence": [
+        "Reservation comment IDs",
+        "Run URLs",
+        "PR head/base SHAs"
+      ],
+      "cleanup": [
+        "Close scratch PRs"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-QUEUE-002",
+      "area": "branch-management",
+      "title": "Priority orders the slot without starving waiting PRs",
+      "purpose": "P0 work is urgent; older lower-priority work still advances.",
+      "preconditions": [
+        "A fresh P0 PR and a long-waiting lower-priority PR"
+      ],
+      "trigger": "Queue selection",
+      "inputs": {
+        "priority": [
+          "P0",
+          "P3"
+        ],
+        "wait": "long"
+      },
+      "expected": [
+        "P0 precedes ordinary fresh work",
+        "Waiting age promotes one level per bounded window",
+        "The final order is deterministic"
+      ],
+      "success": [
+        "No indefinite starvation",
+        "No unstable owner across repeated scans"
+      ],
+      "failure": [
+        "A low-priority PR never advances",
+        "A new PR repeatedly overtakes the same wait"
+      ],
+      "evidence": [
+        "Selection logs",
+        "Reservation epochs"
+      ],
+      "cleanup": [
+        "Close scratch PRs"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-QUEUE-003",
+      "area": "resilience",
+      "title": "Interrupted or duplicate reservation resumes without replay",
+      "purpose": "Durable state must recover from a lost event or cancelled run.",
+      "preconditions": [
+        "An expired reservation or a duplicated queue event"
+      ],
+      "trigger": "Reconciliation after interruption",
+      "inputs": {
+        "state": [
+          "expired",
+          "duplicate"
+        ]
+      },
+      "expected": [
+        "The interrupted reservation is released with a reason",
+        "A new epoch is reserved only for a still-eligible PR",
+        "A duplicate marker is inert"
+      ],
+      "success": [
+        "Reserved work resumes automatically",
+        "No merge or branch write is replayed"
+      ],
+      "failure": [
+        "A stale reservation blocks the slot forever",
+        "Two owners from one event"
+      ],
+      "evidence": [
+        "Release and reservation markers",
+        "Reconciliation run URL"
+      ],
+      "cleanup": [
+        "Close scratch PRs"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-QUEUE-004",
+      "area": "resilience",
+      "title": "Held, conflicting or blocked PRs neither take nor block the slot",
+      "purpose": "Preserve #228: a veto is not a pause and must not stall delivery.",
+      "preconditions": [
+        "An owner PR becomes held, conflicting, or genuinely blocked",
+        "Another PR is eligible"
+      ],
+      "trigger": "Consequential revalidation",
+      "inputs": {
+        "hold": "ai-no-merge"
+      },
+      "expected": [
+        "The owner reservation is released with the concrete reason",
+        "The next eligible PR is selected",
+        "Held work retains branch maintenance, CI and review"
+      ],
+      "success": [
+        "No merge of the held PR",
+        "Unrelated eligible work advances"
+      ],
+      "failure": [
+        "The hold is merged or blocks the queue"
+      ],
+      "evidence": [
+        "Release marker",
+        "PR and issue labels",
+        "Merge gate log"
+      ],
+      "cleanup": [
+        "Remove the hold when intended"
+      ],
+      "status": "untested"
+    },
+    {
+      "id": "INT-QUEUE-005",
+      "area": "resilience",
+      "title": "Changed head or base invalidates the reservation before merge",
+      "purpose": "A slot is bound to one exact snapshot, never reused after churn.",
+      "preconditions": [
+        "A reserved PR whose head or base changes",
+        "A competing recovery path"
+      ],
+      "trigger": "Branch update or external base advance",
+      "inputs": {
+        "snapshot": "changed"
+      },
+      "expected": [
+        "The old reservation is released as changed-snapshot",
+        "Fresh CI and independent review apply to the new snapshot",
+        "The trusted merge gate still revalidates head, base and checks"
+      ],
+      "success": [
+        "No merge on stale evidence",
+        "One owner after recovery"
+      ],
+      "failure": [
+        "The old reservation authorises the new head"
+      ],
+      "evidence": [
+        "Old/new head and base SHAs",
+        "Reservation markers",
+        "Merge gate deferral or decline"
+      ],
+      "cleanup": [
+        "Re-sync and review"
+      ],
+      "status": "untested"
     }
   ]
 }
