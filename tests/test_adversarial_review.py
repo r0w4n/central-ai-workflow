@@ -777,6 +777,12 @@ class ReviewTests(unittest.TestCase):
         with patch.object(review.subprocess, "check_output", side_effect=[transient, b"ok"]) as call, patch.object(review.time, "sleep"):
             self.assertEqual(review.gh("repos/example"), b"ok")
             self.assertEqual(call.call_count, 2)
+        # A rate-limited read is infrastructure failure, not a review result.
+        limited = subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"HTTP 403: You have exceeded a secondary rate limit")
+        with patch.object(review.subprocess, "check_output", side_effect=[limited, b"ok"]) as call, patch.object(review.time, "sleep"):
+            self.assertEqual(review.gh("repos/example"), b"ok")
+            self.assertEqual(call.call_count, 2)
         for failure, args in ((permanent, ()), (transient, ("-X", "POST"))):
             with patch.object(review.subprocess, "check_output", side_effect=failure) as call, patch.object(review.time, "sleep"):
                 with self.assertRaises(subprocess.CalledProcessError):
