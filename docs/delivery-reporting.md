@@ -120,6 +120,43 @@ does not cause comment churn. Native GitHub merge requirements remain separate.
 The existing reconciliation status job requires checks read and pull-request
 write permissions (already granted to the reusable workflow by Rudiment).
 
+## Read-only diagnosis and retained evidence
+
+`report.py diagnose` reconstructs one delivery from the existing delivery-status
+state and trusted lifecycle markers. It does not write a comment, dispatch work,
+change a merge decision or call a model. Given a PR or issue URL (or `--repo`
+with `--pr`/`--issue`) it prints one machine-readable JSON record:
+
+```bash
+python3 scripts/delivery-report/report.py diagnose \
+  https://github.com/OWNER/REPO/pull/120 --retain-dir /secure/diagnostics
+```
+
+The record carries the target and stable snapshot key, correlated runs and
+attempts, observed stages and blockers, significant transitions (with stale and
+duplicate records separated), observed models, per-stage attempt and duration
+coverage, causal failure signatures with an observed/inferred classification,
+sanitised evidence links, terminal disposition and the smallest safe next action.
+Every category is also listed as `observed`, `inferred` or `unavailable` with a
+completeness score. A missing artifact is `unavailable` with a null value, never
+zero, success or a skipped stage.
+
+Only bot-authored markers are read; owner commands are counted separately for
+the reliability fields (manual interventions, orphan age and delivery time) with
+their denominators and coverage. Free text is bounded and redacted for
+credentials, addresses and mentions, and raw prompts or model output are never
+included. The `--input` option replays a JSON evidence fixture offline, which is
+how deterministic regressions exercise the same code without GitHub access.
+
+`--retain-dir` writes one private (`0600`), bounded, expiring record outside
+ephemeral runner temp. Reading refuses a symlink, unexpected owner, group/other
+permissions, an oversized file, a wrong schema or an expired record. Retention
+defaults to 30 days and is capped at 365. Use access-controlled storage only
+where it is already approved; otherwise keep the redacted structured record in
+the approved location. Truncation is explicit in the record rather than silently
+dropping evidence. This is diagnostic support for existing stages and for the
+#237 reliability inputs, not a new controller or dashboard.
+
 ## Failure handling
 
 - A reporting API or state failure is logged as a warning and does not fail the
