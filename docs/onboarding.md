@@ -476,7 +476,19 @@ For escalation, recovery and owner controls beyond the checks below, use the
 | Merge declined | Read the structured decline: hold, draft, manual acceptance, stale review, base moved or protection |
 | Agent changed outside scope | Inspect the scope gate; the trusted validator must block publication |
 
-## 14. What this guide does not prove
+## 14. Optional project intelligence
+
+A consumer that wants event-driven project analysis commits
+`.central-ai/intelligence/<project>.json` and its prompt, then asks the owner to
+enable the hosted capability under an approved budget. The mechanism is generic:
+the prompt defines objectives, and Central validates the configuration,
+capabilities, proposals, deduplication and budgets. Proposals become ordinary
+backlog issues; they do not start delivery or grant `ai-task`. Start from the
+two examples in [`examples/project-intelligence/`](../examples/project-intelligence)
+and read [project-intelligence.md](project-intelligence.md). This is an opt-in
+capability, not a required onboarding step.
+
+## 15. What this guide does not prove
 
 Installing callers does not by itself prove a hosted lifecycle. Record a real
 trial, its candidate SHA and its check/review/merge evidence before claiming
