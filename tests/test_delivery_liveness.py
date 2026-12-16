@@ -791,9 +791,10 @@ class ImplementationContinuation(unittest.TestCase):
         return {row["obligation"]: row
                 for row in watchdog.recovery_plan(self.project(p))}
 
-    def test_cancelled_implementation_is_actionable_with_remaining_budget(self):
+    def test_cancelled_implementation_with_checkpoint_is_actionable(self):
         cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
-        p = implementation_pr(cancelled)
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
         report = self.project(p)
         row = rows(report)[f"implementation:{REPO}:260"]
         self.assertEqual(row["kind"], "implementation")
@@ -803,6 +804,18 @@ class ImplementationContinuation(unittest.TestCase):
         planned = self.plan(p)[f"implementation:{REPO}:260"]
         self.assertEqual(planned["mechanism"], "implement")
         self.assertEqual(planned["action"], "implement-existing-recovery")
+
+    def test_cancelled_implementation_without_checkpoint_escalates(self):
+        # A fresh attempt cannot be authorised for a bot sender: the task gate
+        # only accepts a verified checkpoint resume or an admission claim.
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertFalse(row["eligible"])
+        self.assertIn("before a trusted checkpoint", row["blocker"]["detail"])
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
 
     def test_active_implementation_run_keeps_the_obligation_in_flight(self):
         active = run(77, 1, conclusion=None, status="in_progress",
@@ -825,13 +838,23 @@ class ImplementationContinuation(unittest.TestCase):
         planned = self.plan(p)[f"implementation:{REPO}:260"]
         self.assertEqual(planned["action"], "escalate")
 
-    def test_completed_or_blocked_lifecycle_is_not_continued(self):
-        for phase in ("completed", "blocked"):
-            with self.subTest(phase=phase):
-                p = implementation_pr(
-                    run(77, 20, conclusion="cancelled", name="AI task issue #362"),
-                    comments=[implementation_comment(phase=phase)])
-                self.assertNotIn(f"implementation:{REPO}:260", rows(self.project(p)))
+    def test_completed_lifecycle_is_not_continued(self):
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="completed")])
+        self.assertNotIn(f"implementation:{REPO}:260", rows(self.project(p)))
+
+    def test_blocked_lifecycle_with_remaining_budget_escalates(self):
+        # A blocked marker is owner-terminal: it never authorises a bot resume,
+        # even when the attempt budget is not exhausted.
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertIn("recorded a blocker", row["blocker"]["detail"])
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
 
     def test_checkpoint_resume_keeps_the_checkpoint_evidence(self):
         cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
@@ -842,9 +865,10 @@ class ImplementationContinuation(unittest.TestCase):
         self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"],
                          "implement-existing-recovery")
 
-    def test_implementation_dispatch_carries_the_issue_number(self):
+    def test_implementation_dispatch_carries_the_full_payload(self):
         cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
-        report = self.project(implementation_pr(cancelled))
+        report = self.project(implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)]))
 
         def pages(endpoint):
             if "/comments" in endpoint:
@@ -862,6 +886,8 @@ class ImplementationContinuation(unittest.TestCase):
                       if "opencode-ai-task.yml/dispatches" in call.args[0]]
         self.assertEqual(len(dispatches), 1)
         self.assertIn("inputs[issue_number]=362", dispatches[0].args)
+        self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
+        self.assertIn("inputs[dry_run]=false", dispatches[0].args)
 
     def test_implementation_marker_links_its_run(self):
         self.assertIn("77", liveness.linked_run_ids([implementation_comment()]))

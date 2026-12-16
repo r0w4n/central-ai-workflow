@@ -594,7 +594,12 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 issue_number = row.get("issue_number")
                 if type(issue_number) is not int or issue_number <= 0:
                     raise ValueError("Implementation dispatch requires a positive issue number")
-                args += ["-f", f"inputs[issue_number]={issue_number}"]
+                # The task entry point defaults workflow_dispatch to a dry run,
+                # and only a non-dry implementation dispatch starts the agent.
+                # Send the complete payload the existing continuation uses.
+                args += ["-f", f"inputs[issue_number]={issue_number}",
+                         "-f", "inputs[task_mode]=implementation",
+                         "-f", "inputs[dry_run]=false"]
             review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
                       *args)
             for poll in range(DISPATCH_VERIFY_ATTEMPTS):
