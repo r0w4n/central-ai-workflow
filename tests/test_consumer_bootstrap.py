@@ -12,6 +12,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
+import watchdog  # noqa: E402
 
 
 def load(name, path):
@@ -78,7 +80,8 @@ class ConsumerBootstrapTests(unittest.TestCase):
         names = sorted(path.name for path in (self.target / ".github/workflows").iterdir())
         self.assertEqual(names, ["adversarial-review.yml", "ai-branch-sync.yml",
                                  "ai-ci-remediation.yml", "ai-review-reconciliation.yml",
-                                 "opencode-ai-task.yml"])
+                                 "delivery-watchdog-observer.yml", "delivery-watchdog-recovery.yml",
+                                 "delivery-watchdog.yml", "opencode-ai-task.yml"])
         self.assertTrue(self.registry.exists())
         first = {path: (self.target / path).read_bytes()
                  for path in (self.target / ".github/workflows").iterdir()}
@@ -93,11 +96,17 @@ class ConsumerBootstrapTests(unittest.TestCase):
         self.render(config(central_revision=revision))
         for name in ("opencode-ai-task.yml", "adversarial-review.yml",
                      "ai-review-reconciliation.yml", "ai-branch-sync.yml",
-                     "ai-ci-remediation.yml"):
+                     "ai-ci-remediation.yml", "delivery-watchdog.yml",
+                     "delivery-watchdog-observer.yml", "delivery-watchdog-recovery.yml"):
             text = self.workflow(name)
-            self.assertIn("automation_pr_author: central-ai-publisher[bot]", text)
             self.assertIn(f"@{revision}", text)
             self.assertNotIn("@main", text)
+        for name in ("opencode-ai-task.yml", "adversarial-review.yml",
+                     "ai-review-reconciliation.yml", "ai-branch-sync.yml",
+                     "ai-ci-remediation.yml", "delivery-watchdog.yml",
+                     "delivery-watchdog-recovery.yml"):
+            self.assertIn("automation_pr_author: central-ai-publisher[bot]",
+                          self.workflow(name))
         self.assertIn("required_checks: '[\"Integration tests\", \"Secondary integration tests\"]'",
                       self.workflow("adversarial-review.yml"))
         self.assertEqual(self.workflow_run_names("ai-ci-remediation.yml"),
@@ -217,6 +226,53 @@ class ConsumerBootstrapTests(unittest.TestCase):
         for caller in callers:
             with self.subTest(caller=caller):
                 self.assertEqual(compatibility.check(ROOT, caller), [])
+
+    def test_watchdog_callers_are_installed_with_the_registry_entry(self):
+        self.render(config(watchdog_report=None))
+        names = {path.name for path in (self.target / ".github/workflows").iterdir()}
+        self.assertNotIn("delivery-watchdog.yml", names)
+        self.render()
+        for name in ("delivery-watchdog.yml", "delivery-watchdog-observer.yml",
+                     "delivery-watchdog-recovery.yml"):
+            self.assertIn(name, {path.name
+                                 for path in (self.target / ".github/workflows").iterdir()})
+        self.assertEqual(self.caller_field("delivery-watchdog.yml", "watchdog_workflow"),
+                         "delivery-watchdog.yml")
+        self.assertEqual(self.caller_field("delivery-watchdog.yml", "reconciler_workflow"),
+                         "ai-review-reconciliation.yml")
+        self.assertEqual(self.caller_field("delivery-watchdog-observer.yml",
+                                           "reconciler_workflow"),
+                         "ai-review-reconciliation.yml")
+
+    def test_published_report_makes_the_registry_entry_healthy(self):
+        self.render()
+        report = {
+            "schema": 1, "repository": "r0w4n/central-integration",
+            "generated_at": "2026-12-16T00:00:00Z",
+            "summary": {"healthy": True, "degraded": False,
+                        "actionable": 0, "obligations": 0},
+            "heartbeat": {}, "obligations": [], "unknowns": [],
+        }
+        source = self.dir / "report.json"
+        source.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(self.run_main("--publish-report", str(source), "--check"), 1)
+        self.assertEqual(self.run_main("--publish-report", str(source), "--write"), 0)
+        self.assertEqual(self.run_main("--publish-report", str(source), "--check"), 0)
+        published = self.registry.parent / "reports/central-integration.json"
+        self.assertEqual(json.loads(published.read_text(encoding="utf-8")), report)
+        registry = json.loads(self.registry.read_text(encoding="utf-8"))
+        aggregate = watchdog.aggregate_reports(
+            watchdog.load_registry(registry, root=self.registry.parent))
+        self.assertEqual(aggregate["summary"]["healthy"], 1)
+        self.assertEqual(aggregate["summary"]["degraded"], [])
+
+    def test_report_for_another_repository_is_refused(self):
+        self.render()
+        source = self.dir / "report.json"
+        source.write_text(json.dumps({"repository": "r0w4n/other"}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            bootstrap.report_publication(
+                bootstrap.load_config(self.write_config()), source, self.registry)
 
     def test_advisory_review_mode_uses_the_advisory_example(self):
         self.render(config(review_mode="advisory"))

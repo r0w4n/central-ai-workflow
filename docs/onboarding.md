@@ -29,11 +29,11 @@ python3 /tmp/central/scripts/consumer-config/bootstrap.py \
   --registry ../delivery-registry.json --check
 ```
 
-The helper is idempotent: a second run reports every file unchanged. It only
-writes the five caller files and, when `watchdog_report` is set, one registry
-entry. It never reads, writes or prints a secret value; it prints the secret
-names and native settings the owner must still configure. Omit `--write` to see
-the plan first.
+The helper is idempotent: a second run reports every file unchanged. It writes
+the five lifecycle caller files and, when `watchdog_report` is set, the three
+delivery-watchdog callers plus one registry entry. It never reads, writes or
+prints a secret value; it prints the secret names and native settings the owner
+must still configure. Omit `--write` to see the plan first.
 
 Rollback has two independent parts. Reverting the bootstrap pull request (or
 deleting the generated callers) rolls back the consumer files. The
@@ -62,24 +62,52 @@ workflow interface does not change.
 
 Registering the consumer in the registry is also not the same as covering it:
 aggregation only reads a report that the consumer's own delivery-watchdog
-callers must produce. Install `delivery-watchdog.yml` (and the observer when
-alerting is wanted), publish the report at `watchdog_report`, and only then is
-the entry a real liveness signal. Until the first report exists the aggregate
-shows the entry as degraded and unhealthy, not covered.
+callers must produce. When `watchdog_report` is set the bootstrap installs
+`delivery-watchdog.yml`, `delivery-watchdog-observer.yml` and
+`delivery-watchdog-recovery.yml`. After a hosted audit run, download its
+`delivery-liveness-*` artifact and publish it with:
+
+```sh
+python3 /tmp/central/scripts/consumer-config/bootstrap.py \
+  --config consumer-bootstrap.json --target . \
+  --registry ../delivery-registry.json \
+  --publish-report report.json --write
+```
+
+`--publish-report` validates that the report belongs to the configured
+repository and writes it to `watchdog_report` under the registry root. Only
+then is the entry a real liveness signal. Until the first report exists the
+aggregate shows the entry as degraded and unhealthy, not covered. Publication is
+still an owner step: the audit caller uploads a short-lived artifact and does
+not write the registry itself.
 
 ## Integration inventory
 
 Every remaining consumer field is justified below. Anything that is application
 build, test, preview or deployment policy stays in the consumer.
 
-| Caller | Why it remains a consumer file | Owner configuration |
+This inventory was reconciled against Central's documented examples and against
+both existing consumers' public default branch on 2026-12-16, read-only through
+the GitHub API: Rudiment `main` at
+`14a2f68beff0d861b3e3450a18823d59bb383de6` and drum-converter `main` at
+`e84f9c0c4aa232614de4108f8a681a04cce0e254`. No consumer checkout was modified.
+
+### Caller entry points and fields
+
+Each caller remains a separate file because it is a native GitHub event and
+permission entry point. The fields below are the complete `with:` interface of
+the documented examples, plus fields observed in the two consumers.
+
+| Caller | Native entry point | Remaining fields and why the consumer owns them |
 | --- | --- | --- |
-| `opencode-ai-task.yml` | Native `issues`, `issue_comment` and `workflow_dispatch` entry point for implementation, revision and remediation | App author, base, task caller name, permissions |
-| `adversarial-review.yml` | Native `issue_comment` entry point for the bounded review chain (or the advisory-only alternative) | App author, base, required checks, review opt-ins |
-| `ai-review-reconciliation.yml` | Native `workflow_run`, `push`, schedule and dispatch entry point for missed-event recovery | App author, base, required checks, review router, native-status opt-in |
-| `ai-branch-sync.yml` | Native `workflow_run`, `push`, schedule and dispatch entry point for base synchronisation | App author, base, task caller name |
-| `ai-ci-remediation.yml` | Native `workflow_run` entry point for CI failure routing and the green-episode handover | App author, base, task caller name, attempt budget |
-| `quality.yml` (consumer CI) | The consumer owns its build, browser, preview and deployment checks | Application commands and their check contexts |
+| `opencode-ai-task.yml` | `issues`, `issue_comment`, `workflow_dispatch` | Event pass-through: `task_mode`, `issue_number`, `pr_number`, `comment_id`, `remediation_event`, `remediation_run_id`, `conflict_head`, `conflict_base`, `dry_run`. Routing: `caller_workflow`, `automation_pr_author`, `approved_base_branch`. Consumer policy: `remediation_max_attempts`, `implementation_max_attempts`, `setup`, `graphify`, `qa_registration_paths`, `dependabot_revision_enabled`, `proposal_paths`, `apply_proposal`. The event values come from the native payload; the rest are repository metadata, bounded-attempt policy, or application preparation and QA descriptors. |
+| `adversarial-review.yml` | `issue_comment` | `pr_number`, `comment_id` (event), `automation_pr_author`, `approved_base`, `required_checks` (native protection), `setup`, `sync_before_review`, `auto_merge`, `publish_native_statuses` (risk policy). The advisory-only job keeps `pr_number`, `comment_id`, `automation_pr_author`, `approved_base`. |
+| `ai-review-reconciliation.yml` | `workflow_run`, `push`, schedule, `workflow_dispatch` | `automation_pr_author`, `approved_base`, `required_checks`, `review_router` (local review filename), `handover_recovery`, `sync_before_review`, `publish_native_statuses`, `completion_policy` (deployment-mode policy). All are consumer policy or local-name coupling; the reusable workflow owns the recovery logic. |
+| `ai-branch-sync.yml` | `workflow_run`, `push`, schedule, `workflow_dispatch` | `automation_pr_author`, `approved_base`, `caller_workflow` (local task filename). |
+| `ai-ci-remediation.yml` | `workflow_run` | `automation_pr_author`, `approved_base`, `caller_workflow`, `remediation_max_attempts`, `quiesce_policy`, `pr_number`, `dry_run`. The green-episode job repeats `task_mode`, `pr_number`, `remediation_event`, `remediation_run_id`, `caller_workflow`, `automation_pr_author`, `approved_base_branch`, `setup`, `qa_registration_paths`. |
+| `delivery-watchdog.yml`, `delivery-watchdog-observer.yml`, `delivery-watchdog-recovery.yml` | Schedule and owner `workflow_dispatch` | `approved_base`, `owner` (the authenticated Central owner), `automation_pr_author`, `required_checks`, `watchdog_workflow`, `reconciler_workflow` (local filenames; a mismatch makes a heartbeat unknown), `thresholds`/stale seconds, `max_writes`, `dispatch_workflow`. |
+| `quality.yml`, `codeql.yml`, `performance.yml` | Consumer CI | Validation-eligibility reads `automation_pr_author` and `required_checks`; the build, test, browser and analysis commands stay consumer-owned. |
+| `ai-pr-preview.yml` | Consumer preview/deployment | Preview repository, base URL, comment marker/title, required files and globs, forbidden paths. This is application deployment policy, not Central orchestration. |
 
 | Bootstrap field | Owner | Why it cannot be inferred by Central |
 | --- | --- | --- |
@@ -90,17 +118,59 @@ build, test, preview or deployment policy stays in the consumer.
 | `ci_workflow_names` | Consumer | Workflow **display names** that produce those contexts differ from the contexts |
 | `central_revision` | Consumer | Follow protected `main` or pin one reviewed full SHA |
 | `review_mode` | Consumer | Bounded composite review or the advisory-only caller |
-| `watchdog_report` | Consumer | Registry location for the published liveness report |
+| `watchdog_report` | Consumer | Registry location for the published liveness report; setting it also installs the three watchdog callers |
 
 Central permissions are declared per caller in
 [compatibility.md](compatibility.md); grant only that interface level.
 
-This inventory covers Central's documented caller interface and every
-bootstrap field. The Rudiment and drum-converter checkouts were not available
-to this change, so their individual caller files and consumer-specific fields
-could not be diffed here. A consumer adopting the bootstrap must reconcile them
-in the reviewed `--check` diff described above; nothing in this table asserts
-that those two repositories currently match it.
+### Existing consumer reconciliation
+
+Both consumers already install the audit, observer and recovery watchdog
+callers. Neither publishes the audit artifact at a registry-relative
+`watchdog_report`, so no hosted aggregate showing them healthy is recorded
+here. The values below are the consumer-specific configuration that remains
+after Central's reusable interface.
+
+**Rudiment** (`main` at `14a2f68`):
+
+- Task: `setup: true`, `qa_registration_paths` for browser, accessibility and
+  unit QA, `dependabot_revision_enabled: true`, `approved_base_branch`. These are
+  application preparation and project QA descriptors.
+- Review, sync and merge policy: `sync_before_review: true`,
+  `handover_recovery: true`, `auto_merge: true`,
+  `publish_native_statuses: true`, and `required_checks` from
+  `AI_REQUIRED_CHECKS`. The checks mirror native protection; the opt-ins are
+  owner risk decisions.
+- Remediation: `remediation_max_attempts: 3`, `quiesce_policy: reenter`, plus
+  the green-episode `setup` and `qa_registration_paths`.
+- Preview: preview repository, base URL, comment marker/title, required files
+  and globs, forbidden paths. These describe Rudiment's deployment.
+- Watchdog: `required_checks` from `AI_REQUIRED_CHECKS` and
+  `reconciler_workflow: ai-review-reconciliation.yml`, matching its local file.
+
+**drum-converter** (`main` at `e84f9c0`):
+
+- Task: `proposal_paths` and `apply_proposal` (consumer workflow inputs).
+- Review, sync and merge policy: `setup: false`, `auto_merge: true`,
+  `publish_native_statuses: true`, `handover_recovery: true`, and
+  `required_checks: ["CI"]`. The check matches native protection; the opt-ins
+  are owner risk decisions.
+- Remediation: `remediation_max_attempts: 3`, plus `pr_number` and `dry_run`
+  pass-through.
+- Watchdog: `required_checks: ["CI"]` and `reconciler_workflow:
+  reconcile-review.yml`, matching its local file.
+
+**Migration limitation:** drum-converter names its callers
+`reconcile-review.yml`, `sync-ready-prs.yml` and `ci-remediation.yml`, while the
+bootstrap writes `ai-review-reconciliation.yml`, `ai-branch-sync.yml` and
+`ai-ci-remediation.yml`. The bootstrap replaces files; it does not delete the
+old names, and `--check` does not show deletions. An adopting consumer must
+rename or remove the old callers in the same reviewed pull request, or it will
+run duplicate orchestration. Rudiment already uses the bootstrap names.
+
+No consumer-specific field above is duplicated Central policy: each is either a
+native event value, a local filename, native-protection metadata, an owner risk
+opt-in, or application build/QA/preview configuration.
 
 ## 1. Prerequisites
 

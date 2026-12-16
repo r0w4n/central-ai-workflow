@@ -294,11 +294,23 @@ and invalid entries are rejected. Each report's own repository is checked
 against its registry entry.
 
 Register a consumer by adding that entry (the bootstrap helper does it
-idempotently from `watchdog_report`):
+idempotently from `watchdog_report`, and also installs the audit, observer and
+recovery callers):
 
 ```sh
 python3 scripts/consumer-config/bootstrap.py --config consumer-bootstrap.json \
   --target /path/to/consumer --registry registry.json --write
+```
+
+After a hosted audit run, publish its artifact at the registered path and
+preview the aggregate:
+
+```sh
+python3 scripts/consumer-config/bootstrap.py --config consumer-bootstrap.json \
+  --target /path/to/consumer --registry registry.json \
+  --publish-report report.json --write
+python3 scripts/adversarial-review/watchdog.py aggregate \
+  --registry registry.json --registry-root .
 ```
 
 Remove the entry with the same helper and `--prune-registry` (add `--check` to
@@ -307,10 +319,10 @@ files, because the registry lives outside the consumer checkout.
 
 Registration grants no repository access and is not by itself discovery or
 recovery coverage: the registry only tells the aggregate where a report is
-published. The consumer must install its delivery-watchdog callers and publish
-the report at that path; until then the aggregate shows the entry as degraded
-and unhealthy. Each consumer keeps its own least-privilege caller permissions
-and native protection.
+published. The consumers' watchdog callers upload a short-lived artifact; they
+do not write the registry. Publication remains an owner step, and until it
+happens the aggregate shows the entry as degraded and unhealthy. Each consumer
+keeps its own least-privilege caller permissions and native protection.
 
 ## Deployment
 

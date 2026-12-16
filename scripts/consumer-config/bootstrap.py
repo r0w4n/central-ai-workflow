@@ -17,9 +17,11 @@ would change. It never reads, writes or prints a secret value. Secrets and
 native repository protection stay explicit owner actions, which the helper
 lists without their values.
 
-The optional ``watchdog_report`` field registers the consumer in the delivery
-watchdog's aggregation registry (the registry is data, not an allowlist). Use
-``--prune-registry`` to remove that entry again; registry rollback is separate
+The optional ``watchdog_report`` field installs the three delivery-watchdog
+callers and registers the consumer in the watchdog's aggregation registry (the
+registry is data, not an allowlist). ``--publish-report`` copies one hosted
+audit report to that registry-relative path so the aggregate can assess it. Use
+``--prune-registry`` to remove the entry again; registry rollback is separate
 from reverting the consumer's caller files.
 """
 import argparse
@@ -52,16 +54,23 @@ REQUIRED = ("repository", "automation_pr_author", "approved_base",
             "required_checks", "ci_workflow_names")
 
 
-def caller_sources(review_mode):
+def caller_sources(review_mode, watchdog=False):
     """Consumer file -> documented Central example for each lifecycle stage."""
     review = "bounded-review.yml" if review_mode == "bounded" else "adversarial-review.yml"
-    return {
+    sources = {
         TASK_CALLER: "generic-opencode-ai-task.yml",
         REVIEW_CALLER: review,
         "ai-review-reconciliation.yml": "reconcile-review.yml",
         "ai-branch-sync.yml": "sync-ready-prs.yml",
         "ai-ci-remediation.yml": "ci-remediation.yml",
     }
+    if watchdog:
+        sources.update({
+            "delivery-watchdog.yml": "delivery-watchdog.yml",
+            "delivery-watchdog-observer.yml": "delivery-watchdog-observer.yml",
+            "delivery-watchdog-recovery.yml": "delivery-watchdog-recovery.yml",
+        })
+    return sources
 
 
 def reject_credentials(value, where="config"):
@@ -167,9 +176,11 @@ def render(text, config, source):
 
     text = substitute(text, CENTRAL_REF,
                       lambda match: f"{match[1]}@{revision}", source, "Central revision")
+    # The observer caller has no automation identity or check list; the
+    # contract tests assert that the lifecycle callers do carry them.
     text = substitute(text, r"^(\s*)automation_pr_author:\s*.*$",
                       lambda match: f"{match[1]}automation_pr_author: {author}",
-                      source, "automation_pr_author")
+                      source, "automation_pr_author", required=False)
     text = substitute(text, r"^(\s*)approved_base(_branch)?:\s*.*$",
                       lambda match: f"{match[1]}approved_base{match[2] or ''}: {base}",
                       source, "approved base", required=False)
@@ -183,13 +194,21 @@ def render(text, config, source):
     text = substitute(text, r"^(\s*)review_router:\s*.*$",
                       lambda match: f"{match[1]}review_router: {REVIEW_CALLER}",
                       source, "review_router", required=False)
+    text = substitute(text, r"^(\s*)watchdog_workflow:\s*.*$",
+                      lambda match: f"{match[1]}watchdog_workflow: delivery-watchdog.yml",
+                      source, "watchdog_workflow", required=False)
+    text = substitute(text, r"^(\s*)reconciler_workflow:\s*.*$",
+                      lambda match: f"{match[1]}reconciler_workflow: ai-review-reconciliation.yml",
+                      source, "reconciler_workflow", required=False)
     text = render_workflows(text, config["ci_workflow_names"], source)
     return text
 
 
 def rendered(config, examples):
     files = {}
-    for target, source in caller_sources(config["review_mode"]).items():
+    sources = caller_sources(config["review_mode"],
+                             watchdog=bool(config["watchdog_report"]))
+    for target, source in sources.items():
         path = Path(examples) / source
         if not path.is_file():
             raise ValueError(f"missing Central example {path}")
@@ -231,8 +250,27 @@ def registry_document(path, config, prune=False):
     return {"schema": 1, "consumers": [consumers[name] for name in sorted(consumers)]}
 
 
+def report_publication(config, report_file, registry):
+    """Publish one audit report at the registry-relative watchdog_report path."""
+    report = config["watchdog_report"]
+    if report is None:
+        raise ValueError("watchdog_report is required to publish a liveness report")
+    if registry is None:
+        raise ValueError("--publish-report requires --registry")
+    source = Path(report_file)
+    document = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or document.get("repository") != config["repository"]:
+        raise ValueError(
+            f"{source}: not a delivery-liveness report for {config['repository']}")
+    path = Path(registry).parent / report
+    content = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    current = path.read_text(encoding="utf-8") if path.exists() else None
+    state = "unchanged" if current == content else ("update" if current is not None else "create")
+    return {"path": path, "state": state, "content": content}
+
+
 def plan(config, target, examples=ROOT / "examples", registry=None,
-         prune_registry=False):
+         prune_registry=False, publish_report=None):
     """Return (write plan, registry plan) without changing the filesystem."""
     target = Path(target)
     changes = []
@@ -242,6 +280,8 @@ def plan(config, target, examples=ROOT / "examples", registry=None,
             current = path.read_text(encoding="utf-8") if path.exists() else None
             state = "unchanged" if current == content else ("update" if current is not None else "create")
             changes.append({"path": path, "state": state, "content": content})
+        if publish_report is not None:
+            changes.append(report_publication(config, publish_report, registry))
     registry_change = None
     if registry is not None:
         document = registry_document(registry, config, prune=prune_registry)
@@ -277,8 +317,8 @@ def owner_actions(config):
         "- enable Actions read/write permissions and pull-request creation",
     ]
     if config["watchdog_report"]:
-        lines.append("- install the delivery-watchdog callers and publish the report to "
-                     + config["watchdog_report"])
+        lines.append("- publish a hosted audit report to " + config["watchdog_report"]
+                     + " with --publish-report after the delivery-watchdog callers run")
         lines.append("- registering the report path alone does not provide discovery "
                      "or recovery coverage")
     return lines
@@ -295,13 +335,21 @@ def main(argv=None):
     mode.add_argument("--check", action="store_true", help="fail when the plan is not empty")
     parser.add_argument("--prune-registry", action="store_true",
                         help="remove this consumer's entry from --registry instead of adding it")
+    parser.add_argument("--publish-report", metavar="PATH",
+                        help="copy one delivery-liveness audit report to watchdog_report "
+                             "under the --registry root")
     args = parser.parse_args(argv)
     if args.prune_registry and not args.registry:
         parser.error("--prune-registry requires --registry")
+    if args.publish_report and not args.registry:
+        parser.error("--publish-report requires --registry")
+    if args.publish_report and args.prune_registry:
+        parser.error("--publish-report cannot be combined with --prune-registry")
     try:
         config = load_config(args.config)
         changes, registry_change = plan(
-            config, args.target, args.examples, args.registry, args.prune_registry)
+            config, args.target, args.examples, args.registry, args.prune_registry,
+            args.publish_report)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"consumer-bootstrap: {exc}", file=sys.stderr)
         return 1

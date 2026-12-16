@@ -25,5 +25,8 @@ jobs:
       owner: r0w4n
       automation_pr_author: central-ai-publisher[bot]
       required_checks: '["CI"]'
+      # Must match the installed caller filenames or the heartbeat is unknown.
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: reconcile-review.yml
       max_writes: ${{ fromJSON(inputs.max_writes) }}
       dispatch_workflow: ${{ inputs.dispatch_workflow }}

@@ -17,6 +17,9 @@ jobs:
     uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-observer.yml@main
     with:
       approved_base: ${{ github.event.repository.default_branch }}
+      # Must match the installed caller filenames or the heartbeat is unknown.
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: reconcile-review.yml
       # Keep both thresholds above their caller cadence. The reconciler caller
       # sweeps hourly and the audit runs every 30 minutes.
       watchdog_stale_seconds: 5400

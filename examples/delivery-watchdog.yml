@@ -22,3 +22,6 @@ jobs:
       # Replace with the consumer's mandatory check names. An empty list means
       # CI obligations are not audited and the report is degraded.
       required_checks: '["CI"]'
+      # Must match the installed caller filenames or the heartbeat is unknown.
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: reconcile-review.yml
