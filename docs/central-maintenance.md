@@ -215,11 +215,15 @@ Admission without a per-item owner label:
   bound the loop.
 
 Admission is also limited by concurrent work in progress (WIP): at most
-`CENTRAL_MAX_CONCURRENT_ADMISSIONS` admitted items (1-5, default 1) may be
-active at once. There is no daily admission cap, so the scheduler works on one
-admitted thing at a time by default without throttling the day: as soon as an
-item merges, closes or otherwise leaves the active lifecycle, the next
-admission may proceed the same day.
+`max_concurrent_admissions` admitted items (1-5, default 1) may be active at
+once, so the finite default admits one item at a time. The scheduler CLI reads
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` or `--max-concurrent-admissions` to raise
+that limit for a direct invocation. The hosted scheduler workflow does not
+export the variable, so setting a repository variable alone does not change a
+hosted run; wiring it into the workflow step is an owner trust-path change.
+There is no daily admission cap, so as soon as an item merges, closes or
+otherwise leaves the active lifecycle, the next admission may proceed the same
+day.
 
 An admitted item - one with an unexpired admission claim, an AI branch or an
 open AI pull request - is **active** unless it is parked awaiting the owner:
@@ -228,11 +232,17 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
 - an explicit hold parks it: `ai-no-merge` on the issue or its pull request, or
   an assignee on the issue;
 - a ready (non-draft) pull request stays active until it merges or closes;
-- a draft pull request is active only while it has observable activity (its own
-  update or an admission) within six hours; an idle draft is presumed parked
-  awaiting owner disposition;
+- a draft pull request is active only while its latest admission is within six
+  hours; an idle draft is presumed parked awaiting owner disposition. The pull
+  request's own updated timestamp is not used because branch synchronization
+  pushes to the head branch and refreshes it;
 - a branch without a pull request is active only while its latest admission is
   within six hours.
+
+Branch synchronization is not yet restricted to the landing lane: it still
+updates parked drafts and refreshes their pull-request timestamp. Restricting
+it is an owner trust-path change in the workflow, so the idle lease simply
+ignores that timestamp.
 
 The six-hour idle lease is what keeps the existing stall - several escalated
 drafts awaiting disposition - from deadlocking all later admissions; the owner

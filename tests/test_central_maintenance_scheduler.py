@@ -180,8 +180,12 @@ class BacklogSelection(unittest.TestCase):
             item(4, pr=9, labels=("ai-task", "ai-no-merge")), now))
         draft = item(5, pr=9)
         draft.update({"open_pr_draft": True, "open_pr_updated_at": fresh})
+        # Branch synchronization refreshes the pull request's updated timestamp,
+        # so it must not keep a parked draft in a WIP slot.
+        self.assertFalse(schedule.wip_active(draft, now))
+        draft["last_claim_at"] = fresh
         self.assertTrue(schedule.wip_active(draft, now))
-        draft["open_pr_updated_at"] = stale
+        draft["last_claim_at"] = stale
         self.assertFalse(schedule.wip_active(draft, now))
         branch = item(6, branch=True)
         branch["last_claim_at"] = fresh
