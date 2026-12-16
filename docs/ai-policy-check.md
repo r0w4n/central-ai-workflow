@@ -75,6 +75,10 @@ Validity is still lost when:
 - the head changes (a new head needs its own review);
 - the base diverged or was force-pushed (`diverged`/`behind` is not an additive
   advance);
+- a newer independent review claim, owner `/ai review` request or chain-status
+  handover supersedes the pass (mirroring the direct merge gate);
+- the live issue requirements or owner PR discussion no longer match the
+  context digest recorded at review time;
 - the assessment's claim, head, base, context digest or policy does not match
   the trusted handover record;
 - the review policy changed, or the assessment is not a passing current record;
@@ -91,6 +95,8 @@ or GitHub-enforced stop:
 
 - the pull request is a draft;
 - an owner draft conversion remains unacknowledged (owner draft hold);
+- an outstanding human change request (`CHANGES_REQUESTED` from a user whose
+  latest review state is still a change request);
 - an `ai-no-merge` label on the pull request or linked issue.
 
 ## Parity report
@@ -109,7 +115,14 @@ Known disagreements are explained by the different contracts:
 - the direct gate additionally requires an exact base, human acceptance and an
   explicit auto-merge opt-in;
 - the direct gate fails closed when its evidence cannot be revalidated;
+- a shadow failure against a pending direct gate means the shadow check found a
+  hold or invalid evidence while the direct gate is still waiting for its exact
+  snapshot, checks or acceptance;
 - ordinary/fork/bot pull requests have no direct-gate decision.
+
+A shadow failure against a **successful** direct gate stays unexplained and
+warns: both gates enforce overlapping holds, so that split is a potential
+defect to inspect, not something to explain away.
 
 An unexplained disagreement emits a warning. Shadow never blocks on it. The
 parity adapter calls only the existing AI-policy functions; it does not query
@@ -156,9 +169,11 @@ rollback rule belongs to the later auto-merge stage.
 ## Validation state
 
 Local: `python3 -m unittest discover -s tests -p 'test_ai_policy.py' -v`
-(class matrix, claim trust, head-bound/base-drift review validity, hold
-handling, spoofed same-name context, source pin, opt-in, universal discovery and
-parity explanations), plus the existing native-status and reconciliation tests.
+(class matrix, claim trust, head-bound/base-drift review validity, supersession by
+a newer review or handover, owner-context invalidation, hold handling including a
+human change request, spoofed same-name context, source pin, opt-in, universal
+discovery and parity explanations), plus the existing native-status and
+reconciliation tests.
 
 Not yet run: the hosted classification matrix with run IDs and exact SHAs,
 hosted spoofing proof, and hosted parity. They require the protected workflow

@@ -124,7 +124,7 @@ def assess(p, comments=None, repository=None, expected_app=None):
     if comments is None:
         comments = comments_for(p)
     try:
-        review_state, review_description, record = review_pass(p, comments)
+        review_state, review_description, record = review_pass(p, comments, issue)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return Decision("ai-valid", "pending", "Review evidence could not be verified",
                         {"claim": marker[0], "record": None})
@@ -164,7 +164,7 @@ def handover_records(p, comments):
             if match and match[1] == p["head"]["sha"]:
                 rows.append((c["id"], {"head": match[1], "base": match[2], "request": match[3],
                                        "claim": match[4], "round": match[5], "digest": match[6],
-                                       "merge": match[7] or "0"}))
+                                       "merge": match[7] or "0", "comment": c["id"]}))
             continue
         claim = CLAIM.fullmatch(lines[0])
         match = REVIEW_READY.fullmatch(lines[-1]) if claim else None
@@ -173,7 +173,7 @@ def handover_records(p, comments):
                 and "\n```text\nCoverage:" in (c.get("body") or "")):
             rows.append((c["id"], {"head": match[1], "base": match[2], "request": claim[1],
                                    "claim": str(c["id"]), "round": match[3],
-                                   "digest": match[4], "merge": match[5]}))
+                                   "digest": match[4], "merge": match[5], "comment": c["id"]}))
     return [row for _, row in sorted(rows, key=lambda item: item[0], reverse=True)]
 
 
@@ -187,7 +187,35 @@ def base_contains(reviewed_base, current_base):
     return row.get("status") in ("ahead", "identical")
 
 
-def review_pass(p, comments):
+def superseded(p, comments, record):
+    """True when a newer trusted review or handover invalidates this pass.
+
+    Mirrors the direct merge gate: a later owner review request, a later
+    independent review claim (including one that requested changes) or a later
+    chain-status handover that is not a pass for this head supersedes the
+    verdict. Comment IDs order publication durably.
+    """
+    anchor = record.get("comment") or int(record["claim"])
+    for c in comments:
+        if type(c.get("id")) is not int or c["id"] <= anchor:
+            continue
+        user = c.get("user") or {}
+        body = c.get("body") or ""
+        if (user.get("login") == review.OWNER and user.get("type") == "User"
+                and body.strip().startswith("/ai review")):
+            return True
+        if not trusted(c, p):
+            continue
+        if body.startswith("<!-- central-ai-advisory-review comment="):
+            return True
+        first_line = body.split("\n", 1)[0]
+        if re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", first_line):
+            # A newer passing handover for this head would already be records[0].
+            return True
+    return False
+
+
+def review_pass(p, comments, issue):
     """Head-bound review validity, tolerant of additive base advancement."""
     endpoint = f"https://api.github.com/{review.repo()}/issues/{p['number']}"
     records = handover_records(p, comments)
@@ -198,6 +226,10 @@ def review_pass(p, comments):
     record = records[0]
     if not base_contains(record["base"], p["base"]["sha"]):
         return "pending", "Reviewed base is not contained in the current base", record
+    if superseded(p, comments, record):
+        return "pending", "A newer independent review or handover superseded this pass", record
+    if review.context_digest(review.review_context(p, issue, record["request"])) != record["digest"]:
+        return "pending", "Requirements or PR discussion changed since review", record
     latest = assessments.latest(comments, endpoint, claim=record["claim"])
     state = assessments.passing_state(latest, record, os.environ.get("CENTRAL_SHA", ""),
                                       assessments.review_policy())
@@ -208,12 +240,27 @@ def review_pass(p, comments):
     return "pending", "Awaiting an independent bounded review pass on this head", record
 
 
+def human_veto(p):
+    """Outstanding human change request, matching the direct merge gate."""
+    rows = [r for page in review.pages(f"{review.repo()}/pulls/{p['number']}/reviews?per_page=100")
+            for r in page]
+    latest = {}
+    for row in sorted(rows, key=lambda r: r.get("id") or 0):
+        user = row.get("user") or {}
+        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED",
+                                                              "DISMISSED"):
+            latest[user.get("login")] = row["state"]
+    return "CHANGES_REQUESTED" in latest.values()
+
+
 def holds(p, issue):
     reasons = []
     if p.get("draft") is True:
         reasons.append("pull request is a draft")
     if review.owner_draft_hold(p):
         reasons.append("owner draft hold")
+    if human_veto(p):
+        reasons.append("outstanding human change request")
     for source, row in (("pull request", p), ("linked issue", issue)):
         labels = row.get("labels") or []
         if any(isinstance(label, dict) and (label.get("name") or "").lower() == "ai-no-merge"
@@ -252,6 +299,9 @@ def parity(kind, shadow_state, direct_state):
     if kind == "ai-valid" and shadow_state == "pending":
         return True, ("Shadow is waiting for head-bound review evidence; the direct gate also "
                       "requires an exact base, human acceptance and explicit auto-merge.")
+    if kind == "ai-valid" and shadow_state == "failure" and direct_state == "pending":
+        return True, ("Shadow found an AI-policy hold or invalid evidence while the direct gate is "
+                      "still waiting for its exact snapshot, checks or acceptance.")
     if kind == "ai-valid" and shadow_state == "success":
         return True, ("Shadow applies only the AI-policy contract; the direct gate still "
                       "enforces exact base, auto-merge opt-in and live holds before merging.")

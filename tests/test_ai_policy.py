@@ -127,15 +127,76 @@ class ReviewValidityTests(Base):
             api.assert_not_called()
 
     def test_head_bound_review_survives_base_advance_but_not_divergence(self):
-        record = {"head": HEAD, "base": OLD_BASE, "claim": "11"}
+        record = {"head": HEAD, "base": OLD_BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
         with patch.object(policy_status, "handover_records", return_value=[record]), \
              patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.review, "review_context", return_value={}), \
+             patch.object(policy_status.review, "context_digest", return_value="f" * 64), \
              patch.object(policy_status.assessments, "latest", return_value={"id": 1}), \
              patch.object(policy_status.assessments, "passing_state", return_value="current"):
-            self.assertEqual(policy_status.review_pass(PR, [])[0], "pass")
+            self.assertEqual(policy_status.review_pass(PR, [], ISSUE)[0], "pass")
         with patch.object(policy_status, "handover_records", return_value=[record]), \
              patch.object(policy_status, "base_contains", return_value=False):
-            self.assertEqual(policy_status.review_pass(PR, [])[0], "pending")
+            self.assertEqual(policy_status.review_pass(PR, [], ISSUE)[0], "pending")
+
+    def test_newer_changes_required_claim_supersedes_an_older_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        newer = {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                 "body": "<!-- central-ai-advisory-review comment=1 -->\n"
+                         "### Independent AI review: changes_required"}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.assessments, "latest") as latest:
+            decision = policy_status.review_pass(PR, [newer], ISSUE)
+            self.assertEqual(decision[0], "pending")
+            self.assertIn("superseded", decision[1])
+            latest.assert_not_called()
+
+    def test_newer_non_passing_chain_status_supersedes_an_older_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        newer = {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                 "body": "<!-- central-ai-chain-status run=8 -->\n"
+                         "### Bounded AI review: escalated to human"}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True):
+            self.assertEqual(policy_status.review_pass(PR, [newer], ISSUE)[0], "pending")
+
+    def test_changed_owner_context_invalidates_a_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.review, "review_context", return_value={}), \
+             patch.object(policy_status.review, "context_digest", return_value="0" * 64), \
+             patch.object(policy_status.assessments, "latest") as latest:
+            decision = policy_status.review_pass(PR, [], ISSUE)
+            self.assertEqual(decision[0], "pending")
+            self.assertIn("changed since review", decision[1])
+            latest.assert_not_called()
+
+    def test_holds_include_draft_owner_hold_and_labels(self):
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=True), \
+             patch.object(policy_status, "human_veto", return_value=False):
+            reasons = policy_status.holds({**PR, "draft": True},
+                                          {**ISSUE, "labels": [{"name": "ai-no-merge"}]})
+        self.assertEqual(len(reasons), 3)
+
+    def test_holds_include_an_outstanding_human_change_request(self):
+        rows = [{"id": 1, "user": {"login": "r0w4n", "type": "User"},
+                 "state": "CHANGES_REQUESTED"},
+                {"id": 2, "user": {"login": "r0w4n", "type": "User"}, "state": "APPROVED"}]
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status.review, "pages", return_value=[rows[:1]]):
+            self.assertIn("outstanding human change request", policy_status.holds(PR, ISSUE))
+        # A later approval by the same owner clears the outstanding change request.
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status.review, "pages", return_value=[rows]):
+            self.assertNotIn("outstanding human change request", policy_status.holds(PR, ISSUE))
 
     def test_changed_head_is_not_covered_by_an_older_handover(self):
         comment = {"id": 9, "user": {"login": "github-actions[bot]", "type": "Bot"},
@@ -147,12 +208,6 @@ class ReviewValidityTests(Base):
         self.assertEqual(len(policy_status.handover_records(PR, [comment])), 1)
         moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
         self.assertEqual(policy_status.handover_records(moved, [comment]), [])
-
-    def test_holds_include_draft_owner_hold_and_labels(self):
-        with patch.object(policy_status.review, "owner_draft_hold", return_value=True):
-            reasons = policy_status.holds({**PR, "draft": True},
-                                          {**ISSUE, "labels": [{"name": "ai-no-merge"}]})
-        self.assertEqual(len(reasons), 3)
 
 
 class PublicationTests(Base):
@@ -203,6 +258,7 @@ class PublicationTests(Base):
         self.assertTrue(policy_status.parity("ordinary", "success", "success")[0])
         self.assertTrue(policy_status.parity("ordinary", "success", "not-applicable")[0])
         self.assertTrue(policy_status.parity("ai-valid", "pending", "failure")[0])
+        self.assertTrue(policy_status.parity("ai-valid", "failure", "pending")[0])
         self.assertTrue(policy_status.parity("ai-valid", "success", "pending")[0])
         self.assertTrue(policy_status.parity("ai-valid", "success", "error")[0])
         self.assertFalse(policy_status.parity("ai-valid", "failure", "success")[0])
