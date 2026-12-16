@@ -9,9 +9,9 @@ This is the offline-validated contract increment. It defines the generic
 configuration, event, invocation-state, prompt-binding, sandbox-plan, proposal,
 publication and trust contracts and the deterministic implementation in
 [`scripts/central-maintenance/intelligence.py`](../scripts/central-maintenance/intelligence.py).
-It does not claim a hosted invocation: the reusable hosted caller, durable state
-store, browser diagnostic, credential-isolation proof and end-to-end evidence
-remain acceptance work for follow-ups, and must be recorded in
+It does not claim a hosted invocation: the reusable hosted caller, durable
+store location, browser diagnostic, credential-isolation proof and end-to-end
+evidence remain acceptance work for follow-ups, and must be recorded in
 [central-maintenance-evidence.md](central-maintenance-evidence.md) when they
 exist. Local tests are fixtures, not hosted proof.
 
@@ -76,6 +76,11 @@ Prompt files are protected repository content. A consumer must cover
 `.central-ai/intelligence/` with its normal review protection (a ruleset or
 `CODEOWNERS`) and the hosted caller must read the prompt from the pinned
 approved revision, never from an arbitrary branch or an agent-written file.
+`verify_prompt_protection()` checks that the protection path patterns read from
+that revision cover the configured prompt (a directory pattern, a prefix or the
+exact file), and refuses to produce evidence otherwise:
+`python3 scripts/central-maintenance/intelligence.py verify-prompt-protection
+--config <config> --patterns '.central-ai/intelligence/'`.
 `load_prompt()` resolves the real path before checking containment, so a
 symlink cannot escape the directory, and its sha256 digest is part of the
 invocation plan. A prompt change is therefore visible and reviewable, and even
@@ -136,6 +141,16 @@ reserves nothing. `finish_run()` records the terminal outcome idempotently: a
 repeated finish after a terminal result changes nothing, while a failed attempt
 stays retryable only until the bounded attempt budget is spent. Terminal
 outcomes are never replayed.
+
+`reserve_run()` and `complete_run()` are the reference durable transitions
+(`reserve` and `complete` on the CLI). They take a state-file path, serialise
+concurrent invocations with an advisory lock, validate the loaded document, and
+atomically replace it after a decision. The file location is the caller's
+choice (a workflow artifact, a state issue or a small committed document), but
+the transition itself cannot interleave or leave a half-written document. A
+process restart reads the persisted reservation back: a replay is a no-op and
+an interrupted assessment retries only after its runtime deadline and inside
+the attempt budget.
 
 `execution_plan()` is data for the hosted caller. It binds the event key to a
 full pinned commit SHA and the prompt digest, and states the decision, the
@@ -263,12 +278,14 @@ hosted caller does not have to reinterpret configuration itself.
 
 ## Known gaps in this increment
 
-- No hosted caller, durable state store, browser diagnostic,
+- No hosted caller, durable *store location*, browser diagnostic,
   credential-isolation proof or end-to-end event-to-delivery evidence is
   included; those require hosted runs and workflow wiring under protected
-  `.github/` changes.
+  `.github/` changes. The durable state transition and prompt-protection
+  verification exist as deterministic contracts only.
 - The trusted publisher is specified and planned here, not wired to a workflow.
-- A consumer must add its own prompt path protection; Central can read and bind
-  the prompt but cannot configure a consumer repository's ruleset.
+- A consumer must add its own prompt path protection and supply its patterns to
+  `verify_prompt_protection()`; Central can verify coverage but cannot configure
+  a consumer repository's ruleset.
 - An owner-created issue already uses the same delivery mechanism; it needs no
   special intelligence path.

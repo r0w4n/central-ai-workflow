@@ -29,9 +29,11 @@ data here, never authority.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 SCHEMA = 1
@@ -42,6 +44,7 @@ PROVENANCE_MARKER = re.compile(
 REPOSITORY = re.compile(r"[\w.-]+/[\w.-]+")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
 PROMPT_PATH = re.compile(r"\.central-ai/intelligence/[A-Za-z0-9._/-]+\.md")
+PROMPT_DIRECTORY = ".central-ai/intelligence"
 
 # Central owns the capability vocabulary. A project may request a subset; it
 # cannot invent one, and a prompt is never consulted for permissions.
@@ -401,6 +404,84 @@ def finish_run(state, event, outcome, now, published_issues=0):
             "state": {"schema": SCHEMA, "runs": runs}}
 
 
+def read_state(path):
+    """Load a durable run-state document, or an empty one on first use.
+
+    The caller decides *where* the document is durable (a workflow artifact, a
+    state issue or a small committed file); this function only reads it back
+    through the same fail-closed validation as any other state input.
+    """
+    path = Path(path)
+    if not path.exists():
+        return {"schema": SCHEMA, "runs": []}
+    return validate_state(load(path))
+
+
+def write_state(path, state):
+    """Validate and atomically replace a durable run-state document.
+
+    A temporary sibling plus ``os.replace`` means a crash never leaves a
+    half-written document that a later invocation would trust.
+    """
+    state = validate_state(state)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    return state
+
+
+def _state_lock(path):
+    """Serialise read-modify-write transitions on one state document.
+
+    Concurrent invocations for different events share the rolling-day budget,
+    so the load/decide/save sequence must not interleave. The lock is released
+    when the returned handle is closed.
+    """
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX hosts
+        return handle
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def reserve_run(path, config, event, now):
+    """Durably reserve one assessment under a locked read-modify-write.
+
+    This is the transition a hosted caller performs *before* starting agent
+    work: an interrupted invocation leaves a persisted expiring reservation,
+    and a replay across processes sees it.
+    """
+    handle = _state_lock(path)
+    try:
+        state = read_state(path)
+        result = begin_run(state, config, event, now)
+        if result["state"] != state:
+            write_state(path, result["state"])
+        return result
+    finally:
+        handle.close()
+
+
+def complete_run(path, event, outcome, now, published_issues=0):
+    """Durably record a terminal outcome under the same locked transition."""
+    handle = _state_lock(path)
+    try:
+        state = read_state(path)
+        result = finish_run(state, event, outcome, now, published_issues)
+        if result["state"] != state:
+            write_state(path, result["state"])
+        return result
+    finally:
+        handle.close()
+
+
 def load_prompt(root, config):
     """Read the project prompt from the pinned approved checkout.
 
@@ -420,6 +501,61 @@ def load_prompt(root, config):
         "sha256": hashlib.sha256(text.encode()).hexdigest(),
         "text": text,
     }
+
+
+def prompt_protection(config):
+    """The protection a consumer repository must apply to prompt content.
+
+    A prompt is part of the capability's authority surface even though it
+    cannot grant capabilities: it defines objectives and methods. It therefore
+    has to be reviewed like any other trusted configuration.
+    """
+    return {
+        "schema": SCHEMA,
+        "prompt": config["prompt"],
+        "directory": PROMPT_DIRECTORY + "/",
+        "required_patterns": [PROMPT_DIRECTORY + "/**"],
+        "owner_approval": "required",
+        "revision": "pinned approved revision only",
+    }
+
+
+def _protection_covers(pattern, path):
+    """Whether one ruleset/CODEOWNERS path glob covers ``path``.
+
+    Only path patterns are accepted; the caller strips a CODEOWNERS owner. A
+    trailing slash means the whole directory, and a plain prefix covers its
+    descendants, matching the intent of both rulesets and CODEOWNERS.
+    """
+    require(isinstance(pattern, str) and pattern.strip(),
+            "Protection patterns must be non-empty strings")
+    value = pattern.strip().lstrip("/")
+    if value.endswith("/"):
+        value += "**"
+    if value in ("*", "**"):
+        return True
+    if fnmatchcase(path, value):
+        return True
+    prefix = value.rstrip("*").rstrip("/")
+    return bool(prefix) and (path == prefix or path.startswith(prefix + "/"))
+
+
+def verify_prompt_protection(config, patterns):
+    """Check that repository protection covers the configured prompt path.
+
+    ``patterns`` are the path globs from the consumer's ruleset or CODEOWNERS
+    as read from the pinned approved revision. The result is evidence for the
+    hosted caller; it never expands capabilities.
+    """
+    require(isinstance(patterns, list) and patterns,
+            "At least one protection pattern is required")
+    matched = sorted({pattern for pattern in patterns
+                      if _protection_covers(pattern, config["prompt"])})
+    require(matched,
+            "prompt path is not covered by repository protection")
+    return {**prompt_protection(config), "verified": True,
+            "matched_patterns": matched}
+
 
 
 def execution_plan(config, event, state, now, revision, prompt_digest):
@@ -804,6 +940,23 @@ def main(argv=None):
     finish_command.add_argument("--now", required=True)
     finish_command.add_argument("--published-issues", type=int, default=0)
 
+    reserve_command = commands.add_parser("reserve")
+    reserve_command.add_argument("--state-file", required=True)
+    reserve_command.add_argument("--config", required=True)
+    reserve_command.add_argument("--event", required=True)
+    reserve_command.add_argument("--now", required=True)
+
+    complete_command = commands.add_parser("complete")
+    complete_command.add_argument("--state-file", required=True)
+    complete_command.add_argument("--event", required=True)
+    complete_command.add_argument("--outcome", required=True, choices=OUTCOMES)
+    complete_command.add_argument("--now", required=True)
+    complete_command.add_argument("--published-issues", type=int, default=0)
+
+    protection_command = commands.add_parser("verify-prompt-protection")
+    protection_command.add_argument("--config", required=True)
+    protection_command.add_argument("--patterns", action="append", required=True)
+
     plan_command = commands.add_parser("plan")
     plan_command.add_argument("--config", required=True)
     plan_command.add_argument("--event", required=True)
@@ -839,6 +992,20 @@ def main(argv=None):
             print(json.dumps(finish_run(load(args.state), load(args.event),
                                         args.outcome, parse_time(args.now),
                                         args.published_issues),
+                             indent=2, sort_keys=True))
+        elif args.command == "reserve":
+            config = validate_config(load(args.config))
+            print(json.dumps(reserve_run(args.state_file, config,
+                                         load(args.event), parse_time(args.now)),
+                             indent=2, sort_keys=True))
+        elif args.command == "complete":
+            print(json.dumps(complete_run(
+                args.state_file, load(args.event), args.outcome,
+                parse_time(args.now), args.published_issues),
+                indent=2, sort_keys=True))
+        elif args.command == "verify-prompt-protection":
+            config = validate_config(load(args.config))
+            print(json.dumps(verify_prompt_protection(config, args.patterns),
                              indent=2, sort_keys=True))
         elif args.command == "plan":
             config = validate_config(load(args.config))

@@ -454,6 +454,56 @@ class StateContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 intelligence.validate_state(broken)
 
+    def test_state_file_round_trips_across_invocations(self):
+        value = intelligence.validate_config(config())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            first = intelligence.reserve_run(path, value, event(), NOW)
+            self.assertEqual(first["decision"], "run")
+            # A new invocation reads the persisted reservation, not memory.
+            replay = intelligence.reserve_run(path, value, event(),
+                                              NOW + timedelta(minutes=1))
+            self.assertEqual(replay["decision"], "skip")
+            self.assertEqual(len(replay["state"]["runs"]), 1)
+            done = intelligence.complete_run(
+                path, event(), "published", NOW + timedelta(minutes=5),
+                published_issues=1)
+            self.assertTrue(done["recorded"])
+            self.assertEqual(
+                intelligence.read_state(path)["runs"][0]["outcome"], "published")
+            terminal = intelligence.reserve_run(path, value, event(),
+                                                NOW + timedelta(minutes=6))
+            self.assertEqual(terminal["decision"], "skip")
+
+    def test_state_file_recovers_an_interrupted_reservation(self):
+        value = intelligence.validate_config(config())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            intelligence.reserve_run(path, value, event(), NOW)
+            # No finish: a later invocation sees the expired reservation and
+            # retries inside the bounded attempt budget.
+            recovered = intelligence.reserve_run(
+                path, value, event(), NOW + timedelta(minutes=31))
+            self.assertEqual(recovered["decision"], "retry")
+            self.assertEqual([run["outcome"] for run in recovered["state"]["runs"]],
+                             ["started", "started"])
+
+    def test_state_file_rejects_corruption_and_keeps_last_good_document(self):
+        value = intelligence.validate_config(config())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            intelligence.reserve_run(path, value, event(), NOW)
+            good = path.read_text(encoding="utf-8")
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                intelligence.reserve_run(path, value, event(), NOW)
+            path.write_text(good, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                intelligence.write_state(
+                    path, {"runs": [{"event_key": "k", "outcome": "merged"}]})
+            self.assertEqual(path.read_text(encoding="utf-8"), good)
+
+
 
 class PromptAndPlanContract(unittest.TestCase):
     def test_prompt_is_bound_to_the_pinned_revision(self):
@@ -521,6 +571,34 @@ class PromptAndPlanContract(unittest.TestCase):
             value, event(), full, NOW, "a" * 40, "b" * 64)
         self.assertFalse(plan["allowed"])
         self.assertEqual(plan["decision"], "budget")
+
+    def test_prompt_protection_accepts_directory_prefix_and_exact_patterns(self):
+        value = intelligence.validate_config(config())
+        for pattern in (".central-ai/intelligence/",
+                        ".central-ai/intelligence/**",
+                        ".central-ai/intelligence/prompt.md",
+                        "/.central-ai/intelligence/ @owner"):
+            evidence = intelligence.verify_prompt_protection(
+                value, [pattern.split(" @")[0]])
+            self.assertTrue(evidence["verified"])
+            self.assertEqual(evidence["prompt"], value["prompt"])
+            self.assertEqual(evidence["owner_approval"], "required")
+
+    def test_prompt_protection_rejects_unrelated_or_empty_patterns(self):
+        value = intelligence.validate_config(config())
+        for patterns in ([".github/**"], ["docs/"], [".central-ai/other/"],
+                         ["scripts/**"], []):
+            with self.assertRaisesRegex(ValueError, "protection"):
+                intelligence.verify_prompt_protection(value, patterns)
+
+    def test_prompt_protection_declares_the_required_contract(self):
+        value = intelligence.validate_config(config())
+        contract = intelligence.prompt_protection(value)
+        self.assertEqual(contract["directory"], ".central-ai/intelligence/")
+        self.assertEqual(contract["required_patterns"],
+                         [".central-ai/intelligence/**"])
+        self.assertEqual(contract["revision"], "pinned approved revision only")
+
 
 
 if __name__ == "__main__":
