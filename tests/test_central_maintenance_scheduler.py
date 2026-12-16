@@ -145,6 +145,17 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(decision["active_admissions"], 1)
         self.assertEqual(decision["max_concurrent_admissions"], 1)
 
+    def test_wip_limit_source_is_reported_and_validated(self):
+        document = backlog([])
+        document["limits"].update(max_concurrent_admissions=2,
+                                  max_concurrent_source="environment")
+        decision = schedule.decide(document)
+        self.assertEqual(decision["max_concurrent_source"], "environment")
+        self.assertIn("limit source: environment", schedule.markdown(decision))
+        document["limits"]["max_concurrent_source"] = "guess"
+        with self.assertRaisesRegex(ValueError, "max_concurrent_source"):
+            schedule.decide(document)
+
     def test_admission_is_allowed_below_the_wip_limit(self):
         # Any number of admissions earlier the same day is irrelevant: only the
         # live active set binds. One active item with a limit of two still admits.

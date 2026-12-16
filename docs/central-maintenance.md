@@ -216,11 +216,13 @@ Admission without a per-item owner label:
 
 Admission is also limited by concurrent work in progress (WIP): at most
 `max_concurrent_admissions` admitted items (1-5, default 1) may be active at
-once, so the finite default admits one item at a time. The scheduler CLI reads
-`CENTRAL_MAX_CONCURRENT_ADMISSIONS` or `--max-concurrent-admissions` to raise
-that limit for a direct invocation. The hosted scheduler workflow does not
-export the variable, so setting a repository variable alone does not change a
-hosted run; wiring it into the workflow step is an owner trust-path change.
+once, so the finite default admits one item at a time. The scheduler resolves
+the limit from `--max-concurrent-admissions`, then the
+`CENTRAL_MAX_CONCURRENT_ADMISSIONS` environment variable, then the repository
+variable of the same name read through the GitHub API, and finally the default.
+The decision output records `max_concurrent_source` (`argument`, `environment`,
+`repository-variable` or `default`), so a dry run shows whether an owner-set
+repository variable was effective or whether the finite default applied.
 There is no daily admission cap, so as soon as an item merges, closes or
 otherwise leaves the active lifecycle, the next admission may proceed the same
 day.

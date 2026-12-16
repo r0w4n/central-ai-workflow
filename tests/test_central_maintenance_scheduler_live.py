@@ -192,9 +192,40 @@ class Scheduler(unittest.TestCase):
     def test_default_wip_limit_is_one_and_can_be_raised(self):
         backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]))
         self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 1)
+        self.assertEqual(backlog["limits"]["max_concurrent_source"], "default")
         backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]),
-                                    max_concurrent_admissions=3)
+                                    max_concurrent_admissions=3,
+                                    max_concurrent_source="environment")
         self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 3)
+        self.assertEqual(backlog["limits"]["max_concurrent_source"], "environment")
+
+    def test_wip_limit_resolution_reports_its_source(self):
+        def variable(value):
+            def runner(args, input_text=None):
+                self.assertEqual(args[:2], ["variable", "get"])
+                return value
+            return runner
+
+        self.assertEqual(
+            scheduler.concurrent_limit(REPO, variable("3\n"), {}),
+            (3, "repository-variable"))
+        self.assertEqual(
+            scheduler.concurrent_limit(
+                REPO, variable("3"),
+                {"CENTRAL_MAX_CONCURRENT_ADMISSIONS": "2"}),
+            (2, "environment"))
+
+        def missing(args, input_text=None):
+            raise scheduler.subprocess.CalledProcessError(1, args)
+
+        self.assertEqual(scheduler.concurrent_limit(REPO, missing, {}),
+                         (1, "default"))
+        self.assertEqual(scheduler.concurrent_limit("", missing, {}),
+                         (1, "default"))
+        with self.assertRaisesRegex(ValueError, "integer"):
+            scheduler.concurrent_limit(REPO, variable("many"), {})
+        with self.assertRaisesRegex(ValueError, "between 1 and"):
+            scheduler.concurrent_limit(REPO, variable("6"), {})
 
     def test_wip_limit_holds_a_second_admission(self):
         runner = FakeRunner([node(1), node(2)], prs=[
@@ -203,6 +234,7 @@ class Scheduler(unittest.TestCase):
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["active_admissions"], 1)
         self.assertEqual(decision["max_concurrent_admissions"], 1)
+        self.assertEqual(decision["max_concurrent_source"], "default")
         self.assertEqual(decision["selected"], [])
         states = {item["number"]: item["state"] for item in decision["items"]}
         self.assertEqual(states[2], "wip")

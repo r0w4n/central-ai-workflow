@@ -27,6 +27,7 @@ import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
 MAX_PAGES = 5
+MAX_CONCURRENT_VARIABLE = "CENTRAL_MAX_CONCURRENT_ADMISSIONS"
 OWNER = os.environ.get("AUTHORISED_USER", "r0w4n")
 TRUSTED_EVIDENCE_AUTHOR = "github-actions[bot]"
 EVIDENCE_MARKER = re.compile(
@@ -170,8 +171,43 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
     return "trusted-evidence"
 
 
+def concurrent_limit(repository, runner=gh, environ=None):
+    """Resolve the WIP limit and report where the effective value came from.
+
+    An explicit environment value (or CLI argument, resolved by the caller)
+    wins. Otherwise the owner-set repository variable is read through the
+    GitHub API, so it also reaches the hosted scheduler. When neither is set
+    the finite default applies.
+    """
+    environ = os.environ if environ is None else environ
+    value = environ.get(MAX_CONCURRENT_VARIABLE)
+    source = "environment"
+    if not value:
+        source = "repository-variable"
+        value = None
+        if repository:
+            try:
+                value = runner(["variable", "get", MAX_CONCURRENT_VARIABLE,
+                                "--repo", repository], None).strip()
+            except subprocess.CalledProcessError:
+                # Unset or unreadable: the bounded default still applies.
+                value = None
+        if not value:
+            return schedule.DEFAULT_MAX_CONCURRENT, "default"
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{MAX_CONCURRENT_VARIABLE} must be an integer") from exc
+    if not 1 <= limit <= schedule.MAX_CONCURRENT:
+        raise ValueError(
+            f"{MAX_CONCURRENT_VARIABLE} must be between 1 and "
+            f"{schedule.MAX_CONCURRENT}")
+    return limit, source
+
+
 def collect(repository, now, runner=gh,
-            max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT, owner=OWNER):
+            max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
+            max_concurrent_source="default", owner=OWNER):
     nodes = issue_nodes(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
@@ -230,7 +266,8 @@ def collect(repository, now, runner=gh,
         issues.append(entry)
     return {"repository": repository, "now": admission.format_time(now),
             "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
-                       "max_concurrent_admissions": max_concurrent_admissions},
+                       "max_concurrent_admissions": max_concurrent_admissions,
+                       "max_concurrent_source": max_concurrent_source},
             "issues": issues}
 
 
@@ -269,10 +306,12 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
-        max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT, owner=OWNER):
+        max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
+        max_concurrent_source="default", owner=OWNER):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
-    backlog = collect(repository, now, runner, max_concurrent_admissions, owner)
+    backlog = collect(repository, now, runner, max_concurrent_admissions,
+                      max_concurrent_source, owner)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -291,19 +330,21 @@ def main(argv=None):
     command.add_argument("--run-url")
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
-    configured_limit = os.environ.get("CENTRAL_MAX_CONCURRENT_ADMISSIONS")
-    command.add_argument("--max-concurrent-admissions", type=int,
-                         default=int(configured_limit) if configured_limit
-                         else schedule.DEFAULT_MAX_CONCURRENT)
+    command.add_argument("--max-concurrent-admissions", type=int)
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
            else datetime.now(timezone.utc).replace(microsecond=0))
     try:
+        if args.max_concurrent_admissions is not None:
+            limit, source = args.max_concurrent_admissions, "argument"
+        else:
+            limit, source = concurrent_limit(args.repository)
         decision = run(args.repository, now, args.apply, args.run_id,
                        args.run_url, args.ttl_minutes,
                        delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
-                       max_concurrent_admissions=args.max_concurrent_admissions)
+                       max_concurrent_admissions=limit,
+                       max_concurrent_source=source)
     except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)

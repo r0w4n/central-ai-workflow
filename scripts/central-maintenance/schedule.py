@@ -196,12 +196,18 @@ def decide(backlog):
     max_attempts = limits.get("max_attempts", 3)
     max_concurrent = limits.get("max_concurrent_admissions",
                                DEFAULT_MAX_CONCURRENT)
+    max_concurrent_source = limits.get("max_concurrent_source")
     require(type(max_dispatch) is int and 1 <= max_dispatch <= 5,
             "max_dispatch must be between 1 and 5")
     require(type(max_attempts) is int and 1 <= max_attempts <= 10,
             "max_attempts must be between 1 and 10")
     require(type(max_concurrent) is int and 1 <= max_concurrent <= MAX_CONCURRENT,
             f"max_concurrent_admissions must be between 1 and {MAX_CONCURRENT}")
+    require(max_concurrent_source is None
+            or max_concurrent_source in ("argument", "environment",
+                                         "repository-variable", "default"),
+            "max_concurrent_source must be argument, environment, "
+            "repository-variable or default")
 
     items, seen, active_admissions = [], set(), 0
     for issue in backlog.get("issues") or []:
@@ -241,7 +247,7 @@ def decide(backlog):
                               f"({active_admissions}/{max_concurrent} active)")
     for item in items:
         item.pop("_rank")
-    return {
+    decision = {
         "schema": 1,
         "repository": repository,
         "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -250,6 +256,9 @@ def decide(backlog):
         "selected": [item["number"] for item in selected],
         "items": sorted(items, key=lambda item: item["number"]),
     }
+    if max_concurrent_source is not None:
+        decision["max_concurrent_source"] = max_concurrent_source
+    return decision
 
 
 def markdown(decision):
@@ -259,7 +268,9 @@ def markdown(decision):
         f"#{item['number']} [{item['priority']}] {item['title']}"
         for item in selected) if selected else "nothing eligible"))
     lines.append(f"Work in progress: {decision['active_admissions']}/"
-                 f"{decision['max_concurrent_admissions']} active admission(s)")
+                 f"{decision['max_concurrent_admissions']} active admission(s)"
+                 + (f" (limit source: {decision['max_concurrent_source']})"
+                    if decision.get("max_concurrent_source") else ""))
     lines += ["", "| Issue | Priority | State | Reason |", "| --- | --- | --- | --- |"]
     for item in decision["items"]:
         lines.append(f"| #{item['number']} | {item['priority']} | "
