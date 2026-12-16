@@ -18,9 +18,18 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 
 def production_sources():
-    """Trusted production entry points, excluding test harnesses."""
-    for path in sorted(SCRIPTS.rglob("*")):
-        if path.suffix not in (".py", ".sh") or "__pycache__" in path.parts:
+    """Trusted production entry points, excluding test harnesses.
+
+    Workflow YAML is part of the production surface: a shell step in a workflow
+    exercises the same authority as a Python entry point, so a write command
+    hidden there must be visible to the contract.
+    """
+    paths = [p for p in sorted(SCRIPTS.rglob("*"))
+             if p.suffix in (".py", ".sh", ".js")]
+    paths += [p for p in sorted(WORKFLOWS.rglob("*"))
+              if p.suffix in (".yml", ".yaml")]
+    for path in paths:
+        if "__pycache__" in path.parts:
             continue
         if path.name.startswith("test-") or path.name.startswith("test_"):
             continue
@@ -36,21 +45,39 @@ class DecisionOwnership(unittest.TestCase):
         rx = re.compile(pattern)
         return {name for name, text in self.sources.items() if rx.search(text)}
 
-    def test_native_merge_has_exactly_one_writer(self):
-        # The pull-request merge endpoint, not a status or issue-closing write.
-        self.assertEqual(self.owners(r'/merge"'),
-                         {"scripts/adversarial-review/merge.py"})
+    def line_owners(self, pattern, exclude=None):
+        """Files with a line matching ``pattern``, ignoring ``exclude`` lines.
 
-    def test_forward_ready_transition_has_exactly_one_owner(self):
+        Line scoping lets a reverse transition (``--undo``) sit next to the
+        forward one without being mistaken for a second forward writer.
+        """
+        rx = re.compile(pattern)
+        skip = re.compile(exclude) if exclude else None
         owners = set()
         for name, text in self.sources.items():
             for line in text.splitlines():
-                if '"pr", "ready"' in line and "--undo" not in line:
+                if rx.search(line) and not (skip and skip.search(line)):
                     owners.add(name)
-        self.assertEqual(owners, {"scripts/adversarial-review/handover.py"})
+        return owners
+
+    # Write forms: the REST endpoint used by the script, the gh CLI command a
+    # shell or workflow step would use, and the GraphQL mutation name.
+    MERGE_WRITES = r'/merge"|\bgh pr merge\b|\bmergePullRequest\b'
+    READY_WRITES = r'"pr", "ready"|\bgh pr ready\b|\bmarkPullRequestReadyForReview\b'
+    BRANCH_WRITES = r"update-branch|\bupdatePullRequestBranch\b"
+
+    def test_native_merge_has_exactly_one_writer(self):
+        # The pull-request merge endpoint, not a status or issue-closing write.
+        self.assertEqual(self.line_owners(self.MERGE_WRITES),
+                         {"scripts/adversarial-review/merge.py"})
+
+    def test_forward_ready_transition_has_exactly_one_owner(self):
+        # ``--undo`` is the reverse transition owned by review/return-to-draft.
+        self.assertEqual(self.line_owners(self.READY_WRITES, exclude=r"--undo"),
+                         {"scripts/adversarial-review/handover.py"})
 
     def test_native_branch_update_has_exactly_one_writer(self):
-        self.assertEqual(self.owners(r"update-branch"),
+        self.assertEqual(self.line_owners(self.BRANCH_WRITES),
                          {"scripts/branch-sync/sync.py"})
 
     def test_review_chain_recovery_is_reservation_bound(self):
@@ -63,8 +90,10 @@ class DecisionOwnership(unittest.TestCase):
 
     def test_status_publication_is_observational(self):
         status = self.sources["scripts/adversarial-review/status.py"]
-        for forbidden in ('/merge"', '"pr", "ready"', '"update-branch"', "/dispatches"):
-            self.assertNotIn(forbidden, status)
+        forbidden = [self.MERGE_WRITES, self.READY_WRITES, self.BRANCH_WRITES,
+                     r"/dispatches", r"state=closed", r"\bgh issue close\b"]
+        for pattern in forbidden:
+            self.assertIsNone(re.search(pattern, status), pattern)
         self.assertIn("/statuses/", status)
 
     def test_watchdog_audit_is_read_only(self):
@@ -80,13 +109,24 @@ class DecisionOwnership(unittest.TestCase):
         merge = self.sources["scripts/adversarial-review/merge.py"]
         release = self.sources["scripts/central-maintenance/release.py"]
         self.assertNotIn("known-good", merge)
-        self.assertNotIn('/merge"', release)
+        self.assertIsNone(re.search(self.MERGE_WRITES, release))
         self.assertIn("scripts/central-maintenance/release.py",
                       (WORKFLOWS / "central-ai-recovery.yml").read_text(encoding="utf-8"))
 
-    def test_issue_closure_has_exactly_one_writer(self):
+    def test_delivery_issue_closure_has_exactly_one_writer(self):
+        # Delivery issues are closed only by the verified merge/closure path.
         self.assertEqual(self.owners(r"state=closed"),
                          {"scripts/adversarial-review/merge.py"})
+
+    def test_watchdog_alert_closure_is_separate_from_delivery(self):
+        # The observer closes only its own heartbeat alert issue, never a
+        # delivery issue. Pin that so moving the capability into a delivery
+        # path (or a workflow shell step) fails the contract.
+        self.assertEqual(
+            self.line_owners(r"\bgh issue close\b|\bcloseIssue\b"),
+            {".github/workflows/delivery-watchdog-observer.yml"})
+        observer = self.sources[".github/workflows/delivery-watchdog-observer.yml"]
+        self.assertIn("Delivery watchdog heartbeat", observer)
 
 
 if __name__ == "__main__":

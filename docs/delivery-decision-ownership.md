@@ -23,10 +23,12 @@ this increment is recorded in [Decision](#decision).
     `recovery_policy.py` plus the remediation gate/status scripts.
   - **#228** (livelock) has no merged change in this snapshot. Its current work
     is not recreated here.
-  - **#243** (validated lifecycle contract) and **#242** (reliability baseline)
-    are not present in this snapshot, so no production consolidation may be
-    commissioned against them yet. Their absence is itself evidence against a
-    speculative refactor.
+  - **#242** (reliability baseline) is now merged in this snapshot
+    (`scripts/reliability-baseline.py`, `fe66efa`). It needs a token-backed
+    hosted run to produce a baseline, which this environment cannot perform.
+  - **#243** (validated lifecycle contract) is not present in this snapshot, so
+    no production consolidation may be commissioned against it yet. Its absence
+    is itself evidence against a speculative refactor.
 - Reproduced duplication by reading the same decision in more than one
   execution path (see [Residual duplication](#residual-duplication)). No
   writer was switched, so no shadow comparison of a candidate is warranted in
@@ -44,7 +46,7 @@ this increment is recorded in [Decision](#decision).
 | Handover (draft to ready) | `scripts/adversarial-review/handover.py` | `bounded-review.yml`, `reconcile-review.yml` | Handover-pending and review-ready markers | It holds the only forward `gh pr ready` transition and a pull-request-scoped token. |
 | Native merge and verified issue closure | `scripts/adversarial-review/merge.py` | `bounded-review.yml` merge job, `reconcile-review.yml` recovery job | Merge-attempt reservation, native merge, closure record | It holds the only merge App token and the only native merge call. |
 | Advisory status and lifecycle reporting | `scripts/adversarial-review/status.py`, `scripts/delivery-report/report.py` | `bounded-review.yml`, `reconcile-review.yml` status jobs | Commit statuses and one sticky PR comment | It is observational: it has no merge, handover or dispatch capability. |
-| Delivery watchdog | `scripts/adversarial-review/watchdog.py` with `liveness.py` | `delivery-watchdog.yml` (read-only audit), `delivery-watchdog-observer.yml` (one alert issue), `delivery-watchdog-recovery.yml` (owner dispatch) | Audit report; bounded recovery writes only with `--confirm` | Observation must not depend on the controller it observes; recovery is a separate, explicitly confirmed mode. |
+| Delivery watchdog | `scripts/adversarial-review/watchdog.py` with `liveness.py` | `delivery-watchdog.yml` (read-only audit), `delivery-watchdog-observer.yml` (one alert issue), `delivery-watchdog-recovery.yml` (owner dispatch) | Audit report; bounded recovery writes only with `--confirm`; the observer closes only its own heartbeat alert issue | Observation must not depend on the controller it observes; recovery is a separate, explicitly confirmed mode. Alert-issue housekeeping is not delivery issue closure. |
 | Release and known-good recovery | `scripts/central-maintenance/release.py` | `central-ai-recovery.yml` (owner dispatch) | Verified release tag and recovery record | It decides which orchestration revision executes, independently of the candidate PR and merge gate. |
 
 Every row has one authority. Several rows have more than one execution
@@ -119,8 +121,10 @@ specific consolidation is proposed, use this read-only procedure:
 | Watchdog audit projections | 1 (`liveness.audit`), read-only |
 | Release authorities | 1 (`central-maintenance/release.py`) |
 | Advisory status publishers | 1 (`status.py`) |
+| Delivery issue closers | 1 (`merge.py`) |
+| Watchdog alert-issue closers | 1 (`delivery-watchdog-observer.yml`, its own heartbeat alert only) |
 | Unbounded reconciliation loops | 0; recovery is bounded by the durable budget and watchdog writes by `WRITE_CAP` |
-| Delivery latency | Not measured here; requires the #242 baseline and matched hosted cases |
+| Delivery latency | Not measured here; #242's baseline tooling is available but matched hosted cases are not |
 
 ## Decision
 
@@ -129,9 +133,10 @@ Leave the production implementation intact for this increment.
 - No residual **conflicting** decision was reproduced. The residual duplication
   is bounded read-only revalidation across deliberate trust boundaries, and
   most shared decisions are already single-sourced.
-- The evidence gate cannot be satisfied: #242's reproducible baseline and
-  #243's validated lifecycle contract are not in this snapshot, and #228 is
-  still the owner of its livelock work.
+- The evidence gate is still not satisfied: #243's validated lifecycle contract
+  is absent, #242's merged baseline tooling has not been run against matched
+  hosted cases here, and no specific interleaving where two authorities disagree
+  has been reproduced. #228 remains the owner of its livelock work.
 - Consolidating the remaining duplicates would either merge independent trust
   and privilege (forbidden) or move stage-specific predicates into a new shared
   abstraction without measured benefit, which is the speculative refactor the
@@ -146,13 +151,26 @@ ownership tests (below) protect the isolation without changing behaviour.
 `tests/test_decision_ownership.py` pins the ownership boundaries that this
 audit relies on: one native merge writer, one forward ready transition, one
 branch updater, reservation-bound review recovery, an observational status
-publisher and a read-only watchdog audit. A future consolidation must update
-that contract deliberately rather than acquiring a second authority silently.
+publisher, one delivery issue closer and a read-only watchdog audit. A future
+consolidation must update that contract deliberately rather than acquiring a
+second authority silently.
+
+The contract scans both the trusted `scripts/` entry points and
+`.github/workflows/` YAML, because a workflow shell step exercises the same
+authority as a Python entry point. It matches the actual write forms, not one
+spelling of them: the REST endpoints (`/merge`, `update-branch`), the `gh`
+commands (`gh pr merge`, `gh pr ready`, `gh issue close`) and the GraphQL
+mutations (`mergePullRequest`, `markPullRequestReadyForReview`,
+`updatePullRequestBranch`, `closeIssue`). The reverse ready transition
+(`--undo`, owned by review/return-to-draft) is excluded by line. Issue closure
+is scoped: closing a delivery issue has exactly one writer (`merge.py`), while
+the watchdog observer may close only its own heartbeat alert issue, which it
+identifies by title.
 
 ## Verification
 
-- `python3 -m unittest discover -s tests -p 'test_*.py'` on the base snapshot:
-  565 tests, all passing.
-- The same command with the new ownership contract: 573 tests, all passing.
+- `python3 -m unittest tests.test_decision_ownership`: 9 tests, all passing.
+- `python3 -m unittest discover -s tests -p 'test_*.py'` on this snapshot: 608
+  tests, all passing.
 - Hosted lifecycle evidence is not claimed here; no production decision path
   changed.
