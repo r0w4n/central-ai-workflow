@@ -13,10 +13,12 @@ reproduced here; these tests make no claim about live GitHub event delivery.
 """
 import itertools
 import json
+import os
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
@@ -57,6 +59,7 @@ class World:
         self.runs = {}
         self.checks = {}
         self.labels = set()
+        self.issues = []
         self.state, self.merged, self.draft = "open", False, False
         self.behind_base, self.conflict = False, False
         self.pr_login, self.head_ref = pr_login, head_ref
@@ -74,9 +77,9 @@ class World:
         return Event(f"command:{cid}", minutes, apply)
 
     def run(self, minutes, conclusion="failure", status="completed", rid=1000,
-            failure_class="unknown", jobs=()):
+            failure_class="unknown", jobs=(), head_sha=HEAD):
         def apply(world):
-            record = {"id": rid, "name": f"AI review PR #{NUMBER}", "head_sha": HEAD,
+            record = {"id": rid, "name": f"AI review PR #{NUMBER}", "head_sha": head_sha,
                       "status": status, "conclusion": conclusion,
                       "created_at": stamp(minutes), "updated_at": stamp(minutes),
                       "html_url": f"https://github.com/{REPO}/actions/runs/{rid}",
@@ -120,6 +123,21 @@ class World:
             world.state, world.merged = "closed", True
         return Event("merged", minutes, apply)
 
+    def close(self, minutes=10):
+        def apply(world):
+            world.state, world.merged = "closed", False
+        return Event("closed-without-merge", minutes, apply)
+
+    def issue(self, number, minutes=0, labels=("ai-task",), assignees=()):
+        def apply(world):
+            world.issues.append({
+                "number": number, "title": f"Work {number}", "state": "open",
+                "labels": [{"name": name} for name in labels],
+                "assignees": [{"login": login, "type": "User"} for login in assignees],
+                "created_at": stamp(minutes), "updated_at": stamp(minutes),
+                "html_url": f"https://github.com/{REPO}/issues/{number}"})
+        return Event(f"issue:{number}", minutes, apply)
+
     # ---- observation --------------------------------------------------------
     def observation(self, now_minutes):
         comments = [dict(row) for _, row in sorted(self.comments.items())]
@@ -138,7 +156,7 @@ class World:
         return {"repository": REPO, "owner": OWNER, "automation_author": AUTOMATION,
                 "approved_base": "main", "base_tip": BASE,
                 "required_checks": ["browser"], "now": stamp(now_minutes),
-                "pull_requests": [pr], "issues": [],
+                "pull_requests": [pr], "issues": [dict(issue) for issue in self.issues],
                 "heartbeat": {"watchdog_last_success": stamp(now_minutes - 1),
                               "reconciler_last_success": stamp(now_minutes - 1)},
                 "unknowns": []}
@@ -215,12 +233,16 @@ class GeneratedInterleavings(unittest.TestCase):
 
     def test_converged_projection_is_order_independent(self):
         events = self.events()
-        final = {}
+        finals = []
         for order in itertools.permutations(events):
             reports = list(replay(order))
-            final[tuple(sorted(reports[-1][0]))] = json.dumps(
-                reports[-1][1], sort_keys=True)
-        self.assertEqual(len(set(final.values())), 1,
+            # Every permutation delivers the same set of events, so keying by
+            # that set would collapse all 120 results into one. Keep one entry
+            # per delivery order instead.
+            finals.append((tuple(event.name for event in order),
+                           json.dumps(reports[-1][1], sort_keys=True)))
+        self.assertEqual(len(finals), 120)
+        self.assertEqual(len({report for _, report in finals}), 1,
                          "the converged projection depends on delivery order")
 
     def test_duplicate_delivery_changes_nothing(self):
@@ -369,6 +391,138 @@ class BoundedLiveness(unittest.TestCase):
         self.assertNotIn(command["state"], liveness.ACTIONABLE)
 
 
+def now_stamp():
+    return liveness.iso(datetime.now(timezone.utc))
+
+
+def durable_comment(cid, body, number=NUMBER):
+    """A trusted bot comment stamped at real time, for recovery-boundary tests."""
+    moment = now_stamp()
+    return {"id": cid, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
+            "body": body, "created_at": moment, "updated_at": moment,
+            "html_url": f"https://github.com/{REPO}/pull/{number}#issuecomment-{cid}"}
+
+
+def dispatch_marker(obligation, attempt, workflow="reconcile-review.yml"):
+    return (f"<!-- central-ai-obligation-dispatch obligation={obligation} "
+            f"workflow={workflow} state=orphaned detected={now_stamp()} "
+            f"attempt={attempt} -->")
+
+
+def dispatchable_report():
+    """Real projection output reduced to one dispatchable CI obligation."""
+    world = World()
+    world.apply(world.check(6))
+    report = liveness.audit(world.observation(60))
+    row = next(row for row in report["obligations"] if row["kind"] == "ci")
+    return {"obligations": [row]}
+
+
+def fake_github(store, dispatch_posts, visible_runs=()):
+    """The GitHub boundary only: comment reads/writes and workflow dispatch."""
+    def pages(endpoint):
+        if "/comments" in endpoint:
+            return [list(store)]
+        if "/runs" in endpoint:
+            return [list(visible_runs)]
+        raise AssertionError(f"unexpected read: {endpoint}")
+
+    def gh(endpoint, *args):
+        if endpoint.endswith("/comments"):
+            body = next(str(arg)[len("body="):] for arg in args
+                        if str(arg).startswith("body="))
+            store.append(durable_comment(9000 + len(store), body))
+        elif endpoint.endswith("/dispatches"):
+            dispatch_posts.append(endpoint)
+        else:
+            raise AssertionError(f"unexpected write: {endpoint}")
+
+    return pages, gh
+
+
+class StaleIdentities(unittest.TestCase):
+    """An old head cannot be mistaken for progress on the current snapshot."""
+
+    def test_stale_run_identity_cannot_reset_progress(self):
+        world = World()
+        world.apply(world.command(minutes=0))
+        world.apply(world.run(5, rid=1001, head_sha="3" * 40))
+        command = rows(liveness.audit(world.observation(30)))[COMMAND_OBLIGATION]
+        self.assertEqual(command["progress_at"], stamp(0))
+        self.assertEqual(command["state"], "unacknowledged")
+        self.assertNotEqual(command["state"], "in_flight")
+
+
+class RecoveryRestart(unittest.TestCase):
+    """The durable dispatch/outcome boundary survives restart and exhaustion."""
+
+    def recover(self, report, store, posts, runs=()):
+        pages, gh = fake_github(store, posts, runs)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                mock.patch.object(watchdog.review, "pages", pages), \
+                mock.patch.object(watchdog.review, "gh", gh), \
+                mock.patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0):
+            return watchdog.recover_live(report, "remediate=reconcile-review.yml",
+                                         max_actions=10)
+
+    def test_restart_after_uncertain_dispatch_does_not_repost(self):
+        report = dispatchable_report()
+        store, posts = [], []
+        first = self.recover(report, store, posts)
+        self.assertEqual([row["result"] for row in first], ["dispatched-unverified"])
+        self.assertEqual(len(posts), 1)
+        # A fresh process (new closure and cache) reads the durable intent.
+        second = self.recover(report, store, posts)
+        self.assertEqual([row["result"] for row in second], ["deduplicated-durable"])
+        self.assertEqual(len(posts), 1, "a restart created a second dispatch")
+
+    def test_retry_exhaustion_is_reported_not_retried(self):
+        report = dispatchable_report()
+        obligation = report["obligations"][0]["id"]
+        store = [durable_comment(
+            9000, dispatch_marker(obligation, watchdog.DISPATCH_MAX_ATTEMPTS))]
+        posts = []
+        result = self.recover(report, store, posts)
+        self.assertEqual([row["result"] for row in result],
+                         ["dispatch-attempts-exhausted"])
+        self.assertEqual(posts, [])
+
+
+class Dependencies(unittest.TestCase):
+    """An ai-task issue depends on its linked implementation PR."""
+
+    def test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible(self):
+        world = World(head_ref="ai/issue-362")
+        world.apply(world.issue(362, minutes=-10))
+        world.apply(world.command(minutes=0))
+        issue_id = f"issue:{REPO}:362"
+        linked = rows(liveness.audit(world.observation(60)))[issue_id]
+        self.assertEqual(linked["state"], "in_flight")
+        world.apply(world.close(minutes=10))
+        unlinked = rows(liveness.audit(world.observation(60)))[issue_id]
+        self.assertEqual(unlinked["state"], "stalled")
+        self.assertTrue(unlinked["next_action"])
+
+
+class DefectiveCentralCandidate(unittest.TestCase):
+    """A Central candidate that cannot start is surfaced, never healthy."""
+
+    def test_defective_candidate_run_escalates_instead_of_staying_in_flight(self):
+        world = World()
+        world.apply(world.command())
+        world.apply(world.run(5, conclusion="startup_failure",
+                              failure_class="deterministic"))
+        early = rows(liveness.audit(world.observation(30)))[COMMAND_OBLIGATION]
+        self.assertEqual(early["state"], "orphaned")
+        self.assertEqual(early["owner"], "automation")
+        late_report = liveness.audit(world.observation(70))
+        late = rows(late_report)[COMMAND_OBLIGATION]
+        self.assertEqual(late["state"], "escalated")
+        self.assertEqual(late["owner"], "owner")
+        self.assertFalse(late_report["summary"]["healthy"])
+
+
 # Invariant -> (hosted scenario IDs, deterministic regression method).
 # The catalogue IDs are reconciled in docs/lifecycle-invariants.md; a missing
 # scenario or a renamed test fails this contract instead of drifting silently.
@@ -387,6 +541,16 @@ INVARIANTS = {
                          "BoundedLiveness.test_hold_is_never_actionable"),
     "lost-event-recovery": (["INT-RES-001", "INT-RES-002"],
                             "GeneratedInterleavings.test_lost_events_converge_under_eventual_redelivery"),
+    "stale-identity": (["INT-TASK-003"],
+                       "StaleIdentities.test_stale_run_identity_cannot_reset_progress"),
+    "recovery-restart": (["INT-RES-011"],
+                         "RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost"),
+    "retry-exhaustion": (["INT-RES-011"],
+                         "RecoveryRestart.test_retry_exhaustion_is_reported_not_retried"),
+    "dependency": (["INT-TASK-001"],
+                   "Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible"),
+    "defective-candidate": (["INT-REV-011"],
+                            "DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight"),
 }
 
 
