@@ -446,6 +446,79 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(cohorts["bands"]["unclassified"]["time_to_merge_hours"]["p95"], None)
         self.assertEqual(cohorts["bands"]["unclassified"]["retrospective_classifications"], 1)
 
+    def test_reconstruction_pairs_reviews_with_exact_snapshots(self):
+        untrusted = {"login": "untrusted", "type": "User"}
+        comments = [
+            row("<!-- central-ai-advisory-review comment=5 -->", at="2026-12-01T01:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=50 head={HEAD} base={BASE} -->",
+                at="2026-12-01T01:02:00Z"),
+            row("<!-- central-ai-advisory-review comment=6 -->", at="2026-12-01T02:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=60 head={HEAD} base={BASE} -->",
+                at="2026-12-01T02:02:00Z"),
+            row("<!-- central-ai-advisory-review comment=7 -->", at="2026-12-01T03:01:00Z"),
+            row("<!-- central-ai-advisory-review comment=8 -->", at="2026-12-01T04:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=80 head={'c' * 40} base={BASE} -->",
+                untrusted, at="2026-12-01T04:02:00Z"),
+        ]
+        snapshots = baseline.review_snapshots(comments)
+        self.assertEqual((snapshots["reviews"], snapshots["paired"],
+                          snapshots["unpaired"]), (4, 2, 2))
+        self.assertEqual(snapshots["distinct_snapshots"], 1)
+        self.assertEqual(snapshots["repeated_snapshots"], {f"{HEAD[:8]}..{BASE[:8]}": 2})
+        self.assertEqual((snapshots["first_at"], snapshots["last_at"]),
+                         ("2026-12-01T01:01:00Z", "2026-12-01T04:01:00Z"))
+
+    def test_reconstruction_reports_hold_and_owner_merge_override(self):
+        pr = {"number": 9, "html_url": "https://example/9",
+              "created_at": "2026-12-01T00:00:00Z", "merged_at": "2026-12-02T00:00:00Z",
+              "state": "closed", "merged_by": {"login": "r0w4n"},
+              "labels": [{"name": "ai-no-merge"}]}
+        events = [
+            {"event": "ready_for_review", "created_at": "2026-12-01T01:00:00Z"},
+            {"event": "convert_to_draft", "created_at": "2026-12-01T02:00:00Z"},
+            {"event": "labeled", "created_at": "2026-12-01T06:00:00Z",
+             "label": {"name": "ai-no-merge"}},
+        ]
+        record = baseline.reconstruct_pr(pr, [], [], events)
+        self.assertTrue(record["owner"]["merged"])
+        self.assertEqual(record["holds"]["hold_hours"], 18.0)
+        self.assertEqual(record["holds"]["periods"][0]["release"], "merged while labelled")
+        self.assertEqual(record["window"]["hours"], 24.0)
+        self.assertEqual((record["readiness"]["ready_transitions"],
+                          record["readiness"]["draft_transitions"]), (1, 1))
+        still_open = baseline.reconstruct_pr(
+            {"number": 10, "labels": [{"name": "ai-no-merge"}]}, [], [],
+            [{"event": "labeled", "created_at": "2026-12-01T06:00:00Z",
+              "label": {"name": "ai-no-merge"}}])
+        self.assertIsNone(still_open["holds"]["hold_hours"])
+        self.assertEqual(still_open["holds"]["periods"][0]["release"], "still held")
+
+    def test_reconstruction_counts_base_syncs_separately(self):
+        commits = [
+            {"commit": {"message": "feat: implement", "author": {"date": "2026-12-01T00:00:00Z"}}},
+            {"commit": {"message": "Merge branch 'main' into ai/issue-1",
+                        "author": {"date": "2026-12-01T01:00:00Z"}}},
+            {"commit": {"message": "Merge branch 'main' into ai/issue-1",
+                        "author": {"date": "2026-12-01T02:00:00Z"}}},
+        ]
+        record = baseline.reconstruct_pr({"number": 1}, [], commits)
+        self.assertEqual((record["commits"]["total"], record["commits"]["base_syncs"],
+                          record["commits"]["other"]), (3, 2, 1))
+        self.assertEqual(record["attribution"]["legitimate"]["base_sync_updates"], 2)
+        self.assertEqual(record["attribution"]["measured_productive"]["implementation_commits"], 1)
+
+    def test_reconstruction_keeps_missing_evidence_unknown(self):
+        record = baseline.reconstruct_pr({"number": 2})
+        self.assertIsNone(record["window"]["hours"])
+        self.assertIsNone(record["merged_by"])
+        self.assertIsNone(record["merge"]["first_attempt_to_merge_hours"])
+        self.assertEqual(record["holds"]["hold_hours"], 0.0)
+        self.assertEqual(record["attribution"]["candidate_avoidable"]
+                         ["reviews_on_repeated_exact_snapshot"], 0)
+        self.assertIsNone(record["attribution"]["unknown"]["avoidable_hours"])
+        self.assertIn("unknown", record["coverage"]["logs"])
+        self.assertEqual(record["commits"]["total"], 0)
+
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))
         self.assertEqual(baseline.percentile([4], 0.95), 4)

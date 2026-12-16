@@ -106,6 +106,59 @@ checks and owner holds; it is not by itself avoidable friction, and missing
 timestamps stay missing rather than zero. Complexity cohorts include merge
 attempts so like-for-like bands can be compared.
 
+### PR reconstruction
+
+`reconstruct_pr(pr, comments, commits, events)` in the baseline script turns
+unmodified GitHub REST objects for one pull request into a machine-readable
+record: the PR window, merged-by identity, commit activity split into base
+synchronisations and other commits, ready/draft transitions, trusted reviews
+with their exact head/base where an assessment records it, owner-hold periods,
+merge attempts and reason-coded deferrals/declines, recovery markers and
+escalations, and owner intervention. It takes supplied GET responses and makes
+no request itself, so it adds no collector, controller or dashboard.
+
+Attribution is deliberately conservative:
+
+- A base update and an owner hold are **legitimate**; their elapsed time is not
+  avoidable friction.
+- A review repeated on the **same exact head/base snapshot** is a candidate for
+  avoidable work because the snapshot did not change. Reviews are paired only
+  with the immediately following trusted assessments marker; the head/base are
+  exact, but the markers share no id, so anything else is an explicit unknown.
+- Everything else is **unknown**. No trusted marker records why a snapshot
+  changed or a run was retried, and elapsed time alone is not evidence of
+  avoidability. Job logs and artifacts are not part of these objects, so active
+  agent minutes are unknown rather than estimated.
+
+Two real records are retained in `docs/reconstructions/`:
+
+| PR | Window | Commits (base syncs) | Ready transitions | Reviews (paired) | Owner hold | Merge attempts | Merged by |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| [Rudiment #450](https://github.com/r0w4n/Rudiment/pull/450) | 2.45 h | 7 (5) | 5 | 5 (5) | 0 h | 1 | `central-ai-publisher[bot]` |
+| [Rudiment #299](https://github.com/r0w4n/Rudiment/pull/299) | 71.35 h | 63 (60) | 39 | 32 (12) | 33.69 h | 0 | `r0w4n` |
+
+For #450 the one-line implementation took two commits; the 2h27m PR-to-merge
+window is dominated by five base synchronisations, each followed by a fresh
+review, and a single merge attempt that succeeded 3.6 seconds later. No review
+repeated on an unchanged snapshot, so there is no evidenced avoidable review
+work - the repeated revalidation was driven by the moving base, and whether that
+base churn was avoidable is unknown.
+
+For #299 (the #228 livelock context) the window is dominated by an owner hold:
+`ai-no-merge` was applied at `2026-12-13T09:30:17Z`, never removed, and the PR was
+merged by the owner while still labelled, so the hold interval is measured to
+the merge and the release time itself is unknown. 60 of 63 commits are base
+synchronisations and 39 ready transitions follow them; 20 reviews have no
+paired assessment. The hold, the base updates and the owner merge are reported
+separately from the seven escalation markers and one revision and one
+remediation attempt. None of this proves a cause; the records keep the
+unknowns.
+
+Both records were collected on 2026-12-16 from the read-only public GitHub REST
+API without a token, and only retained records are represented. They can be
+regenerated with `gh api --method GET` for the PR, its issue comments, commits
+and issue events, then passing the parsed objects to `reconstruct_pr`.
+
 ## Interpret results
 
 Start both arms from the same base with identical issue text, model/variant, CI, workflow revision and review policy. Apply `no-graphify` only to the control and hold automatic merges on both, so human merge timing does not determine the result. Compare actual effective enablement and prompt availability, not just labels. The bounded-review revision caller currently does not opt in to Graphify; this change measures that existing policy rather than changing it. Verify each recorded attempt.

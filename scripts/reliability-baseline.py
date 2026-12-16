@@ -43,6 +43,10 @@ DECLINED = re.compile(r"^<!-- central-ai-merge-declined head=(?P<head>[0-9a-f]{4
 DEFERRED = re.compile(r"^<!-- central-ai-merge-deferred head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}) reason=(?P<reason>[a-z-]+) -->$")
 ATTEMPT = re.compile(r"^<!-- central-ai-merge-attempt head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}) claim=(?P<claim>[1-9][0-9]*) -->$")
 CLARIFICATION = re.compile(r"^<!-- central-ai-owner-clarification head=[0-9a-f]{40} base=[0-9a-f]{40} -->$")
+ASSESSMENTS = re.compile(
+    r"^<!-- central-ai-assessments v=[0-9]+ claim=(?P<claim>[0-9]+) "
+    r"head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40})")
+BASE_SYNC = re.compile(r"(?i)^merge (?:remote-tracking )?branch '[^']+' into ")
 MANUAL = "<!-- central-ai-human-acceptance-required -->"
 OUTCOMES = ("pass", "changes_required", "incomplete", "timed out", "stale")
 AI_WORKFLOW = re.compile(
@@ -593,6 +597,154 @@ def merge_friction(records, merged):
                 "reserved after eligibility checks; first-attempt-to-merge includes "
                 "legitimate base, check and hold waits and is not by itself avoidable "
                 "friction. Missing timestamps stay missing, never zero.",
+    }
+
+
+def review_snapshots(comments):
+    """Pair trusted review claims with the head/base their assessment records.
+
+    Review and assessment markers do not share an id, so a review is paired
+    only when the very next trusted marker in the stream is its assessments
+    record. Anything else stays an explicit unknown snapshot; the head/base
+    values themselves are exact.
+    """
+    stream = []
+    for c in comments:
+        if not trusted_bot_comment(c):
+            continue
+        line = (c.get("body") or "").split("\n", 1)[0]
+        at = c.get("created_at")
+        if CLAIM.fullmatch(line):
+            stream.append((at, "review", None))
+        else:
+            match = ASSESSMENTS.match(line)
+            if match:
+                stream.append((at, "assessment", (match["head"], match["base"])))
+    stream.sort(key=lambda row: (row[0] is None, row[0] or ""))
+    paired, unpaired, times = [], 0, []
+    for index, (at, kind, snapshot) in enumerate(stream):
+        if kind != "review":
+            continue
+        if at:
+            times.append(at)
+        following = stream[index + 1] if index + 1 < len(stream) else None
+        if following and following[1] == "assessment":
+            paired.append(following[2])
+        else:
+            unpaired += 1
+    counts = collections.Counter(paired)
+    return {"reviews": len(paired) + unpaired,
+            "paired": len(paired), "unpaired": unpaired,
+            "pairing": "a review is paired only with the immediately following "
+                       "trusted assessments marker; the values are exact but the "
+                       "markers share no id",
+            "distinct_snapshots": len(counts),
+            "repeated_snapshots": {f"{snapshot[0][:8]}..{snapshot[1][:8]}": count
+                                   for snapshot, count in counts.items() if count > 1},
+            "first_at": min(times) if times else None,
+            "last_at": max(times) if times else None}
+
+
+def reconstruct_pr(pr, comments=(), commits=(), events=()):
+    """One PR's observed delivery stages from unmodified GitHub REST objects.
+
+    Read-only inputs only. Attribution is deliberately conservative: an owner
+    hold or a required base update is legitimate and is not called avoidable;
+    repeated review on one exact head/base snapshot is reported as a candidate
+    because the snapshot did not change; everything else stays unknown. Job
+    logs are not part of these objects, so active agent minutes are unknown.
+    """
+    merged = pr.get("merged_at")
+    comments, commits, events = list(comments), list(commits), list(events)
+    facts = pr_facts(comments, pr.get("labels") or [])
+    snapshots = review_snapshots(comments)
+    messages = [((c.get("commit") or {}).get("message") or "").split("\n", 1)[0]
+                for c in commits]
+    dates = sorted(date for date in
+                   (((c.get("commit") or {}).get("author") or {}).get("date") for c in commits)
+                   if date)
+    ready = [e.get("created_at") for e in events
+             if e.get("event") == "ready_for_review" and e.get("created_at")]
+    drafts = [e.get("created_at") for e in events
+              if e.get("event") == "convert_to_draft" and e.get("created_at")]
+    labels = sorted((e.get("created_at"), e.get("event"), (e.get("label") or {}).get("name"))
+                    for e in events
+                    if e.get("event") in ("labeled", "unlabeled") and e.get("created_at"))
+    merged_by = (pr.get("merged_by") or {}).get("login")
+    holds, start = [], None
+    for at, action, name in labels:
+        if name != "ai-no-merge":
+            continue
+        if action == "labeled" and start is None:
+            start = at
+        elif action == "unlabeled" and start is not None:
+            holds.append({"start": start, "end": at, "hours": hours(start, at),
+                          "release": "label removed"})
+            start = None
+    if start is not None:
+        holds.append({"start": start, "end": merged, "hours": hours(start, merged),
+                      "release": "merged while labelled" if merged else "still held"})
+    owner_hold_declines = [r for r in facts["merge_declined"] if r["reason"] == "owner-hold"]
+    base_syncs = sum(bool(BASE_SYNC.match(message)) for message in messages)
+    escalations = sum(bool(RECOVERY.match((c.get("body") or "").split("\n", 1)[0]))
+                      for c in comments if trusted_bot_comment(c))
+    recoveries = sum(
+        (c.get("body") or "").startswith("<!-- central-ai-chain-recovery run=")
+        for c in comments if trusted_bot_comment(c))
+    repeated = sum(snapshots["repeated_snapshots"].values())
+    if holds:
+        hold_values = [period["hours"] for period in holds]
+        hold_hours = None if any(value is None for value in hold_values) else round(
+            sum(hold_values), 3)
+    else:
+        hold_hours = 0.0
+    return {
+        "schema": 1, "tool": "reliability-baseline/reconstruction",
+        "pr": pr.get("number"), "url": pr.get("html_url"),
+        "window": {"created_at": pr.get("created_at"), "merged_at": merged,
+                   "hours": hours(pr.get("created_at"), merged),
+                   "state": pr.get("state"), "draft": pr.get("draft")},
+        "merged_by": merged_by,
+        "changes": {"additions": pr.get("additions"), "deletions": pr.get("deletions"),
+                    "files": pr.get("changed_files")},
+        "commits": {"total": len(commits), "base_syncs": base_syncs,
+                    "other": len(commits) - base_syncs,
+                    "first_at": dates[0] if dates else None,
+                    "last_at": dates[-1] if dates else None},
+        "readiness": {"ready_transitions": len(ready), "draft_transitions": len(drafts),
+                      "first_ready_at": min(ready) if ready else None,
+                      "last_ready_at": max(ready) if ready else None},
+        "reviews": snapshots,
+        "holds": {"owner_hold_declines": len(owner_hold_declines),
+                  "periods": holds, "hold_hours": hold_hours},
+        "merge": {"attempts": facts["merge_attempts"],
+                  "attempt_snapshots": facts["merge_attempt_snapshots"],
+                  "deferrals": facts["merge_deferred_reasons"],
+                  "declines": facts["merge_declined_reasons"],
+                  "first_attempt_to_merge_hours": first_attempt_to_merge_hours(facts, merged)},
+        "recovery": {"escalations": escalations, "recovery_markers": recoveries,
+                     "revision_attempts": facts["revision_attempts"],
+                     "remediation_attempts": facts["remediation_attempts"]},
+        "owner": {"comments": facts["owner_comments"], "commands": facts["owner_commands"],
+                  "merged": merged_by == OWNER_LOGIN},
+        "attribution": {
+            "measured_productive": {"implementation_commits": len(commits) - base_syncs,
+                                    "review_rounds_with_exact_snapshot": snapshots["paired"]},
+            "legitimate": {"owner_hold_hours": hold_hours,
+                           "base_sync_updates": base_syncs,
+                           "note": "A base update and an owner hold are legitimate; their "
+                                   "elapsed time is not avoidable friction."},
+            "candidate_avoidable": {"reviews_on_repeated_exact_snapshot": repeated},
+            "unknown": {"reviews_without_assessment": snapshots["unpaired"],
+                        "avoidable_hours": None,
+                        "reason": "No trusted marker records why a snapshot changed or a run "
+                                  "was retried; elapsed time alone is not evidence of "
+                                  "avoidability."}},
+        "coverage": {"source": "GitHub REST API GET objects supplied by the caller (read-only)",
+                     "logs": "Job logs and artifacts are not included; active agent minutes "
+                             "are unknown here.",
+                     "retention": "Only records still retained at collection time are represented.",
+                     "attribution": "Observed co-occurrence is not causation."},
     }
 
 
