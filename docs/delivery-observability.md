@@ -47,9 +47,9 @@ python3 scripts/reliability-baseline.py \
 It reuses the same GitHub reads and trusted comment markers. It reports the
 eligible `ai-task` issue cohort (including issues with no PR), delivery outcomes
 and terminal reasons, median/p95 time to merge, review outcomes and incomplete
-rate, reviews/revisions/remediations per PR, owner interventions, agent-run
-markers, and estimated runner minutes split between AI-system and all
-workflows. Runner minutes sum each completed run because parallel jobs use
+rate, reviews/revisions/remediations per PR, merge attempts and
+first-attempt-to-merge time, owner interventions, agent-run markers, and
+estimated runner minutes split between AI-system and all workflows. Runner minutes sum each completed run because parallel jobs use
 separate runners, while wall-clock minutes are the union of run intervals so
 concurrent work is counted once. Incomplete runs, expired logs and missing
 timestamps stay unknown rather than zero, and a merged change without
@@ -90,6 +90,21 @@ invalid claim does not fall back to the mutable body. The summary groups
 outcomes, merge rate, median/p95 time to merge, reviews, revisions and owner
 commands per band so like is compared with like. A small band is not evidence
 of an improvement.
+
+### Merge friction and eligibility provenance
+
+The baseline reads lifecycle markers only from the Actions bot; ordinary PR
+comments, including text that copies a marker, are ignored, and owner `/ai`
+commands are matched to the issue owner's identity. A trusted
+`central-ai-merge-attempt` marker is the merge gate's reservation after it has
+verified the exact head, base, mandatory checks and independent review, so the
+first one is an eligibility snapshot. The report counts merge attempts, PRs with
+more than one attempt or more than one exact head/base snapshot, the hours from
+the first verified attempt to the merge, and the reason-coded deferrals and
+declines. First-attempt-to-merge can include legitimate base updates, required
+checks and owner holds; it is not by itself avoidable friction, and missing
+timestamps stay missing rather than zero. Complexity cohorts include merge
+attempts so like-for-like bands can be compared.
 
 ## Interpret results
 

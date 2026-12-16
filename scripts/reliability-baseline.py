@@ -39,8 +39,9 @@ BOT = {"login": "github-actions[bot]", "type": "Bot"}
 CLAIM = re.compile(r"^<!-- central-ai-advisory-review comment=([1-9][0-9]*) -->$")
 CHAIN_STATUS = re.compile(r"^<!-- central-ai-chain-status run=([1-9][0-9]*) -->$")
 RECOVERY = re.compile(r"^<!-- central-ai-chain-recovery-escalated head=([0-9a-f]{40}) base=([0-9a-f]{40})")
-DECLINED = re.compile(r"^<!-- central-ai-merge-declined head=[0-9a-f]{40} base=[0-9a-f]{40} reason=([a-z-]+) -->$")
-DEFERRED = re.compile(r"^<!-- central-ai-merge-deferred head=[0-9a-f]{40} base=[0-9a-f]{40} reason=([a-z-]+) -->$")
+DECLINED = re.compile(r"^<!-- central-ai-merge-declined head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}) reason=(?P<reason>[a-z-]+) -->$")
+DEFERRED = re.compile(r"^<!-- central-ai-merge-deferred head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}) reason=(?P<reason>[a-z-]+) -->$")
+ATTEMPT = re.compile(r"^<!-- central-ai-merge-attempt head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}) claim=(?P<claim>[1-9][0-9]*) -->$")
 CLARIFICATION = re.compile(r"^<!-- central-ai-owner-clarification head=[0-9a-f]{40} base=[0-9a-f]{40} -->$")
 MANUAL = "<!-- central-ai-human-acceptance-required -->"
 OUTCOMES = ("pass", "changes_required", "incomplete", "timed out", "stale")
@@ -69,6 +70,10 @@ def percentile(values, fraction):
     lower = int(position)
     upper = min(lower + 1, len(values) - 1)
     return round(values[lower] + (values[upper] - values[lower]) * (position - lower), 3)
+
+
+def reason_text(counts):
+    return ", ".join(f"{key}={value}" for key, value in counts.items()) or "none observed"
 
 
 OWNER_LOGIN = "r0w4n"
@@ -211,6 +216,7 @@ def cohort_summary(records):
                                 "p95": percentile(times, 0.95)},
         "review_claims": sum(r["facts"]["claims"] for r in records),
         "revision_attempts": sum(r["facts"]["revision_attempts"] for r in records),
+        "merge_attempts": sum(r["facts"].get("merge_attempts", 0) for r in records),
         "owner_commands": sum(r["facts"]["owner_commands"] for r in records),
         "retrospective_classifications": sum(
             (r.get("complexity") or {}).get("retrospective", True) for r in records),
@@ -240,33 +246,72 @@ def owner_rows(comments):
             and (c.get("user") or {}).get("login", "").lower() == OWNER_LOGIN]
 
 
+def trusted_bot_comment(comment):
+    """Only the Actions bot's markers are durable automation records.
+
+    PR comments are untrusted task data: an arbitrary user must not be able to
+    fabricate a hold, recovery, clarification or merge-attempt record.
+    """
+    user = comment.get("user") or {}
+    return user.get("login") == BOT["login"] and user.get("type") == BOT["type"]
+
+
+def ordered(records):
+    """Distinct marker records in chronological order, with stable ties."""
+    return sorted(records.values(),
+                  key=lambda r: (r.get("at") is None, r.get("at") or "",
+                                 r.get("head") or "", r.get("base") or "",
+                                 r.get("reason") or "", r.get("claim") or 0))
+
+
+def marker_records(comments, pattern, fields):
+    """Deduplicate trusted structured markers without inventing missing values."""
+    records = {}
+    for c in comments:
+        if not trusted_bot_comment(c):
+            continue
+        match = pattern.fullmatch((c.get("body") or "").split("\n", 1)[0])
+        if not match:
+            continue
+        row = {name: match[name] for name in fields}
+        if "claim" in row:
+            row["claim"] = int(row["claim"])
+        row["at"] = c.get("created_at")
+        key = tuple(row[name] for name in fields)
+        if (key not in records
+                or (row["at"] and (not records[key]["at"] or row["at"] < records[key]["at"]))):
+            records[key] = row
+    return ordered(records)
+
+
 def pr_facts(comments, labels):
     """Trusted lifecycle facts from one PR's comment stream."""
     outcomes = collections.Counter()
     claims = 0
-    for c in comments:
-        line, _, rest = (c.get("body") or "").partition("\n")
-        user = c.get("user") or {}
-        if (not CLAIM.fullmatch(line) or user.get("login") != BOT["login"]
-                or user.get("type") != BOT["type"]):
-            continue
-        claims += 1
-        match = re.search(r"^### Independent AI review: ([a-z_ ]+)$", rest, re.M)
-        if match:
-            value = match[1].strip()
-            outcomes[value if value in OUTCOMES else "other"] += 1
-    events = compare.delivery_events(comments)
-    declined = [m[1] for c in comments if (m := DECLINED.fullmatch(
-        (c.get("body") or "").split("\n", 1)[0]))]
-    deferred = [m[1] for c in comments if (m := DEFERRED.fullmatch(
-        (c.get("body") or "").split("\n", 1)[0]))]
     statuses = []
+    recovery = manual = clarification = False
     for c in comments:
-        if not CHAIN_STATUS.fullmatch((c.get("body") or "").split("\n", 1)[0]):
+        body = c.get("body") or ""
+        line, _, rest = body.partition("\n")
+        if not trusted_bot_comment(c):
             continue
-        match = re.search(r"^### Bounded AI review: (.+)$", c.get("body") or "", re.M)
-        if match:
-            statuses.append(match[1].strip())
+        if CLAIM.fullmatch(line):
+            claims += 1
+            match = re.search(r"^### Independent AI review: ([a-z_ ]+)$", rest, re.M)
+            if match:
+                value = match[1].strip()
+                outcomes[value if value in OUTCOMES else "other"] += 1
+        if CHAIN_STATUS.fullmatch(line):
+            match = re.search(r"^### Bounded AI review: (.+)$", body, re.M)
+            if match:
+                statuses.append(match[1].strip())
+        recovery = recovery or bool(RECOVERY.match(line))
+        manual = manual or MANUAL in body
+        clarification = clarification or bool(CLARIFICATION.fullmatch(body.split("\n")[-1]))
+    events = compare.delivery_events(comments)
+    attempts = marker_records(comments, ATTEMPT, ("head", "base", "claim"))
+    deferrals = marker_records(comments, DEFERRED, ("head", "base", "reason"))
+    declines = marker_records(comments, DECLINED, ("head", "base", "reason"))
     owner = owner_rows(comments)
     commands = [c.get("body", "").strip() for c in owner
                 if c.get("body", "").strip().startswith("/ai ")]
@@ -282,19 +327,22 @@ def pr_facts(comments, labels):
         "revision_attempts": events["revision_attempts"],
         "remediation_attempts": events["remediation_attempts"],
         "chain_statuses": statuses,
-        "recovery_escalated": any(RECOVERY.match((c.get("body") or "").split("\n", 1)[0])
-                                  for c in comments),
-        "merge_declined_reasons": declined,
-        "merge_deferred_reasons": deferred,
+        "recovery_escalated": recovery,
+        "merge_attempts": len(attempts),
+        "merge_attempt_records": attempts,
+        "merge_attempt_snapshots": len({(r["head"], r["base"]) for r in attempts}),
+        "merge_deferrals": deferrals,
+        "merge_declined": declines,
+        "merge_declined_reasons": [r["reason"] for r in declines],
+        "merge_deferred_reasons": [r["reason"] for r in deferrals],
         "owner_hold": bool(holds),
         "owner_comments": len(owner),
         "owner_commands": len(commands),
         "owner_revise_commands": revise_commands,
         "owner_review_commands": review_commands,
         "owner_recovery_command_observed": bool(review_commands or revise_commands),
-        "manual_acceptance": any(MANUAL in (c.get("body") or "") for c in comments),
-        "owner_clarification": any(CLARIFICATION.fullmatch((c.get("body") or "").split("\n")[-1])
-                                   for c in comments),
+        "manual_acceptance": manual,
+        "owner_clarification": clarification,
     }
 
 
@@ -503,6 +551,51 @@ def load_agent_metrics(mapping):
                     "supplied metric logs; reported cost is the CLI estimate, not billing."}
 
 
+def first_attempt_to_merge_hours(facts, merged_at):
+    """Hours from the first trusted merge attempt to the merge, or None.
+
+    The first attempt is the earliest verified eligibility snapshot. It can
+    include legitimate waits, so this measures friction only when combined
+    with the reason-coded records and an evidenced attribution.
+    """
+    attempts = facts.get("merge_attempt_records") or []
+    return hours(attempts[0]["at"] if attempts else None, merged_at)
+
+
+def merge_friction(records, merged):
+    """Merge attempts, reason-coded decisions and eligibility-to-merge time.
+
+    A merge-attempt marker is written by the trusted gate after it verified the
+    exact head, base, checks and review. The first attempt is therefore an
+    eligibility snapshot, not proof that the wait was avoidable: base updates,
+    required checks and owner holds are legitimate.
+    """
+    attempted = [r for r in records if r["pr"] and r["facts"].get("merge_attempts", 0)]
+    delays = [r["hours_first_merge_attempt_to_merge"] for r in merged
+              if r.get("hours_first_merge_attempt_to_merge") is not None]
+    deferrals = collections.Counter(
+        reason for r in records for reason in r["facts"].get("merge_deferred_reasons", []))
+    declines = collections.Counter(
+        reason for r in records for reason in r["facts"].get("merge_declined_reasons", []))
+    return {
+        "merge_attempts": sum(r["facts"].get("merge_attempts", 0) for r in records if r["pr"]),
+        "prs_with_merge_attempt": len(attempted),
+        "prs_with_multiple_merge_attempts": sum(
+            r["facts"].get("merge_attempts", 0) > 1 for r in attempted),
+        "prs_with_multiple_merge_snapshots": sum(
+            r["facts"].get("merge_attempt_snapshots", 0) > 1 for r in attempted),
+        "first_merge_attempt_to_merge_hours": {
+            "count": len(delays), "missing": len(merged) - len(delays),
+            "median": percentile(delays, 0.5), "p95": percentile(delays, 0.95)},
+        "deferred_reasons": dict(sorted(deferrals.items())),
+        "declined_reasons": dict(sorted(declines.items())),
+        "note": "Only trusted Actions-bot markers are counted. A merge attempt is "
+                "reserved after eligibility checks; first-attempt-to-merge includes "
+                "legitimate base, check and hold waits and is not by itself avoidable "
+                "friction. Missing timestamps stay missing, never zero.",
+    }
+
+
 def summarise(records, runs, ai_pattern, since, until, repo):
     terminal = [r for r in records if r["terminal_reason"] not in ("pending",)]
     merged = [r for r in records if r["terminal_reason"] == "merged"]
@@ -566,6 +659,7 @@ def summarise(records, runs, ai_pattern, since, until, repo):
                                       "prs_with_3_or_more": sum(v >= 3 for v in reviews)},
                    "revision_attempts": {"total": sum(revisions), "prs_with_2_or_more": sum(v >= 2 for v in revisions)},
                    "remediation_attempts": {"total": sum(remediations), "prs_with_2_or_more": sum(v >= 2 for v in remediations)}},
+        "merge_friction": merge_friction(records, merged),
         "agent_invocations": {"task_workflow_runs": task_runs, "review_claims": claims,
                               "revision_markers": sum(revisions), "remediation_markers": sum(remediations),
                               "note": "task runs include implementation, revision and remediation; markers are durable but may be incomplete"},
@@ -619,6 +713,17 @@ def markdown(report):
               f"- Reviews/PR: median={cy['reviews_per_pr']['median']}, p95={cy['reviews_per_pr']['p95']}, max={cy['reviews_per_pr']['max']}, PRs>=3: {cy['reviews_per_pr']['prs_with_3_or_more']}",
               f"- Revision attempts: {cy['revision_attempts']['total']}; PRs>=2: {cy['revision_attempts']['prs_with_2_or_more']}",
               f"- Remediation attempts: {cy['remediation_attempts']['total']}; PRs>=2: {cy['remediation_attempts']['prs_with_2_or_more']}", ""]
+    mf = report["merge_friction"]
+    delay = mf["first_merge_attempt_to_merge_hours"]
+    lines += ["## Merge friction",
+              f"- Merge attempts: {mf['merge_attempts']} across {mf['prs_with_merge_attempt']} PRs; "
+              f"multiple attempts: {mf['prs_with_multiple_merge_attempts']}; "
+              f"multiple exact snapshots: {mf['prs_with_multiple_merge_snapshots']}",
+              f"- First verified merge attempt to merge (hours): n={delay['count']}, "
+              f"missing={delay['missing']}, median={delay['median']}, p95={delay['p95']}",
+              f"- Deferral reasons: {reason_text(mf['deferred_reasons'])}",
+              f"- Decline reasons: {reason_text(mf['declined_reasons'])}",
+              f"- {mf['note']}", ""]
     m = report["manual_intervention"]
     lines += ["## Manual intervention",
               f"- Owner comments: {m['owner_comments']}; /ai commands: {m['owner_commands']} (review {m['owner_review_commands']}, revise {m['owner_revise_commands']})",
@@ -632,14 +737,15 @@ def markdown(report):
     if complexity:
         lines += ["## Complexity cohorts", "",
                   "| Band | Issues | Merged | Terminal | Merge rate | Median h | p95 h "
-                  "| Reviews | Revisions | Owner commands | Retrospective |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                  "| Reviews | Revisions | Merge attempts | Owner commands | Retrospective |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for band, row in complexity["bands"].items():
             t = row["time_to_merge_hours"]
             lines.append(f"| {band} | {row['issues']} | {row['merged']} | {row['terminal']} | "
                          f"{row['merge_rate_of_terminal']} | {t['median']} | {t['p95']} | "
                          f"{row['review_claims']} | {row['revision_attempts']} | "
-                         f"{row['owner_commands']} | {row['retrospective_classifications']} |")
+                         f"{row['merge_attempts']} | {row['owner_commands']} | "
+                         f"{row['retrospective_classifications']} |")
         lines += ["", f"- {complexity['note']}", ""]
     p = report["control_plane"]
     lines += ["## Runner time (estimate)", f"- Total: {p['total_runner_minutes']} min",
@@ -731,6 +837,8 @@ def collect(repo, since, until, ai_pattern, limit):
             "pr_state": pr.get("state") if pr else None,
             "merged": bool(pr.get("merged_at")) if pr else False,
             "hours_to_merge": hours(issue.get("created_at"), pr.get("merged_at")) if pr else None,
+            "hours_first_merge_attempt_to_merge": first_attempt_to_merge_hours(
+                facts, (pr or {}).get("merged_at")),
             "terminal_reason": terminal_reason(pr, facts), "facts": facts,
             "complexity": complexity_record(
                 issue.get("body"), claim, revision, claim_error)})

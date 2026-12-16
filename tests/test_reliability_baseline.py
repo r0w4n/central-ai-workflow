@@ -17,8 +17,11 @@ BOT = {"login": "github-actions[bot]", "type": "Bot"}
 OWNER = {"login": "r0w4n", "type": "User"}
 
 
-def row(body, user=BOT):
-    return {"user": user, "body": body}
+def row(body, user=BOT, at=None):
+    value = {"user": user, "body": body}
+    if at is not None:
+        value["created_at"] = at
+    return value
 
 
 def claim_comment(body, number=7, repo="r0w4n/example", edited=False):
@@ -77,6 +80,78 @@ class BaselineTests(unittest.TestCase):
                           facts["owner_review_commands"], facts["owner_revise_commands"]), (3, 2, 1, 1))
         self.assertTrue(facts["owner_recovery_command_observed"])
         self.assertFalse(baseline.pr_facts([row("/ai review", BOT), row("/ai reviewer", OWNER)], [])["owner_recovery_command_observed"])
+
+    def test_untrusted_comments_cannot_fabricate_lifecycle_markers(self):
+        user = {"login": "someone", "type": "User"}
+        comments = [
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->", user),
+            row(f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} reason=base -->", user),
+            row(f"<!-- central-ai-merge-declined head={HEAD} base={BASE} reason=owner-hold -->", user),
+            row("<!-- central-ai-chain-status run=4 -->\n### Bounded AI review: escalated to human", user),
+            row(f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} -->", user),
+            row(f"<!-- central-ai-owner-clarification head={HEAD} base={BASE} -->", user),
+            row("<!-- central-ai-human-acceptance-required -->", user),
+        ]
+        facts = baseline.pr_facts(comments, [])
+        self.assertEqual((facts["merge_attempts"], facts["merge_attempt_records"]), (0, []))
+        self.assertEqual((facts["merge_deferred_reasons"], facts["merge_declined_reasons"]), ([], []))
+        self.assertEqual(facts["chain_statuses"], [])
+        self.assertFalse(facts["recovery_escalated"])
+        self.assertFalse(facts["owner_clarification"])
+        self.assertFalse(facts["manual_acceptance"])
+
+    def test_merge_attempts_are_deduplicated_with_snapshot_provenance(self):
+        other = "c" * 40
+        comments = [
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->",
+                at="2026-12-01T01:00:00Z"),
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->",
+                at="2026-12-01T00:00:00Z"),
+            row(f"<!-- central-ai-merge-attempt head={other} base={BASE} claim=2 -->",
+                at="2026-12-01T02:00:00Z"),
+            row(f"<!-- central-ai-merge-deferred head={other} base={BASE} reason=checks -->"),
+            row(f"<!-- central-ai-merge-deferred head={other} base={BASE} reason=checks -->"),
+        ]
+        facts = baseline.pr_facts(comments, [])
+        self.assertEqual((facts["merge_attempts"], facts["merge_attempt_snapshots"]), (2, 2))
+        self.assertEqual([r["claim"] for r in facts["merge_attempt_records"]], [1, 2])
+        self.assertEqual([r["head"] for r in facts["merge_attempt_records"]], [HEAD, other])
+        self.assertEqual(facts["merge_deferred_reasons"], ["checks"])
+        self.assertEqual(baseline.first_attempt_to_merge_hours(
+            facts, "2026-12-01T04:30:00Z"), 4.5)
+        self.assertIsNone(baseline.first_attempt_to_merge_hours(
+            baseline.pr_facts([], []), "2026-12-01T04:30:00Z"))
+
+    def test_merge_friction_separates_attempts_and_missing_time(self):
+        def facts(attempts=0, snapshots=0, deferred=(), declined=()):
+            return {"claims": 0, "revision_attempts": 0, "remediation_attempts": 0,
+                    "review_outcomes": {}, "owner_comments": 0, "owner_commands": 0,
+                    "owner_review_commands": 0, "owner_revise_commands": 0,
+                    "owner_recovery_command_observed": False,
+                    "merge_attempts": attempts, "merge_attempt_snapshots": snapshots,
+                    "merge_deferred_reasons": list(deferred),
+                    "merge_declined_reasons": list(declined)}
+        records = [
+            {"issue": 1, "pr": 1, "terminal_reason": "merged", "hours_to_merge": 10.0,
+             "hours_first_merge_attempt_to_merge": 4.0, "facts": facts(1, 1)},
+            {"issue": 2, "pr": 2, "terminal_reason": "pending", "hours_to_merge": None,
+             "hours_first_merge_attempt_to_merge": 6.0,
+             "facts": facts(2, 2, ["base"], ["owner-hold"])},
+            {"issue": 3, "pr": 3, "terminal_reason": "merged", "hours_to_merge": None,
+             "hours_first_merge_attempt_to_merge": None, "facts": facts()},
+        ]
+        merged = [r for r in records if r["terminal_reason"] == "merged"]
+        result = baseline.merge_friction(records, merged)
+        self.assertEqual(result["merge_attempts"], 3)
+        self.assertEqual(result["prs_with_merge_attempt"], 2)
+        self.assertEqual(result["prs_with_multiple_merge_attempts"], 1)
+        self.assertEqual(result["prs_with_multiple_merge_snapshots"], 1)
+        self.assertEqual(result["first_merge_attempt_to_merge_hours"],
+                         {"count": 1, "missing": 1, "median": 4.0, "p95": 4.0})
+        self.assertEqual(result["deferred_reasons"], {"base": 1})
+        self.assertEqual(result["declined_reasons"], {"owner-hold": 1})
+        self.assertIn("Merge friction", baseline.markdown(baseline.summarise(
+            records, [], baseline.AI_WORKFLOW, "2026-12-01", "2026-12-02", "r0w4n/example")))
 
     def test_terminal_reason_separates_hold_pending_and_failure(self):
         facts = baseline.pr_facts([], [])
