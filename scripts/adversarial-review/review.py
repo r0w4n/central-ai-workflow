@@ -128,7 +128,13 @@ def gh(endpoint, *args):
             detail = exc.stderr or b""
             if isinstance(detail, str):
                 detail = detail.encode()
-            transient = re.search(rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|temporary failure", detail, re.I)
+            # Rate-limited reads are infrastructure failures, not review or
+            # implementation failures: retry them with backoff. A plain 403
+            # (permission denied) does not match and still fails immediately.
+            transient = re.search(
+                rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
+                rb"temporary failure|secondary rate limit|rate limit exceeded",
+                detail, re.I)
             if not transient or attempt + 1 == attempts:
                 raise
         print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
