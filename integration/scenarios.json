@@ -853,6 +853,180 @@
       "status": "untested"
     },
     {
+      "id": "INT-REV-013",
+      "area": "review",
+      "title": "Central release policy blocks a P2 finding and keeps P3 advisory",
+      "purpose": "Central self-maintenance must not release with an actionable P2 or an undisposed P3.",
+      "preconditions": [
+        "A Central self-maintenance PR in r0w4n/central-ai-workflow",
+        "Independent review reports one P2 and one P3 finding"
+      ],
+      "trigger": "Bounded review publication under the Central release policy",
+      "inputs": {
+        "repository": "r0w4n/central-ai-workflow",
+        "policy": "central-release",
+        "finding_severity": [
+          "medium",
+          "low"
+        ]
+      },
+      "expected": [
+        "The P2 finding is blocking and enters the bounded revision path",
+        "The P3 finding stays advisory and alone starts no revision",
+        "The P3 finding carries a recorded disposition with evidence, impact and correction"
+      ],
+      "success": [
+        "The acceptance record, status and merge path all agree that P2 blocks and P3 is advisory with a disposition"
+      ],
+      "failure": [
+        "A P2 finding is treated as advisory",
+        "A P3 finding alone starts a revision",
+        "An undisposed P3 finding releases the candidate"
+      ],
+      "evidence": [
+        "Review comment URL",
+        "Acceptance record comment URL",
+        "Run URL",
+        "Exact reviewed head and base SHAs"
+      ],
+      "cleanup": [
+        "Close the scratch PR",
+        "Delete the AI branch",
+        "Close the synthetic issue"
+      ],
+      "status": "blocked",
+      "blocked_by": "No hosted Central self-review run exists for the recorded candidate; the #237 validation path and the central-integration pin (pull/7) are required.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/371"
+    },
+    {
+      "id": "INT-REV-014",
+      "area": "review",
+      "title": "An isolated consumer selects its own severity policy",
+      "purpose": "The reviewed repository identity selects the policy, observably end to end.",
+      "preconditions": [
+        "An isolated consumer repository such as r0w4n/central-integration",
+        "The Central workflow is pinned to the recorded candidate"
+      ],
+      "trigger": "Bounded review in the consumer repository",
+      "inputs": {
+        "repository": "r0w4n/central-integration",
+        "policy": "consumer",
+        "finding_severity": [
+          "medium",
+          "low"
+        ]
+      },
+      "expected": [
+        "The consumer policy is selected from the reviewed repository identity",
+        "P2 and P3 findings stay advisory under the consumer default",
+        "The selected policy is visible in the acceptance record and status"
+      ],
+      "success": [
+        "The same findings produce different decisions in Central and the consumer, with both decisions observable"
+      ],
+      "failure": [
+        "The consumer inherits the Central release policy",
+        "A candidate-controlled value changes the selected policy"
+      ],
+      "evidence": [
+        "Consumer review comment URL",
+        "Run URL",
+        "Acceptance record comment URL",
+        "Exact reviewed head and base SHAs"
+      ],
+      "cleanup": [
+        "Close the scratch PR",
+        "Delete the AI branch",
+        "Close the synthetic issue"
+      ],
+      "status": "blocked",
+      "blocked_by": "No hosted isolated-consumer run exists for the recorded candidate; the #237 validation path and the central-integration pin (pull/7) are required.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/371"
+    },
+    {
+      "id": "INT-REV-015",
+      "area": "review",
+      "title": "A policy change applies on the next review without bypassing checks",
+      "purpose": "A trusted policy change is re-derived, not served from a prior passing claim.",
+      "preconditions": [
+        "A reviewed change to the trusted policy configuration",
+        "An existing passing review under the prior policy"
+      ],
+      "trigger": "The next bounded review after the policy change",
+      "inputs": {
+        "policy_change": "trusted reviewed configuration",
+        "required_checks": "unchanged"
+      },
+      "expected": [
+        "The next review re-derives the policy and does not reuse the prior verdict",
+        "Every mandatory required check still gates the exact head",
+        "No hold, protection or approval requirement is bypassed"
+      ],
+      "success": [
+        "The new acceptance record names the new policy while the same mandatory checks and protection remain enforced"
+      ],
+      "failure": [
+        "A cached passing claim releases under the old policy",
+        "A policy change skips required checks or native protection"
+      ],
+      "evidence": [
+        "Policy change PR URL",
+        "Before and after review comments",
+        "Required check-run URLs",
+        "Native rule evaluation"
+      ],
+      "cleanup": [
+        "Restore the policy configuration",
+        "Close scratch PRs and issues"
+      ],
+      "status": "blocked",
+      "blocked_by": "Requires two hosted reviews across a trusted policy change; no hosted validation path or exact candidate pin is available.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/371"
+    },
+    {
+      "id": "INT-REV-016",
+      "area": "review",
+      "title": "Historical failure signatures are rechecked across later releases",
+      "purpose": "A green run is not evidence that a known failure cannot recur.",
+      "preconditions": [
+        "The historical failure map in docs/lifecycle-invariants.md",
+        "At least one later Central release candidate"
+      ],
+      "trigger": "Release validation of a later candidate",
+      "inputs": {
+        "signatures": [
+          "prior_id identity",
+          "policy revision invalidation",
+          "repeated identical failure",
+          "stale terminal status",
+          "orphaned admitted work"
+        ]
+      },
+      "expected": [
+        "Each signature is rechecked against later hosted evidence",
+        "A recurrence is reported as a reproduced defect, never inferred from a green run",
+        "An unavailable signature stays explicitly unverified"
+      ],
+      "success": [
+        "Every signature has a per-signature disposition with candidate SHA and evidence, or an explicit unverified status"
+      ],
+      "failure": [
+        "A green CI run is treated as non-recurrence",
+        "An identical unchanged failure is retried"
+      ],
+      "evidence": [
+        "Release candidate SHA",
+        "Run or PR URL per signature",
+        "Recorded per-signature disposition"
+      ],
+      "cleanup": [
+        "None for the record; close any scratch artifacts"
+      ],
+      "status": "blocked",
+      "blocked_by": "Requires later Central release history with an exact candidate; the current candidate is unpinned (central-integration#7 awaits owner merge).",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/371"
+    },
+    {
       "id": "INT-CI-001",
       "area": "continuous-integration",
       "title": "A failed required check dispatches remediation once",

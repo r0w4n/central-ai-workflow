@@ -164,11 +164,12 @@ report, never a silent success.
 
 ## Hosted scenario reconciliation
 
-`integration/scenarios.json` is a catalogue, not a coverage percentage. As
-recorded on 13 December 2026 it has 66 scenarios: 14 `passed`, 1 `partial`, 51
+`integration/scenarios.json` is a catalogue, not a coverage percentage. At the
+13 December 2026 snapshot it had 66 scenarios: 14 `passed`, 1 `partial`, 51
 `untested` (0 `failed`, 0 `blocked` entries; the catalogue `candidate` is
-`blocked` because its pin pull request awaits owner merge). Recheck current
-evidence before treating any entry as still true.
+`blocked` because its pin pull request awaits owner merge). The #371
+severity-policy scenarios add four `blocked` entries, for 70 total. Recheck
+current evidence before treating any entry as still true.
 
 Current #224 evidence was **not available in this checkout**: no #224 artifact,
 link or status is present in the repository, so these statuses are reconciled
@@ -311,6 +312,20 @@ The owning follow-up is the independently controlled #237 hosted validation path
 controller in this PR. Hosted proof for live event delivery, App permissions,
 branch protection and scheduler outage remains unverified until that path runs
 against the exact candidate SHA.
+
+The #371 release and consumer review severity scenarios are defined as
+`INT-REV-013` to `INT-REV-016` and remain blocked:
+
+| Scenario | Required hosted observation | Status |
+| --- | --- | --- |
+| `INT-REV-013` | Central release policy blocks a P2 finding while a P3 finding stays advisory with a recorded disposition | not run |
+| `INT-REV-014` | An isolated consumer selects its own severity policy and the decision is observable end to end | not run |
+| `INT-REV-015` | A trusted policy change applies to the next review without bypassing mandatory checks or protection | not run |
+| `INT-REV-016` | Historical failure signatures are rechecked for recurrence across later Central releases | not run |
+
+Outcome: #243's capability **cannot** be declared complete from this checkout.
+No run ID, exact head/base or pass/fail result is recorded because no hosted
+execution exists; the deterministic policy suites are not a substitute.
 
 ### 4. Remaining failure signatures
 
