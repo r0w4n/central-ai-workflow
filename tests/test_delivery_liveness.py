@@ -805,17 +805,22 @@ class ImplementationContinuation(unittest.TestCase):
         self.assertEqual(planned["mechanism"], "implement")
         self.assertEqual(planned["action"], "implement-existing-recovery")
 
-    def test_cancelled_implementation_without_checkpoint_escalates(self):
-        # A fresh attempt cannot be authorised for a bot sender: the task gate
-        # only accepts a verified checkpoint resume or an admission claim.
+    def test_cancelled_implementation_without_checkpoint_dispatches_fresh_attempt(self):
+        # No checkpoint to resume, but the attempt budget remains: the fresh
+        # attempt is dispatched under a minted admission claim instead of
+        # stranding the work for the owner.
         cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
         p = implementation_pr(cancelled)
         row = rows(self.project(p))[f"implementation:{REPO}:260"]
-        self.assertEqual(row["state"], "escalated")
-        self.assertEqual(row["owner"], "owner")
-        self.assertFalse(row["eligible"])
-        self.assertIn("before a trusted checkpoint", row["blocker"]["detail"])
-        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
+        self.assertEqual(row["state"], "orphaned")
+        self.assertEqual(row["owner"], "automation")
+        self.assertTrue(row["eligible"])
+        self.assertTrue(row["requires_admission"])
+        self.assertEqual(row["attempt"], 1)
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["mechanism"], "implement")
+        self.assertEqual(planned["action"], "implement-existing-recovery")
+        self.assertTrue(planned["requires_admission"])
 
     def test_active_implementation_run_keeps_the_obligation_in_flight(self):
         active = run(77, 1, conclusion=None, status="in_progress",
@@ -885,6 +890,48 @@ class ImplementationContinuation(unittest.TestCase):
         dispatches = [call for call in write.call_args_list
                       if "opencode-ai-task.yml/dispatches" in call.args[0]]
         self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[issue_number]=362", dispatches[0].args)
+        self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
+        self.assertIn("inputs[dry_run]=false", dispatches[0].args)
+
+    def test_fresh_implementation_dispatch_mints_an_admission_claim(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        report = self.project(implementation_pr(cancelled))
+        issue = {"number": 362, "state": "open", "title": "t", "body": "b",
+                 "labels": [{"name": "ai-task"}]}
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint == f"repos/{REPO}/issues/362":
+                return json.dumps(issue).encode()
+            if endpoint == f"repos/{REPO}/issues/362/comments" and "-X" in args:
+                return json.dumps({"id": 4242}).encode()
+            if endpoint == f"repos/{REPO}/issues/260/comments" and "-X" in args:
+                return b"{}"
+            if endpoint.endswith("opencode-ai-task.yml/dispatches"):
+                return b""
+            raise AssertionError((endpoint, args))
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+                                     "GITHUB_RUN_ID": "1234",
+                                     "GITHUB_SERVER_URL": "https://github.com"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh) as calls:
+            watchdog.recover_live(report, "implement=opencode-ai-task.yml")
+        claims = [call for call in calls.call_args_list
+                  if call.args[0] == f"repos/{REPO}/issues/362/comments"]
+        self.assertEqual(len(claims), 1)
+        dispatches = [call for call in calls.call_args_list
+                      if call.args[0].endswith("opencode-ai-task.yml/dispatches")]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[admission_comment_id]=4242", dispatches[0].args)
         self.assertIn("inputs[issue_number]=362", dispatches[0].args)
         self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
         self.assertIn("inputs[dry_run]=false", dispatches[0].args)

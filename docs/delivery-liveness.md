@@ -324,7 +324,7 @@ of the audit code. The three scenarios named by the acceptance criteria map as:
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
 | Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires; the durable intent lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
-| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. An exhausted budget, a blocked marker or an interruption before checkpoint publication escalates to the owner, because the task gate only accepts a bot dispatch with a verified checkpoint resume or an admission claim | No: same caller |
+| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. An interruption before checkpoint publication is dispatched as a fresh attempt under a minted single-attempt admission claim. An exhausted budget or a blocked marker escalates to the owner | No: same caller |
 | Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
 | Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
 
@@ -335,10 +335,10 @@ a caller decision that would only bound detection, not recovery. The watchdog's
 implement dispatch now sends the full non-dry-run payload (`issue_number`,
 `task_mode=implementation`, `dry_run=false`), so a scheduled or event-driven
 caller could re-drive a checkpoint resume. A fresh attempt without a checkpoint
-still needs the task gate to accept the bot sender: the gate requires a trusted
-checkpoint resume or an admission claim, and the recovery path mints neither.
-That is a protected-gate or admission-authority change, outside this audit
-component; until it exists the row is escalated durably to the owner. Until the
+mints the same single-attempt admission claim the maintenance scheduler uses
+(reusing `admission.py`), so the gate's existing admission authority authorises
+the bot dispatch; the claim binds the live issue snapshot and expires, and the
+task workflow revalidates it before dispatch. Until the
 caller exists, an actionable row is still escalated durably (the observer opens
 or updates one issue) instead of being silently dropped, and no hosted
 end-to-end evidence of automatic recovery can exist.

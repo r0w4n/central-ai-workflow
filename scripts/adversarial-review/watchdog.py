@@ -14,8 +14,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import liveness
-import review
+# Admission claims are minted by the central-maintenance component; reuse its
+# pure implementation instead of duplicating the marker and digest format.
+_CENTRAL_MAINTENANCE = Path(__file__).resolve().parents[1] / "central-maintenance"
+if str(_CENTRAL_MAINTENANCE) not in sys.path:
+    sys.path.insert(0, str(_CENTRAL_MAINTENANCE))
+
+import admission  # noqa: E402
+import liveness  # noqa: E402
+import review  # noqa: E402
 
 
 def flatten_pages(pages):
@@ -413,6 +420,8 @@ def recovery_plan(report):
                      "issue_number": issue_number,
                      "owner": row["owner"], "state": row["state"],
                      "progress_at": row.get("progress_at"),
+                     "requires_admission": row.get("requires_admission", False),
+                     "attempt": row.get("attempt"),
                      "next_action": row["next_action"], "evidence": row["evidence"],
                      "blocker": row["blocker"], "idempotency_key": row["id"]})
     return sorted(plan, key=lambda row: row["obligation"])
@@ -488,6 +497,38 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "result": outcome})
     return done
+
+
+def mint_continuation_admission(repository, issue_number, attempt=None):
+    """Mint one trusted admission claim for a bounded fresh continuation.
+
+    A fresh attempt has no checkpoint resume for the task gate to trust, so the
+    protected recovery pass posts the same single-attempt admission claim the
+    maintenance scheduler uses. The claim binds the live issue snapshot and
+    expires; the task workflow revalidates it against the live issue before it
+    authorises the dispatch. Returns the comment id to pass as a dispatch input.
+    """
+    if repository != os.environ.get("GITHUB_REPOSITORY"):
+        raise ValueError("Admission target is outside this repository")
+    if type(issue_number) is not int or issue_number <= 0:
+        raise ValueError("Admission requires a positive issue number")
+    run_id = int(os.environ.get("GITHUB_RUN_ID") or 0)
+    if run_id <= 0:
+        raise ValueError("GITHUB_RUN_ID is required to mint an admission claim")
+    issue = review.api(f"repos/{repository}/issues/{issue_number}")
+    server = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    bounded = min(max(int(attempt or 1), 1), admission.MAX_ATTEMPTS)
+    payload = admission.make_payload(
+        issue, repository, run_id,
+        f"{server}/{repository}/actions/runs/{run_id}",
+        datetime.now(timezone.utc), attempt=bounded)
+    raw = review.gh(f"repos/{repository}/issues/{issue_number}/comments",
+                    "-X", "POST", "-f", "body=" + admission.render(payload))
+    created = json.loads(raw or b"{}")
+    claim_id = created.get("id")
+    if type(claim_id) is not int or claim_id <= 0:
+        raise ValueError("Admission comment was not created")
+    return claim_id
 
 
 def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
@@ -583,23 +624,30 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 dispatched[workflow] = "active"
                 return "deduplicated-active"
             seen = {str(run.get("id")) for run in runs if run.get("id") is not None}
-            # Record intent (with first detection) before the POST. This is the
-            # durable evidence a restarted process consults; the run list alone
-            # is not enough while a just-created run is still invisible.
-            write(row, dispatch_body(row["obligation"], workflow, "requested",
-                                     liveness.iso(detected or now), attempt + 1))
-            dispatched[workflow] = "requested"
             args = ["-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}"]
             if row.get("mechanism") == "implement":
                 issue_number = row.get("issue_number")
                 if type(issue_number) is not int or issue_number <= 0:
                     raise ValueError("Implementation dispatch requires a positive issue number")
+                # A fresh attempt has no checkpoint resume the gate can trust;
+                # mint the single-attempt admission claim before recording the
+                # dispatch so a failed claim is not mistaken for a request.
+                if row.get("requires_admission"):
+                    claim_id = mint_continuation_admission(
+                        row["repository"], issue_number, row.get("attempt"))
+                    args += ["-f", f"inputs[admission_comment_id]={claim_id}"]
                 # The task entry point defaults workflow_dispatch to a dry run,
                 # and only a non-dry implementation dispatch starts the agent.
                 # Send the complete payload the existing continuation uses.
                 args += ["-f", f"inputs[issue_number]={issue_number}",
                          "-f", "inputs[task_mode]=implementation",
                          "-f", "inputs[dry_run]=false"]
+            # Record intent (with first detection) before the POST. This is the
+            # durable evidence a restarted process consults; the run list alone
+            # is not enough while a just-created run is still invisible.
+            write(row, dispatch_body(row["obligation"], workflow, "requested",
+                                     liveness.iso(detected or now), attempt + 1))
+            dispatched[workflow] = "requested"
             review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
                       *args)
             for poll in range(DISPATCH_VERIFY_ATTEMPTS):

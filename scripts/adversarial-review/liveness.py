@@ -272,7 +272,8 @@ def sanitize_cell(text):
 
 def obligation(obligation_id, kind, repository, number, state, now, created_at=None,
                progress_at=None, blocker=None, next_action="", owner="automation",
-               eligible=True, terminal=False, evidence=None, detail="", issue_number=None):
+               eligible=True, terminal=False, evidence=None, detail="", issue_number=None,
+               requires_admission=False, attempt=None):
     reference = progress_at or created_at
     row = {
         "id": obligation_id,
@@ -294,6 +295,10 @@ def obligation(obligation_id, kind, repository, number, state, now, created_at=N
     }
     if issue_number is not None:
         row["issue_number"] = issue_number
+    if requires_admission:
+        row["requires_admission"] = True
+    if attempt is not None:
+        row["attempt"] = attempt
     return row
 
 
@@ -596,12 +601,10 @@ def project_implementation(pr, observation, now, thresholds, comments):
     whether work is unfinished. A run that is still active keeps the obligation
     in flight (no duplicate worker); a completed interrupted run with budget
     remaining and a published checkpoint asks the implementation mechanism for
-    one more bounded attempt; an exhausted budget, a blocked lifecycle or an
-    interruption before any trusted checkpoint becomes an owner-facing
-    escalation. A bot continuation is only authorised for a verified checkpoint
-    resume (or an admission claim this projection cannot mint), so pretending a
-    fresh attempt could be dispatched would create a denied run instead of
-    recovery.
+    one more bounded attempt; an interruption before any trusted checkpoint is
+    also bounded work, but it must be dispatched under a freshly minted
+    admission claim because the gate has no checkpoint resume to trust. An
+    exhausted budget or a blocked lifecycle becomes an owner-facing escalation.
     """
     if not is_automation_pr(pr, observation) or not is_open(pr):
         return []
@@ -679,34 +682,45 @@ def project_implementation(pr, observation, now, thresholds, comments):
         detail += " (interrupted)"
     if has_checkpoint:
         detail += f" with checkpoint {checkpoint[:12]}"
-    # Only a checkpoint marker with a published checkpoint head is a trusted
-    # resume the task gate accepts from a bot sender. A blocked marker or an
-    # interruption before checkpoint publication needs owner or admission
-    # authority, so it is escalated with the exact blocker instead of starting
-    # a dispatch that the gate would deny.
-    if phase != "checkpoint" or not has_checkpoint:
-        reason = ("the implementation lifecycle recorded a blocker"
-                  if phase == "blocked"
-                  else "the implementation was interrupted before a trusted checkpoint was published")
+    # A checkpoint marker with a published checkpoint head is a trusted resume
+    # the task gate accepts from a bot sender. A blocked marker is owner-
+    # terminal. An interruption before checkpoint publication has no resume to
+    # trust, so it is dispatched only under a newly minted admission claim.
+    if phase == "blocked":
         return [obligation(
             obligation_id, "implementation", observation["repository"], pr["number"],
             "escalated", now, recorded_at, progress,
             blocker("transient" if (recorded.get("conclusion") or "") in
                     ("cancelled", "timed_out") else "unknown",
-                    f"{reason}: {detail}", evidence),
+                    f"the implementation lifecycle recorded a blocker: {detail}", evidence),
             "Owner: inspect the run diagnostics and dispatch the implementation again; "
-            "a bot continuation requires a verified checkpoint or an admission claim.",
+            "a blocked lifecycle never authorises a bot continuation.",
             owner="owner", eligible=False, evidence=evidence, detail=detail,
             issue_number=issue)]
+    if phase == "checkpoint" and has_checkpoint:
+        return [obligation(
+            obligation_id, "implementation", observation["repository"], pr["number"],
+            "orphaned", now, recorded_at, progress,
+            blocker("transient" if (recorded.get("conclusion") or "") in
+                    ("cancelled", "timed_out") else "unknown",
+                    detail, evidence),
+            "Automation: dispatch a bounded implementation continuation from the "
+            "trusted checkpoint marker.",
+            evidence=evidence, detail=detail, issue_number=issue, attempt=attempt)]
+    # An interruption before checkpoint publication is still bounded work with
+    # attempt budget left. There is no checkpoint for the task gate to trust, so
+    # the recovery pass mints the same single-attempt admission claim the
+    # maintenance scheduler uses before dispatching the fresh attempt.
     return [obligation(
         obligation_id, "implementation", observation["repository"], pr["number"],
         "orphaned", now, recorded_at, progress,
         blocker("transient" if (recorded.get("conclusion") or "") in
                 ("cancelled", "timed_out") else "unknown",
                 detail, evidence),
-        "Automation: dispatch a bounded implementation continuation from the "
-        "trusted checkpoint marker.",
-        evidence=evidence, detail=detail, issue_number=issue)]
+        "Automation: dispatch a bounded fresh implementation attempt under a "
+        "trusted admission claim.",
+        evidence=evidence, detail=detail, issue_number=issue,
+        requires_admission=True, attempt=attempt)]
 
 
 def project_ai_pr(pr, observation, now, thresholds, comments):
