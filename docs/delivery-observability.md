@@ -47,11 +47,15 @@ python3 scripts/reliability-baseline.py \
 It reuses the same GitHub reads and trusted comment markers. It reports the
 eligible `ai-task` issue cohort (including issues with no PR), delivery outcomes
 and terminal reasons, median/p95 time to merge, review outcomes and incomplete
-rate, reviews/revisions/remediations per PR, owner interventions, agent-run
-markers, and estimated runner minutes split between AI-system and all
-workflows. Workflow names are
-classified by an overridable regex, so the control-plane share is an estimate,
-not billing. Per-model validity needs job logs and is reported as unknown here;
+rate, reviews/revisions/remediations per PR, merge attempts and
+first-attempt-to-merge time, owner interventions, agent-run markers, and
+estimated runner minutes split between AI-system and all workflows. Runner minutes sum each completed run because parallel jobs use
+separate runners, while wall-clock minutes are the union of run intervals so
+concurrent work is counted once. Incomplete runs, expired logs and missing
+timestamps stay unknown rather than zero, and a merged change without
+timestamps is reported as missing rather than a zero-hour merge. Workflow names
+are classified by an overridable regex, so the control-plane share is an
+estimate, not billing. Per-model validity needs job logs and is reported as unknown here;
 use the paired comparison with retained logs. The Markdown summary is printed
 and the full JSON (with issue/PR links) is written to `--output`. The JSON is a
 versioned audit snapshot (`schema` 1) with an explicit `coverage` block for
@@ -64,6 +68,96 @@ escalation is included in the non-pending denominator and counts as not
 delivered. The 11 December audit used different cohorts and definitions;
 reconcile them before claiming any improvement. Escaped-defect rate and actual
 billing remain unknown.
+
+### Complexity cohorts
+
+Each issue also carries a small, versioned ordinal complexity band
+(`simple` < `medium` < `complex`) with its source, confidence and rationale.
+The band is read from the documented `ai-task-config` metadata and kept
+separate from priority. The rationale is a brief summary drawn from the
+contract, not the source label: the scope title, the number of acceptance
+criteria and whether dependencies, risk and validation are described. When the
+contract gives no usable text the rationale is `unknown` with the reason. It is
+never derived from elapsed time, retries or the final outcome. When a trusted
+issue claim exists, its frozen, digest-verified contract snapshot is the source
+and the classification is not retrospective; a difference from the current issue
+body is reported as `current_contract_changed` rather than silently relabelled. Without a claim,
+the current issue body is used and the classification is explicitly
+retrospective with lower confidence. Missing, duplicate, unclosed, unsupported
+or otherwise ambiguous metadata stays `unclassified`; complexity is never
+inferred from priority, elapsed time, retries or the final outcome, and an
+invalid claim does not fall back to the mutable body. The summary groups
+outcomes, merge rate, median/p95 time to merge, reviews, revisions and owner
+commands per band so like is compared with like. A small band is not evidence
+of an improvement.
+
+### Merge friction and eligibility provenance
+
+The baseline reads lifecycle markers only from the Actions bot; ordinary PR
+comments, including text that copies a marker, are ignored, and owner `/ai`
+commands are matched to the issue owner's identity. A trusted
+`central-ai-merge-attempt` marker is the merge gate's reservation after it has
+verified the exact head, base, mandatory checks and independent review, so the
+first one is an eligibility snapshot. The report counts merge attempts, PRs with
+more than one attempt or more than one exact head/base snapshot, the hours from
+the first verified attempt to the merge, and the reason-coded deferrals and
+declines. First-attempt-to-merge can include legitimate base updates, required
+checks and owner holds; it is not by itself avoidable friction, and missing
+timestamps stay missing rather than zero. Complexity cohorts include merge
+attempts so like-for-like bands can be compared.
+
+### PR reconstruction
+
+`reconstruct_pr(pr, comments, commits, events)` in the baseline script turns
+unmodified GitHub REST objects for one pull request into a machine-readable
+record: the PR window, merged-by identity, commit activity split into base
+synchronisations and other commits, ready/draft transitions, trusted reviews
+with their exact head/base where an assessment records it, owner-hold periods,
+merge attempts and reason-coded deferrals/declines, recovery markers and
+escalations, and owner intervention. It takes supplied GET responses and makes
+no request itself, so it adds no collector, controller or dashboard.
+
+Attribution is deliberately conservative:
+
+- A base update and an owner hold are **legitimate**; their elapsed time is not
+  avoidable friction.
+- A review repeated on the **same exact head/base snapshot** is a candidate for
+  avoidable work because the snapshot did not change. Reviews are paired only
+  with the immediately following trusted assessments marker; the head/base are
+  exact, but the markers share no id, so anything else is an explicit unknown.
+- Everything else is **unknown**. No trusted marker records why a snapshot
+  changed or a run was retried, and elapsed time alone is not evidence of
+  avoidability. Job logs and artifacts are not part of these objects, so active
+  agent minutes are unknown rather than estimated.
+
+Two real records are retained in `docs/reconstructions/`:
+
+| PR | Window | Commits (base syncs) | Ready transitions | Reviews (paired) | Owner hold | Merge attempts | Merged by |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| [Rudiment #450](https://github.com/r0w4n/Rudiment/pull/450) | 2.45 h | 7 (5) | 5 | 5 (5) | 0 h | 1 | `central-ai-publisher[bot]` |
+| [Rudiment #299](https://github.com/r0w4n/Rudiment/pull/299) | 71.35 h | 63 (60) | 39 | 32 (12) | 33.69 h | 0 | `r0w4n` |
+
+For #450 the one-line implementation took two commits; the 2h27m PR-to-merge
+window is dominated by five base synchronisations, each followed by a fresh
+review, and a single merge attempt that succeeded 3.6 seconds later. No review
+repeated on an unchanged snapshot, so there is no evidenced avoidable review
+work - the repeated revalidation was driven by the moving base, and whether that
+base churn was avoidable is unknown.
+
+For #299 (the #228 livelock context) the window is dominated by an owner hold:
+`ai-no-merge` was applied at `2026-12-13T09:30:17Z`, never removed, and the PR was
+merged by the owner while still labelled, so the hold interval is measured to
+the merge and the release time itself is unknown. 60 of 63 commits are base
+synchronisations and 39 ready transitions follow them; 20 reviews have no
+paired assessment. The hold, the base updates and the owner merge are reported
+separately from the seven escalation markers and one revision and one
+remediation attempt. None of this proves a cause; the records keep the
+unknowns.
+
+Both records were collected on 2026-12-16 from the read-only public GitHub REST
+API without a token, and only retained records are represented. They can be
+regenerated with `gh api --method GET` for the PR, its issue comments, commits
+and issue events, then passing the parsed objects to `reconstruct_pr`.
 
 ## Interpret results
 
