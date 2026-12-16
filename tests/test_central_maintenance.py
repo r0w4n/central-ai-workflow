@@ -177,6 +177,13 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
         self.assertIn("PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}", scheduler)
         self.assertIn('[ "${GITHUB_SHA}" = "${PINNED_SHA}" ]', scheduler)
 
+    def test_scheduler_reads_the_wip_limit_from_the_vars_context(self):
+        # The REST variable endpoint returns 403 for the workflow token, so the
+        # limit must arrive through the vars context to be effective.
+        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        self.assertIn("CENTRAL_MAX_CONCURRENT_ADMISSIONS: ${{ vars.CENTRAL_MAX_CONCURRENT_ADMISSIONS }}",
+                      scheduler)
+
     def test_scheduler_executes_the_revision_it_runs_at(self):
         # A known-good recovery run must execute the pinned tag's scheduler
         # scripts, never the default branch it is recovering from.
