@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Universal AI-policy shadow check.
+
+Advisory only: this module never authorises a merge and never reads GitHub's
+aggregate merge state. The trusted direct executor remains authoritative. It
+publishes one applicability result for every pull request class so a future
+required context can be evaluated without leaving ordinary PRs waiting.
+
+Positive AI provenance comes only from the trusted App actor, the same
+repository and an ``ai/issue-<n>`` branch. Pull-request text can never establish
+provenance; a marker on an untrusted actor only makes the result fail closed.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import assessments
+import issue_contract
+import review
+import status
+from recovery_policy import CLAIM, HANDOVER_PENDING, REVIEW_READY, trusted
+
+CONTEXT = "central-ai/ai-policy"
+GENERATED_MARKER = "<!-- central-ai-generated-pr -->"
+CLAIM_MARKER = "central-ai-issue-claim"
+SHA = re.compile(r"[0-9a-f]{40}")
+AI_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)")
+DEFAULT_STATUS_CREATOR = "github-actions[bot]"
+
+
+@dataclass(frozen=True)
+class Decision:
+    kind: str
+    state: str
+    description: str
+    details: dict = field(default_factory=dict)
+
+
+def comments_for(p):
+    return [c for page in review.pages(f"{review.repo()}/issues/{p['number']}/comments?per_page=100")
+            for c in page]
+
+
+def provenance(p, repository, expected_app):
+    head = p.get("head") or {}
+    user = p.get("user") or {}
+    login = user.get("login") or ""
+    author_type = user.get("type") or ""
+    branch = head.get("ref") or ""
+    body = p.get("body") or ""
+    match = AI_BRANCH.fullmatch(branch)
+    return {
+        "login": login,
+        "author_type": author_type,
+        "branch": branch,
+        "issue_number": int(match[1]) if match else None,
+        "ai_branch": match is not None,
+        "same_repository": (head.get("repo") or {}).get("full_name") == repository,
+        "claim_marker": CLAIM_MARKER in body,
+        "generated_marker": GENERATED_MARKER in body,
+        "bot": author_type == "Bot" or login.endswith("[bot]"),
+        "trusted_app": (author_type == "Bot" and bool(expected_app)
+                        and login.lower() == expected_app.lower()),
+    }
+
+
+def ordinary_kind(prov):
+    if not prov["same_repository"]:
+        return "fork"
+    return "bot" if prov["bot"] else "ordinary"
+
+
+def assess(p, comments=None, repository=None, expected_app=None):
+    """Classify one pull request without reading aggregate merge readiness."""
+    repository = repository or os.environ["GITHUB_REPOSITORY"]
+    expected_app = expected_app or os.environ["AUTOMATION_PR_AUTHOR"]
+    prov = provenance(p, repository, expected_app)
+    ai_signal = prov["ai_branch"] or prov["claim_marker"] or prov["generated_marker"]
+
+    # A fork cannot carry trusted Central provenance. Ordinary fork PRs are not
+    # applicable; an AI-looking branch or marker there is ambiguous and fails
+    # closed rather than being treated as an AI delivery.
+    if not prov["same_repository"] and ai_signal:
+        return Decision("ai-fork-provenance", "failure",
+                        "Fork pull request claims AI provenance that cannot be trusted")
+    if not prov["trusted_app"]:
+        if prov["ai_branch"] or prov["claim_marker"] or prov["generated_marker"]:
+            kind = "ai-branch-non-app" if prov["ai_branch"] else "ai-spoofed-marker"
+            return Decision(kind, "failure",
+                            "AI branch or marker is not backed by the trusted App actor")
+        kind = ordinary_kind(prov)
+        label = "fork" if kind == "fork" else ("bot" if kind == "bot" else "ordinary")
+        return Decision(kind, "success", f"Not applicable to an {label} pull request")
+
+    if not prov["ai_branch"]:
+        return Decision("ai-app-other-branch", "failure",
+                        "Trusted App pull request is not on an ai/issue-<n> branch")
+
+    number = prov["issue_number"]
+    try:
+        marker = issue_contract.marker_from_pr(p.get("body"))
+    except ValueError:
+        return Decision("ai-invalid-claim", "failure", "Issue claim marker is malformed or ambiguous")
+    if marker is None:
+        kind = "ai-legacy-no-claim" if prov["generated_marker"] else "ai-app-no-claim"
+        return Decision(kind, "failure",
+                        "AI pull request has no frozen issue claim; the legacy path cannot satisfy this check")
+
+    try:
+        issue = review.api(f"{review.repo()}/issues/{number}")
+        review.require(issue.get("state") == "open" and not issue.get("pull_request"),
+                       "Linked issue is not active")
+        frozen, _ = issue_contract.load(repository, number, *marker)
+        review.require(review.trusted_issue_author(frozen.get("author")),
+                       "Claimed issue author is not authorised")
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return Decision("ai-invalid-claim", "failure", "Frozen issue claim could not be verified")
+
+    if comments is None:
+        comments = comments_for(p)
+    try:
+        review_state, review_description, record = review_pass(p, comments)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return Decision("ai-valid", "pending", "Review evidence could not be verified",
+                        {"claim": marker[0], "record": None})
+    if review_state != "pass":
+        return Decision("ai-valid", "pending", review_description,
+                        {"claim": marker[0], "record": record})
+    try:
+        reasons = holds(p, issue)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return Decision("ai-valid", "pending", "Owner hold state could not be verified",
+                        {"claim": marker[0], "record": record})
+    if reasons:
+        return Decision("ai-valid", "failure", "AI policy hold: " + "; ".join(reasons)[:100],
+                        {"claim": marker[0], "record": record})
+    return Decision("ai-valid", "success",
+                    "Frozen claim, bounded review and no hold verified",
+                    {"claim": marker[0], "record": record})
+
+
+def handover_records(p, comments):
+    """Trusted passing records for this exact head, newest first.
+
+    Unlike ``pending_handover`` the reviewed base is not required to equal the
+    live base: a later review validity check proves the reviewed base is an
+    ancestor of the current one.
+    """
+    rows = []
+    for c in comments:
+        if (not trusted(c, p) or type(c.get("id")) is not int or c["id"] <= 0
+                or not c.get("created_at") or c.get("created_at") != c.get("updated_at")):
+            continue
+        lines = (c.get("body") or "").splitlines()
+        if len(lines) < 2:
+            continue
+        if re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", lines[0]):
+            match = HANDOVER_PENDING.fullmatch(lines[1])
+            if match and match[1] == p["head"]["sha"]:
+                rows.append((c["id"], {"head": match[1], "base": match[2], "request": match[3],
+                                       "claim": match[4], "round": match[5], "digest": match[6],
+                                       "merge": match[7] or "0"}))
+            continue
+        claim = CLAIM.fullmatch(lines[0])
+        match = REVIEW_READY.fullmatch(lines[-1]) if claim else None
+        if (match and match[1] == p["head"]["sha"]
+                and (c.get("body") or "").startswith(lines[0] + "\n### Independent AI review: pass\n")
+                and "\n```text\nCoverage:" in (c.get("body") or "")):
+            rows.append((c["id"], {"head": match[1], "base": match[2], "request": claim[1],
+                                   "claim": str(c["id"]), "round": match[3],
+                                   "digest": match[4], "merge": match[5]}))
+    return [row for _, row in sorted(rows, key=lambda item: item[0], reverse=True)]
+
+
+def base_contains(reviewed_base, current_base):
+    """True when the current base only advanced past the reviewed base."""
+    if not (SHA.fullmatch(reviewed_base or "") and SHA.fullmatch(current_base or "")):
+        return False
+    if reviewed_base == current_base:
+        return True
+    row = review.api(f"{review.repo()}/compare/{reviewed_base}...{current_base}")
+    return row.get("status") in ("ahead", "identical")
+
+
+def review_pass(p, comments):
+    """Head-bound review validity, tolerant of additive base advancement."""
+    endpoint = f"https://api.github.com/{review.repo()}/issues/{p['number']}"
+    records = handover_records(p, comments)
+    if not records:
+        return "pending", "Awaiting an independent bounded review pass on this head", None
+    # The newest record is authoritative: never fall back to an older pass when
+    # a later review or handover for the same head is invalid or incomplete.
+    record = records[0]
+    if not base_contains(record["base"], p["base"]["sha"]):
+        return "pending", "Reviewed base is not contained in the current base", record
+    latest = assessments.latest(comments, endpoint, claim=record["claim"])
+    state = assessments.passing_state(latest, record, os.environ.get("CENTRAL_SHA", ""),
+                                      assessments.review_policy())
+    if state == "current":
+        return "pass", "Independent bounded review passed on this head", record
+    if state == "stale-policy":
+        return "pending", "Central review policy changed; fresh independent review required", record
+    return "pending", "Awaiting an independent bounded review pass on this head", record
+
+
+def holds(p, issue):
+    reasons = []
+    if p.get("draft") is True:
+        reasons.append("pull request is a draft")
+    if review.owner_draft_hold(p):
+        reasons.append("owner draft hold")
+    for source, row in (("pull request", p), ("linked issue", issue)):
+        labels = row.get("labels") or []
+        if any(isinstance(label, dict) and (label.get("name") or "").lower() == "ai-no-merge"
+               for label in labels):
+            reasons.append(f"ai-no-merge label on {source}")
+    return reasons
+
+
+def direct_decision(p, comments):
+    """The existing direct executor's AI-policy decision, for parity only."""
+    if not status.candidate(p):
+        return "not-applicable", "Direct executor is scoped to approved AI App pull requests"
+    saved = {key: os.environ.get(key) for key in ("MERGE_RECOVERY", "REQUIRE_AUTO_MERGE")}
+    try:
+        engineering_state, _, record = status.engineering(p, comments)
+        state, description = status.delivery(p, engineering_state, record)
+        return state, f"direct delivery says {state}: {description}"
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        return "error", "direct gate could not revalidate: " + review.diagnostic(exc)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def parity(kind, shadow_state, direct_state):
+    """Explain every disagreement; never claim parity without a reason."""
+    if shadow_state == direct_state:
+        return True, "Both checks report the same state."
+    if direct_state == "not-applicable":
+        return True, "The direct executor only evaluates approved AI App pull requests."
+    if direct_state == "error":
+        return True, "The direct gate could not revalidate its evidence and fails closed."
+    if kind == "ai-valid" and shadow_state == "pending":
+        return True, ("Shadow is waiting for head-bound review evidence; the direct gate also "
+                      "requires an exact base, human acceptance and explicit auto-merge.")
+    if kind == "ai-valid" and shadow_state == "success":
+        return True, ("Shadow applies only the AI-policy contract; the direct gate still "
+                      "enforces exact base, auto-merge opt-in and live holds before merging.")
+    return False, "Disagreement is not explained by the shadow policy; inspect both checks."
+
+
+def report_parity(p, decision, direct_state, direct_detail):
+    explained, explanation = parity(decision.kind, decision.state, direct_state)
+    row = {"pr": p.get("number"), "class": decision.kind, "shadow": decision.state,
+           "direct": direct_state, "agree": decision.state == direct_state,
+           "explained": explained, "explanation": explanation, "direct_detail": direct_detail}
+    print("AI-policy parity: " + json.dumps(row, sort_keys=True))
+    if not explained:
+        print("::warning::AI-policy shadow and direct gate disagree without an explanation",
+              file=sys.stderr)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as out:
+            out.write(f"| #{p.get('number')} | `{decision.kind}` | {decision.state} | "
+                      f"{direct_state} | {explanation} |\n")
+    return row
+
+
+def verify_source(environ=None):
+    """Bind publication to the trusted, pinned Central revision."""
+    environ = os.environ if environ is None else environ
+    central = environ.get("CENTRAL_SHA") or ""
+    repository = environ.get("GITHUB_REPOSITORY") or ""
+    workflow = environ.get("GITHUB_WORKFLOW_SHA") or ""
+    review.require(SHA.fullmatch(central), "Missing trusted Central revision")
+    review.require(re.fullmatch(r"[\w.-]+/[\w.-]+", repository), "Invalid repository")
+    review.require(not workflow or workflow == central,
+                   "Workflow revision is not the trusted Central revision")
+    return central
+
+
+def shadow_enabled(environ=None):
+    return (os.environ if environ is None else environ).get("AI_POLICY_SHADOW") == "true"
+
+
+def publish(sha, state, description, creator=None):
+    """Publish idempotently; an untrusted same-name context never satisfies it."""
+    creator = creator or os.environ.get("AI_POLICY_STATUS_CREATOR", DEFAULT_STATUS_CREATOR)
+    rows = [r for page in review.pages(f"{review.repo()}/commits/{sha}/statuses?per_page=100")
+            for r in page]
+    same = [r for r in rows if r.get("context") == CONTEXT]
+    untrusted = []
+    for row in same:
+        actual = (row.get("creator") or {}).get("login")
+        if actual != creator:
+            untrusted.append(row)
+            print(f"::warning::Ignoring untrusted {CONTEXT} status from {actual}; "
+                  "source restriction must bind the required context to the publisher",
+                  file=sys.stderr)
+    latest = next((r for r in same if (r.get("creator") or {}).get("login") == creator), None)
+    if (not untrusted and latest and latest.get("state") == state
+            and latest.get("description") == description):
+        return False
+    review.gh(f"{review.repo()}/statuses/{sha}", "-X", "POST", "-f", "context=" + CONTEXT,
+              "-f", "state=" + state, "-f", "description=" + description[:140],
+              "-f", "target_url=" + os.environ["GITHUB_SERVER_URL"] + "/"
+              + os.environ["GITHUB_REPOSITORY"] + "/actions/runs/" + os.environ["GITHUB_RUN_ID"])
+    return True
+
+
+def one(p):
+    if not shadow_enabled():
+        return None
+    verify_source()
+    prov = provenance(p, os.environ["GITHUB_REPOSITORY"], os.environ["AUTOMATION_PR_AUTHOR"])
+    comments = (comments_for(p) if prov["trusted_app"] and prov["ai_branch"] else [])
+    decision = assess(p, comments)
+    # Recheck the head before writing: a newer head needs its own status run.
+    current = review.pr()
+    if (current.get("state") != "open" or current.get("merged")
+            or (current.get("head") or {}).get("sha") != p["head"]["sha"]):
+        return None
+    publish(p["head"]["sha"], decision.state, decision.description)
+    if prov["trusted_app"] and prov["ai_branch"]:
+        direct_state, direct_detail = direct_decision(p, comments)
+    else:
+        direct_state, direct_detail = "not-applicable", "No direct-gate decision for this class"
+    report_parity(p, decision, direct_state, direct_detail)
+    print(f"PR #{p['number']}: class={decision.kind}, state={decision.state}, "
+          f"direct={direct_state}")
+    return decision
+
+
+def discover():
+    """Every open pull request, including forks and bots, for shadow coverage."""
+    numbers = []
+    for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100"):
+        for row in page:
+            number = row.get("number")
+            if type(number) is int and number > 0:
+                numbers.append(number)
+    value = json.dumps(sorted(set(numbers)), separators=(",", ":"))
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a") as out:
+            out.write("prs=" + value + "\n")
+    else:
+        print(value)
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "publish"
+    try:
+        if command == "discover":
+            discover()
+        elif command == "report":
+            print(json.dumps(assess(review.pr()).__dict__, sort_keys=True))
+        elif command == "publish":
+            one(review.pr())
+        else:
+            raise SystemExit(f"unknown command: {command}")
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print("AI-policy shadow check failed:", review.diagnostic(exc), file=sys.stderr)
+        sys.exit(1)
