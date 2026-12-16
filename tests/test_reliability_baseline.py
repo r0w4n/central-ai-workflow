@@ -125,6 +125,9 @@ class BaselineTests(unittest.TestCase):
                            "owner_revise_commands": 0}}
         report = baseline.summarise([merged, open_pr, no_pr], [], baseline.AI_WORKFLOW,
                                     "2026-12-01", "2026-12-12", "r0w4n/example")
+        self.assertEqual(report["schema"], 1)
+        self.assertEqual(report["tool"], "reliability-baseline")
+        self.assertIn("retention", report["coverage"])
         self.assertEqual(report["cohort"], {"eligible_issues": 3, "with_pr": 2, "without_pr": 1})
         self.assertEqual(report["outcomes"]["terminal_denominator"], 2)
         self.assertEqual(report["outcomes"]["merge_rate_of_terminal"], 0.5)

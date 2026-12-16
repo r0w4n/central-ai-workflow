@@ -53,7 +53,10 @@ workflows. Workflow names are
 classified by an overridable regex, so the control-plane share is an estimate,
 not billing. Per-model validity needs job logs and is reported as unknown here;
 use the paired comparison with retained logs. The Markdown summary is printed
-and the full JSON (with issue/PR links) is written to `--output`.
+and the full JSON (with issue/PR links) is written to `--output`. The JSON is a
+versioned audit snapshot (`schema` 1) with an explicit `coverage` block for
+collection, permissions, retention and known limits; it reuses existing reads
+and does not add a dashboard or controller.
 
 The report separates a deliberate hold, manual acceptance, owner clarification
 or pending work from a failed loop. An open PR with a terminal hold or
