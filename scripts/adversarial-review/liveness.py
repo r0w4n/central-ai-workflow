@@ -31,6 +31,7 @@ RECOVERY_MECHANISMS = {
     "ci": "remediate",
     "sync": "sync",
     "issue": "implement",
+    "implementation": "implement",
 }
 DISPATCH_ACTIONS = {
     "reconcile": "reconcile-existing-recovery",
@@ -55,6 +56,14 @@ RECOVERY = re.compile(r"<!-- central-ai-chain-recovery run=")
 ESCALATION = re.compile(r"<!-- central-ai-chain-recovery-escalated ")
 REMEDIATION = re.compile(r"<!-- central-ai-remediation ")
 REVISION = re.compile(r"<!-- central-ai-revision ")
+# The trusted implementation lifecycle marker records the bounded attempt, the
+# exact run that owns it and the checkpoint (if any). A completed run that did
+# not finish the lifecycle is recoverable work, not an active worker.
+IMPLEMENTATION = re.compile(
+    r"<!-- central-ai-implementation issue=([1-9][0-9]*) phase=([a-z-]+) "
+    r"attempt=([0-9]+) max=([0-9]+) head=([^ ]+) checkpoint=([^ ]+) "
+    r"run=([0-9]+) -->")
+IMPLEMENTATION_UNFINISHED = frozenset(("in-progress", "checkpoint"))
 OUTCOME = re.compile(r"<!-- central-ai-obligation-outcome obligation=(.+?) state=([a-z-]+) -->")
 OBLIGATION_ESCALATION = re.compile(r"<!-- central-ai-obligation-escalated obligation=(.+?) -->")
 # First detection is durable evidence in its own right: a pass that observes an
@@ -74,7 +83,7 @@ DISPATCH = re.compile(r"<!-- central-ai-obligation-dispatch obligation=(.+?) "
                       r"(?: run=([1-9][0-9]*))? -->")
 RUN_ID = re.compile(r"\brun=([1-9][0-9]*)\b")
 PROGRESS_MARKERS = (REVIEW_CLAIM, ASSESSMENT, HANDOFF, RECOVERY, ESCALATION,
-                    REMEDIATION, REVISION)
+                    REMEDIATION, REVISION, IMPLEMENTATION)
 TERMINAL_OUTCOMES = {"acknowledged": "in_flight", "completed": "completed",
                      "rejected": "held", "held": "held", "escalated": "escalated",
                      "recovered": "in_flight"}
@@ -263,9 +272,9 @@ def sanitize_cell(text):
 
 def obligation(obligation_id, kind, repository, number, state, now, created_at=None,
                progress_at=None, blocker=None, next_action="", owner="automation",
-               eligible=True, terminal=False, evidence=None, detail=""):
+               eligible=True, terminal=False, evidence=None, detail="", issue_number=None):
     reference = progress_at or created_at
-    return {
+    row = {
         "id": obligation_id,
         "kind": kind,
         "repository": repository,
@@ -283,6 +292,9 @@ def obligation(obligation_id, kind, repository, number, state, now, created_at=N
         "evidence": [e for e in (evidence or []) if e],
         "detail": detail,
     }
+    if issue_number is not None:
+        row["issue_number"] = issue_number
+    return row
 
 
 def failure_detail(run):
@@ -561,6 +573,117 @@ def project_sync(pr, observation, now, thresholds):
                        next_action, detail=detail)]
 
 
+def implementation_status(comments, p):
+    """Newest trusted implementation lifecycle record for this pull request."""
+    repository = ((p.get("base") or {}).get("repo") or {}).get("full_name") or ""
+    number = p.get("number")
+    rows = []
+    for c in comments:
+        if type(c.get("id")) is not int:
+            continue
+        if repository and not trusted(c, repository, number):
+            continue
+        m = IMPLEMENTATION.fullmatch(marker(c))
+        if m:
+            rows.append((c["id"], c, m))
+    return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def project_implementation(pr, observation, now, thresholds, comments):
+    """A bounded continuation for an interrupted initial implementation.
+
+    The trusted lifecycle marker, not the workflow conclusion alone, decides
+    whether work is unfinished. A run that is still active keeps the obligation
+    in flight (no duplicate worker); a completed interrupted run with budget
+    remaining asks the implementation mechanism for one more bounded attempt;
+    an exhausted budget becomes an owner-facing escalation.
+    """
+    if not is_automation_pr(pr, observation) or not is_open(pr):
+        return []
+    found = implementation_status(comments, pr)
+    if not found:
+        return []
+    _, record, match = found
+    issue, phase, attempt, limit, head, checkpoint, run_id = match.groups()
+    if phase not in IMPLEMENTATION_UNFINISHED:
+        return []
+    issue, attempt, limit = int(issue), int(attempt), int(limit)
+    obligation_id = f"implementation:{observation['repository']}:{pr['number']}"
+    runs = [row for row in pr.get("runs") or [] if str(row.get("id")) == run_id]
+    recorded = (max(runs, key=lambda row: run_time(row)
+                    or datetime.min.replace(tzinfo=timezone.utc)) if runs else None)
+    relevant = relevant_runs(pr, comments, pr.get("runs") or [])
+    active = [row for row in relevant if row.get("status") in ACTIVE_RUN]
+    recorded_at = comment_time(record) or parse_time(pr.get("updated_at")) or now
+    progress = (run_time(recorded) or recorded_at) if recorded else recorded_at
+    evidence = [record.get("html_url") or ""]
+    if recorded:
+        evidence.append(recorded.get("html_url") or "")
+
+    if active:
+        return [obligation(obligation_id, "implementation", observation["repository"],
+                           pr["number"], "in_flight", now, recorded_at, progress,
+                           evidence=evidence + [active[-1].get("html_url") or ""],
+                           detail=f"Active implementation run {active[-1].get('id')}",
+                           issue_number=issue)]
+    if attempt >= limit:
+        return [obligation(
+            obligation_id, "implementation", observation["repository"], pr["number"],
+            "escalated", now, recorded_at, progress,
+            blocker("deterministic",
+                    f"implementation attempt budget is exhausted ({attempt} of {limit})",
+                    evidence),
+            "Owner: inspect the preserved checkpoint and the run diagnostics, then retry "
+            "with an owner dispatch or change the approach.",
+            owner="owner", eligible=False, evidence=evidence,
+            detail=f"Implementation phase {phase} did not finish within its bounded budget.",
+            issue_number=issue)]
+    if recorded is None:
+        idle = seconds_between(now, recorded_at)
+        if idle > thresholds["work_idle_seconds"]:
+            return [obligation(
+                obligation_id, "implementation", observation["repository"], pr["number"],
+                "stalled", now, recorded_at, recorded_at,
+                blocker("unknown", f"implementation run {run_id} is not observed", evidence),
+                "Automation: reconcile the task run before dispatching another attempt.",
+                evidence=evidence, issue_number=issue)]
+        return [obligation(obligation_id, "implementation", observation["repository"],
+                           pr["number"], "waiting", now, recorded_at, recorded_at,
+                           evidence=evidence, issue_number=issue,
+                           detail=f"Implementation run {run_id} is not yet observed")]
+    if recorded.get("status") != "completed":
+        return [obligation(obligation_id, "implementation", observation["repository"],
+                           pr["number"], "in_flight", now, recorded_at, progress,
+                           evidence=evidence, issue_number=issue,
+                           detail=f"Implementation run {run_id} is {recorded.get('status')}")]
+    if not run_failed(recorded):
+        idle = seconds_between(now, progress)
+        state = "stalled" if idle > thresholds["work_idle_seconds"] else "waiting"
+        return [obligation(
+            obligation_id, "implementation", observation["repository"], pr["number"],
+            state, now, recorded_at, progress,
+            blocker("unknown", f"implementation lifecycle still records {phase} after "
+                               f"run {run_id} completed", evidence) if state == "stalled" else None,
+            "Automation: reconcile the lifecycle marker or dispatch the bounded "
+            "continuation." if state == "stalled" else "",
+            evidence=evidence, issue_number=issue,
+            detail=f"Implementation phase {phase} is not terminal")]
+    detail = f"implementation run {run_id} concluded {recorded.get('conclusion')}"
+    if (recorded.get("conclusion") or "") in ("cancelled", "timed_out"):
+        detail += " (interrupted)"
+    if checkpoint not in ("", "none"):
+        detail += f" with checkpoint {checkpoint[:12]}"
+    return [obligation(
+        obligation_id, "implementation", observation["repository"], pr["number"],
+        "orphaned", now, recorded_at, progress,
+        blocker("transient" if (recorded.get("conclusion") or "") in
+                ("cancelled", "timed_out") else "unknown",
+                detail, evidence),
+        "Automation: dispatch a bounded implementation continuation from the "
+        "trusted lifecycle marker (resume the checkpoint when present).",
+        evidence=evidence, detail=detail, issue_number=issue)]
+
+
 def project_ai_pr(pr, observation, now, thresholds, comments):
     if not is_automation_pr(pr, observation) or not is_open(pr):
         return []
@@ -643,6 +766,7 @@ def discover(observation, now, thresholds):
             obligations.append(project_command(command, pr, observation, now, thresholds,
                                                trusted_rows, runs))
         obligations.extend(project_ai_pr(pr, observation, now, thresholds, trusted_rows))
+        obligations.extend(project_implementation(pr, observation, now, thresholds, trusted_rows))
         admitted = bool(owner_commands(pr, observation["owner"])) or is_automation_pr(pr, observation)
         if admitted and is_open(pr):
             obligations.extend(project_checks(pr, observation, now, thresholds))

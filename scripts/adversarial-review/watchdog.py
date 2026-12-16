@@ -405,9 +405,12 @@ def recovery_plan(report):
             action = liveness.DISPATCH_ACTIONS[mechanism]
         else:
             action = "escalate"
+        issue_number = (row.get("issue_number")
+                        or (row["number"] if row["kind"] == "issue" else None))
         plan.append({"obligation": row["id"], "action": action, "kind": row["kind"],
                      "mechanism": mechanism if action != "escalate" else "escalate",
                      "repository": row["repository"], "number": row["number"],
+                     "issue_number": issue_number,
                      "owner": row["owner"], "state": row["state"],
                      "progress_at": row.get("progress_at"),
                      "next_action": row["next_action"], "evidence": row["evidence"],
@@ -586,8 +589,14 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             write(row, dispatch_body(row["obligation"], workflow, "requested",
                                      liveness.iso(detected or now), attempt + 1))
             dispatched[workflow] = "requested"
+            args = ["-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}"]
+            if row.get("mechanism") == "implement":
+                issue_number = row.get("issue_number")
+                if type(issue_number) is not int or issue_number <= 0:
+                    raise ValueError("Implementation dispatch requires a positive issue number")
+                args += ["-f", f"inputs[issue_number]={issue_number}"]
             review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
-                      "-X", "POST", "-f", f"ref={os.environ.get('APPROVED_BASE', 'main')}")
+                      *args)
             for poll in range(DISPATCH_VERIFY_ATTEMPTS):
                 if poll and DISPATCH_VERIFY_DELAY_SECONDS:
                     time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)

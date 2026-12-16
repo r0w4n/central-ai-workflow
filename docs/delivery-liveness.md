@@ -29,6 +29,7 @@ watchdog's own prior report.
 | `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run | Existing CI remediation |
 | `sync:<repo>:<pr>` | Admitted PR behind the approved base or conflicted | Base tip and mergeability | Existing branch sync |
 | `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR | Existing task/admission path |
+| `implementation:<repo>:<pr>` | Trusted implementation lifecycle marker on an AI draft PR | Marker attempt/limit/run plus that run's conclusion | Existing implementation workflow (bounded continuation) |
 
 The mechanism column is an inventory of who owns the next step, not a second
 policy. The watchdog requests a mechanism and revalidates afterwards; the
@@ -43,8 +44,8 @@ recorded; they are never replayed.
 
 Durable evidence markers consumed by the projection include the delivery
 status, review claim, acceptance assessment, chain handoff, recovery
-reservation, recovery escalation, remediation, revision status and the
-watchdog outcome/escalation records. Only comments authored by
+reservation, recovery escalation, remediation, revision status, implementation
+lifecycle and the watchdog outcome/escalation records. Only comments authored by
 `github-actions[bot]` on the exact issue/PR URL are trusted.
 
 ## State projection
@@ -321,20 +322,20 @@ of the audit code. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
-| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Bounded, but the implement entry point needs the issue number and the current dispatch sends only a ref, so this route is not yet usable; the durable intent still lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires; the durable intent lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
+| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Yes: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; an exhausted budget escalates to the owner instead of dispatching | No: same caller |
 | Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
 | Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
 
-The blocker for all three is that `central-ai-liveness-recovery.yml` is
+The shared blocker is that `central-ai-liveness-recovery.yml` is
 `workflow_dispatch` only. Scheduling or event-triggering that caller is a
 repository-configuration change, and the five-minute reconciliation cadence is
-a caller decision that would only bound detection, not recovery. The
-stranded-issue route has a second blocker: the dispatch sends only a ref, while
-the implementation entry point needs the issue number, so even a scheduled
-caller could not yet re-drive that scenario end to end. Until both are
-configured, an actionable row is still escalated durably (the observer opens or
-updates one issue) instead of being silently dropped, and no hosted end-to-end
-evidence of automatic recovery can exist.
+a caller decision that would only bound detection, not recovery. The watchdog's
+implement dispatch now sends `inputs[issue_number]`, so a scheduled or
+event-driven caller could re-drive both implementation scenarios end to end;
+until that caller exists, an actionable row is still escalated durably (the
+observer opens or updates one issue) instead of being silently dropped, and no
+hosted end-to-end evidence of automatic recovery can exist.
 
 **What is not guaranteed:** both the watchdog and the observer run on GitHub's
 scheduler. If that scheduler is out, neither can detect it. Configure an

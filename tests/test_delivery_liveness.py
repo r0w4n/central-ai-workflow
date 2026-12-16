@@ -767,6 +767,106 @@ class RecoveryHardening(unittest.TestCase):
         self.assertIn("surface threshold", body)
 
 
+def implementation_comment(cid=1, phase="in-progress", attempt=1, limit=3, run_id=77,
+                           issue=362, checkpoint="none", minutes_ago=20):
+    return comment(
+        cid, f"<!-- central-ai-implementation issue={issue} phase={phase} "
+             f"attempt={attempt} max={limit} head={HEAD} checkpoint={checkpoint} "
+             f"run={run_id} -->\n### Central AI implementation status", minutes_ago)
+
+
+def implementation_pr(run_row=None, **change):
+    row = {"head_ref": "ai/issue-362", "login": "central-ai-publisher[bot]",
+           "comments": [implementation_comment()], "runs": [run_row] if run_row else [],
+           "created": 40, "updated": 20}
+    row.update(change)
+    return pr(**row)
+
+
+class ImplementationContinuation(unittest.TestCase):
+    def project(self, p):
+        return liveness.audit({**observation(prs=[p]), "required_checks": []})
+
+    def plan(self, p):
+        return {row["obligation"]: row
+                for row in watchdog.recovery_plan(self.project(p))}
+
+    def test_cancelled_implementation_is_actionable_with_remaining_budget(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled)
+        report = self.project(p)
+        row = rows(report)[f"implementation:{REPO}:260"]
+        self.assertEqual(row["kind"], "implementation")
+        self.assertEqual(row["state"], "orphaned")
+        self.assertEqual(row["issue_number"], 362)
+        self.assertIn("cancelled", row["blocker"]["detail"])
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["mechanism"], "implement")
+        self.assertEqual(planned["action"], "implement-existing-recovery")
+
+    def test_active_implementation_run_keeps_the_obligation_in_flight(self):
+        active = run(77, 1, conclusion=None, status="in_progress",
+                     name="AI task issue #362")
+        p = implementation_pr(active, updated=1)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "in_flight")
+        self.assertNotIn(row["state"], liveness.ACTIONABLE)
+        self.assertNotIn(f"implementation:{REPO}:260", self.plan(p))
+
+    def test_exhausted_budget_escalates_once(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(attempt=3, limit=3)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertFalse(row["eligible"])
+        self.assertIn("exhausted", row["blocker"]["detail"])
+        planned = self.plan(p)[f"implementation:{REPO}:260"]
+        self.assertEqual(planned["action"], "escalate")
+
+    def test_completed_or_blocked_lifecycle_is_not_continued(self):
+        for phase in ("completed", "blocked"):
+            with self.subTest(phase=phase):
+                p = implementation_pr(
+                    run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+                    comments=[implementation_comment(phase=phase)])
+                self.assertNotIn(f"implementation:{REPO}:260", rows(self.project(p)))
+
+    def test_checkpoint_resume_keeps_the_checkpoint_evidence(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertIn(f"checkpoint {HEAD[:12]}", row["detail"])
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"],
+                         "implement-existing-recovery")
+
+    def test_implementation_dispatch_carries_the_issue_number(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        report = self.project(implementation_pr(cancelled))
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh") as write:
+            watchdog.recover_live(report, "implement=opencode-ai-task.yml")
+        dispatches = [call for call in write.call_args_list
+                      if "opencode-ai-task.yml/dispatches" in call.args[0]]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[issue_number]=362", dispatches[0].args)
+
+    def test_implementation_marker_links_its_run(self):
+        self.assertIn("77", liveness.linked_run_ids([implementation_comment()]))
+
+
 class ReportShape(unittest.TestCase):
     def test_summary_markdown_and_plan_are_reproducible(self):
         report = liveness.audit(observation(prs=[pr260()]))
