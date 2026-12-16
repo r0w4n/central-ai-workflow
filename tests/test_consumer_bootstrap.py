@@ -9,8 +9,6 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import watchdog  # noqa: E402
@@ -29,6 +27,50 @@ compatibility = load("caller_compatibility", ROOT / "scripts/check-caller-compat
 
 BASE = "${{ github.event.repository.default_branch }}"
 CHECKS = ["Integration tests", "Secondary integration tests"]
+
+
+def yaml_value(text):
+    """Parse the simple YAML scalars the rendered callers use, without PyYAML."""
+    text = text.strip()
+    if text.startswith("'") and text.endswith("'"):
+        # YAML single-quoted style doubles an embedded apostrophe.
+        return text[1:-1].replace("''", "'")
+    if text.startswith('"') and text.endswith('"'):
+        return json.loads(text)
+    return text
+
+
+def yaml_sequence(text):
+    """Parse a YAML flow sequence of plain or quoted scalars, without PyYAML."""
+    text = text.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        raise ValueError(f"not a YAML flow sequence: {text}")
+    body, index, items = text[1:-1], 0, []
+    while index < len(body):
+        while index < len(body) and body[index] in " \t,":
+            index += 1
+        if index >= len(body):
+            break
+        start = index
+        if body[index] in "'\"":
+            quote = body[index]
+            index += 1
+            while index < len(body):
+                if quote == '"' and body[index] == "\\":
+                    index += 2
+                elif body[index] == quote:
+                    if quote == "'" and body[index + 1:index + 2] == "'":
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+        else:
+            while index < len(body) and body[index] != ",":
+                index += 1
+        items.append(yaml_value(body[start:index]))
+    return items
 
 
 def config(**overrides):
@@ -117,12 +159,12 @@ class ConsumerBootstrapTests(unittest.TestCase):
     def workflow_run_names(self, name):
         line = next(row for row in self.workflow(name).splitlines()
                     if row.strip().startswith("workflows:"))
-        return yaml.safe_load(line.strip())["workflows"]
+        return yaml_sequence(line.strip().split(":", 1)[1])
 
     def caller_field(self, name, key):
         line = next(row for row in self.workflow(name).splitlines()
                     if row.strip().startswith(key + ":"))
-        return yaml.safe_load(line.strip())[key]
+        return yaml_value(line.strip().split(":", 1)[1])
 
     def test_required_checks_with_an_apostrophe_stay_valid_yaml(self):
         self.render(config(required_checks=["O'Brien integration tests"]))

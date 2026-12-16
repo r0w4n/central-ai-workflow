@@ -92,24 +92,38 @@ the GitHub API: Rudiment `main` at
 `14a2f68beff0d861b3e3450a18823d59bb383de6` and drum-converter `main` at
 `e84f9c0c4aa232614de4108f8a681a04cce0e254`. No consumer checkout was modified.
 
-The per-consumer **field** rows below are explicitly **unverified**: the API
+The per-consumer **field** rows below remain explicitly **unverified**: the API
 read is not committed with this repository and no consumer checkout was
 available, so a reviewer cannot reproduce them from this snapshot. Re-read each
 consumer before relying on a row. The caller **filenames** at those SHAs were
 also read through the contents API and are recorded in the migration table
-below; they are a point-in-time read, not a committed artifact.
+below; they are a point-in-time read, not a committed artifact. Any owner can
+reconcile a row read-only at the pinned SHA without a checkout:
+
+```sh
+owner_repo=OWNER/Rudiment
+sha=14a2f68beff0d861b3e3450a18823d59bb383de6
+gh api "repos/$owner_repo/contents/.github/workflows?ref=$sha" --jq '.[].name'
+gh api "repos/$owner_repo/contents/.github/workflows/opencode-ai-task.yml?ref=$sha" \
+  --jq '.content' | base64 -d
+```
+
+Repeat with `OWNER/drum-converter` and
+`e84f9c0c4aa232614de4108f8a681a04cce0e254`. Those commands are the only
+reproducible part; the per-consumer values stay unverified until someone runs
+them and records the result.
 
 ### Recheck record (2026-12-16)
 
-- Central `main` was `8d981094677495edfc9f57719acda55e11972efe`
-  (`git/ref/heads/main`), identical to this pull request's base, so no newer
-  Central delivery was being duplicated by this revision.
-- Issue #246 was open with status `In progress`, labels `enhancement` and
-  `ai-task`, two comments and `updated_at` `2026-12-16T10:30:21Z`.
-- Pull request #338 was the active delivery: open, draft, head
-  `61a566591af6bf29fe5879aee568001ba988aed6`, ten changed files.
-- No hosted workflow result is claimed from that recheck; hosted evidence
-  remains unverified.
+- This revision was reviewed against base
+  `acccdefd4da6a4ee3dc1632a8059245f35349a15` (Central `main`) and head
+  `3dd222e0fbbb438911930fc6d155c308ec765864`, superseding the earlier
+  `8d981094`/`61a5665` read.
+- Hosted CI run `49897104263` passed at head `3dd222e0`, including the Python
+  unittest discovery step; the independent review run `49905096536` produced
+  the revision request recorded here. That evidence only covers those hosted
+  jobs: consumer migration, greenfield enrolment timing and end-to-end delivery
+  remain unverified.
 
 ### Caller entry points and fields
 
