@@ -139,6 +139,14 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(decision["admissions_last_day"], 2)
         self.assertEqual(decision["max_admissions_per_day"], 2)
 
+    def test_no_admission_cap_is_unlimited(self):
+        decision = schedule.decide({
+            "repository": REPO, "now": NOW,
+            "limits": {"max_dispatch": 1, "max_attempts": 3},
+            "recent_admissions": 99, "issues": [item(1)]})
+        self.assertEqual(decision["selected"], [1])
+        self.assertIsNone(decision["max_admissions_per_day"])
+
     def test_daily_admission_budget_allows_work_below_the_cap(self):
         decision = schedule.decide({
             "repository": REPO, "now": NOW,
