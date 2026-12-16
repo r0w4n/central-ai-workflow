@@ -115,17 +115,26 @@ class Lifecycle(unittest.TestCase):
                            check=True)
             self.assertIn("app-token pr ready 42 --undo", calls.read_text())
 
-    def test_discovery_includes_drafts_and_excludes_forks_and_other_authors(self):
+    def test_discovery_parks_drafts_and_holds_but_keeps_provenance_rules(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
+                {**PR, "number": 46, "labels": [{"name": "ai-no-merge"}]},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
                 {**PR, "number": 45, "user": {"login": "other"}}]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
                    "GITHUB_OUTPUT": str(output)}
+            # Continuous wake-ups skip parked drafts and held PRs.
             with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42,43]", output.read_text())
+            self.assertIn("prs=[42]", output.read_text())
+            output.write_text("")
+            # A manual dispatch can still update parked work on demand, so the
+            # landing lane remains reachable without continuous synchronization.
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42,43,46]", output.read_text())
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
                                       "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
@@ -135,10 +144,11 @@ class Lifecycle(unittest.TestCase):
 
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
-                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "42"}), \
+                                      "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "43"}), \
                     patch.object(sync.review, "pages", return_value=[rows]):
                 sync.discover()
-            self.assertIn("prs=[42]", output.read_text())
+            # An explicit ready-for-review handover is not a continuous wake-up.
+            self.assertIn("prs=[43]", output.read_text())
 
     def test_active_draft_is_deferred_without_mutation(self):
         draft = {**PR, "draft": True}
