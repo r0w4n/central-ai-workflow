@@ -77,10 +77,20 @@ hosted criteria have no evidence: the #324 intervention trial has not run, and
 no hosted end-to-end improvement cycle has been observed. The remaining work
 belongs to #324 (run the trial) and to a later cycle that measures it, not to a
 change in this repository. #377 therefore stays open until that hosted evidence
-exists; this record cannot be closed by editing documentation. The pull request
-body still carries a canonical `Closes #377` footer, which contradicts that
-outcome: merging it would close an unvalidated issue, so #377 must be referenced
-without a closing keyword (or reopened) until the hosted evidence exists.
+exists; this record cannot be closed by editing documentation.
+
+Re-verified 2026-12-16 through the public API: #377 is open, #324 is open and
+#335 is an open draft, unchanged from the collection above.
+
+Keeping #377 open cannot be done by editing the agent summary. The trusted
+publisher always appends exactly one canonical `Closes #377` footer, converts
+closing keywords in the summary to plain references, and the merge gate rejects
+a pull request whose sole closing reference is not that footer
+([bounded-review.md](bounded-review.md)). Merging this pull request will
+therefore close #377 natively. Until the hosted evidence exists, the executable
+options are to hold the pull request (the `ai-no-merge` label is checked live at
+merge) or to reopen #377 immediately after a merge; the verified closure
+fallback does not re-close a deliberately reopened issue.
 
 ## Reproduce
 
