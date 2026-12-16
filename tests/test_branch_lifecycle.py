@@ -697,6 +697,15 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "snapshot changed"):
                 sync.review.draft_for_review()
             draft.assert_not_called()
+        # An already-draft PR needs no transition, so a base moved since the
+        # chain was pinned is a no-op rather than a failed review.
+        with patch.dict(os.environ, {**env, "EXPECTED_HEAD": NEW}), \
+                patch.object(sync.review, "pr", return_value={**PR, "draft": True}), \
+                patch.object(sync.review, "check_pr"), \
+                patch.object(sync.review, "assert_chain_origin"), \
+                patch.object(sync.review.subprocess, "check_call") as draft:
+            sync.review.draft_for_review()
+            draft.assert_not_called()
 
     def test_failed_handover_is_discovered_and_retried_from_trusted_status(self):
         draft = {**PR, "draft": True}
