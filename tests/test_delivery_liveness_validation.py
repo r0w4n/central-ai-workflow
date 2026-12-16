@@ -75,6 +75,9 @@ class DeliveryLivenessValidation(unittest.TestCase):
         errors = validation.validate(doc)
         self.assertTrue(any("base SHA" in error for error in errors))
         row["base"] = "b" * 40
+        entry = scenario(doc, "event-driven-wakeup")
+        entry["before"], entry["after"] = "stalled", "dispatched-verified:1"
+        entry["reported_outcome"] = "dispatched-verified:1"
         self.assertFalse(any("recovery evidence requires" in error
                              for error in validation.validate(doc)))
 
@@ -82,7 +85,7 @@ class DeliveryLivenessValidation(unittest.TestCase):
         doc = load()
         rows = [row for row in scenario(doc, "event-driven-wakeup")["evidence"]
                 if "wakeup_delay_seconds" in row]
-        self.assertEqual(len(rows), 2)
+        self.assertGreaterEqual(len(rows), 2)
         for row in rows:
             measured = int((validation.timestamp(row["started_at"])
                             - validation.timestamp(row["source_completed_at"])).total_seconds())
@@ -161,6 +164,21 @@ class DeliveryLivenessValidation(unittest.TestCase):
             "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/2",
             "run_id": 2, "head": "a" * 40, "base": "b" * 40, "role": "recovery"})
         self.assertFalse(any("independent-observation" in error
+                             for error in validation.validate(doc)))
+
+    def test_recovery_evidence_requires_state_and_a_reported_outcome(self):
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")
+        row["evidence"].append({
+            "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/3",
+            "run_id": 3, "head": "a" * 40, "base": "b" * 40, "role": "recovery"})
+        errors = validation.validate(doc)
+        self.assertTrue(any("before state" in error for error in errors))
+        self.assertTrue(any("after state" in error for error in errors))
+        self.assertTrue(any("reported outcome" in error for error in errors))
+        row["before"], row["after"] = "stalled", "dispatched-verified:3"
+        row["reported_outcome"] = "dispatched-verified:3"
+        self.assertFalse(any("event-driven-wakeup" in error
                              for error in validation.validate(doc)))
 
     def test_architecture_cannot_be_complete_with_unproven_scenarios(self):

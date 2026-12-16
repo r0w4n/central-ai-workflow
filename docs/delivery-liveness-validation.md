@@ -31,6 +31,28 @@ cadence can only bound detection, never recovery. A scheduler-level outage is
 still invisible to both the audit and the observer; an external monitor remains
 required.
 
+## Open implementation gaps
+
+The three recovery scenarios need changes that this record cannot make:
+
+- `.github/workflows/central-ai-liveness-recovery.yml` is `workflow_dispatch`
+  only. There is no event or schedule trigger, so no automatic recovery pass
+  exists.
+- The watchdog dispatch sends only `ref`
+  (`scripts/adversarial-review/watchdog.py`), while
+  `.github/workflows/opencode-ai-task.yml` requires a numeric `issue_number` and
+  its trigger gate also needs a trusted admission or a verified checkpoint
+  resume. A dispatch carrying only an issue number would still be rejected for
+  an ordinary stranded issue.
+- `scripts/opencode-ai-task/publish-pr.sh` appends a canonical `Closes #N`
+  footer to implementation pull requests. A pull request carrying this record
+  must not close #341; the trusted publisher or the owner has to remove that
+  reference.
+
+These are trusted-workflow and implementation changes. Until they land, the
+scenarios stay `blocked` or `not-run` rather than being marked passed from
+local tests.
+
 ## Wake-up delay
 
 The workflow-run wake-ups on 2026-12-16 were measured from the public Actions
@@ -39,16 +61,23 @@ API. The source is the unique completed run of a triggering workflow
 the wake-up; the delay is the wake-up run's creation time minus the source run's
 completion time.
 
-| Source (completed) | Wake-up (created) | Delay |
-| --- | --- | --- |
-| [49795078643](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078643) task, 12:20:00Z | [49795089491](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795089491) 12:20:02Z | 2s |
-| [49795078897](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078897) review, 12:20:06Z | [49795111489](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795111489) 12:20:08Z | 2s |
+| Source (completed) | Wake-up (created) | Delay | Wake-up result |
+| --- | --- | --- | --- |
+| [49795078643](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078643) task, 12:20:00Z | [49795089491](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795089491) 12:20:02Z | 2s | success |
+| [49795078897](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795078897) review, 12:20:06Z | [49795111489](https://github.com/r0w4n/central-ai-workflow/actions/runs/49795111489) 12:20:08Z | 2s | cancelled |
+| [49895734065](https://github.com/r0w4n/central-ai-workflow/actions/runs/49895734065) task, 20:35:11Z | [49898660602](https://github.com/r0w4n/central-ai-workflow/actions/runs/49898660602) 20:35:14Z | 3s | success |
+| [49894348758](https://github.com/r0w4n/central-ai-workflow/actions/runs/49894348758) review, 20:14:28Z | [49894388689](https://github.com/r0w4n/central-ai-workflow/actions/runs/49894388689) 20:14:32Z | 4s | success |
 
-Both delays are two seconds, so "immediate" is measured for one task and one
-review completion rather than asserted. The second wake-up was cancelled by the
-concurrency policy, which serialises reconciliation but does not discard the
-wake-up. The obligation state before and after is still not captured, so the
-scenario remains partial.
+The measured delay is two to four seconds across task and review completions,
+and task-driven and review-driven wake-ups have both completed successfully,
+not merely been enqueued. "Immediate" is measured, not asserted. The
+concurrency policy serialises overlapping wake-ups (49795111489 was cancelled),
+which is not lost work. The exact base and the obligation state before and after
+are still not captured, so the scenario remains partial.
+
+`base` is a property of a pull request, not of a `workflow_run` or `schedule`
+event. Wake-up, schedule, observer and alert rows therefore record the exact
+`head` but no `base`; only recovery rows and passed scenarios must carry both.
 
 ## Results at a glance
 
@@ -72,7 +101,9 @@ recovery, and the watchdog's recovery-outcome report, remain without hosted
 evidence.
 
 This record is not acceptance: #341 stays open until the six scenarios are
-evidenced, even if the implementation pull request merges.
+evidenced, even if the implementation pull request merges. A pull request that
+carries this record must not close #341; a `Closes #341` footer has to be
+removed before merge.
 
 ## Recording a hosted run
 
@@ -118,7 +149,7 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
       "id": "stranded-admitted-issue",
       "title": "An admitted ai-task issue with no in-progress implementation is detected and automatically recovered without an owner dispatch",
       "status": "blocked",
-      "blocked_by": "The recovery caller is owner-dispatched only, and a dispatch sends only a ref: the implementation entry point needs the issue number, so the stranded-issue route cannot be re-driven end to end.",
+      "blocked_by": "The recovery caller is owner-dispatched only, and a dispatch sends only a ref: the implementation entry point needs the issue number and a trusted admission or verified checkpoint resume, so the stranded-issue route cannot be re-driven end to end. The trigger and dispatch changes are trusted-workflow changes (see Open implementation gaps).",
       "required_evidence": [
         "Recovery run id and URL",
         "Exact issue number and the exact head/base",
@@ -129,7 +160,7 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
       "limitations": [
         "Local projection and routing tests cover the obligation row; they are not hosted recovery evidence."
       ],
-      "next_action": "Event-trigger the recovery caller and let the implement dispatch carry the issue number; then execute and record the scenario."
+      "next_action": "Land the recovery-caller trigger and an implementation dispatch that carries the issue number and admission provenance; then execute and record the scenario with a hosted run."
     },
     {
       "id": "lost-dispatch",
@@ -205,10 +236,34 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
           "started_at": "2026-12-16T12:20:08Z",
           "wakeup_delay_seconds": 2,
           "note": "Woke from the Central AI review completion (unique triggering run in that interval) and was cancelled by the concurrency policy; this is serialisation, not lost work."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49898660602",
+          "run_id": 49898660602,
+          "head": "acccdefd4da6a4ee3dc1632a8059245f35349a15",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "source_run_id": 49895734065,
+          "source_completed_at": "2026-12-16T20:35:11Z",
+          "started_at": "2026-12-16T20:35:14Z",
+          "wakeup_delay_seconds": 3,
+          "note": "A task-completion wake-up that completed successfully, measured independently of the earlier task pair. Delay from the public Actions API."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49894388689",
+          "run_id": 49894388689,
+          "head": "5aee8b3184cce2808aba8f5560a4cc793ab68c12",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "source_run_id": 49894348758,
+          "source_completed_at": "2026-12-16T20:14:28Z",
+          "started_at": "2026-12-16T20:14:32Z",
+          "wakeup_delay_seconds": 4,
+          "note": "A review-completion wake-up that completed successfully (the source review run was skipped, and the earlier review pair was cancelled by concurrency). Delay from the public Actions API."
         }
       ],
       "limitations": [
-        "The wake-up delay is measured (2s) for one task and one review completion, but the obligation state before/after and the exact base are not captured, so the scenario is not passed."
+        "The wake-up delay is measured (2-4s) for task and review completions, and both kinds completed successfully, but the obligation state before/after and the exact base are not captured, so the scenario is not passed."
       ],
       "next_action": "Capture the obligation state before/after and the exact base for a wake-up, then attach a recovery run that reports its outcome."
     },
@@ -256,7 +311,7 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
         }
       ],
       "limitations": [
-        "Decision: event-driven wake-ups are the supported equivalent; the five-minute cadence is retained only as a detection bound. Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. The event-driven equivalent now has a measured 2s wake-up delay for one task and one review completion (see event-driven-wakeup). A cadence bounds detection, never recovery."
+        "Decision: event-driven wake-ups are the supported equivalent; the five-minute cadence is retained only as a detection bound. Only four schedule runs were delivered in about nineteen hours, and their times do not match the cron. The event-driven equivalent now has a measured 2-4s wake-up delay across task and review completions (see event-driven-wakeup). A cadence bounds detection, never recovery."
       ],
       "next_action": "Keep the event-driven equivalent as the supported path; a five-minute schedule is not claimed until the platform delivers it."
     },
@@ -302,7 +357,7 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
   ],
   "outcome": {
     "architecture_complete": false,
-    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups and independent heartbeat alerting are partially evidenced; zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent."
+    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups are measured at 2-4s across task and review completions and independent heartbeat alerting is partially evidenced; zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent. #341 must stay open until all six scenarios are evidenced."
   }
 }
 ```

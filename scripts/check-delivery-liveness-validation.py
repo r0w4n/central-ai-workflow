@@ -219,6 +219,19 @@ def validate(doc):
                 url = item.get("url")
                 need(url not in urls, f"{prefix}: duplicate evidence url {url}")
                 urls.add(url)
+        # A recovery row is durable evidence that a mechanism ran. It is only
+        # meaningful with the obligation state it changed and the outcome the
+        # watchdog reported, whatever the scenario's overall status.
+        recovery = [item for item in evidence
+                    if isinstance(item, dict) and item.get("role") == "recovery"]
+        if recovery:
+            need(text(row.get("before")),
+                 f"{prefix}: recovery evidence requires the before state")
+            need(text(row.get("after")),
+                 f"{prefix}: recovery evidence requires the after state")
+            need(outcome(row.get("reported_outcome")),
+                 f"{prefix}: recovery evidence requires a reported outcome "
+                 f"({', '.join(OUTCOMES)})")
         status = row["status"]
         if status == "blocked":
             need(text(row.get("blocked_by")), f"{prefix}: blocked requires blocked_by")
