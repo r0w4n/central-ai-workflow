@@ -53,6 +53,8 @@ jobs:
       handover_recovery: true
       # Publish only for approved AI PRs; do not make this globally required.
       publish_native_statuses: true
+      # Select deployment mode only in a consumer that has wired the policy.
+      completion_policy: merge
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
