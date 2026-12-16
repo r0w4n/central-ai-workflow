@@ -80,6 +80,11 @@ on:
         required: false
         default: ''
         type: string
+      apply_proposal:
+        description: Owner approval comment ID applying one presented protected proposal
+        required: false
+        default: ''
+        type: string
       caller_workflow:
         description: Caller workflow filename, used for bounded remediation retries
         required: false
@@ -252,6 +257,11 @@ jobs:
       proposal: ${{ steps.decision.outputs.proposal }}
       proposal_paths: ${{ steps.decision.outputs.proposal_paths }}
       proposal_base_sha: ${{ steps.decision.outputs.proposal_base_sha }}
+      apply_proposal: ${{ steps.decision.outputs.apply_proposal }}
+      apply_run_id: ${{ steps.decision.outputs.apply_run_id }}
+      apply_base: ${{ steps.decision.outputs.apply_base }}
+      apply_head: ${{ steps.decision.outputs.apply_head }}
+      apply_digest: ${{ steps.decision.outputs.apply_digest }}
     steps:
       - name: Check out trusted central automation
         uses: actions/checkout@v7
@@ -286,6 +296,7 @@ jobs:
           INPUT_REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
           INPUT_ADMISSION_COMMENT_ID: ${{ inputs.admission_comment_id }}
           INPUT_PROPOSAL_PATHS: ${{ inputs.proposal_paths }}
+          INPUT_APPLY_PROPOSAL: ${{ inputs.apply_proposal }}
           EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
           EVENT_PR_NUMBER: ${{ github.event.issue.number }}
@@ -394,6 +405,81 @@ jobs:
               PROPOSAL_PATHS="${PROPOSAL_PATHS% }"
               PROPOSAL=true
             fi
+            # Applying a presented proposal is a second, independently bound
+            # step: the owner's exact approval comment must match the latest
+            # proposal digest, and the proposal base must still be the current
+            # trusted revision. The artifact is revalidated before publication.
+            APPLY=false
+            APPLY_RUN_ID=""
+            APPLY_BASE=""
+            APPLY_HEAD=""
+            APPLY_DIGEST=""
+            if [ -n "${INPUT_APPLY_PROPOSAL}" ]; then
+              [ "${EVENT_NAME}" = workflow_dispatch ] || {
+                echo "::error::proposal application requires an owner workflow dispatch"
+                exit 1
+              }
+              [ "${GATE_SENDER}" = "${AUTHORISED_USER}" ] || {
+                echo "::error::proposal application requires the authorised owner as sender"
+                exit 1
+              }
+              [ "${GITHUB_REF}" = "refs/heads/${APPROVED_BASE_BRANCH}" ] || {
+                echo "::error::proposal application must run trusted default-branch code"
+                exit 1
+              }
+              [ "${TASK_MODE}" = implementation ] || {
+                echo "::error::proposal application is implementation-only"
+                exit 1
+              }
+              [ "${DRY_RUN}" != true ] || {
+                echo "::error::proposal application cannot be a dry run"
+                exit 1
+              }
+              [ -z "${INPUT_ADMISSION_COMMENT_ID}" ] && [ -z "${INPUT_PROPOSAL_PATHS}" ] || {
+                echo "::error::proposal application cannot combine with admission or a new proposal"
+                exit 1
+              }
+              [[ "${INPUT_APPLY_PROPOSAL}" =~ ^[1-9][0-9]*$ ]] || {
+                echo "::error::apply_proposal must be a comment id"
+                exit 1
+              }
+              approval="$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${INPUT_APPLY_PROPOSAL}")" || {
+                echo "::error::could not read the approval comment"
+                exit 1
+              }
+              [ "$(jq -r '.user.login // ""' <<<"${approval}")" = "${AUTHORISED_USER}" ] || {
+                echo "::error::proposal approval must be authored by the authorised owner"
+                exit 1
+              }
+              approval_body="$(jq -r '.body // ""' <<<"${approval}")"
+              [[ "${approval_body}" =~ ^/ai\ apply-proposal\ ([0-9a-f]{64})$ ]] || {
+                echo "::error::approval must be exactly /ai apply-proposal <digest>"
+                exit 1
+              }
+              approval_digest="${BASH_REMATCH[1]}"
+              proposal_line="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" --jq '.[].body' | grep -E '^<!-- central-ai-protected-proposal v=1 ' | tail -n 1 || true)"
+              [[ "${proposal_line}" =~ ^\<!--\ central-ai-protected-proposal\ v=1\ issue=([0-9]+)\ base=([0-9a-f]{40})\ head=([0-9a-f]{40})\ digest=([0-9a-f]{64})\ run=([0-9]+)\ --\>$ ]] || {
+                echo "::error::no well-formed proposal was found on this issue"
+                exit 1
+              }
+              [ "${BASH_REMATCH[1]}" = "${ISSUE_NUMBER}" ] || {
+                echo "::error::proposal belongs to another issue"
+                exit 1
+              }
+              [ "${BASH_REMATCH[4]}" = "${approval_digest}" ] || {
+                echo "::error::approval digest does not match the latest proposal"
+                exit 1
+              }
+              [ "${BASH_REMATCH[2]}" = "${GITHUB_SHA}" ] || {
+                echo "::error::the proposal base is no longer the current trusted revision; present a fresh proposal"
+                exit 1
+              }
+              APPLY_BASE="${BASH_REMATCH[2]}"
+              APPLY_HEAD="${BASH_REMATCH[3]}"
+              APPLY_DIGEST="${BASH_REMATCH[4]}"
+              APPLY_RUN_ID="${BASH_REMATCH[5]}"
+              APPLY=true
+            fi
             # Resolve the durable implementation state before the trigger gate:
             # an automatic dispatch may resume a verified checkpoint, and that
             # fact is the only reason a bot sender is allowed to dispatch.
@@ -446,8 +532,13 @@ jobs:
               case "${IMPL_STATE}" in
                 fresh | resume) ;;
                 duplicate)
-                  PROCEED=false
-                  REASON="duplicate: ${IMPL_REASON}"
+                  # Applying an approved proposal reuses its inert placeholder PR.
+                  if [ "${APPLY}" = true ]; then
+                    :
+                  else
+                    PROCEED=false
+                    REASON="duplicate: ${IMPL_REASON}"
+                  fi
                   ;;
                 *) echo "::error::${IMPL_REASON}"; exit 1 ;;
               esac
@@ -503,6 +594,11 @@ jobs:
               echo "proposal=${PROPOSAL}"
               echo "proposal_paths=${PROPOSAL_PATHS}"
               echo "proposal_base_sha=${GITHUB_SHA}"
+              echo "apply_proposal=${APPLY}"
+              echo "apply_run_id=${APPLY_RUN_ID}"
+              echo "apply_base=${APPLY_BASE}"
+              echo "apply_head=${APPLY_HEAD}"
+              echo "apply_digest=${APPLY_DIGEST}"
             } >>"${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -826,7 +922,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.task_mode == 'implementation' && 140 || 60 }}
     needs: [authorise, prepare]
-    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && (needs.authorise.outputs.task_mode != 'implementation' || needs.prepare.result == 'success')
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.authorise.outputs.apply_proposal != 'true' && (needs.authorise.outputs.task_mode != 'implementation' || needs.prepare.result == 'success')
     permissions:
       contents: read
       issues: read
@@ -1522,11 +1618,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [authorise, prepare, implement]
-    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && needs.implement.outputs.artifact_ready == 'true'
+    if: always() && needs.authorise.outputs.proceed == 'true' && inputs.dry_run == false && (needs.implement.outputs.artifact_ready == 'true' || needs.authorise.outputs.apply_proposal == 'true')
     permissions:
       contents: read
       issues: read
       pull-requests: read
+      actions: read
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
@@ -1565,12 +1662,45 @@ jobs:
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
       - name: Download implementation artifact
+        if: needs.authorise.outputs.apply_proposal != 'true'
         uses: actions/download-artifact@v7
         with:
           name: opencode-implementation${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/opencode-implementation
+      - name: Download approved proposal
+        if: needs.authorise.outputs.apply_proposal == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: opencode-protected-proposal
+          run-id: ${{ needs.authorise.outputs.apply_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/opencode-proposal
+      - name: Verify approved proposal
+        if: needs.authorise.outputs.apply_proposal == 'true'
+        env:
+          PROPOSAL_DIR: ${{ runner.temp }}/opencode-proposal
+          APPROVED_DIGEST: ${{ needs.authorise.outputs.apply_digest }}
+          APPROVED_BASE: ${{ needs.authorise.outputs.apply_base }}
+          APPROVED_HEAD: ${{ needs.authorise.outputs.apply_head }}
+          WORK_HEAD: ${{ needs.prepare.outputs.work_head }}
+        run: |
+          set -euo pipefail
+          ( cd "${PROPOSAL_DIR}" && sha256sum -c proposal.sha256 >/dev/null )
+          digest="$(sha256sum "${PROPOSAL_DIR}/proposal.env" "${PROPOSAL_DIR}/proposal-diff.txt" | sha256sum | cut -d' ' -f1)"
+          [ "${digest}" = "${APPROVED_DIGEST}" ] || {
+            echo "::error::proposal digest does not match the owner approval"
+            exit 1
+          }
+          [ "$(sed -n 's/^base=//p' "${PROPOSAL_DIR}/proposal.env")" = "${APPROVED_BASE}" ] || exit 1
+          [ "$(sed -n 's/^head=//p' "${PROPOSAL_DIR}/proposal.env")" = "${APPROVED_HEAD}" ] || exit 1
+          [ "${WORK_HEAD}" = "${APPROVED_BASE}" ] || {
+            echo "::error::the placeholder pull request is not at the approved base"
+            exit 1
+          }
+          paths="$(sed -n 's/^paths=//p' "${PROPOSAL_DIR}/proposal.env")"
+          echo "PROPOSAL_PATHS=${paths}" >>"${GITHUB_ENV}"
       - name: Validate and re-export
-        if: needs.authorise.outputs.proposal != 'true'
+        if: needs.authorise.outputs.proposal != 'true' && needs.authorise.outputs.apply_proposal != 'true'
         env:
           ARTIFACT_DIR: ${{ runner.temp }}/opencode-implementation
           TRUSTED_REPO: ${{ github.workspace }}/target
@@ -1623,10 +1753,28 @@ jobs:
             echo "::error::proposal base does not match the pinned trusted checkout"
             exit 1
           }
-          printf 'base=%s\nhead=%s\npaths=%s\n' "${patch_base}" "${head}" "${PROPOSAL_PATHS}" > "${out}/proposal.env"
+          printf 'issue=%s\nrun_id=%s\nbase=%s\nhead=%s\npaths=%s\n' \
+            "${ISSUE_NUMBER}" "${GITHUB_RUN_ID}" "${patch_base}" "${head}" "${PROPOSAL_PATHS}" > "${out}/proposal.env"
           git -C "${WORK_DIR}" diff --no-renames "${patch_base}..${head}" -- "${path_args[@]}" > "${out}/proposal-diff.txt"
           [ -s "${out}/proposal-diff.txt" ] || { echo "::error::empty proposal diff"; exit 1; }
           ( cd "${out}" && sha256sum proposal.env proposal-diff.txt > proposal.sha256 )
+      - name: Apply approved proposal and re-export
+        if: needs.authorise.outputs.apply_proposal == 'true'
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/opencode-proposal
+          TRUSTED_REPO: ${{ github.workspace }}/target
+          WORK_DIR: ${{ runner.temp }}/apply-work
+          VALIDATED_OUT: ${{ runner.temp }}/opencode-validated
+          AUTOMATION_SHA: ${{ job.workflow_sha }}
+          PROPOSAL_APPROVED: 'true'
+          PINNED_BASE: ${{ needs.authorise.outputs.apply_base }}
+        run: |
+          set -euo pipefail
+          args=()
+          for path in ${PROPOSAL_PATHS}; do
+            args+=(--apply-protected-proposal "$path")
+          done
+          bash automation/scripts/opencode-ai-task/validate-changes.sh "${args[@]}"
       - name: Upload protected proposal
         if: needs.authorise.outputs.proposal == 'true'
         uses: actions/upload-artifact@v7
@@ -1922,7 +2070,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: write
     steps:
       - name: Download protected proposal
         uses: actions/download-artifact@v7
@@ -1944,7 +2091,7 @@ jobs:
           paths="$(sed -n 's/^paths=//p' "${PROPOSAL_DIR}/proposal.env")"
           [[ "${base}" =~ ^[0-9a-f]{40}$ && "${head}" =~ ^[0-9a-f]{40}$ ]] || exit 1
           digest="$(sha256sum "${PROPOSAL_DIR}/proposal.env" "${PROPOSAL_DIR}/proposal-diff.txt" | sha256sum | cut -d' ' -f1)"
-          marker="<!-- central-ai-protected-proposal v=1 issue=${ISSUE_NUMBER} base=${base} head=${head} digest=${digest} -->"
+          marker="<!-- central-ai-protected-proposal v=1 issue=${ISSUE_NUMBER} base=${base} head=${head} digest=${digest} run=${GITHUB_RUN_ID} -->"
           existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" --paginate --jq '.[].body' | grep -Fxc -- "${marker}" || true)"
           if [ "${existing}" -ne 0 ]; then
             echo "Proposal already recorded."
@@ -1965,17 +2112,6 @@ jobs:
           } > "${RUNNER_TEMP}/proposal-comment.md"
           jq -n --rawfile body "${RUNNER_TEMP}/proposal-comment.md" '{body: $body}' |
             gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments" -X POST --input -
-      - name: Close the empty placeholder pull request
-        if: needs.prepare.outputs.pr_number != '' && needs.prepare.outputs.pr_number != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
-        run: |
-          set -euo pipefail
-          # The early draft PR is a lifecycle placeholder in proposal mode and
-          # never receives candidate code.
-          gh pr close "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" \
-            --comment "Inert protected proposal presented on the source issue; this placeholder carried no candidate code."
 
   notify:
     outputs:
