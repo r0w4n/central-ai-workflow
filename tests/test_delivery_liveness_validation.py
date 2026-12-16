@@ -101,6 +101,29 @@ class DeliveryLivenessValidation(unittest.TestCase):
         self.assertTrue(any("started_at must be a UTC timestamp" in error
                             for error in validation.validate(doc)))
 
+    def test_passed_wakeup_requires_the_measured_timing_quartet(self):
+        doc = load()
+        row = scenario(doc, "event-driven-wakeup")
+        row["status"] = "passed"
+        row["before"], row["after"] = "obligation stalled", "obligation reconciled"
+        row["evidence"] = [{
+            "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/1",
+            "run_id": 1, "head": "a" * 40, "base": "b" * 40}]
+        self.assertTrue(any("wake-up row" in error
+                            for error in validation.validate(doc)))
+        row["evidence"][0].update({
+            "source_run_id": 2,
+            "source_completed_at": "2026-12-16T12:20:00Z",
+            "started_at": "2026-12-16T12:20:02Z",
+            "wakeup_delay_seconds": 2,
+        })
+        self.assertFalse(any("event-driven-wakeup" in error
+                             for error in validation.validate(doc)))
+        row["evidence"][0].pop("started_at")
+        errors = validation.validate(doc)
+        self.assertTrue(any("wake-up timing requires" in error for error in errors))
+        self.assertTrue(any("wake-up row" in error for error in errors))
+
     def test_partial_requires_evidence_and_blocked_requires_a_reason(self):
         doc = load()
         scenario(doc, "event-driven-wakeup")["evidence"] = []

@@ -84,7 +84,9 @@ evidenced, even if the implementation pull request merges.
    "recovery"`; the independent-observation scenario needs one such row, not
    only observer/alert rows. For a wake-up, record `source_run_id`,
    `source_completed_at`, `started_at` and `wakeup_delay_seconds` together; the
-   validator recomputes the delay from the timestamps. Fill `before`/`after` and
+   validator recomputes the delay from the timestamps, and a `passed`
+   event-driven wake-up needs at least one row carrying all four. Fill
+   `before`/`after` and
    `reported_outcome` (one of `dispatched-verified`, `dispatched-unverified`,
    `terminal` or `durable`, optionally with a `:detail` suffix) before marking a
    scenario `passed`.

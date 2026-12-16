@@ -232,6 +232,16 @@ def validate(doc):
                       and sha(item.get("head")) and sha(item.get("base"))]
             need(bool(backed),
                  f"{prefix}: passed requires a run_id with exact head/base in evidence")
+            if identifier == "event-driven-wakeup":
+                # "Immediate" is the measured delay, not a claim: a passed
+                # wake-up scenario needs at least one row carrying the whole
+                # timing quartet (validate_evidence recomputes the delay).
+                timed = [item for item in evidence
+                         if isinstance(item, dict)
+                         and all(key in item for key in WAKEUP_FIELDS)]
+                need(bool(timed),
+                     f"{prefix}: passed requires a wake-up row with "
+                     + ", ".join(WAKEUP_FIELDS))
             if identifier == "independent-observation":
                 need(outcome(row.get("reported_outcome")),
                      f"{prefix}: passed requires a reported recovery outcome "
