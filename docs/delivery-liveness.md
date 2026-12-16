@@ -3,8 +3,8 @@
 This document defines the liveness invariant, obligation identities, state
 projection, ownership, timeout policy and failure domains for the independent
 delivery watchdog. The parent issue is #221; this is the first of four ordered
-slices (#222-#225). The watchdog is a read-only audit in this slice: it never
-dispatches, merges or writes.
+slices (#222-#225), extended by #239. The audit path is read-only; only the
+explicit, confirmed recovery mode writes, and it never merges.
 
 ## Invariant
 
@@ -22,13 +22,18 @@ gate and not a second stage engine.
 Obligations are derived from authoritative GitHub evidence, never from the
 watchdog's own prior report.
 
-| Identity | Admitted by | Authority |
-| --- | --- | --- |
-| `command:<repo>:<pr>:<comment-id>` | Authenticated owner comment starting `/ai` | Immutable comment id, body, author and timestamps |
-| `pr:<repo>:<number>` | Same-repository AI branch `ai/issue-N` by the automation author | Pull request head, base, author |
-| `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run |
-| `sync:<repo>:<pr>` | Admitted PR behind the approved base or conflicted | Base tip and mergeability |
-| `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR |
+| Identity | Admitted by | Authority | Recovery mechanism |
+| --- | --- | --- | --- |
+| `command:<repo>:<pr>:<comment-id>` | Authenticated owner comment starting `/ai` | Immutable comment id, body, author and timestamps | Existing review reconciler |
+| `pr:<repo>:<number>` | Same-repository AI branch `ai/issue-N` by the automation author | Pull request head, base, author | Existing review reconciler |
+| `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run | Existing CI remediation |
+| `sync:<repo>:<pr>` | Admitted PR behind the approved base or conflicted | Base tip and mergeability | Existing branch sync |
+| `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR | Existing task/admission path |
+
+The mechanism column is an inventory of who owns the next step, not a second
+policy. The watchdog requests a mechanism and revalidates afterwards; the
+mechanism keeps its own authorisation, attempt limits and merge rules. A row
+with no safe mechanism is escalated instead of guessed.
 
 An ordinary open issue, a Dependabot PR or any other PR without an owner
 command is **not** an AI task and creates no obligation. A command creates an
@@ -88,7 +93,15 @@ links, the smallest next action and who owns it.
   report records `unknowns` and is degraded, never an empty healthy backlog.
 - **Scheduler**: a missed schedule cannot be detected by the same scheduler.
   The watchdog heartbeat is checked independently; a genuinely external
-  observer is required for scheduler-level outages (slice 3).
+  observer is required for scheduler-level outages. Event-driven wakeups
+  (issue, pull request and workflow events) are preferred where the caller
+  supports them; a reconciliation cadence is a fallback, not a guarantee.
+- **Shared GitHub failure domain**: every consumer audit, observer and
+  recovery depends on the same GitHub Actions scheduler, API and status
+  surface. An outage affects them together, so a green report cannot prove
+  GitHub itself is healthy and an external monitor remains the only
+  independent check. Central deliberately adds no permanent local agent and
+  no second notification channel; alerts stay in GitHub issues.
 - **Stage workflows**: failed startup, skipped/cancelled jobs, no-op success
   and failed reporting are projected as orphaned or unknown, not success.
 - **Model output**: untrusted; the watchdog reads durable markers and run
@@ -107,9 +120,10 @@ open PRs plus owner commands directly, and reuses the existing trusted marker
 grammar, acceptance records, recovery policy vocabulary and delivery status
 format instead of adding a new source of truth.
 
-Known gaps for later slices: durable acknowledgement writes and recovery
-routing (#225), cross-consumer registry and external monitoring (#223), and
-hosted integration validation (#224).
+Durable outcome writes, per-kind recovery routing and verified dispatch are
+implemented. Remaining gaps are caller-scheduled recovery with hosted evidence,
+and independent external monitoring for a GitHub-wide outage (#239 follow-on,
+#223).
 
 ## Observation and environment interface
 
@@ -156,8 +170,8 @@ not an orphan.
 }
 ```
 
-`recover-plan` adds a bounded `recovery_plan` (action, owner, idempotency key)
-without performing it. `heartbeat` emits the current watchdog beat.
+`recover-plan` adds a bounded `recovery_plan` (action, mechanism, owner,
+idempotency key) without performing it. `heartbeat` emits the current watchdog beat.
 `self-check` exits 1 on a missed heartbeat and 2 on an unknown one unless
 `--allow-unknown` is set; unknown is explicitly not evidence of health.
 
@@ -171,18 +185,95 @@ maximum 10):
 - Post one durable outcome record for an ineligible or orphaned owner command
   (`central-ai-obligation-outcome`), so the command is no longer silent.
 - Post one escalation record for other actionable obligations that cannot be
-  reconciled (`central-ai-obligation-outcome` with `state=escalated`; the
-  legacy `central-ai-obligation-escalated` marker is still recognised).
-- Optionally request an existing recovery workflow (`--dispatch-workflow`) for
-  eligible orphaned review work. Dispatch is skipped while that workflow has an
-  active run, so duplicate scans cannot create a retry storm; the workflow then
-  revalidates provenance, holds, approvals and checks under its own policy.
+  routed (`central-ai-obligation-outcome` with `state=escalated`; the legacy
+  `central-ai-obligation-escalated` marker is still recognised).
+- Optionally request the existing authorised mechanism for an eligible
+  obligation (`--dispatch-workflow`). A bare workflow name routes the
+  `reconcile` mechanism; `mechanism=workflow.yml` (or `kind=workflow.yml`)
+  routes one mechanism and `*=workflow.yml` is an explicit wildcard, for
+  example
+  `reconcile=central-ai-reconciliation.yml,sync=central-ai-branch-sync.yml`.
+  Invalid or conflicting targets are reported per obligation and never
+  dispatched.
+
+The dispatch API only starts a workflow that declares `workflow_dispatch`, and
+the watchdog currently sends just the base `ref`, so the target must do its own
+discovery (as the reconciliation and branch-sync entry points do). Entry points
+that require obligation inputs (for example a task or CI-remediation workflow
+that needs an issue or pull request number) are not yet addressable by this
+route; naming them would start a run without the target or fail validation.
+Check the target's declared inputs before configuring a route.
+
+A dispatch is requested only when the target workflow has no active run. A pass
+that observes an actionable obligation but defers the dispatch (an active run,
+the per-pass dedup or the attempt cap) first writes a trusted first-detection
+record (`central-ai-obligation-detected`) if none exists, so detection stays an
+independent durable event rather than a timestamp stamped only at dispatch.
+Before the POST the watchdog writes a trusted intent record
+(`central-ai-obligation-dispatch`) on the exact issue/PR with the obligation id,
+workflow, earliest first-detection time and attempt number. That record is the durable
+evidence a restarted process consults: while a request is recent and unresolved,
+or the attempt cap is reached, a restart returns `deduplicated-durable` instead
+of creating a second worker. A retry is allowed only after a bounded backoff and
+only up to the attempt cap, so retries stay bounded. After the POST the watchdog
+polls the bounded run list and reports `dispatched-verified:<run>` only when a
+new run is visible; otherwise it reports `dispatched-unverified`. A dispatch
+request is not a recovery: the next audit decides whether the obligation
+actually advanced. A completed run is a new attempt governed by the target
+mechanism's own bounded policy, not by the watchdog, so the watchdog adds no
+competing retry or livelock policy.
 
 Every write is re-checked against the live comment list immediately before it
 is posted, must target the audited repository and a positive PR/issue number,
 and carries the obligation id as its idempotency key. Recovery never pushes
 code, approves a review, changes a check or merges. A failing or rate-limited
-write is reported and does not abort the audit.
+write is reported and does not abort the audit. Only actionable rows are
+planned, so an intentional hold is never recovered.
+
+## Recovery latency and attribution
+
+The report keeps three stages separate instead of collapsing them into one
+"recovery time":
+
+| Stage | Start | End | Bounded by |
+| --- | --- | --- | --- |
+| `stall_to_detection_seconds` | The configured stall/acknowledgement threshold | A durable first-detection record | Scheduler cadence |
+| `detection_to_dispatch_seconds` | A durable first-detection record | A durable dispatch record | Mechanism eligibility and queue |
+| `dispatch_to_resolution_seconds` | A durable dispatch record | A later terminal outcome | Worker execution and API |
+
+Each stage reports `observed`, `p50`, `p95` and `oldest_outstanding_seconds`.
+A stage with no durable evidence is listed in `unknown_stages`; it is never
+reported as zero or healthy. Detection is recorded durably by the pass that
+first observes an actionable obligation, even when dispatch is deferred, and is
+never inferred from the threshold crossing, so the first two stages never
+double-count the same wait.
+Resolved obligations still contribute their completed samples; a row is not
+dropped merely because it is no longer actionable. A five-minute reconciliation
+cadence can only bound detection. It is not a five-minute recovery guarantee,
+and the report does not claim one.
+
+`attribution` separates causes that need different responses:
+
+- `queue_wait_observations`: runs legitimately queued or waiting for capacity.
+- `scheduler_heartbeat_missed` / `heartbeat_unknown`: a missed or unreadable
+  heartbeat, reported separately from work that is merely slow.
+- `api_degraded`: observations degraded by unavailable, truncated, timed-out
+  or rate-limited GitHub reads.
+
+Durable records are trusted bot markers on the exact issue/PR. A dispatch
+record (`central-ai-obligation-dispatch`) proves only that a request was made;
+a terminal outcome record proves the durable resolution. Untrusted comments are
+ignored. Actionable incidents that remain unresolved are recorded in GitHub
+issues by the observer, which is also the only notification channel; there is
+no local agent or second notifier.
+
+The watchdog does not auto-route any platform-defect class. A recurring defect
+surfaces as an unresolved obligation and an observer issue; it reaches the
+#237/#152 trusted issue-admission path only as an owner-authored issue with an
+explicit P0-P3 marker or as a trusted-evidence issue carrying the
+maintenance-evidence marker and run links (`docs/central-maintenance.md`). This
+reuses the existing scheduler and admission policy rather than duplicating it
+or the #228 livelock policy.
 
 ## Cross-consumer registry
 
@@ -224,11 +315,38 @@ Three independent reusable workflows, each with a caller in `examples/`:
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
 | `delivery-watchdog-recovery.yml` | Owner `workflow_dispatch` only | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
 
-The audit caller never receives write permission. The recovery caller is
-deliberately not scheduled: a write pass is an explicit owner decision, and
-its workflow concurrency group serialises writes per repository. The observer
-runs on a different schedule and opens or updates exactly one actionable issue
-when a heartbeat is missed or unknown.
+The audit caller never receives write permission. The recovery caller in this
+repository is still owner-dispatched: a write pass remains an explicit owner
+decision until a caller schedule is configured and its hosted evidence exists.
+Its workflow concurrency group serialises writes per repository, and dispatch
+deduplication makes a scheduled or restarted pass safe rather than duplicating
+workers. Enabling that schedule is a caller configuration change, not a
+property of this document; no hosted scheduled-recovery evidence is claimed
+here. The observer runs on a different schedule and opens or updates exactly
+one actionable issue when a heartbeat is missed or unknown.
+
+### Automatic recovery per scenario
+
+The obligation inventory and routing are implemented in the watchdog, but
+whether recovery runs without an owner is a property of the caller trigger, not
+of the audit code. The three scenarios named by the acceptance criteria map as:
+
+| Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
+| --- | --- | --- | --- | --- |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Bounded, but the implement entry point needs the issue number and the current dispatch sends only a ref, so this route is not yet usable; the durable intent still lives on the issue because there is no PR | No: the recovery caller is owner-dispatched |
+| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | No: same caller |
+| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | No: same caller |
+
+The blocker for all three is that `central-ai-liveness-recovery.yml` is
+`workflow_dispatch` only. Scheduling or event-triggering that caller is a
+repository-configuration change, and the five-minute reconciliation cadence is
+a caller decision that would only bound detection, not recovery. The
+stranded-issue route has a second blocker: the dispatch sends only a ref, while
+the implementation entry point needs the issue number, so even a scheduled
+caller could not yet re-drive that scenario end to end. Until both are
+configured, an actionable row is still escalated durably (the observer opens or
+updates one issue) instead of being silently dropped, and no hosted end-to-end
+evidence of automatic recovery can exist.
 
 **What is not guaranteed:** both the watchdog and the observer run on GitHub's
 scheduler. If that scheduler is out, neither can detect it. Configure an
@@ -259,10 +377,14 @@ explicit residual gap, not a claim of end-to-end monitoring.
 7. **Cross-consumer view.** Collect each consumer's report artifact and run
    `aggregate --registry ...`. A degraded row names the consumer and reason;
    missing reports are never silently dropped.
-8. **Recovery.** Run the recovery caller manually with `max_writes` and an
-   optional existing dispatch workflow. It writes at most the cap and never
-   merges. Re-run the audit afterwards and confirm the obligations moved to a
-   durable outcome with a later timestamp.
+8. **Recovery.** Run the recovery caller with `max_writes` and optional
+   per-mechanism dispatch targets. It writes at most the cap and never merges.
+   A `dispatched-verified:<run>` result means a new run was observed; a
+   `dispatched-unverified` result means the request was made but not yet
+   observed, and must not be reported as recovered. Re-run the audit afterwards
+   and confirm the obligation advanced or moved to a durable outcome with a
+   later timestamp. If the same incident recurs, link the evidence in the
+   existing GitHub issue instead of opening a second tracker.
 
 Rollout: audit-only first for at least one week, compare with known PRs and
 owner commands, then enable the observer, then use recovery manually before
