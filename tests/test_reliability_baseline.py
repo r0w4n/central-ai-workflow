@@ -1,7 +1,9 @@
 """Pure aggregation tests for the read-only reliability baseline."""
+import base64
 import importlib.util
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,8 +17,26 @@ BOT = {"login": "github-actions[bot]", "type": "Bot"}
 OWNER = {"login": "r0w4n", "type": "User"}
 
 
-def row(body, user=BOT):
-    return {"user": user, "body": body}
+def row(body, user=BOT, at=None):
+    value = {"user": user, "body": body}
+    if at is not None:
+        value["created_at"] = at
+    return value
+
+
+def claim_comment(body, number=7, repo="r0w4n/example", edited=False):
+    value = {"issue": number, "repository": repo, "title": "Task", "body": body,
+             "author": "r0w4n", "comments": [], "labels": [{"name": "ai-task"}]}
+    checksum = baseline.issue_contract.digest(value)
+    payload = base64.b64encode(
+        zlib.compress(baseline.issue_contract.canonical(value), 9)).decode()
+    created = "2026-12-01T00:00:00Z"
+    return {"user": BOT, "id": 5,
+            "issue_url": f"https://api.github.com/repos/{repo}/issues/{number}",
+            "created_at": created,
+            "updated_at": "2026-12-02T00:00:00Z" if edited else created,
+            "body": (f"<!-- central-ai-issue-claim v=1 issue={number} sha256={checksum} -->\n"
+                     f"<!-- payload={payload} -->\nnotice")}
 
 
 class BaselineTests(unittest.TestCase):
@@ -60,6 +80,78 @@ class BaselineTests(unittest.TestCase):
                           facts["owner_review_commands"], facts["owner_revise_commands"]), (3, 2, 1, 1))
         self.assertTrue(facts["owner_recovery_command_observed"])
         self.assertFalse(baseline.pr_facts([row("/ai review", BOT), row("/ai reviewer", OWNER)], [])["owner_recovery_command_observed"])
+
+    def test_untrusted_comments_cannot_fabricate_lifecycle_markers(self):
+        user = {"login": "someone", "type": "User"}
+        comments = [
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->", user),
+            row(f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} reason=base -->", user),
+            row(f"<!-- central-ai-merge-declined head={HEAD} base={BASE} reason=owner-hold -->", user),
+            row("<!-- central-ai-chain-status run=4 -->\n### Bounded AI review: escalated to human", user),
+            row(f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} -->", user),
+            row(f"<!-- central-ai-owner-clarification head={HEAD} base={BASE} -->", user),
+            row("<!-- central-ai-human-acceptance-required -->", user),
+        ]
+        facts = baseline.pr_facts(comments, [])
+        self.assertEqual((facts["merge_attempts"], facts["merge_attempt_records"]), (0, []))
+        self.assertEqual((facts["merge_deferred_reasons"], facts["merge_declined_reasons"]), ([], []))
+        self.assertEqual(facts["chain_statuses"], [])
+        self.assertFalse(facts["recovery_escalated"])
+        self.assertFalse(facts["owner_clarification"])
+        self.assertFalse(facts["manual_acceptance"])
+
+    def test_merge_attempts_are_deduplicated_with_snapshot_provenance(self):
+        other = "c" * 40
+        comments = [
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->",
+                at="2026-12-01T01:00:00Z"),
+            row(f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=1 -->",
+                at="2026-12-01T00:00:00Z"),
+            row(f"<!-- central-ai-merge-attempt head={other} base={BASE} claim=2 -->",
+                at="2026-12-01T02:00:00Z"),
+            row(f"<!-- central-ai-merge-deferred head={other} base={BASE} reason=checks -->"),
+            row(f"<!-- central-ai-merge-deferred head={other} base={BASE} reason=checks -->"),
+        ]
+        facts = baseline.pr_facts(comments, [])
+        self.assertEqual((facts["merge_attempts"], facts["merge_attempt_snapshots"]), (2, 2))
+        self.assertEqual([r["claim"] for r in facts["merge_attempt_records"]], [1, 2])
+        self.assertEqual([r["head"] for r in facts["merge_attempt_records"]], [HEAD, other])
+        self.assertEqual(facts["merge_deferred_reasons"], ["checks"])
+        self.assertEqual(baseline.first_attempt_to_merge_hours(
+            facts, "2026-12-01T04:30:00Z"), 4.5)
+        self.assertIsNone(baseline.first_attempt_to_merge_hours(
+            baseline.pr_facts([], []), "2026-12-01T04:30:00Z"))
+
+    def test_merge_friction_separates_attempts_and_missing_time(self):
+        def facts(attempts=0, snapshots=0, deferred=(), declined=()):
+            return {"claims": 0, "revision_attempts": 0, "remediation_attempts": 0,
+                    "review_outcomes": {}, "owner_comments": 0, "owner_commands": 0,
+                    "owner_review_commands": 0, "owner_revise_commands": 0,
+                    "owner_recovery_command_observed": False,
+                    "merge_attempts": attempts, "merge_attempt_snapshots": snapshots,
+                    "merge_deferred_reasons": list(deferred),
+                    "merge_declined_reasons": list(declined)}
+        records = [
+            {"issue": 1, "pr": 1, "terminal_reason": "merged", "hours_to_merge": 10.0,
+             "hours_first_merge_attempt_to_merge": 4.0, "facts": facts(1, 1)},
+            {"issue": 2, "pr": 2, "terminal_reason": "pending", "hours_to_merge": None,
+             "hours_first_merge_attempt_to_merge": 6.0,
+             "facts": facts(2, 2, ["base"], ["owner-hold"])},
+            {"issue": 3, "pr": 3, "terminal_reason": "merged", "hours_to_merge": None,
+             "hours_first_merge_attempt_to_merge": None, "facts": facts()},
+        ]
+        merged = [r for r in records if r["terminal_reason"] == "merged"]
+        result = baseline.merge_friction(records, merged)
+        self.assertEqual(result["merge_attempts"], 3)
+        self.assertEqual(result["prs_with_merge_attempt"], 2)
+        self.assertEqual(result["prs_with_multiple_merge_attempts"], 1)
+        self.assertEqual(result["prs_with_multiple_merge_snapshots"], 1)
+        self.assertEqual(result["first_merge_attempt_to_merge_hours"],
+                         {"count": 1, "missing": 1, "median": 4.0, "p95": 4.0})
+        self.assertEqual(result["deferred_reasons"], {"base": 1})
+        self.assertEqual(result["declined_reasons"], {"owner-hold": 1})
+        self.assertIn("Merge friction", baseline.markdown(baseline.summarise(
+            records, [], baseline.AI_WORKFLOW, "2026-12-01", "2026-12-02", "r0w4n/example")))
 
     def test_terminal_reason_separates_hold_pending_and_failure(self):
         facts = baseline.pr_facts([], [])
@@ -114,7 +206,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(report["cohort"], {"eligible_issues": 3, "with_pr": 2, "without_pr": 1})
         self.assertEqual(report["outcomes"]["terminal_denominator"], 2)
         self.assertEqual(report["outcomes"]["merge_rate_of_terminal"], 0.5)
-        self.assertEqual(report["time_to_merge_hours"], {"count": 1, "median": 2.0, "p95": 2.0})
+        self.assertEqual(report["time_to_merge_hours"],
+                         {"count": 1, "missing": 0, "median": 2.0, "p95": 2.0})
         self.assertEqual(report["review"]["incomplete_rate"], 0.4)
         self.assertEqual(report["review"]["claims_observed"], 5)
         self.assertIsNone(report["review"]["valid_rate_by_model"])
@@ -127,6 +220,9 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(report["cohorts"]["window"],
                          {"since": "2026-12-01", "until": "2026-12-12"})
         self.assertIn("Reliability baseline", baseline.markdown(report))
+        self.assertIn("Complexity cohorts", baseline.markdown(report))
+        self.assertEqual(list(report["complexity"]["bands"]), ["unclassified"])
+        self.assertEqual(report["complexity"]["bands"]["unclassified"]["retrospective_classifications"], 3)
         self.assertEqual(report["manual_intervention"]["merged_with_owner_recovery_command"], 1)
         self.assertEqual(report["manual_intervention"]["merged_without_observed_owner_recovery_command"], 0)
 
@@ -206,6 +302,222 @@ class BaselineTests(unittest.TestCase):
             baseline.load_agent_metrics(["101=a", "101=b"])
         with self.assertRaises(ValueError):
             baseline.load_agent_metrics(["not-a-mapping"])
+
+    def test_complexity_parser_is_strict_and_never_guesses(self):
+        self.assertEqual(baseline.parse_complexity("<!-- ai-task-config\ncomplexity: simple\n-->"),
+                         ("simple", None))
+        for body, reason in (
+                ("no metadata", "no ai-task-config block"),
+                ("<!-- ai-task-config\ncomplexity: medium\n-->\n"
+                 "<!-- ai-task-config\ncomplexity: simple\n-->",
+                 "duplicate ai-task-config blocks"),
+                ("<!-- ai-task-config\ncomplexity: medium", "unclosed ai-task-config block"),
+                ("<!-- ai-task-config\ncomplexity: medium\nmodel: x\n-->",
+                 "invalid ai-task-config line"),
+                ("<!-- ai-task-config\ncomplexity: medium\ncomplexity: simple\n-->",
+                 "complexity is specified more than once"),
+                ("<!-- ai-task-config\n-->", "no complexity field"),
+                ("<!-- ai-task-config\ncomplexity: huge\n-->", "unsupported complexity")):
+            self.assertEqual(baseline.parse_complexity(body), (None, reason))
+
+    def test_complexity_rationale_summarises_the_contract_not_the_source(self):
+        body = ("# Add retries to the publisher\n\n"
+                "Depends on #12. Risk: duplicate publication.\n\n"
+                "## Acceptance criteria\n- [ ] retry once\n- [x] log the reason\n\n"
+                "Validate with tests.\n"
+                "<!-- ai-task-config\ncomplexity: medium\n-->")
+        record = baseline.complexity_record(body)
+        self.assertEqual(record["band"], "medium")
+        rationale = record["rationale"]
+        self.assertIn("declared medium", rationale)
+        self.assertIn("Add retries to the publisher", rationale)
+        self.assertIn("2 acceptance criteria", rationale)
+        for signal in ("dependencies described", "risk described", "validation described"):
+            self.assertIn(signal, rationale)
+        self.assertNotEqual(rationale, "declared in the issue contract")
+        unknown = baseline.complexity_record("")
+        self.assertTrue(unknown["rationale"].startswith("unknown: no ai-task-config block"))
+
+    def test_overlapping_runs_are_deduplicated_for_wall_clock(self):
+        runs = [
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"},
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:30:00Z", "updated_at": "2026-12-01T01:30:00Z"},
+            {"name": "Quality assurance", "status": "completed",
+             "run_started_at": "2026-12-01T00:45:00Z", "updated_at": "2026-12-01T02:00:00Z"},
+        ]
+        totals = baseline.workflow_minutes(runs, baseline.AI_WORKFLOW)
+        self.assertEqual(totals["total_runner_minutes"], 195.0)
+        self.assertEqual(totals["ai_system_runner_minutes"], 120.0)
+        self.assertEqual(totals["total_wall_clock_minutes"], 120.0)
+        self.assertEqual(totals["ai_system_wall_clock_minutes"], 90.0)
+        self.assertTrue(totals["complete"])
+
+    def test_missing_or_expired_run_evidence_is_unknown_not_zero(self):
+        runs = [
+            {"name": "OpenCode AI task", "status": "in_progress",
+             "run_started_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T09:00:00Z"},
+            {"name": "OpenCode AI task", "status": "completed",
+             "run_started_at": "2026-12-01T00:00:00Z"},
+        ]
+        totals = baseline.workflow_minutes(runs, baseline.AI_WORKFLOW)
+        self.assertIsNone(totals["total_runner_minutes"])
+        self.assertIsNone(totals["ai_system_runner_minutes"])
+        self.assertIsNone(totals["total_wall_clock_minutes"])
+        self.assertEqual((totals["runs_observed"], totals["runs_counted"],
+                          totals["runs_unknown"]), (2, 0, 2))
+        self.assertFalse(totals["complete"])
+        empty = baseline.workflow_minutes([], baseline.AI_WORKFLOW)
+        self.assertIsNone(empty["total_runner_minutes"])
+        self.assertFalse(empty["complete"])
+        attribution = baseline.attribute_test_evidence(
+            {"tests": [{"test": "a::b", "project": "p", "labels": [], "final": "failed",
+                        "classification": "shared-failure"}]},
+            [], [], baseline.AI_WORKFLOW, {})
+        self.assertIsNone(attribution["unattributed_ai_runner_minutes"])
+
+    def test_missing_merge_timestamps_stay_unknown(self):
+        record = {"issue": 1, "pr": 10, "terminal_reason": "merged", "hours_to_merge": None,
+                  "facts": {"claims": 0, "revision_attempts": 0, "remediation_attempts": 0,
+                            "review_outcomes": {}, "owner_comments": 0, "owner_commands": 0,
+                            "owner_review_commands": 0, "owner_revise_commands": 0,
+                            "owner_recovery_command_observed": False}}
+        report = baseline.summarise([record], [], baseline.AI_WORKFLOW,
+                                    "2026-12-01", "2026-12-02", "r0w4n/example")
+        self.assertEqual(report["time_to_merge_hours"],
+                         {"count": 0, "missing": 1, "median": None, "p95": None})
+        self.assertIsNone(baseline.hours(None, "2026-12-01T00:00:00Z"))
+        self.assertIsNone(baseline.hours("2026-12-01T00:00:00Z", None))
+
+    def test_complexity_uses_the_frozen_claim_and_flags_contract_changes(self):
+        repo, number = "r0w4n/example", 7
+        comments = [claim_comment("<!-- ai-task-config\ncomplexity: medium\n-->")]
+        claim, revision, error = baseline.claimed_contract(comments, repo, number)
+        self.assertIsNone(error)
+        self.assertRegex(revision, r"^[0-9a-f]{64}$")
+        record = baseline.complexity_record(
+            "<!-- ai-task-config\ncomplexity: simple\n-->", claim, revision, error)
+        self.assertEqual((record["band"], record["ordinal"], record["source"]),
+                         ("medium", 2, "issue-claim"))
+        self.assertEqual(record["revision"], revision)
+        self.assertFalse(record["retrospective"])
+        self.assertEqual(record["confidence"], "high")
+        self.assertEqual(record["current_contract_band"], "simple")
+        self.assertTrue(record["current_contract_changed"])
+
+    def test_complexity_claim_errors_do_not_fall_back_to_the_current_body(self):
+        repo, number = "r0w4n/example", 7
+        claim, revision, error = baseline.claimed_contract(
+            [claim_comment("<!-- ai-task-config\ncomplexity: medium\n-->", edited=True)],
+            repo, number)
+        self.assertIsNone(claim)
+        self.assertIsNone(revision)
+        self.assertEqual(error, "issue claim is not a trusted unedited contract")
+        record = baseline.complexity_record(
+            "<!-- ai-task-config\ncomplexity: simple\n-->", claim, revision, error)
+        self.assertEqual((record["band"], record["source"], record["confidence"]),
+                         ("unclassified", "issue-claim-invalid", "unknown"))
+        self.assertEqual(record["current_contract_band"], "simple")
+
+    def test_complexity_without_a_claim_is_retrospective_and_unknown_stays_unknown(self):
+        record = baseline.complexity_record("<!-- ai-task-config\ncomplexity: simple\n-->")
+        self.assertEqual((record["band"], record["retrospective"], record["confidence"]),
+                         ("simple", True, "medium"))
+        missing = baseline.complexity_record("")
+        self.assertEqual((missing["band"], missing["source"], missing["confidence"]),
+                         ("unclassified", "unknown", "unknown"))
+
+    def test_complexity_cohorts_keep_bands_separate(self):
+        def record(band, merged, hours_value):
+            return {"pr": 1, "terminal_reason": "merged" if merged else "pending",
+                    "hours_to_merge": hours_value,
+                    "facts": {"claims": 2, "revision_attempts": 1, "owner_commands": 0},
+                    "complexity": {"band": band, "retrospective": band == "unclassified"}}
+        rows = [record("simple", True, 1.0), record("simple", True, 3.0),
+                record("medium", True, 10.0), record("medium", False, None),
+                record("unclassified", False, None)]
+        cohorts = baseline.complexity_cohorts(rows)
+        self.assertEqual(sorted(cohorts["bands"]), ["medium", "simple", "unclassified"])
+        self.assertEqual(cohorts["bands"]["simple"]["time_to_merge_hours"],
+                         {"count": 2, "missing": 0, "median": 2.0, "p95": 2.9})
+        self.assertEqual(cohorts["bands"]["medium"]["merge_rate_of_terminal"], 1.0)
+        self.assertEqual(cohorts["bands"]["unclassified"]["merge_rate_of_terminal"], None)
+        self.assertEqual(cohorts["bands"]["unclassified"]["time_to_merge_hours"]["p95"], None)
+        self.assertEqual(cohorts["bands"]["unclassified"]["retrospective_classifications"], 1)
+
+    def test_reconstruction_pairs_reviews_with_exact_snapshots(self):
+        untrusted = {"login": "untrusted", "type": "User"}
+        comments = [
+            row("<!-- central-ai-advisory-review comment=5 -->", at="2026-12-01T01:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=50 head={HEAD} base={BASE} -->",
+                at="2026-12-01T01:02:00Z"),
+            row("<!-- central-ai-advisory-review comment=6 -->", at="2026-12-01T02:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=60 head={HEAD} base={BASE} -->",
+                at="2026-12-01T02:02:00Z"),
+            row("<!-- central-ai-advisory-review comment=7 -->", at="2026-12-01T03:01:00Z"),
+            row("<!-- central-ai-advisory-review comment=8 -->", at="2026-12-01T04:01:00Z"),
+            row(f"<!-- central-ai-assessments v=2 claim=80 head={'c' * 40} base={BASE} -->",
+                untrusted, at="2026-12-01T04:02:00Z"),
+        ]
+        snapshots = baseline.review_snapshots(comments)
+        self.assertEqual((snapshots["reviews"], snapshots["paired"],
+                          snapshots["unpaired"]), (4, 2, 2))
+        self.assertEqual(snapshots["distinct_snapshots"], 1)
+        self.assertEqual(snapshots["repeated_snapshots"], {f"{HEAD[:8]}..{BASE[:8]}": 2})
+        self.assertEqual((snapshots["first_at"], snapshots["last_at"]),
+                         ("2026-12-01T01:01:00Z", "2026-12-01T04:01:00Z"))
+
+    def test_reconstruction_reports_hold_and_owner_merge_override(self):
+        pr = {"number": 9, "html_url": "https://example/9",
+              "created_at": "2026-12-01T00:00:00Z", "merged_at": "2026-12-02T00:00:00Z",
+              "state": "closed", "merged_by": {"login": "r0w4n"},
+              "labels": [{"name": "ai-no-merge"}]}
+        events = [
+            {"event": "ready_for_review", "created_at": "2026-12-01T01:00:00Z"},
+            {"event": "convert_to_draft", "created_at": "2026-12-01T02:00:00Z"},
+            {"event": "labeled", "created_at": "2026-12-01T06:00:00Z",
+             "label": {"name": "ai-no-merge"}},
+        ]
+        record = baseline.reconstruct_pr(pr, [], [], events)
+        self.assertTrue(record["owner"]["merged"])
+        self.assertEqual(record["holds"]["hold_hours"], 18.0)
+        self.assertEqual(record["holds"]["periods"][0]["release"], "merged while labelled")
+        self.assertEqual(record["window"]["hours"], 24.0)
+        self.assertEqual((record["readiness"]["ready_transitions"],
+                          record["readiness"]["draft_transitions"]), (1, 1))
+        still_open = baseline.reconstruct_pr(
+            {"number": 10, "labels": [{"name": "ai-no-merge"}]}, [], [],
+            [{"event": "labeled", "created_at": "2026-12-01T06:00:00Z",
+              "label": {"name": "ai-no-merge"}}])
+        self.assertIsNone(still_open["holds"]["hold_hours"])
+        self.assertEqual(still_open["holds"]["periods"][0]["release"], "still held")
+
+    def test_reconstruction_counts_base_syncs_separately(self):
+        commits = [
+            {"commit": {"message": "feat: implement", "author": {"date": "2026-12-01T00:00:00Z"}}},
+            {"commit": {"message": "Merge branch 'main' into ai/issue-1",
+                        "author": {"date": "2026-12-01T01:00:00Z"}}},
+            {"commit": {"message": "Merge branch 'main' into ai/issue-1",
+                        "author": {"date": "2026-12-01T02:00:00Z"}}},
+        ]
+        record = baseline.reconstruct_pr({"number": 1}, [], commits)
+        self.assertEqual((record["commits"]["total"], record["commits"]["base_syncs"],
+                          record["commits"]["other"]), (3, 2, 1))
+        self.assertEqual(record["attribution"]["legitimate"]["base_sync_updates"], 2)
+        self.assertEqual(record["attribution"]["measured_productive"]["implementation_commits"], 1)
+
+    def test_reconstruction_keeps_missing_evidence_unknown(self):
+        record = baseline.reconstruct_pr({"number": 2})
+        self.assertIsNone(record["window"]["hours"])
+        self.assertIsNone(record["merged_by"])
+        self.assertIsNone(record["merge"]["first_attempt_to_merge_hours"])
+        self.assertEqual(record["holds"]["hold_hours"], 0.0)
+        self.assertEqual(record["attribution"]["candidate_avoidable"]
+                         ["reviews_on_repeated_exact_snapshot"], 0)
+        self.assertIsNone(record["attribution"]["unknown"]["avoidable_hours"])
+        self.assertIn("unknown", record["coverage"]["logs"])
+        self.assertEqual(record["commits"]["total"], 0)
 
     def test_percentile_is_bounded(self):
         self.assertIsNone(baseline.percentile([], 0.5))

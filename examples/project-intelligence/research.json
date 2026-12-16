@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "project": "research",
+  "prompt": ".central-ai/intelligence/research.md",
+  "events": ["pull_request.closed", "workflow_run.completed", "schedule.reconcile"],
+  "capabilities": ["shell", "research", "network"],
+  "network_domains": ["arxiv.org", "api.github.com"],
+  "budgets": {"max_runtime_minutes": 30, "max_proposals": 3, "max_runs_per_day": 4},
+  "publication": {"labels": ["research-proposal"], "max_new_issues_per_day": 2}
+}
