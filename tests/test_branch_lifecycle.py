@@ -285,6 +285,39 @@ class Lifecycle(unittest.TestCase):
                 sync.discover()
             self.assertIn("prs=[42]", output.read_text())
 
+    def test_completion_event_targets_only_the_finished_branch(self):
+        other = copy.deepcopy(PR)
+        other["number"] = 43
+        other["head"]["ref"] = "ai/issue-4"
+        rows = [PR, other]
+        cases = [
+            ("AI review PR #43", "prs=[43]"),
+            ("AI task PR #42", "prs=[42]"),
+            ("Close AI CI remediation for PR #43", "prs=[43]"),
+            ("AI task issue #3", "prs=[42]"),
+            # An unattributable title keeps the conservative full sweep.
+            ("Some consumer workflow", "prs=[42,43]"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            event = Path(tmp) / "event.json"
+            env = {**ENV, "GITHUB_EVENT_NAME": "workflow_run", "EVENT_ACTION": "completed",
+                   "GITHUB_OUTPUT": str(output), "GITHUB_EVENT_PATH": str(event)}
+            for title, expected in cases:
+                with self.subTest(title=title):
+                    output.write_text("")
+                    event.write_text(json.dumps({"workflow_run": {"display_title": title}}))
+                    with patch.dict(os.environ, env), \
+                            patch.object(sync.review, "pages", return_value=[rows]):
+                        sync.discover()
+                    self.assertIn(expected, output.read_text())
+            output.write_text("")
+            event.write_text("{not json")
+            with patch.dict(os.environ, env), \
+                    patch.object(sync.review, "pages", return_value=[rows]):
+                sync.discover()
+            self.assertIn("prs=[42,43]", output.read_text())
+
     def test_recent_conflict_reservation_and_escalation_suppress_dispatch(self):
         from datetime import datetime, timezone
         url = f"https://api.github.com/repos/{REPO}/issues/42"

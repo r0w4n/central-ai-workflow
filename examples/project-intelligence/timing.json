@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "project": "timing",
+  "prompt": ".central-ai/intelligence/timing.md",
+  "events": ["issues.opened", "pull_request.closed", "diagnostic.completed"],
+  "capabilities": ["shell", "browser"],
+  "budgets": {"max_runtime_minutes": 20, "max_proposals": 2, "max_runs_per_day": 6},
+  "publication": {"labels": ["timing-analysis"], "max_new_issues_per_day": 2}
+}
