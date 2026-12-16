@@ -861,6 +861,60 @@ class ImplementationContinuation(unittest.TestCase):
         self.assertIn("recorded a blocker", row["blocker"]["detail"])
         self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
 
+    def test_blocked_lifecycle_with_a_successful_run_escalates_instead_of_dispatching(self):
+        # A blocked marker must be handled before the generic "completed but not
+        # failed" branch; otherwise it would be dispatched without authority.
+        p = implementation_pr(
+            run(77, 20, conclusion="success", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["owner"], "owner")
+        self.assertEqual(self.plan(p)[f"implementation:{REPO}:260"]["action"], "escalate")
+
+    def test_blocked_interruption_is_classified_as_transient(self):
+        p = implementation_pr(
+            run(77, 20, conclusion="cancelled", name="AI task issue #362"),
+            comments=[implementation_comment(phase="blocked")])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "escalated")
+        self.assertEqual(row["blocker"]["class"], "transient")
+
+    def test_explicit_owner_hold_prevents_implementation_continuation(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, labels=[{"name": "ai-no-merge"}])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "held")
+        self.assertEqual(row["owner"], "owner")
+        self.assertIn("ai-no-merge", row["detail"])
+        self.assertNotIn(f"implementation:{REPO}:260", self.plan(p))
+
+    def test_draft_alone_is_not_an_implementation_hold(self):
+        cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
+        p = implementation_pr(cancelled, draft=True)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "orphaned")
+        self.assertTrue(row["requires_admission"])
+
+    def test_unobserved_run_requires_admission_without_a_checkpoint(self):
+        p = implementation_pr(None)
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertTrue(row["requires_admission"])
+
+    def test_unobserved_checkpoint_resume_is_trusted(self):
+        p = implementation_pr(None, comments=[
+            implementation_comment(phase="checkpoint", checkpoint=HEAD)])
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertFalse(row.get("requires_admission"))
+
+    def test_successful_but_nonterminal_run_requires_admission(self):
+        p = implementation_pr(run(77, 20, conclusion="success",
+                                  name="AI task issue #362"))
+        row = rows(self.project(p))[f"implementation:{REPO}:260"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertTrue(row["requires_admission"])
+
     def test_checkpoint_resume_keeps_the_checkpoint_evidence(self):
         cancelled = run(77, 20, conclusion="cancelled", name="AI task issue #362")
         p = implementation_pr(cancelled, comments=[

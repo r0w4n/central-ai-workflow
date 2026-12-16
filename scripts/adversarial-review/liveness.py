@@ -359,8 +359,14 @@ def owner_commands(pr, owner):
     return rows
 
 
-def hold_reason(pr, observation, comments):
-    """A deliberate hold, not a lost obligation."""
+def hold_reason(pr, observation, comments, draft_is_hold=True):
+    """A deliberate hold, not a lost obligation.
+
+    ``draft_is_hold`` is false for an implementation obligation: its PR is
+    expected to stay draft while the implementation is unfinished, so only an
+    explicit owner signal (merge hold, veto, clarification or manual
+    acceptance) is a hold there.
+    """
     repository = observation["repository"]
     linked = pr.get("linked_issue") or {}
     holds = labels_of(pr) | labels_of(linked)
@@ -368,7 +374,7 @@ def hold_reason(pr, observation, comments):
         return "Owner merge hold (ai-no-merge label)"
     if pr.get("human_veto") or human_change_requested(pr):
         return "Owner change request (human veto)"
-    if pr.get("draft"):
+    if draft_is_hold and pr.get("draft"):
         return "Draft PR hold"
     latest = assessments.latest(comments, f"https://api.github.com/repos/{repository}/issues/{pr['number']}")
     if latest and (latest.get("head") != (pr.get("head") or {}).get("sha")
@@ -629,6 +635,12 @@ def project_implementation(pr, observation, now, thresholds, comments):
     if recorded:
         evidence.append(recorded.get("html_url") or "")
 
+    hold = hold_reason(pr, observation, comments, draft_is_hold=False)
+    if hold:
+        return [obligation(obligation_id, "implementation", observation["repository"],
+                           pr["number"], "held", now, recorded_at, progress,
+                           owner="owner", evidence=evidence, detail=hold,
+                           issue_number=issue)]
     if active:
         return [obligation(obligation_id, "implementation", observation["repository"],
                            pr["number"], "in_flight", now, recorded_at, progress,
@@ -647,6 +659,30 @@ def project_implementation(pr, observation, now, thresholds, comments):
             owner="owner", eligible=False, evidence=evidence,
             detail=f"Implementation phase {phase} did not finish within its bounded budget.",
             issue_number=issue)]
+    # Only a published checkpoint marker is a trusted resume the task gate
+    # accepts from a bot sender. Every other dispatched attempt must carry a
+    # freshly minted admission claim, because the gate has no trusted resume.
+    trusted_resume = phase == "checkpoint" and has_checkpoint
+    if phase == "blocked":
+        # A blocked lifecycle is owner-terminal: the protected task gate only
+        # retries it for the authorised owner, never for a bot dispatch. Keep it
+        # visible as an owner escalation and classify an interruption
+        # separately from a deterministic blocker.
+        conclusion = (recorded.get("conclusion") or "") if recorded else ""
+        interrupted = conclusion in ("cancelled", "timed_out")
+        detail = "the implementation lifecycle recorded a blocker"
+        if recorded:
+            detail += (f": run {run_id} concluded {conclusion or 'without a verdict'}")
+        if has_checkpoint:
+            detail += f" with checkpoint {checkpoint[:12]}"
+        return [obligation(
+            obligation_id, "implementation", observation["repository"], pr["number"],
+            "escalated", now, recorded_at, progress,
+            blocker("transient" if interrupted else "unknown", detail, evidence),
+            "Owner: inspect the run diagnostics and dispatch the implementation again; "
+            "a blocked lifecycle only accepts an owner retry.",
+            owner="owner", eligible=False, evidence=evidence, detail=detail,
+            issue_number=issue)]
     if recorded is None:
         idle = seconds_between(now, recorded_at)
         if idle > thresholds["work_idle_seconds"]:
@@ -655,10 +691,12 @@ def project_implementation(pr, observation, now, thresholds, comments):
                 "stalled", now, recorded_at, recorded_at,
                 blocker("unknown", f"implementation run {run_id} is not observed", evidence),
                 "Automation: reconcile the task run before dispatching another attempt.",
-                evidence=evidence, issue_number=issue)]
+                evidence=evidence, issue_number=issue,
+                requires_admission=not trusted_resume, attempt=attempt)]
         return [obligation(obligation_id, "implementation", observation["repository"],
                            pr["number"], "waiting", now, recorded_at, recorded_at,
                            evidence=evidence, issue_number=issue,
+                           requires_admission=not trusted_resume, attempt=attempt,
                            detail=f"Implementation run {run_id} is not yet observed")]
     if recorded.get("status") != "completed":
         return [obligation(obligation_id, "implementation", observation["repository"],
@@ -676,28 +714,14 @@ def project_implementation(pr, observation, now, thresholds, comments):
             "Automation: reconcile the lifecycle marker or dispatch the bounded "
             "continuation." if state == "stalled" else "",
             evidence=evidence, issue_number=issue,
+            requires_admission=not trusted_resume, attempt=attempt,
             detail=f"Implementation phase {phase} is not terminal")]
     detail = f"implementation run {run_id} concluded {recorded.get('conclusion')}"
     if (recorded.get("conclusion") or "") in ("cancelled", "timed_out"):
         detail += " (interrupted)"
     if has_checkpoint:
         detail += f" with checkpoint {checkpoint[:12]}"
-    # A checkpoint marker with a published checkpoint head is a trusted resume
-    # the task gate accepts from a bot sender. A blocked marker is owner-
-    # terminal. An interruption before checkpoint publication has no resume to
-    # trust, so it is dispatched only under a newly minted admission claim.
-    if phase == "blocked":
-        return [obligation(
-            obligation_id, "implementation", observation["repository"], pr["number"],
-            "escalated", now, recorded_at, progress,
-            blocker("transient" if (recorded.get("conclusion") or "") in
-                    ("cancelled", "timed_out") else "unknown",
-                    f"the implementation lifecycle recorded a blocker: {detail}", evidence),
-            "Owner: inspect the run diagnostics and dispatch the implementation again; "
-            "a blocked lifecycle never authorises a bot continuation.",
-            owner="owner", eligible=False, evidence=evidence, detail=detail,
-            issue_number=issue)]
-    if phase == "checkpoint" and has_checkpoint:
+    if trusted_resume:
         return [obligation(
             obligation_id, "implementation", observation["repository"], pr["number"],
             "orphaned", now, recorded_at, progress,
