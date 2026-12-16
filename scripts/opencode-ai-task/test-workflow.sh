@@ -362,7 +362,7 @@ assert_in "$workflow" "applying a proposal requires an owner dispatch" \
 assert_in "$workflow" "apply fails closed when the proposal base is stale" \
   "the proposal base is no longer the current trusted revision"
 assert_in "$workflow" "apply reuses the placeholder PR" \
-  "Applying an approved proposal reuses its inert placeholder PR"
+  "placeholder PR instead of starting a second worker"
 assert_in "$workflow" "protected proposals require an owner dispatch" \
   "proposal mode requires an owner workflow dispatch"
 assert_in "$workflow" "protected proposals run trusted default-branch code" \

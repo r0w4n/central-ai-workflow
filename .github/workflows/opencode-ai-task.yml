@@ -1329,6 +1329,10 @@ jobs:
           if [ "${TASK_MODE}" = implementation ] && [ "${IMPLEMENTATION_ATTEMPT:-1}" -gt 1 ]; then
             implementation_start_note="This run resumes a preserved implementation checkpoint at ${BASE_SHA}. Inspect the existing changes against the issue requirements, retain useful work, and complete only the outstanding requirements and focused validation. Do not recreate or reset the branch, stage or commit."
           fi
+          protected_instruction="Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture."
+          if [ "${PROPOSAL:-false}" = true ]; then
+            protected_instruction="Do not push, open or merge PRs or create worktrees. For this inert proposal you MAY modify ONLY these existing workflow files: ${PROPOSAL_PATHS}. Do not execute them, do not modify any other .github/, .githooks/ or scripts/opencode-ai-task/ path, do not weaken any gate, and do not change CI, hooks, secrets, security tooling, publication policy or repository configuration. Leave the edited workflow files for trusted capture."
+          fi
           if [ "${PR_KIND}" = dependabot ]; then
             cat >"${INSTRUCTIONS_FILE}" <<EOF
           Repair compatibility failures on Dependabot PR #${PR_NUMBER} at pinned head ${BASE_SHA}.
@@ -1395,13 +1399,7 @@ jobs:
 
           In the first 20 minutes identify the exact focused validation commands and make the smallest useful fix. The next 10 minutes are reserved for focused validation; the final 5 minutes are for summary and checkpoint finalisation. If validation remains failing, give a concise diagnosis and stop rerunning unchanged checks. Do not weaken assertions, skip failing tests, or increase timeouts to manufacture a pass.
 
-          Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture.
-          EOF
-          fi
-          if [ "${PROPOSAL:-false}" = true ]; then
-            cat >>"${INSTRUCTIONS_FILE}" <<EOF
-
-          INERT PROTECTED PROPOSAL EXCEPTION: the authorised owner dispatched this task as a proposal. You may modify ONLY these existing workflow files: ${PROPOSAL_PATHS}. Do not execute them, do not modify any other protected path, do not weaken any gate, and do not attempt to publish or merge. Make the smallest change that satisfies the issue and leave it for trusted capture.
+          ${protected_instruction}
           EOF
           fi
           cat >>"${INSTRUCTIONS_FILE}" <<'GUIDANCE'
