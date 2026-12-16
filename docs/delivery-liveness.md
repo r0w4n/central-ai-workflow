@@ -308,8 +308,9 @@ Three independent reusable workflows, each with a caller in `examples/`:
 
 The audit caller never receives write permission. The recovery caller in this
 repository runs after each liveness audit, hourly as reconciliation and on
-owner dispatch; the write pass is bounded and serialised, and no hosted
-scheduled-recovery evidence is claimed here. Its workflow concurrency group
+owner dispatch; the write pass is bounded and serialised. The hosted recovery
+runs observed so far were event-driven (liveness completion), not scheduled, so
+no scheduled-recovery evidence is claimed. Its workflow concurrency group
 serialises writes per repository, and dispatch deduplication makes a scheduled
 or restarted pass safe rather than duplicating workers. The observer runs on a
 different schedule and opens or updates exactly one actionable issue when a
@@ -327,10 +328,10 @@ obligation state. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
-| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires and mints an admission claim when needed; the durable intent lives on the issue because there is no PR | Yes: the recovery caller runs on liveness completion, hourly and on owner dispatch; no hosted recovery run is recorded yet |
-| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. Every other dispatched attempt (unobserved, stalled or interrupted before checkpoint publication) carries a minted single-attempt admission claim because the gate has no trusted resume to accept. An exhausted budget escalates to the owner. A blocked marker also escalates to the owner: the protected task gate only retries a blocked implementation for the authorised owner, so a bot continuation would be denied. An explicit owner hold (`ai-no-merge`, change-request veto, clarification or manual acceptance) keeps the row held, while the expected draft PR state is not itself a hold. | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery run is recorded yet |
-| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery run is recorded yet |
-| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery run is recorded yet |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires and mints an admission claim when needed; the durable intent lives on the issue because there is no PR | Yes: the recovery caller runs on liveness completion, hourly and on owner dispatch; a hosted trial dispatched a continuation automatically, but the attempt ended blocked |
+| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. Every other dispatched attempt (unobserved, stalled or interrupted before checkpoint publication) carries a minted single-attempt admission claim because the gate has no trusted resume to accept. An exhausted budget escalates to the owner. A blocked marker also escalates to the owner: the protected task gate only retries a blocked implementation for the authorised owner, so a bot continuation would be denied. An explicit owner hold (`ai-no-merge`, change-request veto, clarification or manual acceptance) keeps the row held, while the expected draft PR state is not itself a hold. | Yes: same caller (liveness completion, hourly, owner dispatch); a hosted trial dispatched one continuation after a cancellation, and it ended blocked |
+| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery evidence for this scenario yet |
+| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery evidence for this scenario yet |
 
 `central-ai-liveness-recovery.yml` runs after each liveness audit,
 hourly as reconciliation and on owner dispatch. The audit itself stays
@@ -345,9 +346,11 @@ scheduler uses (reusing `admission.py`), so the gate's existing admission
 authority authorises the bot dispatch; the claim binds the live issue snapshot
 and expires, and the task workflow revalidates it before dispatch. An actionable
 row is also escalated durably (the observer opens or updates one issue) instead
-of being silently dropped. No hosted end-to-end evidence of automatic recovery
-exists yet: the caller and dispatch path are implemented, but a recovery run
-has not been recorded.
+of being silently dropped. A hosted trial on 2026-12-16 recorded an automatic
+recovery dispatch: after an interrupted implementation, the continuation run
+was created by `github-actions[bot]`, not the owner. The continuation ended
+`blocked`, so end-to-end recovery is not evidenced, and the watchdog's own
+recovery artifact is not publicly readable.
 
 **What is not guaranteed:** both the watchdog and the observer run on GitHub's
 scheduler. If that scheduler is out, neither can detect it. Configure an

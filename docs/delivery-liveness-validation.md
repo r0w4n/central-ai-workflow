@@ -44,10 +44,15 @@ The automatic recovery path now exists in the caller and the watchdog:
   single-attempt admission claim when there is no trusted checkpoint resume
   (`scripts/adversarial-review/watchdog.py`).
 
-Having the path is not evidence that it recovered anything. No hosted recovery
-run has been recorded yet, so the three recovery scenarios stay `not-run` with
-no run id, exact head/base or before/after obligation state. They become
-`passed` only when such a run is captured. `scripts/opencode-ai-task/publish-pr.sh`
+Having the path is not evidence that it recovered anything. A hosted trial on
+2026-12-16 did exercise it: the implementation run for scratch issue #387 was
+cancelled, automatic liveness recovery passes ran, and a continuation
+(`49913275951`) was created by `github-actions[bot]`, not the owner. That
+attempt then ended `blocked`. The three recovery scenarios are therefore `partial`, not `passed`:
+the recovered attempt did not complete and the watchdog's own recovery artifact
+is not publicly readable. They become `passed` only when a completed run with
+its exact head/base, before/after obligation state and reported outcome is
+captured. `scripts/opencode-ai-task/publish-pr.sh`
 also appends a canonical `Closes #N` footer to implementation pull requests; a
 pull request carrying this record must not close #341, so the trusted publisher
 or the owner has to remove that reference.
@@ -82,10 +87,10 @@ event. Wake-up, schedule, observer and alert rows therefore record the exact
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
-| Stranded admitted issue | not run | Automatic caller and full dispatch payload exist; no hosted recovery run recorded |
-| Lost dispatch | not run | Local tests only; zero hosted recovery runs |
-| Restart/interruption | not run | Local tests only; zero hosted recovery runs |
-| Event-driven wake-up | partial | Workflow-run wake-ups recorded; 2s delay measured for one task and one review completion; obligation state not captured |
+| Stranded admitted issue | partial | Continuation 49913275951 was created by github-actions[bot], not the owner; the attempt ended blocked |
+| Lost dispatch | not run | Local tests only; no hosted lost-dispatch reconciliation recorded |
+| Restart/interruption | partial | Cancelled run 49911667474 was followed by one continuation 49913275951; the attempt ended blocked |
+| Event-driven wake-up | partial | Workflow-run wake-ups recorded with 2-4s measured delays; the recovery pass also woke from liveness completion |
 | Five-minute cadence | partial | Decision: event-driven wake-ups are the supported equivalent; schedules only bound detection |
 | Independent observation | partial | Observer opened and closed #305; no recovery outcome has ever been reported |
 
@@ -93,11 +98,10 @@ event. Wake-up, schedule, observer and alert rows therefore record the exact
 
 `architecture_complete` is **false**. #239 cannot be declared operationally
 complete: event-driven wake-ups and independent heartbeat alerting are partially
-evidenced, but no recovery pass has ever run in this repository
-(`central-ai-liveness-recovery.yml` and `delivery-watchdog-recovery.yml` both
-have zero runs). Stranded-issue, lost-dispatch and restart/interruption
-recovery, and the watchdog's recovery-outcome report, remain without hosted
-evidence.
+evidenced, and a hosted trial proved automatic recovery dispatch but the
+continuation ended blocked. Stranded-issue and restart/interruption recovery are
+partially evidenced; lost-dispatch recovery and the watchdog's
+recovery-outcome report still have no hosted evidence.
 
 This record is not acceptance: #341 stays open until the six scenarios are
 evidenced, even if the implementation pull request merges. A pull request that
@@ -141,25 +145,59 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
   "platform_limitations": [
     "Native schedule delivery is sporadic and heavily delayed. Four schedule runs were observed in about nineteen hours across crons that intend 30- and 60-minute cadences, at times that do not match the cron. A five-minute cadence cannot be assumed.",
     "A scheduler-level outage cannot be detected by the same scheduler. The observer is independent of the audit but shares GitHub's scheduler and API failure domain, so an external monitor is still required.",
-    "central-ai-liveness-recovery.yml runs after each Central AI liveness audit, hourly as reconciliation and on owner dispatch, but both recovery workflows still have zero recorded runs, so no hosted recovery pass has been evidenced."
+    "central-ai-liveness-recovery.yml runs after each Central AI liveness audit, hourly as reconciliation and on owner dispatch. At the 2026-12-16T22:52Z query, the 32 recorded caller runs (latest created 22:33Z) were 23 successful, 1 in progress and 8 pending; all were workflow_run events and none an owner dispatch. The reusable delivery-watchdog-recovery.yml has no direct runs because it is only called. The caller's own recovery artifact is not publicly readable."
   ],
   "scenarios": [
     {
       "id": "stranded-admitted-issue",
       "title": "An admitted ai-task issue with no in-progress implementation is detected and automatically recovered without an owner dispatch",
-      "status": "not-run",
+      "status": "partial",
+      "before": "Scratch issue #387 was admitted; implementation run 49911667474 was cancelled at 2026-12-16T21:42Z with no pull request holding the work.",
+      "after": "Automatic recovery passes ran at 21:48Z (for example 49913266155, success) and continuation 49913275951 was created at 21:48:43Z by github-actions[bot], not the owner. PR #394 was opened on head db0d237a7b57346fc33a3936f8105a8127e2c01f / base 94d3c0a303843dc67d2a6141589b7564ee100021 with the durable marker phase=blocked attempt=1 max=3 checkpoint=none run=49913275951, and was closed at 22:30Z.",
       "required_evidence": [
         "Recovery run id and URL",
         "Exact issue number and the exact head/base",
         "Obligation state before (stalled) and after (durable dispatch or terminal outcome)",
         "Proof that no owner dispatch started the worker"
       ],
-      "evidence": [],
-      "limitations": [
-        "The caller now runs on liveness completion, hourly and on owner dispatch, and the implement dispatch carries issue_number, task_mode=implementation and dry_run=false, but no hosted recovery run has been recorded. Run id, head/base and before/after obligation state are therefore unavailable.",
-        "Local projection and routing tests cover the obligation row; they are not hosted recovery evidence."
+      "evidence": [
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49911667474",
+          "run_id": 49911667474,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "issues",
+          "conclusion": "cancelled",
+          "note": "The interrupted implementation worker; the owner cancelled it and the trial recorded it as a simulated interruption."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49913266155",
+          "run_id": 49913266155,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "note": "Automatic liveness recovery pass, started 21:48:40Z from a liveness completion rather than an owner dispatch; continuation 49913275951 was created three seconds later."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49913275951",
+          "run_id": 49913275951,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "workflow_dispatch",
+          "conclusion": "failure",
+          "note": "Continuation created at 21:48:43Z by github-actions[bot]; it recorded a blocked implementation and did not complete."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/pull/394",
+          "head": "db0d237a7b57346fc33a3936f8105a8127e2c01f",
+          "base": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "note": "Draft pull request for the continuation; its durable marker is phase=blocked attempt=1 max=3 checkpoint=none run=49913275951."
+        }
       ],
-      "next_action": "Execute and record the scenario with a hosted recovery run: capture the run id/URL, exact head/base, the stalled obligation before and the durable dispatch or terminal outcome after, and proof that no owner dispatch started it."
+      "limitations": [
+        "The continuation was dispatched automatically, but it failed at attempt 1 of 3 and the lifecycle recorded an actionable blocker instead of retrying, so end-to-end recovery is not evidenced.",
+        "The watchdog's recovery.json/markdown artifact is not publicly readable, so its own reported outcome cannot be quoted; only the durable pull request record is available.",
+        "The owner recorded an earlier central-integration trial (issue #71, released revision 52b1869) that did not continue a cancelled implementation; the continuation fix is newer than that trial."
+      ],
+      "next_action": "Capture a completed recovery pass with the watchdog's reported outcome and the exact head/base, then mark this scenario passed; until then the automatic-dispatch result stays partial."
     },
     {
       "id": "lost-dispatch",
@@ -180,18 +218,44 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
     {
       "id": "restart-interruption",
       "title": "A cancelled or interrupted worker is reconciled on the next wake-up with no duplicate worker",
-      "status": "not-run",
+      "status": "partial",
+      "before": "One interrupted worker: implementation run 49911667474 was cancelled at 2026-12-16T21:42Z.",
+      "after": "One continuation worker: run 49913275951 was dispatched at 21:48:43Z after the cancelled worker had ended. PR #394 records attempt=1 and no second dispatch, but the continuation ended blocked.",
       "required_evidence": [
         "Both run ids (interrupted and reconciling)",
         "Exact head/base",
         "Worker count before and after",
         "Durable record showing deduplication rather than a second POST"
       ],
-      "evidence": [],
-      "limitations": [
-        "Restart deduplication is covered by local tests only; no hosted recovery pass has run."
+      "evidence": [
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49911667474",
+          "run_id": 49911667474,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "issues",
+          "conclusion": "cancelled",
+          "note": "The interrupted worker; it was cancelled and ended at 21:42:19Z."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49913275951",
+          "run_id": 49913275951,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "workflow_dispatch",
+          "conclusion": "failure",
+          "note": "The single continuation created by github-actions[bot]; no concurrent duplicate worker is recorded."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/pull/394",
+          "head": "db0d237a7b57346fc33a3936f8105a8127e2c01f",
+          "base": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "note": "Draft pull request carrying the durable marker phase=blocked attempt=1 max=3 checkpoint=none run=49913275951."
+        }
       ],
-      "next_action": "Cancel a hosted worker mid-recovery, let the next wake-up reconcile it, and record both runs."
+      "limitations": [
+        "The continuation proves one follow-up dispatch after the interruption, but it ended blocked, so reconciliation to a completed implementation is not evidenced.",
+        "The watchdog artifact that would show durable-intent deduplication is not publicly readable; the attempt=1 marker is the available durable record."
+      ],
+      "next_action": "Capture a continuation that reconciles to completion, with both run ids, exact head/base, worker count before/after and the deduplication record, then mark this scenario passed."
     },
     {
       "id": "event-driven-wakeup",
@@ -259,10 +323,18 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
           "started_at": "2026-12-16T20:14:32Z",
           "wakeup_delay_seconds": 4,
           "note": "A review-completion wake-up that completed successfully (the source review run was skipped, and the earlier review pair was cancelled by concurrency). Delay from the public Actions API."
+        },
+        {
+          "url": "https://github.com/r0w4n/central-ai-workflow/actions/runs/49913266155",
+          "run_id": 49913266155,
+          "head": "94d3c0a303843dc67d2a6141589b7564ee100021",
+          "event": "workflow_run",
+          "conclusion": "success",
+          "note": "Automatic recovery pass woke from a liveness completion at 21:48:40Z; the continuation run was created three seconds later. The exact source run, base and obligation state were not captured."
         }
       ],
       "limitations": [
-        "The wake-up delay is measured (2-4s) for task and review completions, and both kinds completed successfully, but the obligation state before/after and the exact base are not captured, so the scenario is not passed."
+        "The wake-up delay is measured (2-4s) for task and review completions, and both kinds completed successfully. The recovery pass also woke from a liveness completion, but the obligation state before/after and the exact base are not captured, so the scenario is not passed."
       ],
       "next_action": "Capture the obligation state before/after and the exact base for a wake-up, then attach a recovery run that reports its outcome."
     },
@@ -349,14 +421,14 @@ any scenario marked `passed`, and is validated as a full SHA whenever present.
         }
       ],
       "limitations": [
-        "Alerting is evidenced, but the watchdog has never reported a recovery outcome in this repository because no recovery pass has run."
+        "Alerting is evidenced. A hosted recovery pass has now run (49913266155), but its watchdog-reported recovery outcome is not publicly readable, so no recovery outcome can be quoted."
       ],
       "next_action": "Run a hosted recovery pass and attach its recovery_result (dispatched-verified, dispatched-unverified or a durable outcome) to this record."
     }
   ],
   "outcome": {
     "architecture_complete": false,
-    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups are measured at 2-4s across task and review completions and independent heartbeat alerting is partially evidenced. The recovery caller now runs on liveness completion, hourly and on owner dispatch, and the implement dispatch carries the issue number and a non-dry-run payload, but zero recovery runs exist, so stranded-issue, lost-dispatch and restart/interruption recovery and the watchdog's recovery-outcome report have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent. #341 must stay open until all six scenarios are evidenced."
+    "summary": "#239 cannot be declared operationally complete. Event-driven wake-ups are measured at 2-4s across task and review completions and independent heartbeat alerting is partially evidenced. Hosted recovery runs now exist: a trial on scratch #387/#394 produced continuation 49913275951 from github-actions[bot], not an owner dispatch, but the attempt ended blocked. Stranded-issue and restart/interruption recovery are therefore partially evidenced; lost-dispatch recovery and the watchdog's recovery-outcome report still have no hosted evidence. Native schedules are sporadic, so the five-minute cadence is replaced by the event-driven equivalent. #341 must stay open until all six scenarios are evidenced."
   }
 }
 ```
