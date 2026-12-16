@@ -189,13 +189,111 @@ class Scheduler(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Backlog exceeds"):
             scheduler.collect(REPO, NOW, FakeRunner([], always_more=True))
 
-    def test_recent_admission_budget_is_counted_across_issues(self):
+    def test_default_wip_limit_is_one_and_can_be_raised(self):
+        backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]))
+        self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 1)
+        self.assertEqual(backlog["limits"]["max_concurrent_source"], "default")
+        backlog = scheduler.collect(REPO, NOW, FakeRunner([node(1)]),
+                                    max_concurrent_admissions=3,
+                                    max_concurrent_source="environment")
+        self.assertEqual(backlog["limits"]["max_concurrent_admissions"], 3)
+        self.assertEqual(backlog["limits"]["max_concurrent_source"], "environment")
+
+    def test_wip_limit_resolution_reports_its_source(self):
+        def variable(value):
+            def runner(args, input_text=None):
+                self.assertEqual(args[:2], ["variable", "get"])
+                return value
+            return runner
+
+        self.assertEqual(
+            scheduler.concurrent_limit(REPO, variable("3\n"), {}),
+            (3, "repository-variable"))
+        self.assertEqual(
+            scheduler.concurrent_limit(
+                REPO, variable("3"),
+                {"CENTRAL_MAX_CONCURRENT_ADMISSIONS": "2"}),
+            (2, "environment"))
+
+        def unset(args, input_text=None):
+            raise scheduler.subprocess.CalledProcessError(
+                1, args, stderr="HTTP 404: Not Found")
+
+        def forbidden(args, input_text=None):
+            raise scheduler.subprocess.CalledProcessError(
+                1, args, stderr="HTTP 403: Resource not accessible by integration")
+
+        self.assertEqual(scheduler.concurrent_limit(REPO, unset, {}),
+                         (1, "default"))
+        self.assertEqual(scheduler.concurrent_limit("", unset, {}),
+                         (1, "default"))
+        # A permission or transport failure is not proof that the variable is
+        # unset, so it is reported distinctly while still using the finite
+        # default.
+        self.assertEqual(scheduler.concurrent_limit(REPO, forbidden, {}),
+                         (1, "repository-variable-unreadable"))
+        with self.assertRaisesRegex(ValueError, "integer"):
+            scheduler.concurrent_limit(REPO, variable("many"), {})
+        with self.assertRaisesRegex(ValueError, "between 1 and"):
+            scheduler.concurrent_limit(REPO, variable("6"), {})
+
+    def test_wip_limit_holds_a_second_admission(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": False,
+             "labels": [], "updatedAt": "2026-12-14T11:00:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["max_concurrent_admissions"], 1)
+        self.assertEqual(decision["max_concurrent_source"], "default")
+        self.assertEqual(decision["selected"], [])
+        states = {item["number"]: item["state"] for item in decision["items"]}
+        self.assertEqual(states[2], "wip")
+
+    def test_active_claim_occupies_a_wip_slot(self):
         runner = FakeRunner([node(1), node(2)], comments={
-            1: [claim_comment(node(1), NOW - timedelta(hours=2))],
-            2: [claim_comment(node(2), NOW - timedelta(hours=30))]})
-        backlog = scheduler.collect(REPO, NOW, runner, max_admissions_per_day=2)
-        self.assertEqual(backlog["recent_admissions"], 1)
-        self.assertEqual(backlog["limits"]["max_admissions_per_day"], 2)
+            1: [claim_comment(node(1))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_parked_draft_does_not_deadlock_admission(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+             "labels": [], "updatedAt": "2026-12-12T00:00:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [2])
+
+    def test_active_review_draft_holds_the_slot(self):
+        # Continuous branch synchronization skips drafts, so a recent pull
+        # request update means the draft is still being reviewed or revised.
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+             "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_stale_admission_with_active_review_keeps_the_slot(self):
+        # Review and revision runs do not post admission claims; a stale claim
+        # must not free the slot while the draft is still active.
+        runner = FakeRunner(
+            [node(1), node(2)],
+            prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+                  "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}],
+            comments={1: [claim_comment(node(1), NOW - timedelta(hours=7))]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_held_draft_is_parked_and_does_not_block(self):
+        runner = FakeRunner([node(1), node(2)], prs=[
+            {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
+             "labels": [{"name": "ai-no-merge"}],
+             "updatedAt": "2026-12-14T11:00:00Z"}])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [2])
 
 
     def test_owner_prioritised_issue_is_admitted_without_a_label(self):
