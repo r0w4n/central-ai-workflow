@@ -1,6 +1,7 @@
 """Universal AI-policy shadow check: classification, review validity, parity."""
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -275,6 +276,39 @@ class PublicationTests(Base):
         source = Path(policy_status.__file__).read_text()
         for forbidden in ("mergeStateStatus", "mergeable_state", "native_pr(", "merge_candidate("):
             self.assertNotIn(forbidden, source)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def job(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+    end = next((j for j in range(start + 1, len(lines))
+                if re.match(r"^  [A-Za-z0-9_-]+:$", lines[j])), len(lines))
+    return "\n".join(lines[start:end])
+
+
+class ShadowWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+
+    def test_shadow_publisher_is_opt_in_and_advisory_only(self):
+        self.assertIn("      publish_ai_policy_shadow:\n", self.reusable)
+        shadow = job(self.reusable, "ai_policy_shadow")
+        self.assertIn("statuses: write", shadow)
+        self.assertNotIn("contents: write", shadow)
+        self.assertNotIn("pull-requests: write", shadow)
+        self.assertIn("AI_POLICY_SHADOW: 'true'", shadow)
+        self.assertIn("policy_status.py publish", shadow)
+        self.assertIn('test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"', shadow)
+        discover = job(self.reusable, "discover_policy_shadow")
+        self.assertIn("if: inputs.publish_ai_policy_shadow", discover)
+        self.assertIn("policy_status.py discover", discover)
+
+    def test_central_enables_the_shadow_but_it_stays_advisory(self):
+        self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
 
 
 if __name__ == "__main__":

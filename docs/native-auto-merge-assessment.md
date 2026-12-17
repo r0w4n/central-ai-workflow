@@ -134,7 +134,9 @@ are already green, cancellation, delayed events, head/base changes, ordinary
 PRs, issue closure and deletion in an isolated consumer. Remove the direct
 merge executor only after those hosted tests pass; do not leave two automatic
 merge mechanisms active. Rollback must disable **pending PR auto-merge
-requests** before removing the required check or workflow.
+requests** before removing the required check or workflow. The stage 5 hosted
+validation catalogue, lag measurement and rollback drill are recorded in
+[native-auto-merge-stage-5.md](native-auto-merge-stage-5.md).
 
 The trial's direct-merge recovery job also showed a 422 while requesting an
 Issues-write App token for the verified closure fallback. That is an existing

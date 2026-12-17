@@ -34,4 +34,7 @@ jobs:
       automation_pr_author: central-ai-publisher[bot]
       required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
       max_writes: ${{ fromJSON(inputs.max_writes || '3') }}
-      dispatch_workflow: ${{ inputs.dispatch_workflow || 'central-ai-task.yml' }}
+      # Route each recovery mechanism to its own workflow: a bare name only
+      # covers the reconcile mechanism, which made implementation
+      # continuation fail with 'No dispatch workflow configured'.
+      dispatch_workflow: ${{ inputs.dispatch_workflow || 'implement=central-ai-task.yml,reconcile=central-ai-review.yml' }}

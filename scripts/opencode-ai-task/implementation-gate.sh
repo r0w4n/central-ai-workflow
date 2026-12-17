@@ -47,6 +47,17 @@ ASSIGNMENT_SLACK_SECONDS="${ASSIGNMENT_SLACK_SECONDS:-5}"
 
 fail() { echo "::error::$1" >&2; exit 1; }
 
+# Read-only GitHub calls are retried with backoff: a transient API failure
+# must not be reported as an authorisation or implementation failure.
+gh_read() {
+  local attempt
+  for attempt in 1 2 3; do
+    if gh api "$@"; then return 0; fi
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
 case "${TRIGGER}" in
   status_changed | labeled | dispatch) ;;
   *) fail "TRIGGER must be status_changed, labeled or dispatch" ;;
@@ -55,7 +66,7 @@ case "${ISSUE_NUMBER}" in
   '' | *[!0-9]*) fail "issue_number must be numeric" ;;
 esac
 
-ISSUE_DATA="$(gh api "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}")" ||
+ISSUE_DATA="$(gh_read "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}")" ||
   fail "could not read issue #${ISSUE_NUMBER} (GET /repos/${REPOSITORY}/issues/${ISSUE_NUMBER})"
 
 live_has_ai_label="$(jq -r '[.labels[]? | if type == "string" then . else .name end] | index("ai-task") != null' <<<"${ISSUE_DATA}")"
@@ -79,7 +90,7 @@ if [ "${TRIGGER}" = status_changed ]; then
     fail "the status_changed payload did not include issue.updated_at; the transition cannot be verified"
   UPDATED_AT_EPOCH="$(jq -rn --arg t "${EVENT_ISSUE_UPDATED_AT}" '$t | fromdateiso8601')" ||
     fail "could not parse the event's issue.updated_at value '${EVENT_ISSUE_UPDATED_AT}'"
-  LAST_ASSIGNED="$(gh api --paginate "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/events?per_page=100" \
+  LAST_ASSIGNED="$(gh_read --paginate "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/events?per_page=100" \
     --jq '.[] | select(.event == "assigned") | .created_at' | tail -n 1)" ||
     fail "could not list the event timeline of issue #${ISSUE_NUMBER} (GET /repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/events); the trigger cannot be verified"
   if [ -n "${LAST_ASSIGNED}" ]; then
