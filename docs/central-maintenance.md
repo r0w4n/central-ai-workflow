@@ -326,6 +326,17 @@ evidence, elapsed time, bounded recovery attempts, next action and terminal
 reason. The existing delivery status, review handover and liveness watchdog
 provide this evidence; this bootstrap adds no second state store.
 
+Delivery-liveness reporting is one rolling alert, not one issue per stall. The
+maintenance discovery workflow reuses the watchdog report: it opens or updates
+the alert while an obligation is actionable or its state is unknown, and closes
+it when the report is clear. Only an issue authored by the automation identity,
+titled as the alert and starting with its exact marker is adopted, so a quoted
+marker in a foreign issue can neither hijack nor suppress it. Reports filed by
+the earlier per-stall reporter are closed automatically once their obligation
+is verified resolved, and the resolving run is linked in the closing comment. Detection logic and thresholds
+remain the watchdog's; a degraded observation or an unknown obligation keeps its
+report open because unknown is not health.
+
 ## Operations runbook
 
 ### Normal operation
