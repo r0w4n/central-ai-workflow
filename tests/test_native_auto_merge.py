@@ -379,5 +379,35 @@ class PolicyStateTests(unittest.TestCase):
             self.assertEqual(auto_merge.policy_state(HEAD), "missing")
 
 
+
+def job_block(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+    end = next((j for j in range(start + 1, len(lines))
+                if lines[j].startswith("  ") and lines[j].rstrip().endswith(":")
+                and not lines[j].startswith("   ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
+class ReconcilerWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+
+    def test_arming_reconciliation_is_opt_in_and_scoped(self):
+        self.assertIn("      native_auto_merge:\n", self.reusable)
+        block = job_block(self.reusable, "reconcile_auto_merge")
+        self.assertIn("actions/create-github-app-token", block)
+        self.assertIn("auto_merge.py invalidate", block)
+        self.assertIn("auto_merge.py arm", block)
+        # A hold or moved head must disarm before anything can arm.
+        self.assertLess(block.index("auto_merge.py invalidate"),
+                        block.index("auto_merge.py arm"))
+        self.assertIn("NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}", block)
+        self.assertIn("DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}", block)
+        # The reconciliation pass never runs the legacy direct executor.
+        self.assertNotIn("adversarial-review/merge.py", block)
+        self.assertIn("      native_auto_merge: true\n", self.caller)
+
 if __name__ == "__main__":
     unittest.main()
