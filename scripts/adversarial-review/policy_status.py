@@ -312,7 +312,10 @@ def report_parity(p, decision, direct_state, direct_detail):
     explained, explanation = parity(decision.kind, decision.state, direct_state)
     row = {"pr": p.get("number"), "class": decision.kind, "shadow": decision.state,
            "direct": direct_state, "agree": decision.state == direct_state,
-           "explained": explained, "explanation": explanation, "direct_detail": direct_detail}
+           "explained": explained, "explanation": explanation, "direct_detail": direct_detail,
+           # Hosted validation records the exact snapshot and run, never just the PR.
+           "head": (p.get("head") or {}).get("sha"), "base": (p.get("base") or {}).get("sha"),
+           "run": os.environ.get("GITHUB_RUN_ID")}
     print("AI-policy parity: " + json.dumps(row, sort_keys=True))
     if not explained:
         print("::warning::AI-policy shadow and direct gate disagree without an explanation",

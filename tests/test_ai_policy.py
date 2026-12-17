@@ -263,6 +263,14 @@ class PublicationTests(Base):
         self.assertTrue(policy_status.parity("ai-valid", "success", "error")[0])
         self.assertFalse(policy_status.parity("ai-valid", "failure", "success")[0])
 
+    def test_parity_row_records_the_exact_snapshot_and_run(self):
+        decision = policy_status.Decision("ordinary", "success", "Not applicable")
+        with patch("builtins.print") as printed:
+            row = policy_status.report_parity(PR, decision, "not-applicable", "No direct decision")
+        logged = json.loads(printed.call_args.args[0].split(": ", 1)[1])
+        self.assertEqual(row, logged)
+        self.assertEqual((row["head"], row["base"], row["run"]), (HEAD, BASE, "123"))
+
     def test_check_never_reads_aggregate_merge_state(self):
         source = Path(policy_status.__file__).read_text()
         for forbidden in ("mergeStateStatus", "mergeable_state", "native_pr(", "merge_candidate("):

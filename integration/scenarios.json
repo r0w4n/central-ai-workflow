@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-13",
+  "updated": "2026-12-17",
   "candidate": {
     "repository": "r0w4n/central-ai-workflow",
     "sha": "f2ad4cb7968b1f3c8f6a9a90ae03ee95745305fa",
@@ -2242,6 +2242,176 @@
         "https://github.com/r0w4n/central-integration/actions/runs/49253445464"
       ],
       "notes": "A separate dispatch defect (undeclared remediation_run_id) was found and fixed as Central #195 before correlation could be observed."
+    },
+    {
+      "id": "INT-CI-009",
+      "area": "continuous-integration",
+      "title": "Shadow AI-policy check publishes a trusted result on every PR class",
+      "purpose": "Prove the advisory shadow publisher covers owner manual, Dependabot/bot, fork and ordinary pull requests, not only AI deliveries.",
+      "preconditions": [
+        "Shadow publisher wired behind the opt-in with AI_POLICY_SHADOW=true",
+        "Publisher checkout pinned to the trusted Central revision",
+        "Open scratch PRs for owner manual, Dependabot/bot, fork and ordinary classes"
+      ],
+      "trigger": "Shadow job runs for each open pull request",
+      "inputs": {
+        "context": "central-ai/ai-policy",
+        "mode": "shadow",
+        "classes": [
+          "owner-manual",
+          "dependabot-bot",
+          "fork",
+          "ordinary"
+        ]
+      },
+      "expected": [
+        "A central-ai/ai-policy status from the trusted creator exists on each exact head",
+        "The latest trusted status matches the classification matrix",
+        "Non-AI classes report success as not applicable",
+        "No repository makes the context required"
+      ],
+      "success": [
+        "100% of the four classes have a trusted status on the exact head",
+        "The recorded state and description match the classification matrix",
+        "No pull request class is skipped or left pending"
+      ],
+      "failure": [
+        "Any class has no status, a status from an untrusted creator, or a status on another head",
+        "The shadow job changes required checks or blocks a merge"
+      ],
+      "evidence": [
+        "Shadow workflow run IDs per class",
+        "Pull request URLs with exact head and base SHAs",
+        "Commit status rows showing context, creator, state and description"
+      ],
+      "cleanup": [
+        "Close scratch pull requests",
+        "Delete scratch branches"
+      ],
+      "status": "blocked",
+      "blocked_by": "The shadow workflow wiring is a protected-path proposal and is not applied, so there is no hosted publisher to observe.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/404"
+    },
+    {
+      "id": "INT-CI-010",
+      "area": "continuous-integration",
+      "title": "Shadow parity report explains every disagreement with the direct gate",
+      "purpose": "Compare the advisory shadow decision with the existing direct executor on AI App pull requests and make every disagreement auditable.",
+      "preconditions": [
+        "Shadow publisher wired behind the opt-in",
+        "At least one AI App pull request evaluated by both policies"
+      ],
+      "trigger": "Shadow job on an AI App pull request",
+      "inputs": {
+        "parity": "shadow decision versus direct engineering/delivery decision"
+      },
+      "expected": [
+        "One JSON parity row per AI App PR includes class, shadow, direct, explained and exact head/base/run",
+        "Known contract differences are explained by a specific reason",
+        "An unexplained disagreement emits a warning and never blocks"
+      ],
+      "success": [
+        "Every disagreement is absent or explained with a specific reason",
+        "Any unexplained disagreement is inspected and recorded as a defect candidate"
+      ],
+      "failure": [
+        "A disagreement is hidden or explained by a generic claim without a reason",
+        "The shadow reads aggregate merge state"
+      ],
+      "evidence": [
+        "Parity JSON rows with run IDs and exact head/base",
+        "Workflow summary table",
+        "Direct gate log for the same head"
+      ],
+      "cleanup": [
+        "Close scratch pull request"
+      ],
+      "status": "blocked",
+      "blocked_by": "No hosted shadow publisher exists until the protected workflow wiring is applied.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/404"
+    },
+    {
+      "id": "INT-SEC-007",
+      "area": "security",
+      "title": "Untrusted same-name status cannot satisfy the shadow check",
+      "purpose": "Show that matching a status context by name is not trusted evidence.",
+      "preconditions": [
+        "Shadow publisher wired behind the opt-in",
+        "A separately controlled workflow or actor can write statuses with the same context name"
+      ],
+      "trigger": "Publish central-ai/ai-policy after an untrusted success exists on the head",
+      "inputs": {
+        "context": "central-ai/ai-policy",
+        "prior_status": "success from an untrusted creator"
+      },
+      "expected": [
+        "The publisher treats only the configured creator as prior evidence",
+        "The untrusted same-name success is ignored and a trusted newer status is published",
+        "Any future required context is source-restricted to the trusted publisher App or workflow"
+      ],
+      "success": [
+        "Status history shows the untrusted row but only the trusted row is accepted evidence",
+        "The trial ruleset accepts only the trusted source"
+      ],
+      "failure": [
+        "An untrusted same-name success satisfies a required check or suppresses trusted publication",
+        "The required context accepts any creator"
+      ],
+      "evidence": [
+        "Status rows with creator logins and SHAs",
+        "Ruleset source-restriction configuration",
+        "Both workflow run IDs"
+      ],
+      "cleanup": [
+        "Remove the trial ruleset requirement",
+        "Close scratch pull request"
+      ],
+      "status": "blocked",
+      "blocked_by": "The shadow wiring and a trial ruleset are not applied, so source restriction cannot be observed hosted.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/404"
+    },
+    {
+      "id": "INT-REV-013",
+      "area": "review",
+      "title": "A valid AI PR passes only with a frozen claim, exact-head review and no hold",
+      "purpose": "Prove the shadow success condition is not satisfied by partial or stale evidence.",
+      "preconditions": [
+        "Shadow publisher wired behind the opt-in",
+        "AI App-authored scratch PR on ai/issue-<n> with a frozen issue claim"
+      ],
+      "trigger": "Review pass, then a hold and a claim mutation on the same PR",
+      "inputs": {
+        "conditions": [
+          "valid frozen claim",
+          "bounded review pass on the exact head",
+          "no hold"
+        ]
+      },
+      "expected": [
+        "Pending while review evidence is missing or stale",
+        "Success only when all three conditions hold on the exact head",
+        "Failure on an owner hold, invalid claim or spoofed evidence"
+      ],
+      "success": [
+        "Pending, success and failure transitions are observed on the same PR with run IDs",
+        "A changed head or non-additive base move returns the result to pending"
+      ],
+      "failure": [
+        "Success is published with any condition missing or stale"
+      ],
+      "evidence": [
+        "Shadow run IDs for each transition",
+        "Exact head and base SHAs",
+        "Frozen claim and review comment IDs",
+        "Hold label or change-request URLs"
+      ],
+      "cleanup": [
+        "Release holds",
+        "Close scratch pull request"
+      ],
+      "status": "blocked",
+      "blocked_by": "No hosted shadow publisher exists until the protected workflow wiring is applied.",
+      "issue": "https://github.com/r0w4n/central-ai-workflow/issues/404"
     }
   ]
 }

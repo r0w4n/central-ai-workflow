@@ -175,7 +175,20 @@ human change request, spoofed same-name context, source pin, opt-in, universal
 discovery and parity explanations), plus the existing native-status and
 reconciliation tests.
 
-Not yet run: the hosted classification matrix with run IDs and exact SHAs,
-hosted spoofing proof, and hosted parity. They require the protected workflow
-wiring above and a real repository event stream; local mocks do not prove event
-delivery or status source restriction.
+### Hosted validation record (#404)
+
+No hosted result is claimed. The four required scenarios are recorded in the
+hosted integration catalogue and remain `blocked` until the protected workflow
+wiring above is applied and a real event stream can be observed.
+
+| Scenario | Catalogue | Hosted status | Evidence to record when run |
+| --- | --- | --- | --- |
+| Trusted applicability result for owner manual, Dependabot/bot, fork and ordinary PRs | `INT-CI-009` | blocked: no hosted publisher | Run ID per class, exact head/base, status creator/state/description |
+| Parity against the direct gate with every disagreement explained | `INT-CI-010` | blocked: no hosted publisher | Parity JSON rows (now carrying `head`, `base` and `run`), direct-gate log |
+| Untrusted same-name context cannot satisfy the check | `INT-SEC-007` | blocked: wiring and trial ruleset absent | Status history with creators, ruleset source restriction, both run IDs |
+| Valid AI PR passes only with a frozen claim, exact-head review and no hold | `INT-REV-013` | blocked: no hosted publisher | Run IDs for pending/success/failure transitions, claim and review IDs, hold evidence |
+
+Local mocks do not prove event delivery or status source restriction. Until the
+hosted rows carry GitHub evidence links, #360's capability cannot be declared
+complete: no scenario has a hosted pass, and the shadow remains advisory with
+no required-check change.
