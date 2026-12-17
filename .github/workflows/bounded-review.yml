@@ -332,6 +332,7 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
           # Owner-controlled cutover flags (repository variables).
           NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
           DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
@@ -479,6 +480,7 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
           # Owner-controlled cutover flags (repository variables).
           NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
           DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
@@ -534,6 +536,7 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AUTO_MERGE_ENABLED: ${{ inputs.auto_merge }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
           # Owner-controlled cutover flags (repository variables).
           NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
           DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
