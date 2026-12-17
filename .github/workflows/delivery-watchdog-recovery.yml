@@ -47,9 +47,11 @@ permissions:
   checks: read
   actions: write
 concurrency:
+  # Each pass rescans live state, so a queued pass adds no information:
+  # coalesce redundant triggers instead of accumulating a recovery storm.
   group: delivery-watchdog-writes-${{ github.repository }}
   cancel-in-progress: false
-  queue: max
+  queue: single
 jobs:
   recover:
     runs-on: ubuntu-latest

@@ -1,0 +1,307 @@
+"""Universal AI-policy shadow check: classification, review validity, parity."""
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import policy_status
+
+HEAD, BASE, OLD_BASE, POLICY = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+APP = "central-ai-publisher[bot]"
+ISSUE = {"number": 3, "state": "open", "user": {"login": "r0w4n", "type": "User"}, "labels": []}
+PR = {"number": 42, "state": "open", "merged": False, "draft": False,
+      "head": {"sha": HEAD, "ref": "feature/ordinary", "repo": {"full_name": "example/repo"}},
+      "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "example/repo"}},
+      "user": {"login": "developer", "type": "User"}, "body": "", "labels": []}
+AI_PR = {**PR, "head": {**PR["head"], "ref": "ai/issue-3"},
+         "user": {"login": APP, "type": "Bot"},
+         "body": "<!-- central-ai-generated-pr -->\n<!-- central-ai-issue-claim id=11 sha256="
+                 + "e" * 64 + " -->\n\nCloses #3"}
+ENV = {"GITHUB_REPOSITORY": "example/repo", "AUTOMATION_PR_AUTHOR": APP,
+       "APPROVED_BASE": "main", "PR_NUMBER": "42", "CENTRAL_SHA": POLICY,
+       "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "123",
+       "GITHUB_WORKFLOW_SHA": POLICY, "AI_POLICY_SHADOW": "true"}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assess(self, p, comments=None):
+        return policy_status.assess(p, comments=[] if comments is None else comments,
+                                    repository=ENV["GITHUB_REPOSITORY"], expected_app=APP)
+
+
+class ClassificationTests(Base):
+    def test_ordinary_owner_and_third_party_prs_are_not_applicable(self):
+        for p, kind in (
+                (PR, "ordinary"),
+                ({**PR, "user": {"login": "r0w4n", "type": "User"}}, "ordinary"),
+                ({**PR, "user": {"login": "dependabot[bot]", "type": "Bot"},
+                  "head": {**PR["head"], "ref": "dependabot/npm/thing"}}, "bot")):
+            with self.subTest(kind=kind):
+                decision = self.assess(p)
+                self.assertEqual((decision.kind, decision.state), (kind, "success"))
+                self.assertIn("Not applicable", decision.description)
+
+    def test_ordinary_fork_passes_but_ai_provenance_on_a_fork_fails_closed(self):
+        fork = {**PR, "head": {**PR["head"], "repo": {"full_name": "other/repo"}}}
+        self.assertEqual(self.assess(fork).kind, "fork")
+        self.assertEqual(self.assess(fork).state, "success")
+        claimed = {**fork, "head": {**fork["head"], "ref": "ai/issue-3"}}
+        self.assertEqual((self.assess(claimed).kind, self.assess(claimed).state),
+                         ("ai-fork-provenance", "failure"))
+
+    def test_ai_looking_provenance_without_the_trusted_app_fails_closed(self):
+        for p, kind in (
+                ({**PR, "head": {**PR["head"], "ref": "ai/issue-3"}}, "ai-branch-non-app"),
+                ({**PR, "body": "<!-- central-ai-issue-claim id=11 sha256=" + "e" * 64 + " -->"},
+                 "ai-spoofed-marker"),
+                ({**PR, "body": "<!-- central-ai-generated-pr -->"}, "ai-spoofed-marker")):
+            with self.subTest(kind=kind):
+                decision = self.assess(p)
+                self.assertEqual((decision.kind, decision.state), (kind, "failure"))
+
+    def test_app_pr_without_a_claim_or_on_another_branch_fails_closed(self):
+        for p, kind in (
+                ({**AI_PR, "body": "<!-- central-ai-generated-pr -->\n\nCloses #3"},
+                 "ai-legacy-no-claim"),
+                ({**AI_PR, "body": ""}, "ai-app-no-claim"),
+                ({**AI_PR, "head": {**AI_PR["head"], "ref": "feature/other"}},
+                 "ai-app-other-branch"),
+                ({**AI_PR, "body": "<!-- central-ai-issue-claim broken -->"}, "ai-invalid-claim")):
+            with self.subTest(kind=kind):
+                decision = self.assess(p)
+                self.assertEqual((decision.kind, decision.state), (kind, "failure"))
+
+    def test_valid_claim_requires_trusted_frozen_issue(self):
+        with patch.object(policy_status.review, "api", return_value=ISSUE), \
+             patch.object(policy_status.issue_contract, "load",
+                          side_effect=ValueError("Issue claim content changed")):
+            self.assertEqual(self.assess(AI_PR).kind, "ai-invalid-claim")
+        with patch.object(policy_status.review, "api", return_value=ISSUE), \
+             patch.object(policy_status.issue_contract, "load",
+                          return_value=({"author": "attacker"}, "e" * 64)):
+            self.assertEqual(self.assess(AI_PR).kind, "ai-invalid-claim")
+
+    def test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold(self):
+        with patch.object(policy_status.review, "api", return_value=ISSUE), \
+             patch.object(policy_status.issue_contract, "load",
+                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+             patch.object(policy_status, "review_pass",
+                          return_value=("pending", "Awaiting review", None)):
+            self.assertEqual(self.assess(AI_PR).state, "pending")
+        with patch.object(policy_status.review, "api", return_value=ISSUE), \
+             patch.object(policy_status.issue_contract, "load",
+                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+             patch.object(policy_status, "review_pass",
+                          return_value=("pass", "Review passed", {"claim": "11"})), \
+             patch.object(policy_status, "holds", return_value=[]):
+            decision = self.assess(AI_PR)
+            self.assertEqual((decision.kind, decision.state), ("ai-valid", "success"))
+        with patch.object(policy_status.review, "api", return_value=ISSUE), \
+             patch.object(policy_status.issue_contract, "load",
+                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+             patch.object(policy_status, "review_pass",
+                          return_value=("pass", "Review passed", {"claim": "11"})), \
+             patch.object(policy_status, "holds", return_value=["ai-no-merge label on linked issue"]):
+            decision = self.assess(AI_PR)
+            self.assertEqual((decision.kind, decision.state), ("ai-valid", "failure"))
+
+
+class ReviewValidityTests(Base):
+    def test_base_drift_is_tolerated_only_when_the_base_only_advanced(self):
+        for state, expected in (("ahead", True), ("identical", True), ("diverged", False),
+                                 ("behind", False)):
+            with self.subTest(state=state), \
+                 patch.object(policy_status.review, "api", return_value={"status": state}):
+                self.assertEqual(policy_status.base_contains(OLD_BASE, BASE), expected)
+        with patch.object(policy_status.review, "api") as api:
+            self.assertTrue(policy_status.base_contains(BASE, BASE))
+            api.assert_not_called()
+
+    def test_head_bound_review_survives_base_advance_but_not_divergence(self):
+        record = {"head": HEAD, "base": OLD_BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.review, "review_context", return_value={}), \
+             patch.object(policy_status.review, "context_digest", return_value="f" * 64), \
+             patch.object(policy_status.assessments, "latest", return_value={"id": 1}), \
+             patch.object(policy_status.assessments, "passing_state", return_value="current"):
+            self.assertEqual(policy_status.review_pass(PR, [], ISSUE)[0], "pass")
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=False):
+            self.assertEqual(policy_status.review_pass(PR, [], ISSUE)[0], "pending")
+
+    def test_newer_changes_required_claim_supersedes_an_older_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        newer = {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                 "body": "<!-- central-ai-advisory-review comment=1 -->\n"
+                         "### Independent AI review: changes_required"}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.assessments, "latest") as latest:
+            decision = policy_status.review_pass(PR, [newer], ISSUE)
+            self.assertEqual(decision[0], "pending")
+            self.assertIn("superseded", decision[1])
+            latest.assert_not_called()
+
+    def test_newer_non_passing_chain_status_supersedes_an_older_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        newer = {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                 "body": "<!-- central-ai-chain-status run=8 -->\n"
+                         "### Bounded AI review: escalated to human"}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True):
+            self.assertEqual(policy_status.review_pass(PR, [newer], ISSUE)[0], "pending")
+
+    def test_changed_owner_context_invalidates_a_pass(self):
+        record = {"head": HEAD, "base": BASE, "claim": "11", "request": "1", "comment": 20,
+                  "digest": "f" * 64}
+        with patch.object(policy_status, "handover_records", return_value=[record]), \
+             patch.object(policy_status, "base_contains", return_value=True), \
+             patch.object(policy_status.review, "review_context", return_value={}), \
+             patch.object(policy_status.review, "context_digest", return_value="0" * 64), \
+             patch.object(policy_status.assessments, "latest") as latest:
+            decision = policy_status.review_pass(PR, [], ISSUE)
+            self.assertEqual(decision[0], "pending")
+            self.assertIn("changed since review", decision[1])
+            latest.assert_not_called()
+
+    def test_holds_include_draft_owner_hold_and_labels(self):
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=True), \
+             patch.object(policy_status, "human_veto", return_value=False):
+            reasons = policy_status.holds({**PR, "draft": True},
+                                          {**ISSUE, "labels": [{"name": "ai-no-merge"}]})
+        self.assertEqual(len(reasons), 3)
+
+    def test_holds_include_an_outstanding_human_change_request(self):
+        rows = [{"id": 1, "user": {"login": "r0w4n", "type": "User"},
+                 "state": "CHANGES_REQUESTED"},
+                {"id": 2, "user": {"login": "r0w4n", "type": "User"}, "state": "APPROVED"}]
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status.review, "pages", return_value=[rows[:1]]):
+            self.assertIn("outstanding human change request", policy_status.holds(PR, ISSUE))
+        # A later approval by the same owner clears the outstanding change request.
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status.review, "pages", return_value=[rows]):
+            self.assertNotIn("outstanding human change request", policy_status.holds(PR, ISSUE))
+
+    def test_changed_head_is_not_covered_by_an_older_handover(self):
+        comment = {"id": 9, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                   "created_at": "a", "updated_at": "a",
+                   "body": "<!-- central-ai-chain-status run=7 -->\n"
+                           f"<!-- central-ai-handover-pending head={HEAD} base={BASE} request=1 "
+                           "claim=2 round=1 digest=" + "f" * 64 + " -->"}
+        self.assertEqual(len(policy_status.handover_records(PR, [comment])), 1)
+        moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
+        self.assertEqual(policy_status.handover_records(moved, [comment]), [])
+
+
+class PublicationTests(Base):
+    def test_untrusted_same_name_context_never_satisfies_the_check(self):
+        untrusted = {"context": policy_status.CONTEXT, "state": "success", "description": "Passed",
+                     "creator": {"login": "attacker"}}
+        with patch.object(policy_status.review, "pages", return_value=[[untrusted]]), \
+             patch.object(policy_status.review, "gh") as post:
+            self.assertTrue(policy_status.publish(HEAD, "success", "Passed"))
+            self.assertIn("context=" + policy_status.CONTEXT, post.call_args.args)
+        trusted = {**untrusted, "creator": {"login": "github-actions[bot]"}}
+        with patch.object(policy_status.review, "pages", return_value=[[trusted]]), \
+             patch.object(policy_status.review, "gh") as post:
+            self.assertFalse(policy_status.publish(HEAD, "success", "Passed"))
+            post.assert_not_called()
+        with patch.object(policy_status.review, "pages", return_value=[[untrusted, trusted]]), \
+             patch.object(policy_status.review, "gh") as post:
+            self.assertTrue(policy_status.publish(HEAD, "success", "Passed"))
+            self.assertIn("context=" + policy_status.CONTEXT, post.call_args.args)
+
+    def test_source_pin_rejects_a_candidate_revision(self):
+        self.assertEqual(policy_status.verify_source(ENV), POLICY)
+        with self.assertRaisesRegex(ValueError, "trusted Central revision"):
+            policy_status.verify_source({**ENV, "GITHUB_WORKFLOW_SHA": "e" * 40})
+        with self.assertRaisesRegex(ValueError, "trusted Central revision"):
+            policy_status.verify_source({**ENV, "CENTRAL_SHA": "main"})
+
+    def test_shadow_is_opt_in(self):
+        self.assertFalse(policy_status.shadow_enabled({}))
+        self.assertTrue(policy_status.shadow_enabled({"AI_POLICY_SHADOW": "true"}))
+        with patch.dict(os.environ, {"AI_POLICY_SHADOW": "false"}), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertIsNone(policy_status.one(PR))
+            publish.assert_not_called()
+
+    def test_discovery_covers_every_open_pr_class(self):
+        rows = [PR,
+                {**PR, "number": 43, "user": {"login": "dependabot[bot]", "type": "Bot"}},
+                {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/repo"}}}]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "output"
+            with patch.object(policy_status.review, "pages", return_value=[rows]), \
+                 patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                policy_status.discover()
+            self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), [42, 43, 44])
+
+    def test_parity_explains_known_disagreements_and_flags_unknown(self):
+        self.assertTrue(policy_status.parity("ordinary", "success", "success")[0])
+        self.assertTrue(policy_status.parity("ordinary", "success", "not-applicable")[0])
+        self.assertTrue(policy_status.parity("ai-valid", "pending", "failure")[0])
+        self.assertTrue(policy_status.parity("ai-valid", "failure", "pending")[0])
+        self.assertTrue(policy_status.parity("ai-valid", "success", "pending")[0])
+        self.assertTrue(policy_status.parity("ai-valid", "success", "error")[0])
+        self.assertFalse(policy_status.parity("ai-valid", "failure", "success")[0])
+
+    def test_check_never_reads_aggregate_merge_state(self):
+        source = Path(policy_status.__file__).read_text()
+        for forbidden in ("mergeStateStatus", "mergeable_state", "native_pr(", "merge_candidate("):
+            self.assertNotIn(forbidden, source)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def job(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+    end = next((j for j in range(start + 1, len(lines))
+                if re.match(r"^  [A-Za-z0-9_-]+:$", lines[j])), len(lines))
+    return "\n".join(lines[start:end])
+
+
+class ShadowWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+
+    def test_shadow_publisher_is_opt_in_and_advisory_only(self):
+        self.assertIn("      publish_ai_policy_shadow:\n", self.reusable)
+        shadow = job(self.reusable, "ai_policy_shadow")
+        self.assertIn("statuses: write", shadow)
+        self.assertNotIn("contents: write", shadow)
+        self.assertNotIn("pull-requests: write", shadow)
+        self.assertIn("AI_POLICY_SHADOW: 'true'", shadow)
+        self.assertIn("policy_status.py publish", shadow)
+        self.assertIn('test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"', shadow)
+        discover = job(self.reusable, "discover_policy_shadow")
+        self.assertIn("if: inputs.publish_ai_policy_shadow", discover)
+        self.assertIn("policy_status.py discover", discover)
+
+    def test_central_enables_the_shadow_but_it_stays_advisory(self):
+        self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
+
+
+if __name__ == "__main__":
+    unittest.main()

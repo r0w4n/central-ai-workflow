@@ -198,7 +198,9 @@ fork/author/provenance rejection, API outage and wrong-ref refusal. Existing
 tests cover reservation replay, immutable origin and stale publication/handoff.
 
 These are **not live end-to-end evidence**. The manual PR #197 recovery and a
-successful test dispatch must not be reported as automatic acceptance.
+successful test dispatch must not be reported as automatic acceptance. Hosted
+recovery evidence for delivery liveness is recorded in
+[docs/delivery-liveness-validation.md](docs/delivery-liveness-validation.md).
 
 Release order:
 
