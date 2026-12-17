@@ -96,3 +96,14 @@ whereas a defect needs a code correction.
 - `auto_merge` stays false until the hosted trust and release gates are proven.
 
 No criterion above is upgraded on the strength of local tests alone.
+
+## Native auto-merge migration programme (2026-12-17)
+
+Stages 1-5 of #356 were delivered and closed (#358 #359 #360 #361 #362), and their
+hosted operational criteria are tracked separately rather than being declared
+complete: #341 #371 #375 #377 #379 #404 #406. Stage 6 (#363) requires the owner's
+`ACK-B`/`ACK-C` cutover acknowledgements on #357.
+
+The advisory `central-ai/ai-policy` shadow context is now published hosted on
+pull-request heads (verified on #304's head) after its publisher was wired behind
+an opt-in; it is not a required check.
