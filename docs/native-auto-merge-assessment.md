@@ -86,7 +86,9 @@ Two advisory statuses remain useful while the direct gate is authoritative:
 engineering can pass when an owner-declared manual acceptance blocks
 unattended delivery. A future required gate may consolidate them into one
 universal AI-policy context; it must not require both without proving ordinary
-PR coverage and trusted source isolation.
+PR coverage and trusted source isolation. The Stage 3 shadow classification
+matrix and the head-bound, base-drift-tolerant review-validity definition are
+recorded in [ai-policy-check.md](ai-policy-check.md).
 
 ## Approved contract boundary and next change
 
