@@ -148,10 +148,12 @@ class ArmerTests(unittest.TestCase):
         with patch.object(auto_merge.review, "pr", return_value=PR), \
                 patch.object(auto_merge, "snapshot", return_value=eligible()), \
                 patch.object(auto_merge, "native", side_effect=[before, after]), \
-                patch.object(auto_merge, "record_arm"), \
+                patch.object(auto_merge, "record_arm") as record, \
                 patch.object(auto_merge, "app_api", return_value={}):
             with self.assertRaisesRegex(ValueError, "not confirmed"):
                 auto_merge.arm(HEAD, BASE)
+            # The durable record exists even though confirmation failed.
+            record.assert_called_once()
 
 
 class InvalidationTests(unittest.TestCase):
@@ -327,6 +329,23 @@ class HandoverIntegrationTests(unittest.TestCase):
                     patch.object(auto_merge, "arm") as arm:
                 handover.arm_native_auto_merge(HEAD, BASE, merge_flag, manual)
                 arm.assert_not_called()
+
+    def test_hold_disarms_a_previously_armed_native_auto_merge(self):
+        armed_current = {"autoMergeRequest": {"mergeMethod": "SQUASH"}, "id": "PR_node"}
+        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+                patch.object(handover.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "native", return_value=armed_current), \
+                patch.object(auto_merge, "disarm") as disarm:
+            handover.ensure_native_auto_merge_disarmed("manual-acceptance")
+            disarm.assert_called_once_with(PR, armed_current, "manual-acceptance")
+
+    def test_hold_does_not_disarm_when_nothing_is_armed(self):
+        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+                patch.object(handover.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "native", return_value={"autoMergeRequest": None}), \
+                patch.object(auto_merge, "disarm") as disarm:
+            handover.ensure_native_auto_merge_disarmed("manual-acceptance")
+            disarm.assert_not_called()
 
     def test_hook_never_raises_from_a_policy_decline(self):
         with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \

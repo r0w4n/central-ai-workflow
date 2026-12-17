@@ -89,6 +89,24 @@ def recover():
         handover()
 
 
+def ensure_native_auto_merge_disarmed(reason):
+    """A hold must never inherit a previously armed native auto-merge.
+
+    Arming is dormant unless enabled, but when it is enabled an earlier run
+    may have armed the PR. A later manual acceptance or merge=0 handover has to
+    remove that arming before the PR can be marked ready, or GitHub could merge
+    immediately and bypass the owner gate.
+    """
+    if os.environ.get("NATIVE_AUTO_MERGE_ENABLED") != "true":
+        return
+    import auto_merge
+    p = review.pr()
+    current = auto_merge.native(p)
+    if current.get("autoMergeRequest"):
+        auto_merge.disarm(p, current, reason)
+        print(f"Disarmed native auto-merge: {reason}")
+
+
 def arm_native_auto_merge(sha, base, auto_merge_flag, manual_acceptance):
     """Dormant Stage 4 hook; the direct merge executor remains authoritative."""
     if auto_merge_flag != "1" or manual_acceptance:
@@ -162,6 +180,9 @@ def handover():
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
                    "Required checks changed after final review")
     review.require(review.same_snapshot(review.pr(), sha, base), "PR changed before handover")
+    if manual_acceptance or auto_merge == "0":
+        ensure_native_auto_merge_disarmed(
+            "manual-acceptance" if manual_acceptance else "merge-not-authorised")
     if not p.get("draft"):
         print("PR is already ready for human review")
         return

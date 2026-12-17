@@ -375,13 +375,16 @@ def arm(expected_head=None, expected_base=None):
     result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
                      "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
     review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
+    # Write the durable trusted record immediately: a later read failure must
+    # never leave the PR armed without evidence of who armed it and for what
+    # snapshot. Confirmation below is still mandatory and can still fail.
+    record_arm(state)
     after = native(p)
     request = after.get("autoMergeRequest") or {}
     review.require(request.get("mergeMethod") == MERGE_METHOD
                    and after.get("headRefOid") == state["head"]
                    and after.get("baseRefOid") == state["base"],
                    "Auto-merge arming was not confirmed on the expected head")
-    record_arm(state)
     print(f"Armed squash auto-merge for {state['head']} on base {state['base']}")
     return state["head"]
 
