@@ -352,5 +352,11 @@ class ChainTests(unittest.TestCase):
         self.assertIn("needs.revise2.outputs.revision_head", workflow)
         self.assertIn("needs.review3.outputs.decision", workflow)
 
+    def test_cutover_flags_reach_the_trusted_merge_from_variables(self):
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
