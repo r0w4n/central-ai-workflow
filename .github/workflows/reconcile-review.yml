@@ -30,6 +30,10 @@ on:
         description: Release completion policy for closure and merge recovery (merge or deployment)
         type: string
         default: ''
+      publish_ai_policy_shadow:
+        description: Publish the advisory AI-policy shadow status on every open PR
+        type: boolean
+        default: false
     secrets:
       APP_ID:
         required: false
@@ -291,6 +295,66 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/reconcile.py reconcile-status
+  discover_policy_shadow:
+    if: inputs.publish_ai_policy_shadow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: discover
+        name: Discover every open pull request for shadow coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 automation/scripts/adversarial-review/policy_status.py discover
+  ai_policy_shadow:
+    needs: discover_policy_shadow
+    if: needs.discover_policy_shadow.outputs.prs != '' && needs.discover_policy_shadow.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pr: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      # Advisory status only: the shadow never merges or approves.
+      statuses: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Publish the advisory AI-policy shadow status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          AI_POLICY_SHADOW: 'true'
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/policy_status.py publish
   reconcile:
     if: >-
       github.event_name == 'schedule' ||

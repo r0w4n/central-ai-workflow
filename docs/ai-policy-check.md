@@ -131,17 +131,17 @@ parity adapter calls only the existing AI-policy functions; it does not query
 ## Opt-in and protected wiring
 
 Merging this policy to Central `main` must not silently change every consumer
-surface. The future reusable-workflow job must therefore be gated by an opt-in
-input (proposed: `publish_ai_policy_shadow`, default `false`) and its caller
-must grant only the status permission it needs. `AI_POLICY_SHADOW=true` is a
-second guard: without it the publisher is a no-op.
+surface. The reusable reconciliation job is therefore gated by the opt-in input
+`publish_ai_policy_shadow` (default `false`), and its caller grants only the
+`statuses: write` permission it needs. `AI_POLICY_SHADOW=true` is a second
+guard: without it the publisher is a no-op. Central's own reconciliation caller
+enables the opt-in; other consumers keep the default off.
 
-Workflow wiring under `.github/` is a protected path. It follows the
-protected-proposal route established by #319/#351: propose the exact workflow
-change, obtain owner approval for that exact revision, then apply it through the
-trusted path. This change intentionally adds no workflow, permission, ruleset or
-consumer interface. The `central-ai/ai-policy` context is not required by any
-repository.
+The wiring followed the protected-change route: the exact workflow change was
+made by the authorised maintenance agent on protected `main`. The
+`central-ai/ai-policy` context is advisory and is not required by any
+repository. Before it can become required (ACK-B), hosted proof of source
+restriction to the trusted publisher is still mandatory.
 
 ### Source restriction
 
