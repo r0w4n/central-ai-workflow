@@ -105,6 +105,7 @@ class DecisionOwnership(unittest.TestCase):
         self.assertIn("workflow_dispatch:", recovery)
         self.assertIn("max_writes", recovery)
         self.assertIn("dispatch_workflow", recovery)
+        self.assertIn("implement=central-ai-task.yml,reconcile=central-ai-review.yml", recovery)
         watchdog = self.sources["scripts/adversarial-review/watchdog.py"]
         self.assertIn('args.mode == "recover" and args.confirm', watchdog)
 
