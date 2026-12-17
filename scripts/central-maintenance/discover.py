@@ -27,6 +27,10 @@ MARKER = re.compile(
 ALERT_MARKER = "<!-- central-ai-maintenance-alert v=1 source=delivery-watchdog -->"
 ALERT_TITLE = "Delivery liveness: actionable obligations"
 SOURCE = "delivery-watchdog"
+# The discovery workflow writes with the repository's GitHub Actions token, so
+# the only issue it may adopt as the rolling alert is one this automation
+# identity authored. A marker quoted into a foreign issue is not authority.
+TRUSTED_AUTHOR = "github-actions[bot]"
 ACTIONABLE = ("unacknowledged", "orphaned", "stalled", "escalated")
 # A state that is neither actionable nor verified. Unknown is not health.
 UNRESOLVED = ACTIONABLE + ("unknown",)
@@ -150,12 +154,22 @@ def existing(repository, runner):
 
 
 def alert_issue(repository, runner):
+    """The open rolling alert, if this automation identity owns it.
+
+    Only an issue authored by the trusted identity, titled as the alert and
+    starting with the exact marker is adopted. Anyone can quote the public
+    marker into their own issue; that must neither hijack nor suppress the
+    canonical alert.
+    """
     query = quote(f"repo:{repository} is:open central-ai-maintenance-alert in:body")
     found = json.loads(runner(["api", f"search/issues?q={query}&per_page=100"]) or "null")
     for item in (found or {}).get("items") or []:
         if item.get("pull_request"):
             continue
-        if ALERT_MARKER in (item.get("body") or ""):
+        author = (item.get("user") or {}).get("login")
+        body = item.get("body") or ""
+        if (author == TRUSTED_AUTHOR and item.get("title") == ALERT_TITLE
+                and (body.splitlines() or [""])[0] == ALERT_MARKER):
             return item.get("number")
     return None
 

@@ -117,6 +117,33 @@ class Discovery(unittest.TestCase):
             ]})
         self.assertEqual(discover.existing(REPO, runner), {"a" * 64: [5]})
 
+    def test_alert_issue_ignores_a_foreign_issue_with_the_marker(self):
+        def runner(args):
+            self.assertIn("search/issues", args[1])
+            return json.dumps({"items": [
+                {"number": 9, "title": discover.ALERT_TITLE,
+                 "user": {"login": "someone"}, "body": discover.ALERT_MARKER}]})
+        self.assertIsNone(discover.alert_issue(REPO, runner))
+
+    def test_alert_issue_adopts_only_the_trusted_alert(self):
+        def runner(args):
+            self.assertIn("search/issues", args[1])
+            return json.dumps({"items": [
+                {"number": 9, "title": discover.ALERT_TITLE,
+                 "user": {"login": "someone"}, "body": discover.ALERT_MARKER},
+                {"number": 10, "title": "unrelated",
+                 "user": {"login": discover.TRUSTED_AUTHOR}, "body": discover.ALERT_MARKER},
+                {"number": 11, "title": discover.ALERT_TITLE,
+                 "user": {"login": discover.TRUSTED_AUTHOR},
+                 "body": "quoted:\n" + discover.ALERT_MARKER},
+                {"number": 12, "pull_request": True, "title": discover.ALERT_TITLE,
+                 "user": {"login": discover.TRUSTED_AUTHOR}, "body": discover.ALERT_MARKER},
+                {"number": 13, "title": discover.ALERT_TITLE,
+                 "user": {"login": discover.TRUSTED_AUTHOR},
+                 "body": discover.ALERT_MARKER + "\n\n## Delivery liveness alert"},
+            ]})
+        self.assertEqual(discover.alert_issue(REPO, runner), 13)
+
     def test_open_reports_reads_the_obligation_identity(self):
         def runner(args):
             return json.dumps({"items": [
