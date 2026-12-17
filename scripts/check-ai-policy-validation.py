@@ -32,7 +32,9 @@ REQUIRED_SCENARIOS = (
     "ARM-WHEN-GREEN",
     "ARM-WHILE-PENDING",
 )
-ARM_SCENARIOS = ("ARM-WHEN-GREEN", "ARM-WHILE-PENDING")
+ARM_SCENARIOS = ("ARM-WHEN-GREEN", "ARM-WHILE-PENDING", "S5-ARM-01", "S5-ARM-02")
+ARM_NO_MERGE_SCENARIOS = ("S5-ARM-03", "S5-ARM-04")
+ARM_MERGE_FIELDS = ("merge_sha", "merge_count", "branch_deleted", "issue_closed_once")
 # Every row of the Stage 5 catalogue in the document, plus the rollback drill.
 CATALOGUE_SCENARIOS = (
     "S5-CLS-01", "S5-CLS-02", "S5-CLS-03", "S5-CLS-04",
@@ -177,6 +179,13 @@ def scenario_errors(row, record, seen):
             errors.append(f"{where}: passed requires exactly one merge evidence row, "
                           "total merge_count 1, one distinct merge sha, branch "
                           "deletion and exactly-once issue closure")
+    if identifier in ARM_NO_MERGE_SCENARIOS:
+        contaminated = [index for index, evidence in enumerate(rows)
+                        if isinstance(evidence, dict)
+                        and any(field in evidence for field in ARM_MERGE_FIELDS)]
+        if contaminated:
+            errors.append(f"{where}: a passed no-merge scenario must not record "
+                          f"merge evidence (rows {contaminated})")
     return errors
 
 

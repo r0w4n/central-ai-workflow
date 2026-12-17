@@ -76,6 +76,13 @@ from this offline implementation snapshot, so every scenario remains
 `not-run`. Evidence is sequenced against the live cutover regime (ai-policy
 required, the direct executor retired), not the pre-cutover path.
 
+Merging this record does not complete the acceptance criteria and must not
+close #406: the tracking issue stays open until `capability_complete` is
+supported by hosted evidence or the owner records accepted limitations. The
+`Closes #406` footer is emitted by the trusted publisher, so keeping the issue
+open is a merge-time owner or maintainer action, not something this record can
+enforce.
+
 <!-- native-auto-merge-stage-5-validation:start -->
 ```json
 {
@@ -111,7 +118,7 @@ required, the direct executor retired), not the pre-cutover path.
     "next_action": "List every recorded disagreement with its exact inputs and an explanation, or raise a defect."
   },
   "capability_complete": false,
-  "outcome": "Not complete: #362's capability cannot be declared operationally validated without hosted evidence on the isolated canary.",
+  "outcome": "Not complete: #362's capability cannot be declared operationally validated without hosted evidence on the isolated canary. #406 stays open until this record supports capability_complete or the owner records accepted limitations.",
   "scenarios": [
     {
       "id": "POLICY-OWNER-MANUAL",

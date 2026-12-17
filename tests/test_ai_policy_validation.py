@@ -107,6 +107,39 @@ class RecordTests(unittest.TestCase):
         errors = check.validate(self.record)
         self.assertTrue(any("one distinct merge sha" in e for e in errors), errors)
 
+    def test_a_catalogue_arm_pass_needs_exactly_once_merge_evidence(self):
+        for identifier in ("S5-ARM-01", "S5-ARM-02"):
+            with self.subTest(identifier=identifier):
+                row = scenario(self.record, identifier)
+                row["status"] = "passed"
+                row["evidence"] = [dict(EVIDENCE)]
+                errors = check.validate(self.record)
+                self.assertTrue(any("exactly-once issue closure" in e for e in errors),
+                                errors)
+                row["evidence"] = [{**EVIDENCE, "merge_sha": "e" * 40,
+                                    "merge_count": 1, "branch_deleted": True,
+                                    "issue_closed_once": True}]
+                self.assertEqual(check.validate(self.record), [])
+                row["status"] = "not-run"
+                row["evidence"] = []
+
+    def test_a_passed_no_merge_arm_scenario_rejects_merge_evidence(self):
+        for identifier in ("S5-ARM-03", "S5-ARM-04"):
+            with self.subTest(identifier=identifier):
+                row = scenario(self.record, identifier)
+                row["status"] = "passed"
+                row["evidence"] = [dict(EVIDENCE)]
+                self.assertEqual(check.validate(self.record), [])
+                for field, value in (("merge_sha", "e" * 40), ("merge_count", 1),
+                                     ("branch_deleted", True),
+                                     ("issue_closed_once", True)):
+                    row["evidence"] = [{**EVIDENCE, field: value}]
+                    errors = check.validate(self.record)
+                    self.assertTrue(any("must not record merge evidence" in e
+                                        for e in errors), (field, errors))
+                row["status"] = "not-run"
+                row["evidence"] = []
+
     def test_a_passed_scenario_needs_the_canary_ruleset_and_window(self):
         self.passed("POLICY-ORDINARY")
         self.record["candidate"]["ruleset"] = None
