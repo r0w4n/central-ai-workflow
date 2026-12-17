@@ -47,7 +47,7 @@ def obligation_findings(report):
     for obligation in report.get("obligations") or []:
         state = obligation.get("state")
         identity = obligation.get("id")
-        if state not in ACTIONABLE or not isinstance(identity, str) or not identity:
+        if state not in UNRESOLVED or not isinstance(identity, str) or not identity:
             continue
         blocker = obligation.get("blocker") or {}
         evidence = [url for url in blocker.get("evidence") or []
@@ -167,7 +167,20 @@ def obligation_states(report):
 
 
 def report_is_degraded(report):
-    return bool([item for item in report.get("unknowns") or [] if isinstance(item, str)])
+    """A report is degraded when any observation or obligation is unknown.
+
+    The watchdog's own summary sets ``degraded`` for both unreadable
+    observations and obligations whose state is ``unknown``, and it may emit
+    such obligations with an empty ``unknowns`` list. Unknown is not health, so
+    every one of those signals keeps absence from counting as resolution.
+    """
+    summary = report.get("summary")
+    if isinstance(summary, dict) and summary.get("degraded"):
+        return True
+    if any(isinstance(item, str) for item in report.get("unknowns") or []):
+        return True
+    return any(isinstance(row, dict) and row.get("state") == "unknown"
+               for row in report.get("obligations") or [])
 
 
 def resolutions(report, records):

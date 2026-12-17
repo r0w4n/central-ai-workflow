@@ -70,6 +70,26 @@ class Discovery(unittest.TestCase):
         self.assertEqual(discover.alert_plan([], 5)["action"], "close")
         self.assertEqual(discover.alert_plan([], None)["action"], "none")
 
+    def test_unknown_obligation_is_surfaced_and_keeps_the_alert_open(self):
+        # The watchdog can emit an unknown obligation with an empty unknowns
+        # list; unknown is not health, so the alert must not close.
+        rows = discover.findings(report([obligation("pr:x:1", "unknown")]))
+        self.assertEqual([row["identity"] for row in rows], ["pr:x:1"])
+        self.assertEqual(rows[0]["state"], "unknown")
+        self.assertNotEqual(discover.alert_plan(rows, 5)["action"], "close")
+
+    def test_unknown_obligation_prevents_retiring_legacy_reports(self):
+        records = [{"number": 3, "identity": "pr:x:1"},
+                   {"number": 4, "identity": "pr:x:2"},
+                   {"number": 5, "identity": "watchdog-observation"}]
+        report_with_unknown = report([obligation("pr:x:1", "unknown")])
+        self.assertTrue(discover.report_is_degraded(report_with_unknown))
+        self.assertEqual(discover.resolutions(report_with_unknown, records), [])
+        # The watchdog's own summary is authoritative when present.
+        summarised = {**report(), "summary": {"degraded": True}}
+        self.assertTrue(discover.report_is_degraded(summarised))
+        self.assertEqual(discover.resolutions(summarised, records), [])
+
     def test_resolutions_require_verified_resolution(self):
         records = [{"number": 3, "identity": "pr:x:1"},
                    {"number": 4, "identity": "pr:x:2"},
@@ -79,7 +99,9 @@ class Discovery(unittest.TestCase):
             report([obligation("pr:x:1", "completed"),
                     obligation("pr:x:2", "stalled"),
                     obligation("pr:x:3", "unknown")]), records)
-        self.assertEqual([row["number"] for row in rows], [3, 6])
+        # pr:x:3 is unknown, so the report is degraded: only the verified
+        # resolution is retired, and the observation report stays open too.
+        self.assertEqual([row["number"] for row in rows], [3])
         # A degraded report cannot prove that an absent obligation is resolved.
         rows = discover.resolutions(
             report(unknowns=["run index truncated"]), records)
