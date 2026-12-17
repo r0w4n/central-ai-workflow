@@ -119,16 +119,17 @@ record, not a live mirror.
 
 - This revision was reviewed against base
   `2528f846c532ccd4c8e6cf128e00c7a57a2e71f3` (Central `main`) and head
-  `8adfbbbf80927f9aa5af5e1eac1a2ad53ccc7a6e`, superseding the earlier
-  `94d3c0a3`/`0c6d12b3` read. Central `main` advanced to that base and the PR
-  advanced to this head after the earlier record.
-- The revision handoff is run `50024179761`. No hosted CI run at head
-  `8adfbbbf` is cited in this record; the last cited hosted CI is run
-  `49911628240` at `0c6d12b`, including the Python unittest discovery step.
-  Independent review run `49921083285` produced the previous revision request.
-  That evidence only covers those hosted jobs: consumer migration, greenfield
-  enrolment timing, hosted backlog dispatch, watchdog aggregation/recovery and
-  end-to-end delivery remain unverified and are not claimed.
+  `b3f4398c86eb76e88189a7c3b329a0470260903c` (PR #338), the pinned snapshot
+  for this revision. It supersedes the earlier `94d3c0a3`/`0c6d12b3` and
+  `8adfbbbf` reads; the record commit for this revision follows that head and
+  is captured by the trusted workflow.
+- The revision handoff is run `50024179761` (round 2). The hosted CI runs
+  recorded at head `b3f4398` are `50026440559` and `50026440580`; an earlier
+  cited CI run `49911628240` was at `0c6d12b`, and independent review run
+  `49921083285` produced the previous revision request. That evidence only
+  covers those hosted jobs: consumer migration, greenfield enrolment timing,
+  hosted backlog dispatch, watchdog aggregation/recovery and end-to-end
+  delivery remain unverified and are not claimed.
 
 ### Caller entry points and fields
 
@@ -222,21 +223,23 @@ Caller filenames read from each consumer's `.github/workflows` at the pinned SHA
 
 Validation of the rendered set is deterministic and Central-owned
 (`tests/test_consumer_bootstrap.py`, including legacy deletion and idempotency,
-and `scripts/check-caller-compatibility.py`). No consumer checkout or consumer
-CI was run for this revision, so the live migration result for either consumer
-remains **unverified**; the table records the expected set, not a hosted result.
-A deterministic plan can still be reviewed from the pinned files: fetch each
-consumer's callers at the pinned SHA (command above) into a throwaway
-`.github/workflows` directory, write the bootstrap configuration with that
-consumer's values from the inventory, and run `bootstrap.py --check`. At these
-SHAs the expected plan is 8 `update` entries and 0 create/delete entries for
-Rudiment, and 5 `update`, 3 `create` (the bootstrap names replacing the legacy
-files) and 3 `delete` entries for drum-converter; `ai-pr-preview.yml` and the
-consumer CI files are never touched. Those counts follow from the inventory's
-caller path set and the bootstrap's caller set, not from a live migration, and
-they do not include consumer-specific values (`auto_merge`,
-`publish_native_statuses`, `remediation_max_attempts`, `setup`, extra jobs or
-triggers), which must be re-applied after rendering.
+and `scripts/check-caller-compatibility.py`). No consumer checkout was modified
+and no consumer CI ran, so the live migration result for either consumer
+remains **unverified**; the table records the planned set, not a hosted result.
+
+The plan was reproduced on 2026-12-17 from the pinned files: each caller was
+fetched at the pinned SHA (command above) into a throwaway
+`.github/workflows` directory, every fetched file's `git hash-object` matched
+the inventory's `blob_sha`, the bootstrap configuration used the inventory's
+values, and `bootstrap.py --check` reported 8 `update` entries and 0
+create/delete entries for Rudiment, and 5 `update`, 3 `create` (the bootstrap
+names replacing the legacy files) and 3 `delete` entries for drum-converter.
+Reviewing the rendered diff confirmed that `ai-pr-preview.yml`, `quality.yml`
+and `ci.yml` are untouched, and that each changed caller is replaced wholesale:
+consumer-specific values (`auto_merge`, `publish_native_statuses`,
+`remediation_max_attempts`, `setup`, extra jobs or triggers) revert to the
+example defaults and must be re-applied after rendering. This is a
+deterministic pinned-file migration plan, not a hosted migration.
 
 No consumer-specific field above is duplicated Central policy: each is either a
 native event value, a local filename, native-protection metadata, an owner risk
