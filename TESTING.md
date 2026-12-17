@@ -174,6 +174,12 @@ AI policy statuses pass. The gate must still reject stale evidence when an
 earlier status remains green before an event is delivered. On a hosted
 App squash merge, check the issue's actual closed event and the merged head
 branch state; a closing keyword or mocked API response alone is insufficient.
+`tests/test_ai_policy.py` covers the Stage 3 universal shadow check: the full
+provenance matrix, fork decision, frozen-claim trust, head-bound review validity
+across additive base drift, hold handling, untrusted same-name context,
+publisher source pinning, opt-in, universal discovery and parity explanations.
+Hosted coverage of every PR class and of source restriction still requires the
+protected workflow wiring; see [docs/ai-policy-check.md](docs/ai-policy-check.md).
 
 The implementation trigger has dedicated coverage. `test-authorise.sh` pins
 the trigger policy: the authorised owner's `ai-task` label starts an agent and

@@ -262,6 +262,8 @@ jobs:
       apply_base: ${{ steps.decision.outputs.apply_base }}
       apply_head: ${{ steps.decision.outputs.apply_head }}
       apply_digest: ${{ steps.decision.outputs.apply_digest }}
+      apply_paths: ${{ steps.decision.outputs.apply_paths }}
+      apply_comment_id: ${{ steps.decision.outputs.apply_comment_id }}
     steps:
       - name: Check out trusted central automation
         uses: actions/checkout@v7
@@ -414,6 +416,7 @@ jobs:
             APPLY_BASE=""
             APPLY_HEAD=""
             APPLY_DIGEST=""
+            APPLY_PATHS=""
             if [ -n "${INPUT_APPLY_PROPOSAL}" ]; then
               [ "${EVENT_NAME}" = workflow_dispatch ] || {
                 echo "::error::proposal application requires an owner workflow dispatch"
@@ -458,7 +461,7 @@ jobs:
               }
               approval_digest="${BASH_REMATCH[1]}"
               proposal_line="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" --jq '.[].body' | grep -E '^<!-- central-ai-protected-proposal v=1 ' | tail -n 1 || true)"
-              [[ "${proposal_line}" =~ ^\<!--\ central-ai-protected-proposal\ v=1\ issue=([0-9]+)\ base=([0-9a-f]{40})\ head=([0-9a-f]{40})\ digest=([0-9a-f]{64})\ run=([0-9]+)\ --\>$ ]] || {
+              [[ "${proposal_line}" =~ ^\<!--\ central-ai-protected-proposal\ v=1\ issue=([0-9]+)\ base=([0-9a-f]{40})\ head=([0-9a-f]{40})\ digest=([0-9a-f]{64})\ run=([0-9]+)\ paths=([^ ]+)\ --\>$ ]] || {
                 echo "::error::no well-formed proposal was found on this issue"
                 exit 1
               }
@@ -478,6 +481,13 @@ jobs:
               APPLY_HEAD="${BASH_REMATCH[3]}"
               APPLY_DIGEST="${BASH_REMATCH[4]}"
               APPLY_RUN_ID="${BASH_REMATCH[5]}"
+              APPLY_PATHS="${BASH_REMATCH[6]//,/ }"
+              for path in ${APPLY_PATHS}; do
+                [[ "${path}" =~ ^\.github/workflows/[A-Za-z0-9_-]+\.ya?ml$ ]] || {
+                  echo "::error::proposal names an invalid path '${path}'"
+                  exit 1
+                }
+              done
               APPLY=true
             fi
             # Resolve the durable implementation state before the trigger gate:
@@ -600,6 +610,8 @@ jobs:
               echo "apply_base=${APPLY_BASE}"
               echo "apply_head=${APPLY_HEAD}"
               echo "apply_digest=${APPLY_DIGEST}"
+              echo "apply_paths=${APPLY_PATHS}"
+              echo "apply_comment_id=${INPUT_APPLY_PROPOSAL}"
             } >>"${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -941,6 +953,8 @@ jobs:
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
+      PROPOSAL: ${{ needs.authorise.outputs.proposal }}
+      PROPOSAL_PATHS: ${{ needs.authorise.outputs.proposal_paths }}
       ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
       ISSUE_CLAIM_ID: ${{ needs.authorise.outputs.issue_claim_id }}
       ISSUE_CLAIM_SHA256: ${{ needs.authorise.outputs.issue_claim_sha256 }}
@@ -1331,6 +1345,7 @@ jobs:
           fi
           protected_instruction="Do not push, open or merge PRs, create worktrees, or modify .github/, .githooks/, or scripts/opencode-ai-task/. Do not change CI, hooks, secrets, security tooling or repository configuration. Leave the edited source files for trusted capture."
           if [ "${PROPOSAL:-false}" = true ]; then
+            [ -n "${PROPOSAL_PATHS:-}" ] || { echo "::error::proposal mode without an authorised allowlist" >&2; exit 1; }
             protected_instruction="Do not push, open or merge PRs or create worktrees. For this inert proposal you MAY modify ONLY these existing workflow files: ${PROPOSAL_PATHS}. Do not execute them, do not modify any other .github/, .githooks/ or scripts/opencode-ai-task/ path, do not weaken any gate, and do not change CI, hooks, secrets, security tooling, publication policy or repository configuration. Leave the edited workflow files for trusted capture."
           fi
           if [ "${PR_KIND}" = dependabot ]; then
@@ -1693,7 +1708,8 @@ jobs:
         run: |
           set -euo pipefail
           ( cd "${PROPOSAL_DIR}" && sha256sum -c proposal.sha256 >/dev/null )
-          digest="$(sha256sum "${PROPOSAL_DIR}/proposal.env" "${PROPOSAL_DIR}/proposal-diff.txt" | sha256sum | cut -d' ' -f1)"
+          digest="$(bash automation/scripts/opencode-ai-task/proposal-digest.sh \
+            "${base}" "${paths}" "${PROPOSAL_DIR}/proposal-diff.txt")"
           [ "${digest}" = "${APPROVED_DIGEST}" ] || {
             echo "::error::proposal digest does not match the owner approval"
             exit 1
@@ -1741,13 +1757,12 @@ jobs:
           PINNED_BASE: ${{ needs.prepare.outputs.work_head || needs.authorise.outputs.base_sha }}
         run: |
           set -euo pipefail
-          args=()
           path_args=()
           for path in ${PROPOSAL_PATHS}; do
-            args+=(--inspect-protected-proposal "$path")
             path_args+=("$path")
           done
-          inspection="$(bash automation/scripts/opencode-ai-task/validate-changes.sh "${args[@]}")"
+          inspection="$(bash automation/scripts/opencode-ai-task/validate-changes.sh \
+            --inspect-protected-proposal "${path_args[@]}")"
           echo "${inspection}"
           out="${RUNNER_TEMP}/opencode-proposal"
           rm -rf "${out}"
@@ -1777,11 +1792,12 @@ jobs:
           PINNED_BASE: ${{ needs.authorise.outputs.apply_base }}
         run: |
           set -euo pipefail
-          args=()
+          path_args=()
           for path in ${PROPOSAL_PATHS}; do
-            args+=(--apply-protected-proposal "$path")
+            path_args+=("$path")
           done
-          bash automation/scripts/opencode-ai-task/validate-changes.sh "${args[@]}"
+          bash automation/scripts/opencode-ai-task/validate-changes.sh \
+            --apply-protected-proposal "${path_args[@]}"
       - name: Upload protected proposal
         if: needs.authorise.outputs.proposal == 'true'
         uses: actions/upload-artifact@v7
@@ -1847,7 +1863,7 @@ jobs:
       IMPLEMENTATION_MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts }}
       IMPLEMENTATION_STATUS_COMMENT_ID: ${{ needs.prepare.outputs.status_comment_id }}
       PR_DRAFT: 'true'
-      PR_CHECKPOINT: ${{ needs.implement.result != 'success' && 'true' || 'false' }}
+      PR_CHECKPOINT: ${{ needs.authorise.outputs.apply_proposal != 'true' && needs.implement.result != 'success' && 'true' || 'false' }}
       RESUME_CHECKPOINT_SHA: ${{ needs.implement.result == 'success' && needs.prepare.outputs.checkpoint_head || '' }}
     steps:
       - name: Check out target repository at pinned base
@@ -1876,6 +1892,37 @@ jobs:
         with:
           name: opencode-validated${{ inputs.auto_review_round != 0 && format('-{0}', inputs.auto_review_round) || '' }}
           path: ${{ runner.temp }}/opencode-validated
+      - name: Re-verify approved proposal authority
+        if: needs.authorise.outputs.apply_proposal == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.authorise.outputs.issue_number }}
+          APPROVAL_COMMENT_ID: ${{ needs.authorise.outputs.apply_comment_id }}
+          EXPECTED_BASE: ${{ needs.authorise.outputs.apply_base }}
+          EXPECTED_DIGEST: ${{ needs.authorise.outputs.apply_digest }}
+          EXPECTED_PATHS: ${{ needs.authorise.outputs.apply_paths }}
+        run: |
+          set -euo pipefail
+          # Re-read live authority on this fresh runner; never trust the artifact.
+          approval="$(gh api "repos/${REPOSITORY}/issues/comments/${APPROVAL_COMMENT_ID}")"
+          [ "$(jq -r '.user.login // ""' <<<"${approval}")" = "${AUTHORISED_USER}" ]
+          body="$(jq -r '.body // ""' <<<"${approval}")"
+          [[ "${body}" =~ ^/ai\ apply-proposal\ ([0-9a-f]{64})$ ]]
+          [ "${BASH_REMATCH[1]}" = "${EXPECTED_DIGEST}" ]
+          line="$(gh api --paginate "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" --jq '.[].body' | grep -E '^<!-- central-ai-protected-proposal v=1 ' | tail -n 1)"
+          [[ "${line}" == "<!-- central-ai-protected-proposal v=1 "*" -->" ]]
+          field() { grep -oE "(^| )$1=[^ ]+" <<<"${line}" | head -n 1 | cut -d= -f2-; }
+          [ "$(field issue)" = "${ISSUE_NUMBER}" ]
+          [ "$(field base)" = "${EXPECTED_BASE}" ]
+          [ "$(field digest)" = "${EXPECTED_DIGEST}" ]
+          [ "$(field paths | tr ',' ' ')" = "${EXPECTED_PATHS}" ]
+          {
+            printf 'APPROVED_PROPOSAL_DIGEST=%s\n' "${EXPECTED_DIGEST}"
+            printf 'APPROVED_PROPOSAL_BASE=%s\n' "${EXPECTED_BASE}"
+            printf 'APPROVED_PROPOSAL_PATHS=%s\n' "${EXPECTED_PATHS}"
+          } >>"${GITHUB_ENV}"
+
       - name: Apply and revalidate
         env:
           ARTIFACT_DIR: ${{ runner.temp }}/opencode-validated
@@ -2097,8 +2144,12 @@ jobs:
           head="$(sed -n 's/^head=//p' "${PROPOSAL_DIR}/proposal.env")"
           paths="$(sed -n 's/^paths=//p' "${PROPOSAL_DIR}/proposal.env")"
           [[ "${base}" =~ ^[0-9a-f]{40}$ && "${head}" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          digest="$(sha256sum "${PROPOSAL_DIR}/proposal.env" "${PROPOSAL_DIR}/proposal-diff.txt" | sha256sum | cut -d' ' -f1)"
-          marker="<!-- central-ai-protected-proposal v=1 issue=${ISSUE_NUMBER} base=${base} head=${head} digest=${digest} run=${GITHUB_RUN_ID} -->"
+          digest="$(bash automation/scripts/opencode-ai-task/proposal-digest.sh \
+            "$(sed -n 's/^base=//p' "${PROPOSAL_DIR}/proposal.env")" \
+            "$(sed -n 's/^paths=//p' "${PROPOSAL_DIR}/proposal.env")" \
+            "${PROPOSAL_DIR}/proposal-diff.txt")"
+          paths_marker="${paths// /,}"
+          marker="<!-- central-ai-protected-proposal v=1 issue=${ISSUE_NUMBER} base=${base} head=${head} digest=${digest} run=${GITHUB_RUN_ID} paths=${paths_marker} -->"
           existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" --paginate --jq '.[].body' | grep -Fxc -- "${marker}" || true)"
           if [ "${existing}" -ne 0 ]; then
             echo "Proposal already recorded."

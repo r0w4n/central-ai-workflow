@@ -14,9 +14,11 @@ current issue snapshot.
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -61,9 +63,29 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 
 
-def gh(args, input_text=None):
-    return subprocess.run(["gh", *args], check=True, text=True, input=input_text,
-                          capture_output=True).stdout
+def gh(args, input_text=None, attempts=4):
+    """Read-only GitHub call with bounded retry.
+
+    Every call in this module is a read, so a transient API or rate-limit
+    failure is retried with backoff and never reported as a scheduling defect.
+    """
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(["gh", *args], text=True, input=input_text,
+                                capture_output=True)
+        if result.returncode == 0:
+            return result.stdout
+        detail = (result.stderr or "").strip()
+        # A permission or validation error is permanent: do not retry it.
+        permanent = (re.search(r"HTTP (?:400|401|403|404|422)\b", detail)
+                     and not re.search(r"rate limit", detail, re.I))
+        if permanent or attempt == attempts:
+            raise RuntimeError(
+                f"gh {' '.join(args[:2])} failed after {attempts} attempts: {detail[:500]}")
+        delay = 10 * attempt + random.uniform(0, 3)
+        print(f"::warning::Transient GitHub read failure ({detail[:160]}); "
+              f"retrying in {delay:.0f}s", file=sys.stderr)
+        time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def gh_json(args, input_text=None, runner=None):
@@ -173,7 +195,9 @@ def evidence_authorisation(issue, repository, runner=gh, now=None):
 
 def _error_detail(exc):
     """Static diagnostic text from a failed command, never model prose."""
-    detail = exc.stderr
+    detail = getattr(exc, "stderr", None)
+    if detail is None:
+        detail = str(exc)
     if isinstance(detail, bytes):
         detail = detail.decode("utf-8", "replace")
     return (detail or "").strip()
@@ -199,7 +223,7 @@ def concurrent_limit(repository, runner=gh, environ=None):
             try:
                 value = runner(["variable", "get", MAX_CONCURRENT_VARIABLE,
                                 "--repo", repository], None).strip()
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, RuntimeError) as exc:
                 detail = _error_detail(exc)
                 if "404" not in detail:
                     print(f"::warning::{MAX_CONCURRENT_VARIABLE} could not be "
