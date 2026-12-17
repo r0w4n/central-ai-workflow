@@ -33,7 +33,20 @@ REQUIRED_SCENARIOS = (
     "ARM-WHILE-PENDING",
 )
 ARM_SCENARIOS = ("ARM-WHEN-GREEN", "ARM-WHILE-PENDING")
-POLICY_SCENARIOS = tuple(s for s in REQUIRED_SCENARIOS if s.startswith("POLICY-"))
+# Every row of the Stage 5 catalogue in the document, plus the rollback drill.
+CATALOGUE_SCENARIOS = (
+    "S5-CLS-01", "S5-CLS-02", "S5-CLS-03", "S5-CLS-04",
+    "S5-CLS-05", "S5-CLS-06", "S5-CLS-07", "S5-CLS-08",
+    "S5-ARM-01", "S5-ARM-02", "S5-ARM-03", "S5-ARM-04",
+    "S5-INV-01", "S5-INV-02", "S5-INV-03", "S5-INV-04", "S5-INV-05",
+    "S5-DRAFT-01", "S5-DRAFT-02", "S5-DRAFT-03", "S5-DRAFT-04",
+    "S5-HB-01", "S5-HB-02", "S5-HB-03", "S5-HB-04",
+    "S5-SET-01", "S5-SET-02", "S5-SET-03", "S5-SET-04", "S5-SET-05",
+    "S5-RB-01",
+)
+REQUIRED_SCENARIOS = REQUIRED_SCENARIOS + CATALOGUE_SCENARIOS
+POLICY_SCENARIOS = tuple(s for s in REQUIRED_SCENARIOS
+                         if s.startswith(("POLICY-", "S5-CLS")))
 SCENARIO_FIELDS = {
     "id", "title", "status", "required_evidence", "local_evidence", "evidence",
     "limitations", "next_action",
@@ -148,14 +161,22 @@ def scenario_errors(row, record, seen):
                 if not text(evidence.get("workflow")):
                     errors.append(f"{where} evidence {index}: publishing workflow is required")
     if identifier in ARM_SCENARIOS:
-        exactly_once = [e for e in rows if isinstance(e, dict)
-                        and sha(e.get("merge_sha"))
-                        and e.get("merge_count") == 1
-                        and e.get("branch_deleted") is True
-                        and e.get("issue_closed_once") is True]
-        if not exactly_once:
-            errors.append(f"{where}: passed requires one merge commit, merge_count 1, "
-                          "branch deletion and exactly-once issue closure")
+        objects = [e for e in rows if isinstance(e, dict)]
+        merge_rows = [e for e in objects if e.get("merge_sha") is not None
+                      or e.get("merge_count") is not None]
+        total_merges = sum(e.get("merge_count") for e in objects
+                           if type(e.get("merge_count")) is int)
+        merge_shas = {e.get("merge_sha") for e in merge_rows
+                      if sha(e.get("merge_sha"))}
+        if (len(merge_rows) != 1
+                or merge_rows[0].get("merge_count") != 1
+                or total_merges != 1
+                or len(merge_shas) != 1
+                or merge_rows[0].get("branch_deleted") is not True
+                or merge_rows[0].get("issue_closed_once") is not True):
+            errors.append(f"{where}: passed requires exactly one merge evidence row, "
+                          "total merge_count 1, one distinct merge sha, branch "
+                          "deletion and exactly-once issue closure")
     return errors
 
 
@@ -183,6 +204,9 @@ def validate(record):
     for key in ("central_sha", "consumer_sha"):
         if candidate.get(key) is not None and not sha(candidate.get(key)):
             errors.append(f"candidate.{key} must be null or 40-hex")
+    for key in ("ruleset", "window"):
+        if candidate.get(key) is not None and not text(candidate.get(key)):
+            errors.append(f"candidate.{key} must be null or a nonempty string")
     if not isinstance(record.get("capability_complete"), bool):
         errors.append("capability_complete must be a boolean")
     if not text(record.get("outcome")):
@@ -257,6 +281,16 @@ def validate(record):
     missing = set(REQUIRED_SCENARIOS) - seen
     if missing:
         errors.append(f"missing required scenarios {sorted(missing)}")
+
+    any_passed = any(isinstance(row, dict) and row.get("status") == "passed"
+                     for row in scenarios)
+    if (any_passed or pinning.get("status") == "passed"
+            or parity.get("status") == "passed"
+            or record.get("capability_complete") is True):
+        for key in ("ruleset", "window"):
+            if not text(candidate.get(key)):
+                errors.append(f"candidate.{key} is required once a scenario, "
+                              "source pinning or parity is passed")
 
     if record.get("capability_complete") is True:
         incomplete = [row.get("id") for row in scenarios

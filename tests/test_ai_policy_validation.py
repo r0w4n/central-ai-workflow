@@ -1,6 +1,7 @@
 """The #406 hosted-validation record cannot claim unsupported results."""
 import copy
 import importlib.util
+import re
 import unittest
 from pathlib import Path
 
@@ -45,6 +46,13 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(check.validate(record), [])
         self.assertFalse(record["capability_complete"])
 
+    def test_the_record_tracks_every_catalogue_scenario(self):
+        document = check.DOC.read_text()
+        table_ids = set(re.findall(r"^\| (S5-[A-Z]+-\d+) \|", document, re.M))
+        self.assertEqual(set(check.CATALOGUE_SCENARIOS) - {"S5-RB-01"}, table_ids)
+        tracked = {row["id"] for row in check.record()["scenarios"]}
+        self.assertLessEqual(set(check.CATALOGUE_SCENARIOS), tracked)
+
     def test_capability_cannot_be_declared_complete_without_hosted_scenarios(self):
         self.record["capability_complete"] = True
         errors = check.validate(self.record)
@@ -84,6 +92,28 @@ class RecordTests(unittest.TestCase):
                                       "issue_closed_once": True})
         self.assertTrue(any("exactly-once issue closure" in e
                             for e in check.validate(self.record)))
+
+    def test_an_arm_pass_rejects_a_second_merge_row_or_merge_sha(self):
+        self.passed("ARM-WHEN-GREEN", {**EVIDENCE, "merge_sha": "e" * 40,
+                                      "merge_count": 1, "branch_deleted": True,
+                                      "issue_closed_once": True})
+        row = scenario(self.record, "ARM-WHEN-GREEN")
+        row["evidence"].append(dict(row["evidence"][0], merge_sha="f" * 40))
+        errors = check.validate(self.record)
+        self.assertTrue(any("exactly one merge evidence row" in e for e in errors), errors)
+        row["evidence"] = [row["evidence"][0]]
+        row["evidence"].append({**EVIDENCE, "merge_count": 1,
+                                "branch_deleted": True, "issue_closed_once": True})
+        errors = check.validate(self.record)
+        self.assertTrue(any("one distinct merge sha" in e for e in errors), errors)
+
+    def test_a_passed_scenario_needs_the_canary_ruleset_and_window(self):
+        self.passed("POLICY-ORDINARY")
+        self.record["candidate"]["ruleset"] = None
+        self.record["candidate"]["window"] = None
+        errors = check.validate(self.record)
+        self.assertTrue(any("candidate.ruleset is required" in e for e in errors), errors)
+        self.assertTrue(any("candidate.window is required" in e for e in errors), errors)
 
     def test_source_pinning_needs_proof_the_candidate_cannot_pass_itself(self):
         pinning = self.record["source_pinning"]

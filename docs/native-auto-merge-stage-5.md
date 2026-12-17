@@ -62,8 +62,10 @@ Rules:
 ## Operational-validation record (#406)
 
 This is the authoritative status record for #406 (the hosted-evidence record
-for the policy check and armer, with #404's live scope folded in). The embedded
-JSON is checked by `scripts/check-ai-policy-validation.py` and
+for the policy check and armer, with #404's live scope folded in). It tracks
+both the issue-level scenarios and every row of the Stage 5 catalogue below,
+including the rollback drill. The embedded JSON is checked by
+`scripts/check-ai-policy-validation.py` and
 `tests/test_ai_policy_validation.py`: prose and local tests cannot upgrade a
 scenario, and `capability_complete` cannot become true without the exact hosted
 run, head and base evidence.
@@ -71,7 +73,8 @@ run, head and base evidence.
 Local unit coverage is listed per scenario as `local_evidence`; it is not
 hosted evidence and never changes a status. No hosted run has been recorded
 from this offline implementation snapshot, so every scenario remains
-`not-run`.
+`not-run`. Evidence is sequenced against the live cutover regime (ai-policy
+required, the direct executor retired), not the pre-cutover path.
 
 <!-- native-auto-merge-stage-5-validation:start -->
 ```json
@@ -114,8 +117,15 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-OWNER-MANUAL",
       "title": "Owner manual pull request receives a trusted applicability result",
       "status": "not-run",
-      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
-      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"],
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [
+        "test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"
+      ],
       "evidence": [],
       "limitations": "Local classification does not prove hosted event delivery or source restriction.",
       "next_action": "Open an ordinary owner PR on the canary and record the published context, state, head, base and run id."
@@ -124,8 +134,15 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-BOT",
       "title": "Dependabot or other bot pull request receives a trusted applicability result",
       "status": "not-run",
-      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
-      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"],
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [
+        "test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"
+      ],
       "evidence": [],
       "limitations": "Local classification does not prove hosted event delivery or source restriction.",
       "next_action": "Trigger a bot PR on the canary and record the published context, state, head, base and run id."
@@ -134,8 +151,15 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-FORK",
       "title": "Fork pull request receives a trusted applicability result",
       "status": "not-run",
-      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
-      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_fork_passes_but_ai_provenance_on_a_fork_fails_closed"],
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [
+        "test_ai_policy.ClassificationTests.test_ordinary_fork_passes_but_ai_provenance_on_a_fork_fails_closed"
+      ],
       "evidence": [],
       "limitations": "A fork event has not been delivered hosted, and fork token permissions are untested.",
       "next_action": "Open an ordinary fork PR and an AI-looking fork PR on the canary; record each result and run id."
@@ -144,8 +168,16 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-ORDINARY",
       "title": "Ordinary same-repository pull request receives a trusted applicability result",
       "status": "not-run",
-      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
-      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable", "test_ai_policy.PublicationTests.test_discovery_covers_every_open_pr_class"],
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [
+        "test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable",
+        "test_ai_policy.PublicationTests.test_discovery_covers_every_open_pr_class"
+      ],
       "evidence": [],
       "limitations": "Local discovery and classification do not prove hosted publication on every open PR.",
       "next_action": "Confirm hosted publication on an ordinary PR and record the run id with head and base."
@@ -154,8 +186,15 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-SOURCE-RESTRICTION",
       "title": "Untrusted same-name context cannot satisfy the check and the candidate cannot pass itself",
       "status": "not-run",
-      "required_evidence": ["hosted untrusted same-name status attempt", "check-suite app and workflow binding", "proof the candidate publisher cannot satisfy its own check"],
-      "local_evidence": ["test_ai_policy.PublicationTests.test_untrusted_same_name_context_never_satisfies_the_check", "test_ai_policy.PublicationTests.test_source_pin_rejects_a_candidate_revision"],
+      "required_evidence": [
+        "hosted untrusted same-name status attempt",
+        "check-suite app and workflow binding",
+        "proof the candidate publisher cannot satisfy its own check"
+      ],
+      "local_evidence": [
+        "test_ai_policy.PublicationTests.test_untrusted_same_name_context_never_satisfies_the_check",
+        "test_ai_policy.PublicationTests.test_source_pin_rejects_a_candidate_revision"
+      ],
       "evidence": [],
       "limitations": "Mocks prove the code ignores an untrusted creator; only hosted ruleset/check-suite data proves the required context is source-restricted.",
       "next_action": "Attempt a same-name status from an unrelated workflow, then inspect the ruleset and check suite to prove the required context resolves only to the trusted publisher."
@@ -164,8 +203,18 @@ from this offline implementation snapshot, so every scenario remains
       "id": "POLICY-VALID-AI",
       "title": "Valid AI pull request passes only with a frozen claim, bounded review on the exact head and no hold",
       "status": "not-run",
-      "required_evidence": ["hosted ai-policy success", "frozen claim", "bounded review pass on exact head", "no hold", "run id"],
-      "local_evidence": ["test_ai_policy.ClassificationTests.test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold", "test_ai_policy.ReviewValidityTests.test_head_bound_review_survives_base_advance_but_not_divergence", "test_ai_policy.ReviewValidityTests.test_holds_include_draft_owner_hold_and_labels"],
+      "required_evidence": [
+        "hosted ai-policy success",
+        "frozen claim",
+        "bounded review pass on exact head",
+        "no hold",
+        "run id"
+      ],
+      "local_evidence": [
+        "test_ai_policy.ClassificationTests.test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold",
+        "test_ai_policy.ReviewValidityTests.test_head_bound_review_survives_base_advance_but_not_divergence",
+        "test_ai_policy.ReviewValidityTests.test_holds_include_draft_owner_hold_and_labels"
+      ],
       "evidence": [],
       "limitations": "App-authored AI PRs and real review handovers have not been exercised hosted for this record.",
       "next_action": "On an eligible AI PR, record the success with its claim, review round, exact head/base and run id, then repeat with a hold applied."
@@ -174,8 +223,13 @@ from this offline implementation snapshot, so every scenario remains
       "id": "SHADOW-PARITY",
       "title": "Every recorded shadow disagreement is explained",
       "status": "not-run",
-      "required_evidence": ["each disagreement with exact inputs", "explanation or defect link"],
-      "local_evidence": ["test_ai_policy.PublicationTests.test_parity_explains_known_disagreements_and_flags_unknown"],
+      "required_evidence": [
+        "each disagreement with exact inputs",
+        "explanation or defect link"
+      ],
+      "local_evidence": [
+        "test_ai_policy.PublicationTests.test_parity_explains_known_disagreements_and_flags_unknown"
+      ],
       "evidence": [],
       "limitations": "No hosted disagreement has been recorded for this issue.",
       "next_action": "Collect the recorded parity rows, explain each against the documented contract differences, and file a defect for any unexplained split."
@@ -184,8 +238,18 @@ from this offline implementation snapshot, so every scenario remains
       "id": "ARM-WHEN-GREEN",
       "title": "Arm when all required checks are green produces exactly one squash merge, branch deletion and issue closure",
       "status": "not-run",
-      "required_evidence": ["exact armed head and base", "one merged event", "one squash merge commit", "branch deleted", "linked issue closed once", "run id"],
-      "local_evidence": ["test_native_auto_merge.ArmerTests"],
+      "required_evidence": [
+        "exact armed head and base",
+        "exactly one merge mechanism enabled",
+        "one merged event",
+        "one squash merge commit",
+        "branch deleted",
+        "linked issue closed once",
+        "run id"
+      ],
+      "local_evidence": [
+        "test_native_auto_merge.ArmerTests"
+      ],
       "evidence": [],
       "limitations": "The armer is dormant and no native auto-merge request has been observed hosted.",
       "next_action": "On the canary, arm a green eligible PR and record the merge commit, branch deletion and single issue closure with run ids."
@@ -194,15 +258,496 @@ from this offline implementation snapshot, so every scenario remains
       "id": "ARM-WHILE-PENDING",
       "title": "Arm while required checks are pending produces exactly one squash merge, branch deletion and issue closure once checks go green",
       "status": "not-run",
-      "required_evidence": ["exact armed head and base", "pending state at arm", "one merged event", "one squash merge commit", "branch deleted", "linked issue closed once", "run id"],
-      "local_evidence": ["test_native_auto_merge.ArmerTests"],
+      "required_evidence": [
+        "exact armed head and base",
+        "pending state at arm",
+        "exactly one merge mechanism enabled",
+        "one merged event",
+        "one squash merge commit",
+        "branch deleted",
+        "linked issue closed once",
+        "run id"
+      ],
+      "local_evidence": [
+        "test_native_auto_merge.ArmerTests"
+      ],
       "evidence": [],
       "limitations": "No pending-then-green native arm has been observed hosted, and two merge mechanisms must never be enabled at once.",
       "next_action": "On the canary with the executor disabled, arm a pending eligible PR, let checks go green, and record exactly-once merge, deletion and closure."
+    },
+    {
+      "id": "S5-CLS-01",
+      "title": "Ordinary human PR on an ordinary branch",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-02",
+      "title": "Authorised AI App PR with a valid claim marker",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-03",
+      "title": "AI branch or generated marker without the trusted AI App author",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-04",
+      "title": "Legacy live-issue AI PR without a claim marker",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-05",
+      "title": "Fork or non-approved-base PR",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-06",
+      "title": "Draft AI PR",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-07",
+      "title": "AI PR linked to an owner-held issue",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-CLS-08",
+      "title": "Bot or non-owner author on a task-shaped branch",
+      "status": "not-run",
+      "required_evidence": [
+        "hosted ai-policy status",
+        "exact head and base",
+        "run id",
+        "publisher app and workflow"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted classification run has been recorded for #406.",
+      "next_action": "Run the class on the canary and record the published context, state, exact head/base and run id."
+    },
+    {
+      "id": "S5-ARM-01",
+      "title": "Arm when all required checks are green",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed head and base",
+        "exactly one merge mechanism enabled",
+        "GitHub merged timeline",
+        "one squash merge commit",
+        "branch deleted",
+        "linked issue closed once",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted arm sequence has been recorded for #406.",
+      "next_action": "Execute on the canary with exactly one merge mechanism enabled and record GitHub's own timeline."
+    },
+    {
+      "id": "S5-ARM-02",
+      "title": "Arm while required checks are pending, then green",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed head and base",
+        "exactly one merge mechanism enabled",
+        "GitHub merged timeline",
+        "one squash merge commit",
+        "branch deleted",
+        "linked issue closed once",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted arm sequence has been recorded for #406.",
+      "next_action": "Execute on the canary with exactly one merge mechanism enabled and record GitHub's own timeline."
+    },
+    {
+      "id": "S5-ARM-03",
+      "title": "Arm while a required check is failing",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed head and base",
+        "no merged event",
+        "arm cancelled, deferred or reported",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted arm sequence has been recorded for #406.",
+      "next_action": "Arm on the canary while a required check fails and record that no merge occurred and how the arm was handled."
+    },
+    {
+      "id": "S5-ARM-04",
+      "title": "Arm, then a required check is re-run and fails",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed head and base",
+        "no merged event after the re-run failure",
+        "arm state",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted arm sequence has been recorded for #406.",
+      "next_action": "Arm on the canary, re-run a required check to failure, and record that the old pass did not merge."
+    },
+    {
+      "id": "S5-INV-01",
+      "title": "Owner hold applied before arm",
+      "status": "not-run",
+      "required_evidence": [
+        "event and invalidation timestamps",
+        "run id",
+        "arm state",
+        "lag sample"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
+    },
+    {
+      "id": "S5-INV-02",
+      "title": "Owner hold applied after arm",
+      "status": "not-run",
+      "required_evidence": [
+        "event and invalidation timestamps",
+        "run id",
+        "arm state",
+        "lag sample"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
+    },
+    {
+      "id": "S5-INV-03",
+      "title": "Owner hold applied inside the status-invalidation lag window",
+      "status": "not-run",
+      "required_evidence": [
+        "event and invalidation timestamps",
+        "run id",
+        "arm state",
+        "lag sample"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
+    },
+    {
+      "id": "S5-INV-04",
+      "title": "Issue edited after arm",
+      "status": "not-run",
+      "required_evidence": [
+        "event and invalidation timestamps",
+        "run id",
+        "arm state",
+        "lag sample"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
+    },
+    {
+      "id": "S5-INV-05",
+      "title": "Review evidence invalidated after arm",
+      "status": "not-run",
+      "required_evidence": [
+        "event and invalidation timestamps",
+        "run id",
+        "arm state",
+        "lag sample"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
+    },
+    {
+      "id": "S5-DRAFT-01",
+      "title": "Armed, then converted to draft",
+      "status": "not-run",
+      "required_evidence": [
+        "exact head and base",
+        "draft transition timeline",
+        "arm state",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted draft transition has been recorded for #406.",
+      "next_action": "Perform the transition on the canary and record whether GitHub retains or cancels the arm and whether a merge occurred."
+    },
+    {
+      "id": "S5-DRAFT-02",
+      "title": "Draft, armed attempt, then ready",
+      "status": "not-run",
+      "required_evidence": [
+        "exact head and base",
+        "draft transition timeline",
+        "arm state",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted draft transition has been recorded for #406.",
+      "next_action": "Perform the transition on the canary and record whether GitHub retains or cancels the arm and whether a merge occurred."
+    },
+    {
+      "id": "S5-DRAFT-03",
+      "title": "Owner converts to draft while armed and checks pass",
+      "status": "not-run",
+      "required_evidence": [
+        "exact head and base",
+        "draft transition timeline",
+        "arm state",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted draft transition has been recorded for #406.",
+      "next_action": "Perform the transition on the canary and record whether GitHub retains or cancels the arm and whether a merge occurred."
+    },
+    {
+      "id": "S5-DRAFT-04",
+      "title": "Ready, armed, then owner re-drafts after merge started",
+      "status": "not-run",
+      "required_evidence": [
+        "exact head and base",
+        "draft transition timeline",
+        "arm state",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted draft transition has been recorded for #406.",
+      "next_action": "Perform the transition on the canary and record whether GitHub retains or cancels the arm and whether a merge occurred."
+    },
+    {
+      "id": "S5-HB-01",
+      "title": "Untrusted push to the armed head",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed and merged head/base",
+        "arm invalidation evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted head or base change has been recorded for #406.",
+      "next_action": "Change the head or base on the canary and record the arm state and exact SHAs at arm and merge."
+    },
+    {
+      "id": "S5-HB-02",
+      "title": "Trusted AI revision on the armed PR",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed and merged head/base",
+        "arm invalidation evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted head or base change has been recorded for #406.",
+      "next_action": "Change the head or base on the canary and record the arm state and exact SHAs at arm and merge."
+    },
+    {
+      "id": "S5-HB-03",
+      "title": "Base switched or advanced",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed and merged head/base",
+        "arm invalidation evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted head or base change has been recorded for #406.",
+      "next_action": "Change the head or base on the canary and record the arm state and exact SHAs at arm and merge."
+    },
+    {
+      "id": "S5-HB-04",
+      "title": "Force-push or branch deletion while armed",
+      "status": "not-run",
+      "required_evidence": [
+        "exact armed and merged head/base",
+        "arm invalidation evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted head or base change has been recorded for #406.",
+      "next_action": "Change the head or base on the canary and record the arm state and exact SHAs at arm and merge."
+    },
+    {
+      "id": "S5-SET-01",
+      "title": "Repository allow-auto-merge disabled",
+      "status": "not-run",
+      "required_evidence": [
+        "exact API error or policy output",
+        "whether an arm was created",
+        "cleanup evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted settings negative has been recorded for #406.",
+      "next_action": "Apply the misconfiguration on the canary and record the specific diagnosis, arm state and cleanup."
+    },
+    {
+      "id": "S5-SET-02",
+      "title": "Ruleset bypass list non-empty for the automation App",
+      "status": "not-run",
+      "required_evidence": [
+        "exact API error or policy output",
+        "whether an arm was created",
+        "cleanup evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted settings negative has been recorded for #406.",
+      "next_action": "Apply the misconfiguration on the canary and record the specific diagnosis, arm state and cleanup."
+    },
+    {
+      "id": "S5-SET-03",
+      "title": "Required check not source-pinned",
+      "status": "not-run",
+      "required_evidence": [
+        "exact API error or policy output",
+        "whether an arm was created",
+        "cleanup evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted settings negative has been recorded for #406.",
+      "next_action": "Apply the misconfiguration on the canary and record the specific diagnosis, arm state and cleanup."
+    },
+    {
+      "id": "S5-SET-04",
+      "title": "AI-policy check missing from the ruleset",
+      "status": "not-run",
+      "required_evidence": [
+        "exact API error or policy output",
+        "whether an arm was created",
+        "cleanup evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted settings negative has been recorded for #406.",
+      "next_action": "Apply the misconfiguration on the canary and record the specific diagnosis, arm state and cleanup."
+    },
+    {
+      "id": "S5-SET-05",
+      "title": "App lacks pull-request write or auto-merge capability",
+      "status": "not-run",
+      "required_evidence": [
+        "exact API error or policy output",
+        "whether an arm was created",
+        "cleanup evidence",
+        "run id"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "No hosted settings negative has been recorded for #406.",
+      "next_action": "Apply the misconfiguration on the canary and record the specific diagnosis, arm state and cleanup."
+    },
+    {
+      "id": "S5-RB-01",
+      "title": "Rollback drill in the mandated order",
+      "status": "not-run",
+      "required_evidence": [
+        "pending auto-merge inventory",
+        "zero inventory before restore",
+        "executor restored",
+        "ruleset changed",
+        "time and result per step"
+      ],
+      "local_evidence": [],
+      "evidence": [],
+      "limitations": "The rollback drill has not been rehearsed on the canary.",
+      "next_action": "Rehearse the drill in the mandated order and record each step's time and result."
     }
   ]
 }
 ```
+
+
 <!-- native-auto-merge-stage-5-validation:end -->
 
 ## Scenario catalogue
