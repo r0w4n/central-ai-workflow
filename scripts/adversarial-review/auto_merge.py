@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Dormant native auto-merge armer, invalidation and closure verification.
+
+Stage 4 of the native lifecycle migration. Nothing enables this armer: the
+``NATIVE_AUTO_MERGE_ENABLED`` opt-in defaults to off and the direct trusted
+merge executor remains authoritative. The armer also refuses to arm while the
+direct executor is enabled, so a cutover is one configuration flip and never
+two active merge mechanisms.
+
+The policy functions are pure and unit-tested. The live commands exist for the
+future opt-in workflow and are deliberately not wired into a caller here.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+import review
+from recovery_policy import assessment_state, pending_handover, trusted
+
+NATIVE_OPT_IN = "NATIVE_AUTO_MERGE_ENABLED"
+EXECUTOR_DISABLED = "DIRECT_MERGE_EXECUTOR_DISABLED"
+POLICY_CONTEXT = "AI_POLICY_CHECK_CONTEXT"
+HOLD_LABEL = "ai-no-merge"
+MERGE_METHOD = "SQUASH"
+
+ARMED = re.compile(
+    r"<!-- central-ai-auto-merge-armed head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
+    r"base_ref=([^ ]+) policy=([a-z]+) review=([A-Za-z-]+) manual=([01]) claim=([1-9][0-9]*) -->")
+CLOSURE = re.compile(
+    r"<!-- central-ai-auto-merge-closure pr=[1-9][0-9]* head=([0-9a-f]{40}) issue=([1-9][0-9]*) -->")
+
+ARM_DETAIL = {
+    "opt-out": "Native auto-merge opt-in is off",
+    "executor-enabled": "The direct merge executor is still enabled",
+    "not-open": "The pull request is not open",
+    "draft": "A draft pull request cannot be armed",
+    "head-mismatch": "The expected head does not match the pull request",
+    "base-mismatch": "The expected base does not match the pull request",
+    "base-not-approved": "The pull request does not target the approved base",
+    "policy-check": "The AI-policy check has not passed on this head",
+    "claim": "No current trusted review claim covers this snapshot",
+    "hold": "An owner hold is present",
+    "manual-acceptance": "Owner-declared manual acceptance prevents automatic merge",
+    "changes-requested": "A human review requests changes",
+    "untrusted-author": "The pull request is not a same-repository AI App PR",
+}
+
+
+class AutoMergeDeclined(ValueError):
+    """An expected policy state; report once and do not fail the run."""
+
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+
+
+def configuration(env=None):
+    """Return (native opt-in, direct executor enabled).
+
+    Both defaults preserve today's behaviour: native arming is off and the
+    direct executor is on. ``DIRECT_MERGE_EXECUTOR_DISABLED`` is the single
+    cutover flag.
+    """
+    env = os.environ if env is None else env
+    return (env.get(NATIVE_OPT_IN) == "true",
+            env.get(EXECUTOR_DISABLED) != "true")
+
+
+def has_hold(labels):
+    """An owner hold label, case-insensitively, on either PR or linked issue."""
+    review.require(isinstance(labels, list)
+                   and all(isinstance(label, dict) and isinstance(label.get("name"), str)
+                           for label in labels), "Pull request or issue labels unavailable")
+    return any(label["name"].lower() == HOLD_LABEL for label in labels)
+
+
+def arm_decision(state):
+    """Decide whether this exact snapshot may be armed.
+
+    Returns ``(True, "eligible")`` or ``(False, reason)``. Every refusal is a
+    specific, testable state rather than a silent no-op.
+    """
+    if state.get("opt_in") is not True:
+        return False, "opt-out"
+    if state.get("executor_enabled") is not False:
+        # Never leave two automatic merge mechanisms active for one repository.
+        return False, "executor-enabled"
+    if state.get("merged") is True or state.get("state") != "open":
+        return False, "not-open"
+    if state.get("draft") is not False:
+        return False, "draft"
+    if state.get("head") != state.get("expected_head"):
+        return False, "head-mismatch"
+    if state.get("base") != state.get("expected_base"):
+        return False, "base-mismatch"
+    if state.get("base_ref") != state.get("approved_base"):
+        return False, "base-not-approved"
+    if state.get("policy") != "success":
+        return False, "policy-check"
+    if state.get("claim_current") is not True or not re.fullmatch(
+            r"[1-9][0-9]*", str(state.get("claim", ""))):
+        return False, "claim"
+    if state.get("hold") is True or state.get("owner_draft_hold") is True:
+        return False, "hold"
+    if state.get("manual_acceptance") is True:
+        return False, "manual-acceptance"
+    if state.get("review_decision") == "CHANGES_REQUESTED":
+        return False, "changes-requested"
+    if state.get("trusted_author") is not True:
+        return False, "untrusted-author"
+    return True, "eligible"
+
+
+def invalidation(armed, current):
+    """Reason an armed request must be disarmed, or ``None`` if still valid.
+
+    This is the event policy for head pushes (trusted or not), base changes and
+    switches, draft conversion, hold labels, manual-acceptance changes and
+    review-verdict changes. It is also the bounded reconciliation policy for
+    missed events: compare the durable armed snapshot with live state.
+    """
+    if current.get("merged") is True:
+        return "merged"  # Terminal; closure verification owns the next step.
+    if current.get("state") != "open":
+        return "closed"
+    for field, reason in (("head", "head-changed"), ("base", "base-changed"),
+                          ("base_ref", "base-switched")):
+        if field not in armed or field not in current:
+            return "unknown-state"
+        if armed[field] != current[field]:
+            return reason
+    if current.get("draft") is True:
+        return "draft"
+    if current.get("owner_draft_hold") is True:
+        # An owner draft conversion is a hold the bot must never override.
+        return "owner-draft-hold"
+    if current.get("hold") is True:
+        return "hold"
+    if "manual_acceptance" not in armed or "manual_acceptance" not in current:
+        return "unknown-state"
+    if current.get("manual_acceptance") != armed.get("manual_acceptance"):
+        return "manual-acceptance-changed"
+    if current.get("manual_acceptance") is True:
+        return "manual-acceptance"
+    if "review_decision" not in armed or "review_decision" not in current:
+        return "unknown-state"
+    if current.get("review_decision") != armed.get("review_decision"):
+        return "review-verdict-changed"
+    if current.get("review_decision") == "CHANGES_REQUESTED":
+        return "changes-requested"
+    if current.get("policy") != "success":
+        return "policy-check"
+    if current.get("claim_current") is not True:
+        return "claim"
+    return None
+
+
+def disarm_required(reason):
+    return reason not in (None, "merged")
+
+
+def reconcile(armed_rows, current_rows):
+    """Apply invalidation to every armed PR, bounded by the input rows.
+
+    Missed webhook events are repaired by this comparison. An unreadable PR is
+    disarmed rather than assumed eligible.
+    """
+    current = {row.get("number"): row for row in current_rows}
+    actions = []
+    for armed in armed_rows:
+        number = armed.get("number")
+        row = current.get(number)
+        if row is None:
+            actions.append((number, "unavailable"))
+            continue
+        reason = invalidation(armed, row)
+        if disarm_required(reason):
+            actions.append((number, reason))
+    return actions
+
+
+def closure_decision(state):
+    """Exactly-once issue-closure fallback after a native auto-merge.
+
+    The fallback runs only under the auto-merge actor and only when the release
+    completion policy is merge-based. Deployment-based completion (#240) owns
+    closure and must never be fought by this fallback.
+    """
+    if state.get("merged") is not True:
+        return "not-merged"
+    actor = (state.get("actor") or "").lower()
+    if not actor or actor != (state.get("merged_by") or "").lower():
+        return "actor-mismatch"
+    if state.get("completion_policy") == "deployment":
+        return "deployment-managed"
+    if state.get("issue_state") == "closed":
+        return "already-closed"
+    if state.get("reserved") is True:
+        return "reserved"
+    return "close"
+
+
+def comments_for(p):
+    return [c for page in review.pages(f"{review.repo()}/issues/{p['number']}/comments?per_page=100")
+            for c in page]
+
+
+def review_decision(p):
+    """Outstanding human verdict; only a human review can veto delivery."""
+    rows = [r for page in review.pages(f"{review.repo()}/pulls/{p['number']}/reviews?per_page=100")
+            for r in page]
+    latest = {}
+    for row in sorted(rows, key=lambda r: r.get("id", 0)):
+        user = row.get("user") or {}
+        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[user.get("login")] = row["state"]
+    if "CHANGES_REQUESTED" in latest.values():
+        return "CHANGES_REQUESTED"
+    return "APPROVED" if latest else "none"
+
+
+def policy_state(sha):
+    """The Stage 3 AI-policy check on this exact head, fail closed if unknown."""
+    context = os.environ.get(POLICY_CONTEXT, "").strip()
+    if not context:
+        return "unconfigured"
+    checks = [r for page in review.pages(
+        f"{review.repo()}/commits/{sha}/check-runs?per_page=100&filter=latest")
+        for r in page["check_runs"] if r.get("name") == context and r.get("head_sha") == sha]
+    statuses = [r for page in review.pages(f"{review.repo()}/commits/{sha}/statuses?per_page=100")
+                for r in page if r.get("context") == context]
+    if checks:
+        return "success" if all(r.get("status") == "completed" and r.get("conclusion") == "success"
+                                for r in checks) else "failure"
+    if statuses:
+        return "success" if statuses[0].get("state") == "success" else "failure"
+    return "missing"
+
+
+def claim_current(p, comments, record):
+    if record is None:
+        return False
+    if record["head"] != p["head"]["sha"] or record["base"] != p["base"]["sha"]:
+        return False
+    return assessment_state(
+        p, comments,
+        {"claim": record["claim"], "head": record["head"], "base": record["base"],
+         "digest": record["digest"]},
+        os.environ.get("CENTRAL_SHA")) == "current"
+
+
+def snapshot(p, expected_head=None, expected_base=None):
+    """Normalised live state consumed by the pure policy functions."""
+    comments = comments_for(p)
+    record = pending_handover(p, comments)
+    issue = review.check_pr(p)
+    head, base = p["head"]["sha"], p["base"]["sha"]
+    opt_in, executor_enabled = configuration()
+    return {
+        "number": p["number"], "id": p.get("node_id"),
+        "head": head, "base": base, "base_ref": p["base"]["ref"],
+        "approved_base": os.environ["APPROVED_BASE"],
+        "expected_head": expected_head or (record or {}).get("head") or "",
+        "expected_base": expected_base or (record or {}).get("base") or "",
+        "draft": p.get("draft"), "state": p.get("state"),
+        "merged": p.get("merged") is True,
+        "policy": policy_state(head),
+        "claim_current": claim_current(p, comments, record),
+        "hold": has_hold(p.get("labels")) or has_hold(issue.get("labels")),
+        "owner_draft_hold": review.owner_draft_hold(p) is True,
+        "review_decision": review_decision(p),
+        "manual_acceptance": bool(review.manual_acceptance_criteria(issue)),
+        "trusted_author": ((p.get("user") or {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"]
+                           and (p.get("head") or {}).get("repo", {}).get("full_name")
+                           == os.environ["GITHUB_REPOSITORY"]),
+        "opt_in": opt_in, "executor_enabled": executor_enabled,
+        "claim": (record or {}).get("claim", "0"),
+    }
+
+
+def app_api(endpoint, *args):
+    token = os.environ.get("AUTO_MERGE_TOKEN", "")
+    review.require(bool(token), "Auto-merge App token unavailable")
+    raw = subprocess.check_output(["gh", "api", endpoint, *args],
+                                  env={**os.environ, "GH_TOKEN": token}, timeout=60)
+    return json.loads(raw)
+
+
+NATIVE_QUERY = """
+query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      id headRefOid baseRefOid isDraft state merged
+      autoMergeRequest { enabledAt mergeMethod }
+      reviewDecision
+    }
+  }
+}
+"""
+
+ARM_MUTATION = """
+mutation($id:ID!, $oid:GitObjectID!) {
+  enablePullRequestAutoMerge(input:{pullRequestId:$id, mergeMethod:SQUASH, expectedHeadOid:$oid}) {
+    pullRequest { autoMergeRequest { enabledAt mergeMethod } }
+  }
+}
+"""
+
+DISARM_MUTATION = """
+mutation($id:ID!) {
+  disablePullRequestAutoMerge(input:{pullRequestId:$id}) {
+    pullRequest { autoMergeRequest { enabledAt } }
+  }
+}
+"""
+
+
+def native(p):
+    owner, name = os.environ["GITHUB_REPOSITORY"].split("/", 1)
+    result = app_api("graphql", "-f", "query=" + NATIVE_QUERY,
+                     "-f", "owner=" + owner, "-f", "name=" + name,
+                     "-F", "number=" + str(p["number"]))
+    review.require(not result.get("errors"), "GitHub native auto-merge query failed")
+    return result["data"]["repository"]["pullRequest"]
+
+
+def armed_marker(state):
+    return (f"<!-- central-ai-auto-merge-armed head={state['head']} base={state['base']} "
+            f"base_ref={state['base_ref']} policy={state['policy']} "
+            f"review={state['review_decision']} manual={int(bool(state['manual_acceptance']))} "
+            f"claim={state['claim']} -->")
+
+
+def armed_record(comments, p):
+    rows = []
+    for c in comments:
+        if not trusted(c, p):
+            continue
+        match = ARMED.fullmatch((c.get("body") or "").splitlines()[0] if c.get("body") else "")
+        if match:
+            rows.append((c.get("id", 0), {
+                "head": match[1], "base": match[2], "base_ref": match[3],
+                "policy": match[4], "review_decision": match[5],
+                "manual_acceptance": match[6] == "1", "claim": match[7]}))
+    return max(rows, key=lambda row: row[0])[1] if rows else None
+
+
+def record_arm(state):
+    review.gh(f"{review.repo()}/issues/{state['number']}/comments", "-X", "POST",
+              "-f", "body=" + armed_marker(state)
+              + "\nTrusted workflow armed native squash auto-merge for this exact snapshot.")
+
+
+def arm(expected_head=None, expected_base=None):
+    """Arm native squash auto-merge for one eligible, ready AI PR."""
+    p = review.pr()
+    state = snapshot(p, expected_head, expected_base)
+    ok, reason = arm_decision(state)
+    if not ok:
+        raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
+    current = native(p)
+    review.require(isinstance(state.get("id"), str) and state["id"],
+                   "Pull request node identity unavailable")
+    review.require(current.get("headRefOid") == state["head"]
+                   and current.get("baseRefOid") == state["base"]
+                   and current.get("isDraft") is False,
+                   "Native PR snapshot changed before arming")
+    if current.get("autoMergeRequest"):
+        review.require(current["autoMergeRequest"].get("mergeMethod") == MERGE_METHOD,
+                       "A different auto-merge method is already armed")
+        record_arm(state)
+        return state["head"]
+    result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
+                     "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
+    review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
+    # Write the durable trusted record immediately: a later read failure must
+    # never leave the PR armed without evidence of who armed it and for what
+    # snapshot. Confirmation below is still mandatory and can still fail.
+    record_arm(state)
+    after = native(p)
+    request = after.get("autoMergeRequest") or {}
+    review.require(request.get("mergeMethod") == MERGE_METHOD
+                   and after.get("headRefOid") == state["head"]
+                   and after.get("baseRefOid") == state["base"],
+                   "Auto-merge arming was not confirmed on the expected head")
+    print(f"Armed squash auto-merge for {state['head']} on base {state['base']}")
+    return state["head"]
+
+
+def disarm(p, current, reason):
+    if current.get("autoMergeRequest"):
+        node = current.get("id") or p.get("node_id")
+        review.require(isinstance(node, str) and node, "Pull request node identity unavailable")
+        result = app_api("graphql", "-f", "query=" + DISARM_MUTATION,
+                         "-f", "id=" + node)
+        review.require(not result.get("errors"), "GitHub refused to disarm auto-merge")
+        review.require((native(p).get("autoMergeRequest")) is None,
+                       "Auto-merge disarm was not confirmed")
+    print(f"Disarmed native auto-merge for PR #{p['number']}: {reason}")
+
+
+def invalidate():
+    """Invalidate one armed PR from live state, repairing a missed event."""
+    p = review.pr()
+    comments = comments_for(p)
+    current = native(p)
+    try:
+        state = snapshot(p)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        # An unreadable PR is never assumed eligible.
+        disarm(p, current, "unavailable")
+        return
+    armed = armed_record(comments, p)
+    if armed is None:
+        # No durable arming record: never guess what was authorised.
+        disarm(p, current, "unrecorded")
+        return
+    reason = invalidation(armed, state)
+    if not disarm_required(reason):
+        print(f"Native auto-merge for PR #{p['number']} remains valid")
+        return
+    disarm(p, current, reason)
+
+
+def closure():
+    """Verify and perform at most one closure fallback under the merge actor."""
+    p = review.pr()
+    issue = review.check_pr(p, require_active=False)
+    comments = comments_for(p)
+    number = issue["number"]
+    reserved = any(trusted(c, p) and CLOSURE.fullmatch(
+        (c.get("body") or "").splitlines()[0]) for c in comments if c.get("body"))
+    state = {
+        "merged": p.get("merged") is True,
+        "merged_by": (p.get("merged_by") or {}).get("login", ""),
+        "actor": os.environ.get("AUTOMATION_PR_AUTHOR", ""),
+        "completion_policy": os.environ.get("COMPLETION_POLICY", "merge"),
+        "issue_state": issue.get("state"),
+        "reserved": reserved,
+    }
+    action = closure_decision(state)
+    print(f"Native auto-merge closure for PR #{p['number']}: {action}")
+    if action != "close":
+        return action
+    marker = (f"<!-- central-ai-auto-merge-closure pr={p['number']} "
+              f"head={p['head']['sha']} issue={number} -->")
+    review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST",
+              "-f", "body=" + marker + "\nTrusted closure fallback reserved once.")
+    # Reuse the single trusted issue-closure writer instead of duplicating it.
+    import merge
+    merge.patch_issue_closed(f"{review.repo()}/issues/{number}")
+    review.require(review.api(f"{review.repo()}/issues/{number}").get("state") == "closed",
+                   "Issue closure could not be verified")
+    return "closed"
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    entry = {"arm": arm, "invalidate": invalidate, "closure": closure}.get(command)
+    if entry is None:
+        print("usage: auto_merge.py arm|invalidate|closure", file=sys.stderr)
+        return 2
+    try:
+        entry()
+    except AutoMergeDeclined as exc:
+        print(f"Native auto-merge declined: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
