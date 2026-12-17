@@ -35,6 +35,14 @@ ACTIONABLE = ("unacknowledged", "orphaned", "stalled", "escalated")
 # A state that is neither actionable nor verified. Unknown is not health.
 UNRESOLVED = ACTIONABLE + ("unknown",)
 MAX_EVIDENCE = 10
+# Bounds for the rolling alert body. A large stall backlog must still produce
+# one bounded alert instead of aborting the run on an oversized issue body.
+MAX_BODY_BYTES = 50_000
+MAX_ROWS = 50
+MAX_EVIDENCE_TOTAL = 100
+MAX_UNKNOWNS = 10
+MAX_FIELD = 500
+OMITTED_RESERVE = 200
 
 
 def require(value, message):
@@ -97,30 +105,69 @@ def findings(report):
     return sorted(rows, key=lambda row: (row["kind"] != "obligation", row["fingerprint"]))
 
 
+def bounded(value, limit=MAX_FIELD):
+    """A single field, truncated so one long value cannot consume the body."""
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "..."
+
+
+def row_lines(row, evidence_left):
+    """Markdown for one finding, with its fields and evidence bounded."""
+    lines = [f"### `{bounded(row.get('identity'))}` ({bounded(row.get('kind'))})", "",
+             f"- State: `{bounded(row.get('state'))}`",
+             f"- Owner of the next action: `{bounded(row.get('owner')) or 'unknown'}`",
+             f"- Blocker: {bounded(row.get('blocker')) or 'not reported'}"]
+    unknowns = [bounded(item) for item in (row.get("unknowns") or [])[:MAX_UNKNOWNS]]
+    if unknowns:
+        lines.append("- Unknown observations: " + ", ".join(unknowns))
+    evidence = [bounded(url)
+                for url in (row.get("evidence") or [])[:min(MAX_EVIDENCE, evidence_left)]]
+    if evidence:
+        lines.append("- Evidence:")
+        lines += [f"  - {url}" for url in evidence]
+    lines.append(f"- Smallest next action: {bounded(row.get('next_action')) or 'inspect the run'}")
+    return lines
+
+
 def alert_body(rows, run_url, repository, discovery_run_url=""):
-    """One rolling alert body: the current findings, bounded and labelled."""
-    lines = [ALERT_MARKER, "## Delivery liveness alert", "",
-             "The watchdog found actionable or unverifiable delivery obligations. "
-             "This is the single rolling alert; it closes automatically when the report is clear.",
-             "",
-             f"- Repository: `{repository}`",
-             f"- Evidence run: {run_url}"]
+    """One rolling alert body: the current findings, bounded and labelled.
+
+    Rows, evidence and field lengths are capped and the body is built against a
+    byte budget, so even a very large stall backlog yields a useful alert with
+    an omitted-count summary rather than an oversized payload.
+    """
+    header = [ALERT_MARKER, "## Delivery liveness alert", "",
+              "The watchdog found actionable or unverifiable delivery obligations. "
+              "This is the single rolling alert; it closes automatically when the report is clear.",
+              "",
+              f"- Repository: `{bounded(repository)}`",
+              f"- Evidence run: {bounded(run_url)}"]
     if discovery_run_url:
-        lines.append(f"- Discovery run: {discovery_run_url}")
-    for row in rows:
-        lines += ["", f"### `{row['identity']}` ({row['kind']})", "",
-                  f"- State: `{row['state']}`",
-                  f"- Owner of the next action: `{row['owner'] or 'unknown'}`",
-                  f"- Blocker: {row['blocker'] or 'not reported'}"]
-        if row.get("unknowns"):
-            lines.append("- Unknown observations: " + ", ".join(row["unknowns"]))
-        if row["evidence"]:
-            lines.append("- Evidence:")
-            lines += [f"  - {url}" for url in row["evidence"][:MAX_EVIDENCE]]
-        lines.append(f"- Smallest next action: {row['next_action'] or 'inspect the run'}")
-    lines += ["", "This alert carries no `ai-task` label; admission is a separate trusted decision."]
+        header.append(f"- Discovery run: {bounded(discovery_run_url)}")
+    footer = ["", "This alert carries no `ai-task` label; admission is a separate trusted decision."]
+    budget = MAX_BODY_BYTES - len("\n".join(footer).encode()) - OMITTED_RESERVE
+    lines = list(header)
+    used = len("\n".join(header).encode())
+    shown = 0
+    evidence_left = MAX_EVIDENCE_TOTAL
+    for row in rows[:MAX_ROWS]:
+        block = row_lines(row, evidence_left)
+        cost = len(("\n" + "\n".join(block)).encode())
+        if used + cost > budget:
+            break
+        lines += [""] + block
+        used += cost
+        evidence_left = max(0, evidence_left
+                            - min(len(row.get("evidence") or []), MAX_EVIDENCE))
+        shown += 1
+    omitted = len(rows) - shown
+    if omitted:
+        lines += ["", f"{omitted} more finding(s) omitted from this alert; see the evidence run."]
+    lines += footer
     text = "\n".join(lines)
-    require(len(text.encode()) <= 50_000, "Alert body too large")
+    require(len(text.encode()) <= MAX_BODY_BYTES, "Alert body too large")
     return text
 
 

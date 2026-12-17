@@ -63,6 +63,36 @@ class Discovery(unittest.TestCase):
         self.assertIn("pr:r0w4n/central-ai-workflow:42", text)
         self.assertNotIn("ai-task: true", text)
 
+    def test_alert_body_is_bounded_for_a_large_stall_backlog(self):
+        rows = discover.findings(report([
+            obligation(f"pr:x:{index}", "stalled") for index in range(400)]))
+        text = discover.alert_body(rows, RUN_URL, REPO)
+        self.assertLessEqual(len(text.encode()), discover.MAX_BODY_BYTES)
+        self.assertTrue(text.startswith(discover.ALERT_MARKER))
+        self.assertIn("more finding(s) omitted", text)
+
+    def test_alert_body_truncates_a_single_huge_field(self):
+        row = obligation()
+        row["blocker"]["detail"] = "x" * 10_000
+        rows = discover.findings(report([row]))
+        text = discover.alert_body(rows, RUN_URL, REPO)
+        self.assertLessEqual(len(text.encode()), discover.MAX_BODY_BYTES)
+        self.assertNotIn("x" * (discover.MAX_FIELD + 1), text)
+
+    def test_apply_creates_the_alert_for_an_oversized_report(self):
+        rows = discover.findings(report([
+            obligation(f"pr:x:{index}", "stalled") for index in range(400)]))
+        calls = []
+
+        def runner(args, input_text=None):
+            calls.append((args, input_text))
+            return json.dumps({"number": 100})
+
+        result = discover.apply(report(), rows, [], None, REPO, RUN_URL, runner)
+        self.assertEqual(result["created"], [100])
+        body = json.loads(calls[0][1])["body"]
+        self.assertLessEqual(len(body.encode()), discover.MAX_BODY_BYTES)
+
     def test_alert_plan_opens_updates_and_closes_one_issue(self):
         rows = discover.findings(report([obligation()]))
         self.assertEqual(discover.alert_plan(rows, None)["action"], "create")
