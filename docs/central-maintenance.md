@@ -344,6 +344,8 @@ report open because unknown is not health.
 - The scheduler wakes on backlog issue events, default-branch pushes and task or
   review completion. Each run admits at most one item, within the concurrent WIP
   limit and the per-snapshot attempt budget.
+- The concurrent admission limit is read from the
+  `CENTRAL_MAX_CONCURRENT_ADMISSIONS` repository variable (default 1, maximum 5).
 - The task workflow implements, validates and publishes a draft pull request. The
   bounded review chain reviews, revises at most twice and hands over. The trusted
   merge gate squash-merges only when its exact-head, review, check, protection and
