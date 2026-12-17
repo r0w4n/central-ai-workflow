@@ -219,6 +219,60 @@ class TerminalDispositionTests(unittest.TestCase):
             ("escalated", 0))
 
 
+class PolicyRevisionReevaluationTests(unittest.TestCase):
+    """A trusted policy fix reopens a work-state stop without resetting budget."""
+
+    def work(self):
+        return recovery.work_identity("d" * 40, "e" * 64, "f" * 40)
+
+    def test_old_work_state_stop_is_reevaluated_under_the_current_revision(self):
+        work = self.work()
+        old, new = "c" * 40, "1" * 40
+        rows = [failed_review(1), reservation(10, 1, work), reservation(11, 2, work)]
+        state = recovery.budget(rows, pr(""), work)
+        old_stop = comment(90, recovery.escalation(
+            HEAD, BASE, work, state, "signature",
+            policy_revision=old).split("\n", 1)[0])
+        self.assertEqual(recovery.decide(
+            pr(""), rows + [old_stop], [], NOW, work=work, current_policy=old), ("escalated", 0))
+        # The new revision re-reads the stop instead of trusting it forever, but
+        # the durable budget is unchanged: exhausted work is re-escalated.
+        self.assertEqual(recovery.decide(
+            pr(""), rows + [old_stop], [], NOW, work=work, current_policy=new), ("exhausted", 2))
+        # One attempt of budget left: the same revision safely reopens dispatch.
+        self.assertEqual(recovery.decide(
+            pr(""), rows[:2] + [old_stop], [], NOW, work=work, current_policy=new), ("dispatch", 2))
+        # A pre-upgrade stop (no recorded revision) is likewise re-evaluated
+        # rather than treated as permanently terminal.
+        legacy = {**old_stop, "id": 94, "body": old_stop["body"].replace(f" policy={old}", "")}
+        self.assertEqual(recovery.decide(
+            pr(""), rows + [legacy], [], NOW, work=work, current_policy=old), ("exhausted", 2))
+        # The new stop records its revision, so it is terminal under that one...
+        current = comment(91, recovery.escalation(
+            HEAD, BASE, work, state, "signature",
+            policy_revision=new).split("\n", 1)[0])
+        self.assertEqual(recovery.decide(
+            pr(""), rows + [current], [], NOW, work=work, current_policy=new), ("escalated", 0))
+        # ...and is re-evaluated only by a still newer trusted revision.
+        self.assertEqual(recovery.decide(
+            pr(""), rows + [current], [], NOW, work=work, current_policy="2" * 40), ("exhausted", 2))
+
+    def test_scope_and_handoff_stops_are_not_reopened_by_a_policy_revision(self):
+        work = self.work()
+        state = {"total": 6, "used": 6, "limit": 2, "failure": None}
+        scope = comment(92, recovery.escalation(
+            HEAD, BASE, work, state, "scope",
+            policy_revision="c" * 40).split("\n", 1)[0])
+        handoff = comment(93, recovery.escalation(
+            HEAD, BASE, work, state, "handoff", abandoned=True,
+            policy_revision="c" * 40).split("\n", 1)[0])
+        for row in (scope, handoff):
+            with self.subTest(marker=row["body"]):
+                self.assertEqual(recovery.decide(
+                    pr(""), [row], [], NOW, work=work,
+                    current_policy="1" * 40), ("escalated", 0))
+
+
 class CheckpointFreshValidationTests(unittest.TestCase):
     """A resumed checkpoint still needs exact-snapshot validation."""
 

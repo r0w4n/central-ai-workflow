@@ -18,7 +18,7 @@ ATTEMPT_LIMITS = {"deterministic": 2, "transient": 3, "stale": 3, "unknown": 2}
 MAX_SCOPE_ATTEMPTS = 6
 GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
-ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
+ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))?(?: policy=({SHA}))? -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -434,11 +434,19 @@ NEXT_STEP = {
 }
 
 
-def escalation(head, base, work, state, reason, abandoned=False):
-    """One specific terminal record; later events cannot revive it silently."""
+def escalation(head, base, work, state, reason, abandoned=False, policy_revision=None):
+    """One specific terminal record for the policy revision that produced it.
+
+    The recorded ``policy`` lets a later trusted policy revision re-evaluate the
+    obligation instead of treating an old stop as permanent. Re-evaluation never
+    resets the durable attempt budget: an exhausted obligation is re-escalated
+    under the new revision rather than dispatched again.
+    """
     signature = work["signature"] if work else ""
     scope = work["scope"] if work else ""
     suffix = f" signature={signature} scope={scope} reason={reason}" if work else ""
+    if policy_revision:
+        suffix += f" policy={policy_revision}"
     marker = f"<!-- central-ai-chain-recovery-escalated head={head} base={base}{suffix} -->"
     if abandoned:
         detail = ("The revision workflow completed without a final outcome on this head. "
@@ -511,10 +519,18 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         if m[5] == "scope":
             if work and scope and m[4] == scope:
                 return "escalated", 0
-        elif m[5] == "handoff":
+            continue
+        if m[5] == "handoff":
             if work and signature and m[3] == signature:
                 return "escalated", 0
-        elif not m[3] and m.groups()[:2] == (head, base):
+            continue
+        if current_policy and m[6] != current_policy:
+            # This work-state stop was published under another trusted policy
+            # revision. Re-evaluate it under the current revision. The durable
+            # budget below still bounds any dispatch, so a policy fix can
+            # reopen recoverable work without resetting the safety limit.
+            continue
+        if not m[3] and m.groups()[:2] == (head, base):
             return "escalated", 0
     terminal = terminal_evidence(rows, p, current_policy)
     if terminal:
@@ -565,7 +581,9 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
                  if work else state["used"] >= MAX_ATTEMPTS)
     if (exhausted and work and signature and exhaustion_reason(state) == "signature"
             and any((m := ESCALATION.fullmatch(first(c))) and m[5] == "signature"
-                    and m[3] == signature for c in rows)):
+                    and m[3] == signature
+                    and (not current_policy or m[6] == current_policy)
+                    for c in rows)):
         return "escalated", 0
     if exhausted:
         return "exhausted", state["used"]

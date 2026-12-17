@@ -316,27 +316,36 @@ class Recovery(unittest.TestCase):
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=new_scope), ("dispatch", 1))
 
-    def test_escalation_survives_a_central_policy_revision(self):
+    def test_policy_revision_reevaluates_without_resetting_the_budget(self):
         # #262: two independent reviews and two bounded revisions escalated on
         # hosted lifecycle evidence. A later merged Central change moved
         # CENTRAL_SHA and reconciliation started a fresh chain for the same
-        # unchanged source and issue contract.
+        # unchanged source and issue contract. #303's owner amendment keeps the
+        # stop re-evaluable under a new revision, but never resets the budget.
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
                        "review execution: hosted lifecycle evidence unavailable.", id=70)
         rows = [failed, signed(1, work, id=10), signed(2, work, id=11)]
-        terminal = escalated(work, "signature")
-        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work), ("escalated", 0))
-        revised = policy.work_identity("d" * 40, "e" * 64, "f" * 40)
-        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=revised), ("escalated", 0))
+        old_policy, new_policy = "c" * 40, "f" * 40
+        state = policy.budget(rows, PR, work)
+        terminal = comment(policy.escalation(HEAD, BASE, work, state, "signature",
+                                             policy_revision=old_policy).split("\n", 1)[0],
+                           id=90)
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work,
+                                       current_policy=old_policy), ("escalated", 0))
+        # Re-read under a newer revision: exhausted work is re-escalated, not
+        # dispatched as if the revision had granted a fresh chain.
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work,
+                                       current_policy=new_policy), ("exhausted", 2))
         scope_terminal = escalated(work, "scope", id=91)
-        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=revised), ("escalated", 0))
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=work,
+                                       current_policy=new_policy), ("escalated", 0))
         # A changed issue contract is a genuinely new source of requirements.
         changed_contract = policy.work_identity("d" * 40, "3" * 64, "f" * 40)
-        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=changed_contract),
-                         ("dispatch", 1))
-        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed_contract),
-                         ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=changed_contract,
+                                       current_policy=new_policy), ("dispatch", 1))
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed_contract,
+                                       current_policy=new_policy), ("dispatch", 1))
 
     def test_signature_escalation_is_terminal_until_work_changes(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)

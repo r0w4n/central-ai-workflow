@@ -65,19 +65,55 @@ order" or "changed without adding a test".
 This task's execution contract forbids modifying
 `scripts/opencode-ai-task/`, so the correction policy and its positive fixture
 **cannot be implemented here**. The negative behaviour is recorded above and
-the open requirement stays with #303.
+the open requirement stays with #303. The change must go through the
+protected-change process tracked by #319; #187 owns the additive registration
+contract that a correction policy must preserve.
+
+## Owner revision response (comment 7797785515)
+
+The owner is right that the liveness fix alone does not deliver #303. Each
+remaining point is either implemented here or explicitly routed; none is
+declared complete by this note.
+
+1. **Diagnostic guard / stale-diagnostic resolution.** Not fixed. The guard is
+   `scripts/opencode-ai-task/diagnostic-guard.sh`, which this task may not
+   modify. It is routed to the protected-change process (#319), with #242
+   owning causal diagnostics. This PR does not close #303 around it.
+2. **QA-registration corrections.** Not fixed. Central owns only the
+   remediation scope policy in `scripts/opencode-ai-task/`, also protected and
+   routed to #319. Consumer QA files remain consumer-owned; #187 owns the
+   additive contract.
+3. **Checkpoint resume.** Policy-level regression coverage exists
+   (`CheckpointResumeTests`, `CheckpointFreshValidationTests`), but no hosted
+   resume and delivery is demonstrated. #239 owns checkpoint recovery and
+   liveness, and this remains unverified rather than passed.
+4. **Escalation is never a silent terminal state.** Review-recovery
+   escalations already publish a specific smallest next step, and a work-state
+   stop is now re-evaluated by a trusted policy revision instead of being
+   cached forever. CI-remediation exhaustion is still decided by protected
+   scripts and is routed to #319; #228 owns livelock/no-progress bounds.
+5. **Already-escalated PRs are re-evaluated after a fix.** Implemented at
+   policy level for work-state review escalations: an escalation recorded
+   under another Central revision is re-read under the current revision
+   (`PolicyRevisionReevaluationTests`). Re-evaluation never resets the durable
+   attempt budget, so an exhausted obligation is re-escalated under the new
+   revision rather than dispatched. Scope-cap and ambiguous-handoff stops stay
+   terminal. CI-remediation re-dispatch for PRs such as Rudiment #446 is owned
+   by the protected remediation path (#319); hosted re-dispatch is **not
+   demonstrated** here.
 
 ## Residual gaps
 
-- Diagnostic stale/superseded distinction: #242.
+- Diagnostic stale/superseded distinction: #242, protected change via #319.
 - Checkpoint recovery and liveness: #239.
 - Livelock and no-progress bounds: #228.
 - Lifecycle regression coverage: #243.
-- QA registration corrections: #187 owns the additive contract; a correction
-  policy needs a separate authorised change to the remediation scope script.
+- QA registration corrections: #187 owns the additive contract; the correction
+  policy needs an authorised protected change via #319.
 
 ## Closure status
 
-#303 is **not** closed by this change. Hosted recovery evidence and the QA
-correction policy are still outstanding, so the PR must not claim that it
-closes the issue.
+#303 is **not** closed by this change. Hosted recovery evidence, the
+diagnostic-guard resolution, the QA correction policy and already-escalated
+CI-remediation re-dispatch are still outstanding. The PR must not claim that
+it closes the issue.

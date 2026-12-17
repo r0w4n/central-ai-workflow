@@ -233,6 +233,16 @@ does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
 
+A work-state escalation records the Central revision that published it. When a
+trusted newer revision is running, reconciliation re-evaluates that stop instead
+of treating it as permanent, so an already-escalated PR can resume without an
+owner revision comment. Re-evaluation never resets the durable attempt budget:
+if the obligation is still exhausted it is re-escalated under the new revision
+rather than dispatched again. The global scope safety cap and an ambiguous
+coding-handoff stop remain terminal. This is policy-level re-evaluation; hosted
+re-dispatch of an already-escalated PR is still independently verified
+elsewhere.
+
 A narrower compatibility fingerprint is deliberately deferred: proving all
 review-policy inputs and their transitive trusted dependencies are equivalent
 is necessary before accepting evidence from different workflow revisions.

@@ -281,7 +281,8 @@ def scan(wait_for_checks=False, cache=None):
                 reason = ("handoff" if action == "abandoned-handoff"
                           else policy.exhaustion_reason(state))
                 body = policy.escalation(sha, base_sha, work, state, reason,
-                                         abandoned=action == "abandoned-handoff")
+                                         abandoned=action == "abandoned-handoff",
+                                         policy_revision=os.environ["CENTRAL_SHA"])
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
                     report_delivery(p, "blocked",
