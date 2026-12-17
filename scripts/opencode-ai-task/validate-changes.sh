@@ -63,7 +63,6 @@ if [ "$#" -ne 0 ]; then
   shift
   [ "$#" -gt 0 ] || fail "explicit proposal path allowlist is required"
   if [ "$APPLY_PROPOSAL" = true ]; then
-    [ -n "$VALIDATED_OUT" ] || fail "proposal application requires a validated export"
     [ "${PROPOSAL_APPROVED:-}" = true ] ||
       fail "proposal application requires an independently verified owner approval"
   else

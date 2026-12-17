@@ -435,6 +435,26 @@ make_artifact "$tmp/art11" "$TRUSTED"
 run_validate "$tmp/art11" "$TRUSTED" ai/issue-9
 check_reject "branch/issue mismatch is rejected" "does not match"
 
+# --- multi-file protected proposal: one flag, every exact filename ------------
+TRUSTED_MULTI="$tmp/proposal-multi"
+BASE_SHA="$(make_trusted_repo "$TRUSTED_MULTI")"
+(
+  cd "$TRUSTED_MULTI"
+  mkdir -p .github/workflows
+  printf 'name: first\n' >.github/workflows/first.yml
+  printf 'name: second\n' >.github/workflows/second.yml
+  git add .github/workflows
+  git commit -qm "trusted workflows"
+)
+BASE_SHA="$(git -C "$TRUSTED_MULTI" rev-parse HEAD)"
+agent_commit "$TRUSTED_MULTI" ".github/workflows/first.yml" "name: first candidate"
+agent_commit "$TRUSTED_MULTI" ".github/workflows/second.yml" "name: second candidate"
+make_artifact "$tmp/multi-art" "$TRUSTED_MULTI"
+run_validate "$tmp/multi-art" "$TRUSTED_MULTI" ai/issue-5 --inspect-protected-proposal .github/workflows/first.yml .github/workflows/second.yml
+check_accept "one flag accepts multiple exact workflow files"
+run_validate "$tmp/multi-art" "$TRUSTED_MULTI" ai/issue-5 --inspect-protected-proposal .github/workflows/first.yml
+check_reject "partial allowlist rejects the other workflow" "outside its explicit allowlist"
+
 echo
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

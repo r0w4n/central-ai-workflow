@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -131,14 +132,17 @@ def gh(endpoint, *args):
             # Rate-limited reads are infrastructure failures, not review or
             # implementation failures: retry them with backoff. A plain 403
             # (permission denied) does not match and still fails immediately.
-            transient = re.search(
+            limited = bool(re.search(rb"rate limit", detail, re.I))
+            transient = limited or bool(re.search(
                 rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
-                rb"temporary failure|secondary rate limit|rate limit exceeded",
-                detail, re.I)
+                rb"temporary failure", detail, re.I))
             if not transient or attempt + 1 == attempts:
                 raise
+        # Rate-limited reads need a much longer pause than ordinary transient
+        # errors; jitter avoids a synchronised retry burst.
+        delay = (20 * (attempt + 1)) if limited else (2 ** attempt)
         print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
-        time.sleep(2 ** attempt)
+        time.sleep(delay + random.uniform(0, 3))
     raise AssertionError("Unreachable retry state")
 
 def api(endpoint):
