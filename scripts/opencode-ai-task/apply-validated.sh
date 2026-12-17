@@ -27,10 +27,35 @@ BASE_SHA="${BASE_SHA:?BASE_SHA is required}"
 BRANCH="${BRANCH:?BRANCH is required}"
 ISSUE_NUMBER="${ISSUE_NUMBER:?ISSUE_NUMBER is required}"
 
+# An approved protected proposal carries the owner's exact-head authority:
+# base, allowlist and diff digest, all re-derived from live GitHub state by the
+# trusted caller. The digest is re-verified against the reconstructed tree
+# before any credential is used.
+APPROVED_PROPOSAL_DIGEST="${APPROVED_PROPOSAL_DIGEST:-}"
+APPROVED_PROPOSAL_BASE="${APPROVED_PROPOSAL_BASE:-}"
+APPROVED_PROPOSAL_PATHS="${APPROVED_PROPOSAL_PATHS:-}"
+
 # validate-changes.sh performs integrity checks, applies the patches with
 # hooks disabled and inspects the resulting tree. Its exit code gates the
 # publish step; a failure here must stop the caller (set -e in the job).
-bash "$here/validate-changes.sh"
+if [ -n "${APPROVED_PROPOSAL_DIGEST}" ]; then
+  [ -n "${APPROVED_PROPOSAL_PATHS}" ] ||
+    { echo "::error::missing approved proposal allowlist" >&2; exit 1; }
+  [ "${APPROVED_PROPOSAL_BASE}" = "${BASE_SHA}" ] ||
+    { echo "::error::approved proposal base is not the pinned base" >&2; exit 1; }
+  path_args=()
+  for path in ${APPROVED_PROPOSAL_PATHS}; do path_args+=("${path}"); done
+  PROPOSAL_APPROVED=true bash "$here/validate-changes.sh" \
+    --apply-protected-proposal "${path_args[@]}"
+  diff_file="$(mktemp)"
+  git -C "${WORK_DIR}" diff --no-renames "${BASE_SHA}..HEAD" -- "${path_args[@]}" >"${diff_file}"
+  actual="$(bash "$here/proposal-digest.sh" "${BASE_SHA}" "${APPROVED_PROPOSAL_PATHS}" "${diff_file}")"
+  rm -f "${diff_file}"
+  [ "${actual}" = "${APPROVED_PROPOSAL_DIGEST}" ] ||
+    { echo "::error::reconstructed proposal does not match the owner-approved digest" >&2; exit 1; }
+else
+  bash "$here/validate-changes.sh"
+fi
 
 # Confirm the publication environment is clean before anything
 # authenticated can run in the workflow.

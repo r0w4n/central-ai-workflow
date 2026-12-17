@@ -85,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       # Bound the API burst: unbounded parallel jobs hit secondary limits.
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         pr: ${{ fromJson(needs.discover_handover.outputs.prs || '[]') }}
     concurrency:
@@ -131,7 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       # Bound the API burst: unbounded parallel jobs hit secondary limits.
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         pr: ${{ fromJson(needs.discover_handover.outputs.merge_prs || '[]') }}
     concurrency:
@@ -261,7 +261,7 @@ jobs:
     strategy:
       fail-fast: false
       # Bound the API burst: unbounded parallel jobs hit secondary limits.
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         pr: ${{ fromJSON(needs.discover_status.outputs.prs) }}
     concurrency:
@@ -403,7 +403,7 @@ jobs:
     strategy:
       fail-fast: false
       # Bound the API burst: unbounded parallel jobs hit secondary limits.
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         pr: ${{ fromJSON(needs.discover_status_checks.outputs.prs) }}
     concurrency:

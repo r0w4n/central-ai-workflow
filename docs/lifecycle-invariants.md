@@ -195,6 +195,36 @@ The harness maps each invariant group to existing catalogue IDs
 | dependency | `INT-TASK-001` | passed |
 | defective candidate | `INT-REV-011` | passed |
 
+### Re-scoped validation after Stage 2 (#341, #359)
+
+The #341 validation scope is re-scoped, not expanded:
+
+- **Retained:** cancellation and recovery coverage. `INT-RES-010`
+  (cancellation leaves resumable state and no false success) and the recovery
+  scenarios (`INT-RES-011`, `INT-RES-002`, `INT-RES-004`, `INT-RES-005`) stay
+  in scope. #353 landed the bounded continuation for a cancelled
+  implementation, so cancellation remains a live lifecycle concern.
+- **Deferred:** sync-obligation scenarios. The branch-sync scenarios
+  `INT-BR-001` through `INT-BR-004` are deferred to #367, which deletes the
+  branch-sync path as part of the native pivot. They keep their recorded
+  status and evidence; no new sync-obligation scenario is added here.
+
+Deferral is a gap, not coverage: a deferred scenario is not evidence that the
+behaviour passed. No hosted result is claimed by this re-scope.
+
+### Stage 2 prerequisite status (verified 2026-12-17)
+
+- **#351 merged** as `f8a10cc` with the owner's exact-head approval.
+- **#353 merged** as `94d3c0a`; the automatic recovery caller now runs after
+  each liveness audit (`49921484245`) and coalesces redundant passes.
+- **Cancelled-implementation hosted scenario: partial.** A cancelled worker was
+  followed by an automatic bounded continuation dispatch (`49913275951`,
+  attempt 1 of 3), which then failed and recorded a blocker with budget left.
+  That accounting distinction is tracked as an open defect (#352 follow-up).
+- **#351 hosted inert-fixture evidence: not produced.** The coding model
+  declines to edit allowlisted workflow files even under the explicit
+  owner-authorised proposal instruction (recorded on #319).
+
 Identified gaps: most `INT-RES-*`, `INT-CI-*` and `INT-SEC-*` scenarios have no
 hosted evidence; `INT-RES-010` is only partial; and the candidate pin is
 blocked. No hosted result is produced or claimed by this change. Hosted
