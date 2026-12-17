@@ -1,0 +1,181 @@
+# Universal AI-policy shadow check (Stage 3)
+
+This is the Stage 3 design and trusted-policy implementation for the
+native-lifecycle migration umbrella (#356). It consolidates the two advisory AI
+statuses into one applicability decision that can publish on **every** pull
+request:
+
+- context: `central-ai/ai-policy`
+- mode: shadow/advisory only
+- authoritative merge decision: still the trusted direct executor
+- required check: **no** (an owner ruleset change is a later, gated stage)
+- aggregate GitHub merge state: **never read**
+
+The implementation is `scripts/adversarial-review/policy_status.py`, covered by
+`tests/test_ai_policy.py`. Workflow wiring is deliberately not part of this
+change (see [Opt-in and protected wiring](#opt-in-and-protected-wiring)).
+
+## Trusted publisher
+
+The publisher must run trusted default-branch or pinned reusable-workflow code,
+never pull-request-head code. A candidate must not be able to approve itself.
+`verify_source()` requires a full 40-hex `CENTRAL_SHA` and, when
+`GITHUB_WORKFLOW_SHA` is present, an exact match. The calling workflow is also
+expected to assert that its automation checkout is at that revision, as the
+existing reusable jobs do.
+
+Positive AI provenance comes only from GitHub-provided identities:
+
+- actor: the trusted AI App bot (`AUTOMATION_PR_AUTHOR`) with actor type `Bot`;
+- repository: the pull request head is the same repository (not a fork);
+- branch: `ai/issue-<n>`.
+
+Pull-request text can never establish provenance. A claim or generated marker
+on an untrusted actor only makes the decision ambiguous and fail closed.
+
+## Classification matrix
+
+| Class | Provenance | Shadow result |
+| --- | --- | --- |
+| Owner manual / ordinary human | No AI branch, marker or App actor | `success` — not applicable |
+| Dependabot / other bot | Bot actor, no AI branch or marker | `success` — not applicable |
+| Ordinary fork | Head repository differs, no AI branch or marker | `success` — not applicable |
+| Valid AI | Trusted App, same repository, `ai/issue-<n>`, valid frozen claim, bounded review pass on the exact head, no hold | `success` |
+| Valid AI, awaiting evidence | Same, but no current review pass or policy changed | `pending` |
+| AI branch / non-App | `ai/issue-<n>` without the trusted App actor | `failure` |
+| Spoofed marker | Claim or generated marker without the trusted App actor | `failure` |
+| AI provenance on a fork | Fork plus AI branch or marker | `failure` |
+| App / no claim | Trusted App and AI branch, but no claim marker | `failure` |
+| Legacy no-claim | Trusted App and AI branch with only the old generated marker | `failure` |
+| Invalid claim | Malformed marker, changed payload, wrong issue, inactive issue or untrusted claim author | `failure` |
+| App / other branch | Trusted App on a non-`ai/issue-<n>` branch | `failure` |
+
+A failure is a fail-closed applicability result, not a claim that the pull
+request is malicious. It means a future required check would not pass until the
+provenance or evidence is repaired.
+
+### Fork decision
+
+Ordinary fork pull requests are not applicable and pass the shadow check. A
+fork cannot carry trusted same-repository AI provenance, so a fork that uses an
+`ai/issue-*` branch or Central marker fails closed. The check never attempts to
+review or merge fork code.
+
+## Review validity: head-bound and base-drift-tolerant
+
+A bounded review is valid for an **exact head**. A later base advance does not
+invalidate it when GitHub's comparison proves the reviewed base is an ancestor
+of the current base (`ahead` or `identical`). This is deliberate: keeping strict
+base equality would move churn from branch synchronization to a fresh review
+after every base update, which is more expensive and no safer once the head is
+unchanged.
+
+Validity is still lost when:
+
+- the head changes (a new head needs its own review);
+- the base diverged or was force-pushed (`diverged`/`behind` is not an additive
+  advance);
+- a newer independent review claim, owner `/ai review` request or chain-status
+  handover supersedes the pass (mirroring the direct merge gate);
+- the live issue requirements or owner PR discussion no longer match the
+  context digest recorded at review time;
+- the assessment's claim, head, base, context digest or policy does not match
+  the trusted handover record;
+- the review policy changed, or the assessment is not a passing current record;
+- an owner hold applies.
+
+The direct executor keeps its stricter exact-base recheck until a later stage
+retires it. The shadow parity report therefore expects base-drift
+disagreements and explains them rather than hiding them.
+
+## Holds
+
+A valid AI pull request passes only with no hold. Holds are an owner-requested
+or GitHub-enforced stop:
+
+- the pull request is a draft;
+- an owner draft conversion remains unacknowledged (owner draft hold);
+- an outstanding human change request (`CHANGES_REQUESTED` from a user whose
+  latest review state is still a change request);
+- an `ai-no-merge` label on the pull request or linked issue.
+
+## Parity report
+
+For AI App pull requests the shadow job re-runs the existing direct
+engineering/delivery policy and logs one JSON row plus a summary-table row:
+
+```text
+AI-policy parity: {"agree": false, "class": "ai-valid", "direct": "failure",
+ "direct_detail": "...", "explained": true, "explanation": "...",
+ "pr": 42, "shadow": "success"}
+```
+
+Known disagreements are explained by the different contracts:
+
+- the direct gate additionally requires an exact base, human acceptance and an
+  explicit auto-merge opt-in;
+- the direct gate fails closed when its evidence cannot be revalidated;
+- a shadow failure against a pending direct gate means the shadow check found a
+  hold or invalid evidence while the direct gate is still waiting for its exact
+  snapshot, checks or acceptance;
+- ordinary/fork/bot pull requests have no direct-gate decision.
+
+A shadow failure against a **successful** direct gate stays unexplained and
+warns: both gates enforce overlapping holds, so that split is a potential
+defect to inspect, not something to explain away.
+
+An unexplained disagreement emits a warning. Shadow never blocks on it. The
+parity adapter calls only the existing AI-policy functions; it does not query
+`mergeStateStatus`, `mergeable_state`, native auto-merge or the merge API.
+
+## Opt-in and protected wiring
+
+Merging this policy to Central `main` must not silently change every consumer
+surface. The future reusable-workflow job must therefore be gated by an opt-in
+input (proposed: `publish_ai_policy_shadow`, default `false`) and its caller
+must grant only the status permission it needs. `AI_POLICY_SHADOW=true` is a
+second guard: without it the publisher is a no-op.
+
+Workflow wiring under `.github/` is a protected path. It follows the
+protected-proposal route established by #319/#351: propose the exact workflow
+change, obtain owner approval for that exact revision, then apply it through the
+trusted path. This change intentionally adds no workflow, permission, ruleset or
+consumer interface. The `central-ai/ai-policy` context is not required by any
+repository.
+
+### Source restriction
+
+Commit statuses are matched by context name, so an unrelated workflow with
+`statuses: write` could try to publish the same name. The publisher:
+
+- treats only the configured creator (`AI_POLICY_STATUS_CREATOR`, default
+  `github-actions[bot]`) as prior evidence;
+- warns about any other creator holding the same context;
+- always publishes its own newer result instead of accepting the untrusted one.
+
+That is defence in depth, not a substitute for repository policy. A future
+required context must be source-restricted to the trusted publisher App or
+workflow in the ruleset. Hosted proof of that restriction remains mandatory
+before the check becomes required.
+
+## Rollback
+
+The check is advisory, so rollback has no merge impact: disable the opt-in
+shadow job (or set `AI_POLICY_SHADOW=false`) and, if needed, delete the
+`central-ai/ai-policy` context from any trial ruleset. Do not remove a required
+context while pending auto-merge requests still depend on it; that broader
+rollback rule belongs to the later auto-merge stage.
+
+## Validation state
+
+Local: `python3 -m unittest discover -s tests -p 'test_ai_policy.py' -v`
+(class matrix, claim trust, head-bound/base-drift review validity, supersession by
+a newer review or handover, owner-context invalidation, hold handling including a
+human change request, spoofed same-name context, source pin, opt-in, universal
+discovery and parity explanations), plus the existing native-status and
+reconciliation tests.
+
+Not yet run: the hosted classification matrix with run IDs and exact SHAs,
+hosted spoofing proof, and hosted parity. They require the protected workflow
+wiring above and a real repository event stream; local mocks do not prove event
+delivery or status source restriction.

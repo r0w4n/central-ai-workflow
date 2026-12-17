@@ -166,8 +166,9 @@ def head(p):
     require(SHA.fullmatch(value), "Invalid head")
     return value
 
-def check_pr(p):
-    require(p["state"] == "open" and not p["merged"], "PR not open")
+def check_pr(p, require_active=True):
+    if require_active:
+        require(p["state"] == "open" and not p["merged"], "PR not open")
     require(p["base"]["ref"] == os.environ["APPROVED_BASE"], "Unapproved base")
     require(p["head"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"], "Fork PR")
     require(p["user"]["login"].lower() == os.environ["AUTOMATION_PR_AUTHOR"].lower(), "Unexpected PR author")
@@ -183,7 +184,7 @@ def check_pr(p):
         frozen, _ = issue_contract.load(os.environ["GITHUB_REPOSITORY"], int(match[1]), *claim)
     admit_author = bool(frozen) and trusted_issue_author(issue["user"]["login"]) \
         and frozen["author"].lower() == issue["user"]["login"].lower()
-    require(issue["state"] == "open" and not issue.get("pull_request")
+    require((not require_active or issue["state"] == "open") and not issue.get("pull_request")
             and (issue["user"]["login"].lower() == OWNER or admit_author),
             "Linked issue is not active and authorised")
     if claim:
