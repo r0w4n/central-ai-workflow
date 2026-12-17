@@ -8,7 +8,7 @@ drill and go/no-go record for that proof. Its predecessor stages are described
 in [native-github-stages-1-2.md](native-github-stages-1-2.md) and
 [native-auto-merge-assessment.md](native-auto-merge-assessment.md).
 
-> **No hosted result is claimed here.** Every scenario starts `untested`. A
+> **No hosted result is claimed here.** Every #406 scenario starts `not-run`. A
 > scenario becomes `passed` only with the exact candidate, head, base and run
 > IDs below. A green workflow conclusion, a stale-SHA run, a shadow run or a
 > local mock is not a hosted pass. Do not make the AI-policy check required or
@@ -16,14 +16,19 @@ in [native-github-stages-1-2.md](native-github-stages-1-2.md) and
 
 ## Predecessor and candidate status
 
-- Stage 5 is blocked by #361 (the armer), which is itself downstream of the
-  #360 policy check. Verify the predecessor's delivery and acceptance
-  criteria before executing anything here.
-- This candidate checkout contains the advisory `central-ai/engineering-review`
-  and `central-ai/merge-eligibility` statuses and the direct trusted merge
-  executor. It does **not** contain a native auto-merge armer or a universal
-  source-pinned AI-policy check. Hosted execution therefore cannot start from
-  this snapshot; the administrative hold stays in place.
+- The predecessors are delivered: #360 added the universal AI-policy check in
+  shadow (`c42b003`, implementation PR #385) and #361 added the dormant
+  auto-merge armer (`011ae8f`, implementation PR #386). #362's implementation
+  merged as #388 at `dd120e3`. Delivery does not prove the hosted operational
+  criteria; that evidence is tracked by #406.
+- The advisory `central-ai/ai-policy` context now has trusted workflow wiring
+  behind an opt-in. It is still not a required check, and the armer remains
+  dormant behind its owner flags.
+- #404 was folded into #406 by the owner's 2026-12-17 re-scope. Its still-valid
+  hosted scenarios are in the record below. Shadow parity against the direct
+  gate is no longer an acceptance question: Stage 6 (#363) makes `ai-policy`
+  required and Stage 7 (#365) retires the direct executor, so already-recorded
+  disagreements only have to be explained, not reconciled.
 - The canary is an isolated consumer with its own canary ruleset. Production
   rulesets are out of scope. No scenario may loosen an existing check.
 
@@ -53,6 +58,152 @@ Rules:
   unapproved App or workflow, fails the scenario.
 - Exact head and base SHAs are recorded for the PR, the check run and the merge
   commit. "Latest run" is not evidence.
+
+## Operational-validation record (#406)
+
+This is the authoritative status record for #406 (the hosted-evidence record
+for the policy check and armer, with #404's live scope folded in). The embedded
+JSON is checked by `scripts/check-ai-policy-validation.py` and
+`tests/test_ai_policy_validation.py`: prose and local tests cannot upgrade a
+scenario, and `capability_complete` cannot become true without the exact hosted
+run, head and base evidence.
+
+Local unit coverage is listed per scenario as `local_evidence`; it is not
+hosted evidence and never changes a status. No hosted run has been recorded
+from this offline implementation snapshot, so every scenario remains
+`not-run`.
+
+<!-- native-auto-merge-stage-5-validation:start -->
+```json
+{
+  "schema": 1,
+  "issue": 406,
+  "implementation_parent": 362,
+  "implementation_merge": {
+    "pull_request": 388,
+    "commit": "dd120e34f79ba7a37efe02f8214d11492682ed3e"
+  },
+  "canary": "r0w4n/central-integration",
+  "candidate": {
+    "central_sha": null,
+    "consumer_sha": null,
+    "ruleset": null,
+    "window": null
+  },
+  "source_pinning": {
+    "status": "not-run",
+    "publisher_app": null,
+    "workflow": null,
+    "candidate_can_satisfy_own_check": null,
+    "evidence": [],
+    "limitations": "No hosted check-suite or ruleset inspection has been recorded.",
+    "next_action": "Record the check-run app slug, workflow path and exact head, then prove the candidate publisher cannot satisfy its own required context."
+  },
+  "shadow_parity": {
+    "status": "not-run",
+    "run_id": null,
+    "url": null,
+    "disagreements": [],
+    "limitations": "Parity against the direct gate is no longer an acceptance question after the Stage 6 cutover; only already-recorded disagreements need an explanation.",
+    "next_action": "List every recorded disagreement with its exact inputs and an explanation, or raise a defect."
+  },
+  "capability_complete": false,
+  "outcome": "Not complete: #362's capability cannot be declared operationally validated without hosted evidence on the isolated canary.",
+  "scenarios": [
+    {
+      "id": "POLICY-OWNER-MANUAL",
+      "title": "Owner manual pull request receives a trusted applicability result",
+      "status": "not-run",
+      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
+      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"],
+      "evidence": [],
+      "limitations": "Local classification does not prove hosted event delivery or source restriction.",
+      "next_action": "Open an ordinary owner PR on the canary and record the published context, state, head, base and run id."
+    },
+    {
+      "id": "POLICY-BOT",
+      "title": "Dependabot or other bot pull request receives a trusted applicability result",
+      "status": "not-run",
+      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
+      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable"],
+      "evidence": [],
+      "limitations": "Local classification does not prove hosted event delivery or source restriction.",
+      "next_action": "Trigger a bot PR on the canary and record the published context, state, head, base and run id."
+    },
+    {
+      "id": "POLICY-FORK",
+      "title": "Fork pull request receives a trusted applicability result",
+      "status": "not-run",
+      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
+      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_fork_passes_but_ai_provenance_on_a_fork_fails_closed"],
+      "evidence": [],
+      "limitations": "A fork event has not been delivered hosted, and fork token permissions are untested.",
+      "next_action": "Open an ordinary fork PR and an AI-looking fork PR on the canary; record each result and run id."
+    },
+    {
+      "id": "POLICY-ORDINARY",
+      "title": "Ordinary same-repository pull request receives a trusted applicability result",
+      "status": "not-run",
+      "required_evidence": ["hosted ai-policy status", "exact head and base", "run id", "publisher app and workflow"],
+      "local_evidence": ["test_ai_policy.ClassificationTests.test_ordinary_owner_and_third_party_prs_are_not_applicable", "test_ai_policy.PublicationTests.test_discovery_covers_every_open_pr_class"],
+      "evidence": [],
+      "limitations": "Local discovery and classification do not prove hosted publication on every open PR.",
+      "next_action": "Confirm hosted publication on an ordinary PR and record the run id with head and base."
+    },
+    {
+      "id": "POLICY-SOURCE-RESTRICTION",
+      "title": "Untrusted same-name context cannot satisfy the check and the candidate cannot pass itself",
+      "status": "not-run",
+      "required_evidence": ["hosted untrusted same-name status attempt", "check-suite app and workflow binding", "proof the candidate publisher cannot satisfy its own check"],
+      "local_evidence": ["test_ai_policy.PublicationTests.test_untrusted_same_name_context_never_satisfies_the_check", "test_ai_policy.PublicationTests.test_source_pin_rejects_a_candidate_revision"],
+      "evidence": [],
+      "limitations": "Mocks prove the code ignores an untrusted creator; only hosted ruleset/check-suite data proves the required context is source-restricted.",
+      "next_action": "Attempt a same-name status from an unrelated workflow, then inspect the ruleset and check suite to prove the required context resolves only to the trusted publisher."
+    },
+    {
+      "id": "POLICY-VALID-AI",
+      "title": "Valid AI pull request passes only with a frozen claim, bounded review on the exact head and no hold",
+      "status": "not-run",
+      "required_evidence": ["hosted ai-policy success", "frozen claim", "bounded review pass on exact head", "no hold", "run id"],
+      "local_evidence": ["test_ai_policy.ClassificationTests.test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold", "test_ai_policy.ReviewValidityTests.test_head_bound_review_survives_base_advance_but_not_divergence", "test_ai_policy.ReviewValidityTests.test_holds_include_draft_owner_hold_and_labels"],
+      "evidence": [],
+      "limitations": "App-authored AI PRs and real review handovers have not been exercised hosted for this record.",
+      "next_action": "On an eligible AI PR, record the success with its claim, review round, exact head/base and run id, then repeat with a hold applied."
+    },
+    {
+      "id": "SHADOW-PARITY",
+      "title": "Every recorded shadow disagreement is explained",
+      "status": "not-run",
+      "required_evidence": ["each disagreement with exact inputs", "explanation or defect link"],
+      "local_evidence": ["test_ai_policy.PublicationTests.test_parity_explains_known_disagreements_and_flags_unknown"],
+      "evidence": [],
+      "limitations": "No hosted disagreement has been recorded for this issue.",
+      "next_action": "Collect the recorded parity rows, explain each against the documented contract differences, and file a defect for any unexplained split."
+    },
+    {
+      "id": "ARM-WHEN-GREEN",
+      "title": "Arm when all required checks are green produces exactly one squash merge, branch deletion and issue closure",
+      "status": "not-run",
+      "required_evidence": ["exact armed head and base", "one merged event", "one squash merge commit", "branch deleted", "linked issue closed once", "run id"],
+      "local_evidence": ["test_native_auto_merge.ArmerTests"],
+      "evidence": [],
+      "limitations": "The armer is dormant and no native auto-merge request has been observed hosted.",
+      "next_action": "On the canary, arm a green eligible PR and record the merge commit, branch deletion and single issue closure with run ids."
+    },
+    {
+      "id": "ARM-WHILE-PENDING",
+      "title": "Arm while required checks are pending produces exactly one squash merge, branch deletion and issue closure once checks go green",
+      "status": "not-run",
+      "required_evidence": ["exact armed head and base", "pending state at arm", "one merged event", "one squash merge commit", "branch deleted", "linked issue closed once", "run id"],
+      "local_evidence": ["test_native_auto_merge.ArmerTests"],
+      "evidence": [],
+      "limitations": "No pending-then-green native arm has been observed hosted, and two merge mechanisms must never be enabled at once.",
+      "next_action": "On the canary with the executor disabled, arm a pending eligible PR, let checks go green, and record exactly-once merge, deletion and closure."
+    }
+  ]
+}
+```
+<!-- native-auto-merge-stage-5-validation:end -->
 
 ## Scenario catalogue
 
@@ -217,8 +368,8 @@ Unexplained disagreements block ACK-B.
 
 | Field | Value |
 | --- | --- |
-| Candidate SHA | _none pinned: hosted execution is blocked by #361_ |
-| All scenarios passed or accepted residual risk? | no - every scenario is `untested` |
+| Candidate SHA | _none pinned for #406: no hosted run has been recorded_ |
+| All scenarios passed or accepted residual risk? | no - every #406 scenario is `not-run` |
 | Residual risks accepted (with #356 sign-off) | none accepted |
 | Shadow parity disagreements | none recorded (no hosted runs) |
 | Broken-main threshold recorded and met? | no - the threshold is not yet recorded from #356 |
@@ -229,9 +380,9 @@ Unexplained disagreements block ACK-B.
 **Written recommendation (current): no-go.** ACK-B on #357 must not be granted
 because:
 
-1. #361 (the armer) and #360 (the source-pinned AI-policy check) are not
-   delivered in this candidate, so no scenario can execute hosted.
-2. Every scenario in this catalogue is `untested`; none is passed and none is
+1. The #360 policy check and #361 armer are delivered, but no hosted scenario
+   for #406 has been executed, so operational validation is unproven.
+2. Every scenario in the #406 record is `not-run`; none is passed and none is
    recorded as an accepted residual risk signed off on #356.
 3. The broken-main failure threshold from #356 is not yet recorded as a number,
    and the ~23 s status-invalidation lag is a single prior sample, not a
