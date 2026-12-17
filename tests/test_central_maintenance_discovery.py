@@ -111,9 +111,13 @@ class Discovery(unittest.TestCase):
         def runner(args):
             self.assertIn("search/issues", args[1])
             return json.dumps({"items": [
-                {"number": 5, "body": LEGACY_MARKER},
+                {"number": 5, "user": {"login": discover.TRUSTED_AUTHOR},
+                 "body": LEGACY_MARKER},
                 {"number": 6, "body": "unrelated"},
-                {"number": 7, "pull_request": True, "body": LEGACY_MARKER},
+                {"number": 7, "pull_request": True, "user": {"login": discover.TRUSTED_AUTHOR},
+                 "body": LEGACY_MARKER},
+                {"number": 8, "user": {"login": "someone"},
+                 "body": LEGACY_MARKER + "\n\n- Obligation: `pr:x:1` (pr)"},
             ]})
         self.assertEqual(discover.existing(REPO, runner), {"a" * 64: [5]})
 
@@ -147,9 +151,18 @@ class Discovery(unittest.TestCase):
     def test_open_reports_reads_the_obligation_identity(self):
         def runner(args):
             return json.dumps({"items": [
-                {"number": 5, "body": LEGACY_MARKER + "\n\n- Obligation: `pr:x:1` (pr)"}]})
+                {"number": 5, "user": {"login": discover.TRUSTED_AUTHOR},
+                 "body": LEGACY_MARKER + "\n\n- Obligation: `pr:x:1` (pr)"}]})
         self.assertEqual(discover.open_reports(REPO, runner),
                          [{"number": 5, "fingerprint": "a" * 64, "identity": "pr:x:1"}])
+
+    def test_open_reports_ignores_a_foreign_issue_with_the_marker(self):
+        def runner(args):
+            return json.dumps({"items": [
+                {"number": 8, "user": {"login": "someone"},
+                 "body": LEGACY_MARKER + "\n\n- Obligation: `pr:x:1` (pr)"}]})
+        self.assertEqual(discover.open_reports(REPO, runner), [])
+        self.assertEqual(discover.existing(REPO, runner), {})
 
     def test_apply_creates_one_rolling_alert_for_many_stalls(self):
         rows = discover.findings(report([obligation("pr:x:1"), obligation("pr:x:2")]))

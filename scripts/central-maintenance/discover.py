@@ -130,12 +130,19 @@ def issue_identity(body):
 
 
 def open_reports(repository, runner):
-    """Open per-obligation reports from the earlier reporter, with identity."""
+    """Open per-obligation reports from the earlier reporter, with identity.
+
+    Only issues authored by the trusted automation identity are adopted: the
+    marker is public, so a foreign issue quoting it must not be commented on or
+    closed by this automation.
+    """
     query = quote(f"repo:{repository} is:open central-ai-maintenance-evidence in:body")
     found = json.loads(runner(["api", f"search/issues?q={query}&per_page=100"]) or "null")
     rows = []
     for item in (found or {}).get("items") or []:
         if item.get("pull_request"):
+            continue
+        if (item.get("user") or {}).get("login") != TRUSTED_AUTHOR:
             continue
         match = MARKER.match(((item.get("body") or "").splitlines() or [""])[0])
         if match and match[2] == SOURCE:
