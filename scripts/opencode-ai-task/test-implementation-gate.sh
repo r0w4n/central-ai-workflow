@@ -46,6 +46,11 @@ case "\$*" in
   *-X\ PATCH*"issues/"*"") apply "\$(cat "\$GH_PATCH_LOG_TARGET" 2>/dev/null || echo '{}')"; cat "\$GH_PATCH_BODY_FILE" >>"\$GH_PATCH_LOG_TARGET" 2>/dev/null; echo '{"number":17}' >>"\$GH_PATCH_LOG_TARGET" ;;
   *issues/17/events*) apply "\$(cat "\$GH_TIMELINE_FILE")" ;;
   *"issues/17"*)
+    if [ -n "\${GH_TRANSIENT_FLAG:-}" ] && [ -f "\${GH_TRANSIENT_FLAG}" ]; then
+      rm -f "\${GH_TRANSIENT_FLAG}"
+      echo 'HTTP 503' >&2
+      exit 1
+    fi
     if [ -f "\$GH_ISSUE_FILE" ]; then apply "\$(cat "\$GH_ISSUE_FILE")"; else echo 'HTTP 404' >&2; exit 1; fi
     ;;
   *"issues/999"*) echo 'HTTP 404' >&2; exit 1 ;;
@@ -86,6 +91,15 @@ check "an explicit Backlog -> Todo move by the authorised user is authorised" \
   "grep -q '^proceed=true' <<<\"\$OUT\""
 check "the decision records that no assignment caused the transition" \
   "grep -q '^assignment_triggered=false$' <<<\"\$OUT\""
+
+# --- Transient read failure is retried, not reported as a failure ----------------
+set_issue "$ISSUE_TODO"
+set_timeline '[{"event":"labeled","created_at":"2000-01-01T00:00:00Z","actor":{"login":"r0w4n"}}]'
+touch "$tmp/transient"
+OUT="$(GH_TRANSIENT_FLAG="$tmp/transient" run_gate)"
+check "a transient GitHub read failure is retried" "grep -q '^proceed=true' <<<\"\$OUT\""
+[ ! -e "$tmp/transient" ] && ok "the retry consumed the transient failure" \
+  || ko "the retry consumed the transient failure"
 
 # --- Automatic assignment transition (GitHub moves Backlog -> Todo) --------------
 set_timeline "[{\"event\":\"assigned\",\"created_at\":\"${ASSIGNED_AT_SAME}\",\"assigner\":{\"login\":\"r0w4n\"},\"assignee\":{\"login\":\"someone\"}}]"
