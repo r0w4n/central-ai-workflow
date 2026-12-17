@@ -115,18 +115,19 @@ Repeat with `r0w4n/drum-converter` and
 blob SHA, which is the signal to re-read the row; the artifact is a point-in-time
 record, not a live mirror.
 
-### Recheck record (2026-12-16)
+### Recheck record (2026-12-17)
 
 - This revision was reviewed against base
-  `94d3c0a303843dc67d2a6141589b7564ee100021` (Central `main`) and head
-  `0c6d12b3d4a347f03ee780ac04791cd037c3a16c`, superseding the earlier
-  `acccdefd`/`3dd222e0` read. Central `main` advanced after that record, so the
-  earlier pair is stale even though the PR content it reviewed is unchanged.
-- The review handoff cites hosted CI run `49911628240` passing at head
-  `0c6d12b`, including the Python unittest discovery step. Independent review
-  run `49921083285` produced the revision request recorded here. That evidence
-  only covers those hosted jobs: consumer migration, greenfield enrolment
-  timing, hosted backlog dispatch, watchdog aggregation/recovery and
+  `2528f846c532ccd4c8e6cf128e00c7a57a2e71f3` (Central `main`) and head
+  `8adfbbbf80927f9aa5af5e1eac1a2ad53ccc7a6e`, superseding the earlier
+  `94d3c0a3`/`0c6d12b3` read. Central `main` advanced to that base and the PR
+  advanced to this head after the earlier record.
+- The revision handoff is run `50024179761`. No hosted CI run at head
+  `8adfbbbf` is cited in this record; the last cited hosted CI is run
+  `49911628240` at `0c6d12b`, including the Python unittest discovery step.
+  Independent review run `49921083285` produced the previous revision request.
+  That evidence only covers those hosted jobs: consumer migration, greenfield
+  enrolment timing, hosted backlog dispatch, watchdog aggregation/recovery and
   end-to-end delivery remain unverified and are not claimed.
 
 ### Caller entry points and fields
@@ -224,16 +225,18 @@ Validation of the rendered set is deterministic and Central-owned
 and `scripts/check-caller-compatibility.py`). No consumer checkout or consumer
 CI was run for this revision, so the live migration result for either consumer
 remains **unverified**; the table records the expected set, not a hosted result.
-A deterministic plan can still be reviewed from the pinned files: copy each
-consumer's callers from the inventory into a throwaway
+A deterministic plan can still be reviewed from the pinned files: fetch each
+consumer's callers at the pinned SHA (command above) into a throwaway
 `.github/workflows` directory, write the bootstrap configuration with that
-consumer's values, and run `bootstrap.py --check`. At these SHAs the plan is
-8 `update` entries and 0 deletions for Rudiment, and 8 `update` plus the three
-legacy `delete` entries for drum-converter; `ai-pr-preview.yml` and the
-consumer CI files are never touched. That reproduces the expected diff without a
-checkout, but it is not a hosted migration and does not apply consumer-specific
-values (`auto_merge`, `publish_native_statuses`, `remediation_max_attempts`,
-`setup`, extra jobs or triggers) back onto the rendered files.
+consumer's values from the inventory, and run `bootstrap.py --check`. At these
+SHAs the expected plan is 8 `update` entries and 0 create/delete entries for
+Rudiment, and 5 `update`, 3 `create` (the bootstrap names replacing the legacy
+files) and 3 `delete` entries for drum-converter; `ai-pr-preview.yml` and the
+consumer CI files are never touched. Those counts follow from the inventory's
+caller path set and the bootstrap's caller set, not from a live migration, and
+they do not include consumer-specific values (`auto_merge`,
+`publish_native_statuses`, `remediation_max_attempts`, `setup`, extra jobs or
+triggers), which must be re-applied after rendering.
 
 No consumer-specific field above is duplicated Central policy: each is either a
 native event value, a local filename, native-protection metadata, an owner risk
@@ -536,6 +539,11 @@ timings when it is:
 | Date | Consumer | Active owner time | Hosted wait | Total elapsed | Unavoidable authorisation steps | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | _unrecorded_ | | | | | App installation, secrets, native protection approval | |
+
+The remaining owner steps are unavoidable because each grants authority the
+bootstrap must not hold: installing the App authorises repository access,
+adding secrets writes credentials that must never pass through the helper, and
+approving native protection changes repository policy.
 
 Active time covers editing the bootstrap file, adding secrets and approving
 native protection. Waiting for the first hosted run is reported separately and
