@@ -508,6 +508,13 @@ def run():
             raise review.ReviewPolicyError("Mergeability stayed unknown; retry on next reconciliation")
         if p["head"]["sha"] != head or base_tip() != base:
             continue
+        if os.environ.get("CONTINUOUS_UPDATE", "true") != "true":
+            # ACK-D (#366): stop continuous branch updates while keeping the
+            # conflict detection and remediation above. Manual dispatch and
+            # the ready handover remain available to update on request.
+            outcome(n, "deferred", "continuous synchronization disabled; "
+                                   "manual dispatch or ready handover may update")
+            return
         # This installation token is an App token, so the resulting push wakes
         # consumer PR checks and previews. GitHub rejects a stale expected head.
         try:

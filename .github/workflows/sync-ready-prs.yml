@@ -12,6 +12,10 @@ on:
         description: Consumer AI task workflow filename for bounded conflict remediation
         type: string
         required: true
+      continuous_update:
+        description: Update AI branches whenever the base advances (false keeps conflict remediation only)
+        type: boolean
+        default: true
     secrets:
       APP_ID:
         required: true
@@ -86,6 +90,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           ACTIONS_READ_TOKEN: ${{ github.token }}
           CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          CONTINUOUS_UPDATE: ${{ inputs.continuous_update }}
           PR_NUMBER: ${{ matrix.pr }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}

@@ -504,6 +504,20 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("owner", text.lower())
             self.assertNotIn("conflict=true", text)
 
+    def test_continuous_update_can_be_disabled_without_losing_conflict_routing(self):
+        clean = {**PR, "draft": True, "mergeable": True, "mergeable_state": "clean"}
+        self.tip.return_value = NEW
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output),
+                                        "CONTINUOUS_UPDATE": "false"}), \
+                    patch.object(sync, "current", return_value=clean), \
+                    patch.object(sync.review, "api", side_effect=[clean, {"status": "behind"}]), \
+                    patch.object(sync.review, "gh") as gh:
+                sync.run()
+            self.assertNotIn("update-branch", " ".join(str(c) for c in gh.call_args_list))
+            self.assertIn("continuous synchronization disabled", output.read_text())
+
     def test_stale_dirty_base_after_native_rejection_uses_exact_probe(self):
         clean = {**PR, "draft": True, "mergeable": True, "mergeable_state": "clean"}
         dirty = {**clean, "mergeable": False, "mergeable_state": "dirty"}
