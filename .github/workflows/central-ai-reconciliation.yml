@@ -230,8 +230,8 @@ jobs:
       # continuation fail with 'No dispatch workflow configured'.
       dispatch_workflow: ${{ inputs.dispatch_workflow || 'implement=central-ai-task.yml,reconcile=central-ai-review.yml' }}
       # One bounded transition per fresh recovery episode, with a durable
-      # episode ledger so duplicate sweeps are no-ops (#482).
-      drive: true
+      # episode ledger so duplicate sweeps are no-ops (#482). The driver is not
+      # opt-in (#496): every confirmed recovery pass runs it.
 
   # Heartbeat obligation: runs on the schedule even when a handler failed, so a
   # broken sweep is observed instead of silently stopping. A scheduler-level
