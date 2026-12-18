@@ -331,9 +331,9 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        pr: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
+        item: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
     concurrency:
-      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.item.pr }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
@@ -354,7 +354,8 @@ jobs:
       - name: Publish the advisory AI-policy shadow status
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ matrix.pr }}
+          PR_NUMBER: ${{ matrix.item.pr }}
+          SHARED_AI_HEAD: ${{ matrix.item.shared_ai }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
