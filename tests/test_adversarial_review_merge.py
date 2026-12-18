@@ -108,8 +108,9 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 merge.native_strict_checks(NATIVE, ["CI", "security"])
         with patch.object(review, "pages", return_value=[[]]):
-            with self.assertRaises(ValueError):
-                merge.native_strict_checks(NATIVE, ["CI"])
+            # Strict freshness is an owner policy choice (ACK-D): when it is
+            # off, the gate's own base containment is authoritative.
+            merge.native_strict_checks(NATIVE, ["CI"])
             legacy = {"requiresStatusChecks": True, "requiresStrictStatusChecks": True,
                       "requiredStatusCheckContexts": ["CI"]}
             merge.native_strict_checks({**NATIVE, "baseRef": {"branchProtectionRule": legacy}}, ["CI"])
@@ -526,8 +527,7 @@ class MergeGateTests(unittest.TestCase):
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={"number": 3, "body": "spec"}), \
              patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
-             patch.object(review, "api", side_effect=[{"status": "ahead", "behind_by": 0,
-                                                      "merge_base_commit": {"sha": BASE}}]*2 + [{"default_branch": "main"}]), \
+             patch.object(review, "api", side_effect=[{"default_branch": "main"}]), \
              patch.object(merge, "native_pr", return_value=NATIVE), \
              patch.object(merge, "native_strict_checks"), \
              patch.object(review, "pages", return_value=[[]]), \
@@ -565,6 +565,22 @@ class MergeGateTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         merge.merge_candidate()
                 api.assert_not_called()
+
+    def test_an_advanced_base_is_accepted_when_it_contains_the_reviewed_base(self):
+        advanced = {**PR, "base": {**PR["base"], "sha": COMMIT}}
+        with patch.object(review, "check_pr", return_value={"labels": []}), \
+                patch.object(review, "assert_chain_origin"), \
+                patch.object(review, "same_snapshot", return_value=True), \
+                patch.object(review, "api", return_value={"object": {"sha": COMMIT}}), \
+                patch.object(merge.policy_status, "base_contains", return_value=True):
+            merge.assert_delivery_policy(advanced, HEAD, BASE)
+        with patch.object(review, "check_pr", return_value={"labels": []}), \
+                patch.object(review, "assert_chain_origin"), \
+                patch.object(review, "same_snapshot", return_value=True), \
+                patch.object(review, "api", return_value={"object": {"sha": COMMIT}}), \
+                patch.object(merge.policy_status, "base_contains", return_value=False):
+            with self.assertRaisesRegex(merge.MergeDeferred, "base"):
+                merge.assert_delivery_policy(advanced, HEAD, BASE)
 
     def test_transient_merge_state_is_deferred_once_per_snapshot(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
