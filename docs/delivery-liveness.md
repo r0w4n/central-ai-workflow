@@ -269,7 +269,9 @@ a terminal outcome record proves the durable resolution. Untrusted comments are
 ignored. Actionable incidents that remain unresolved are recorded in one rolling
 `Delivery liveness alert` issue maintained by the recovery pass; it is the only
 notification channel and it closes itself once no actionable obligation
-remains. There is no local agent or second notifier.
+remains. There is no local agent or second notifier. Repository-level conditions - a failing post-merge run on the
+approved base - are advisories in the same alert: they carry no dispatch
+mechanism and clear when the next run on that workflow succeeds.
 
 The watchdog does not auto-route any platform-defect class. A recurring defect
 surfaces as an unresolved obligation and an observer issue; it reaches the

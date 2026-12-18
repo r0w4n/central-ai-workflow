@@ -43,6 +43,8 @@ EXECUTABLE = frozenset(("review", "revise"))
 ACTIVE_RUN = frozenset(("queued", "in_progress", "waiting", "pending", "requested"))
 FAILED_RUN = frozenset(("failure", "cancelled", "timed_out", "startup_failure",
                        "action_required", "stale"))
+# A superseded run on main is cancelled, not broken: only real failures alert.
+MAIN_FAILED = frozenset(("failure", "timed_out", "startup_failure", "action_required"))
 AI_BRANCH = re.compile(r"^ai/issue-([1-9][0-9]*)$")
 # The trusted AI-policy context is published as a commit status (or check) by
 # the policy shadow. It is required before a merge, so its absence or a stale
@@ -1167,6 +1169,7 @@ def audit(observation, thresholds=None, mode="audit"):
     records = recovery_records(comments_by_number, observation.get("repository"),
                                numbers=comments_by_number)
     metrics = latency_metrics(obligations, effective, records, now=now)
+    repository_advisories = advisories(observation, now, effective)
     metrics["attribution"] = attribution(observation, heartbeat)
     return {
         "schema": 1,
@@ -1178,8 +1181,45 @@ def audit(observation, thresholds=None, mode="audit"):
         "heartbeat": heartbeat,
         "metrics": metrics,
         "obligations": obligations,
+        "advisories": repository_advisories,
         "unknowns": sorted(set(unknowns)),
     }
+
+
+def advisories(observation, now, thresholds):
+    """Repository-level conditions that need an owner-visible alert, not a dispatch.
+
+    They carry no recovery mechanism: the rolling alert surfaces them and they
+    disappear as soon as the condition clears. Only the latest push run per
+    workflow on the approved base is considered, so a superseded failure is
+    cleared by the next success rather than alerting forever.
+    """
+    repository = observation.get("repository")
+    base = observation.get("approved_base")
+    latest = {}
+    for run in observation.get("recent_runs") or []:
+        if not isinstance(run, dict) or run.get("event") != "push":
+            continue
+        if run.get("head_branch") != base:
+            continue
+        name = run.get("name") or str(run.get("workflow_id") or "")
+        at = run_time(run)
+        if not name or at is None:
+            continue
+        if name not in latest or at > latest[name][0]:
+            latest[name] = (at, run)
+    rows = []
+    for name, (at, run) in sorted(latest.items()):
+        if run.get("conclusion") not in MAIN_FAILED:
+            continue
+        url = run.get("html_url") or ""
+        rows.append(obligation(
+            f"main:{repository}:{name}", "advisory", repository, 0, "stalled", now, at, at,
+            blocker("deterministic",
+                    f"Post-merge run {name} concluded {run.get('conclusion')}", [url]),
+            "Automation: fix forward on main or revert through the protected path.",
+            evidence=[url], detail="post-merge-main-failure"))
+    return rows
 
 
 def render_markdown(report):
@@ -1227,6 +1267,13 @@ def render_markdown(report):
             detail = (row["blocker"] or {}).get("detail", "") if row["blocker"] else row["detail"]
             rows.append(f"| `{row['id']}` | {row['state']} | {row['age_seconds']}s | {row['owner']} "
                         f"| {sanitize_cell(detail)} | {sanitize_cell(row['next_action'])} |")
+    for row in report.get("advisories") or []:
+        rows += ["", "## Repository advisories", "",
+                 "| Advisory | Detail | Next action |",
+                 "| --- | --- | --- |"]
+        break
+    rows += [f"| `{row['id']}` | {sanitize_cell(row['detail'])} | {sanitize_cell(row['next_action'])} |"
+             for row in report.get("advisories") or []]
     unknown = [row for row in report["obligations"] if row["state"] == "unknown"]
     if unknown:
         rows += ["", "## Unknown obligations (owner action)", "",

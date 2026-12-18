@@ -236,7 +236,7 @@ def collect(limit=50, api=None, pages=None):
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
             "policy_context": os.environ.get("AI_POLICY_CHECK_CONTEXT", liveness.POLICY_CONTEXT),
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
-            "heartbeat": heartbeat, "unknowns": unknowns}
+            "recent_runs": recent_runs, "heartbeat": heartbeat, "unknowns": unknowns}
 
 
 WRITE_CAP = 3
@@ -687,7 +687,8 @@ def alert_plan(report, existing=None):
     alert carries no authority: recovery stays with the watchdog's plan, and
     the issue closes by itself once no actionable obligation remains.
     """
-    rows = [row for row in report.get("obligations") or []
+    rows = [row for row in (list(report.get("obligations") or [])
+                            + list(report.get("advisories") or []))
             if isinstance(row, dict) and row.get("state") in liveness.ACTIONABLE]
     if not rows:
         return {"action": "close" if existing else "none", "title": ALERT_TITLE, "body": ""}
