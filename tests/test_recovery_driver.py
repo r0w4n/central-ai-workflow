@@ -140,10 +140,10 @@ R352_HEAD, R352_BASE = "3" * 40, "4" * 40
 R446_HEAD, R446_BASE = "5" * 40, "6" * 40
 
 
-def rudiment_466():
+def rudiment_466(remediation_attempt=1):
     """Scope-rejected CI remediation with an assessment full of unmet criteria."""
-    rows = [remediation(number=466, head=R466_HEAD, attempt=1, maximum=3,
-                        status="escalated", cid=500)]
+    rows = [remediation(number=466, head=R466_HEAD, attempt=remediation_attempt,
+                        maximum=3, status="escalated", cid=500)]
     rows.append(review_claim(600, head=R466_HEAD, base=R466_BASE, number=466))
     rows.append(assessment(head=R466_HEAD, base=R466_BASE, claim=600,
                            statuses=tuple(("unmet", f"Correct criterion {i}")
@@ -173,6 +173,8 @@ def rudiment_352(clarification=True):
         rows.append(owner_comment(
             "Owner revision request: deliver issue #264 as written, resolving "
             "conflicts onto current main.", 950, number=352))
+    rows.append(comment("<!-- central-ai-revision comment=951 status=failed run=50084841244 -->",
+                        980, number=352))
     return pr(number=352, head=R352_HEAD, base=R352_BASE, draft=True,
               mergeable=False, mergeable_state="dirty", updated=60), rows, observation()
 
@@ -266,6 +268,14 @@ class Classification(unittest.TestCase):
         row = driver.classify(bad, [], observation(), NOW, policy_revision=POLICY)
         self.assertEqual(row["class"], "escalated")
         self.assertFalse(row["dispatchable"])
+
+    def test_check_without_exact_head_binding_is_not_trusted(self):
+        unbound = [{"name": name, "status": "completed", "conclusion": "success",
+                    "updated_at": at(5)} for name in REQUIRED]
+        pull = pr(checks=unbound, updated=30)
+        row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertEqual(row["reason"], "required-check-missing")
 
 
 class Episodes(unittest.TestCase):
@@ -495,6 +505,169 @@ class EpisodeLedger(unittest.TestCase):
         self.assertEqual(records[0]["repo"], REPO)
         self.assertEqual(records[0]["claim"], driver.short("none"))
         self.assertIn("Episode key", marker["body"])
+
+
+class TransitionDispatch(unittest.TestCase):
+    """Exactly one bounded transition per episode (#480)."""
+
+    def classify(self, fixture, policy_revision=POLICY):
+        pull, rows, seen = fixture
+        return driver.classify(pull, rows, seen, NOW, policy_revision=policy_revision)
+
+    def test_each_transition_maps_to_one_existing_mechanism(self):
+        review = driver.dispatch_request(self.classify(rudiment_446()))
+        self.assertEqual(review["mechanism"], "review")
+        self.assertEqual(review["workflow"], "central-ai-review.yml")
+        self.assertTrue(review["requires_reservation"])
+        self.assertEqual(review["inputs"]["expected_head"], R446_HEAD)
+        ci = driver.dispatch_request(self.classify(rudiment_466()))
+        self.assertEqual((ci["mechanism"], ci["workflow"]), ("remediate", "central-ai-task.yml"))
+        self.assertEqual(ci["inputs"]["remediation_event"], "checks-failed")
+        conflict = driver.dispatch_request(self.classify(rudiment_352(clarification=True)))
+        self.assertEqual(conflict["inputs"]["remediation_event"], "conflict")
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("unmet", "Finish the criterion"),))]
+        revision = driver.dispatch_request(
+            driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY))
+        self.assertEqual(revision["mechanism"], "revise")
+        self.assertEqual(revision["inputs"]["task_mode"], "revision")
+
+    def test_one_transition_per_episode(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=pull["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"workflow": request["workflow"]}
+
+        first = driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        self.assertTrue(first["dispatched"])
+        later_rows = rows + store
+        again = driver.episode_decision(
+            driver.classify(pull, later_rows, seen, NOW, policy_revision=POLICY),
+            later_rows, pull)
+        second = driver.execute_episode(pull, classification, again, read, write, dispatch)
+        self.assertFalse(second["dispatched"])
+        self.assertEqual(len(calls), 1)
+
+    def test_concurrent_transitions_do_not_both_dispatch(self):
+        pull = pr()
+        classification = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        first = driver.episode_decision(classification, [], pull)
+        second = driver.episode_decision(classification, [], pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=pull["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {}
+
+        self.assertTrue(driver.execute_episode(
+            pull, classification, first, read, write, dispatch)["dispatched"])
+        lost = driver.execute_episode(pull, classification, second, read, write, dispatch)
+        self.assertFalse(lost["dispatched"])
+        self.assertEqual(lost["reason"], "concurrent-episode")
+        self.assertEqual(len(calls), 1)
+
+    def test_scope_rejected_remediation_spends_bounded_retries(self):
+        pull = pr(number=466, head=R466_HEAD, base=R466_BASE, draft=True,
+                  checks=[check("Browser correctness and accessibility", "failure",
+                                head=R466_HEAD, minutes_ago=30)],
+                  updated=30)
+        seen = observation(required=["Browser correctness and accessibility"])
+        store = []
+
+        def record(attempt):
+            rows = [remediation(number=466, head=R466_HEAD, attempt=attempt,
+                                maximum=3, status="escalated", cid=500 + attempt)]
+            classification = driver.classify(pull, rows + store, seen, NOW,
+                                             policy_revision=POLICY)
+            decision = driver.episode_decision(classification, rows + store, pull)
+            if decision["action"] == "create":
+                store.append(comment(decision["body"], 1000 + attempt, number=466))
+            return classification, decision
+
+        classification, first = record(1)
+        self.assertEqual(classification["reason"], "ci-remediation-budget-remaining")
+        self.assertEqual(first["action"], "create")
+        self.assertEqual(first["attempt"], 1)
+        # The mechanism has not moved past the recorded attempt: no replay.
+        _, unchanged = record(1)
+        self.assertEqual(unchanged["action"], "no-op")
+        # A rejected candidate with budget left gets exactly one more attempt.
+        _, second = record(2)
+        self.assertEqual((second["action"], second["attempt"]), ("create", 2))
+        # The mechanism is now exhausted: classification escalates, no dispatch.
+        exhausted, third = record(3)
+        self.assertEqual(exhausted["class"], "escalated")
+        self.assertFalse(exhausted["dispatchable"])
+        self.assertIsNone(driver.dispatch_request(exhausted))
+        # The escalation is recorded explicitly once, then it is a no-op.
+        self.assertEqual(third["action"], "create")
+        _, fourth = record(3)
+        self.assertEqual(fourth["action"], "no-op")
+
+    def test_lost_dispatch_response_consumes_the_attempt(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000, number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise OSError("connection lost after POST")
+
+        with self.assertRaises(OSError):
+            driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        self.assertEqual(len(store), 1)
+        replay = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual(replay["action"], "no-op")
+
+    def test_failed_dispatch_retries_within_cap(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        failed = comment(driver.episode_body(classification, ["initial"],
+                                             outcome="failed", attempt=1), 1000, number=446)
+        retry = driver.episode_decision(classification, rows + [failed], pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+        capped = comment(driver.episode_body(classification, ["initial"],
+                                             outcome="failed", attempt=3), 1001, number=446)
+        self.assertEqual(driver.episode_decision(
+            classification, rows + [failed, capped], pull)["action"], "no-op")
+
+    def test_held_never_dispatches(self):
+        pull = pr(labels=("ai-no-merge",))
+        classification = driver.classify(pull, [], observation(), NOW,
+                                         policy_revision=POLICY)
+        self.assertEqual(driver.episode_decision(
+            classification, [], pull)["action"], "skip")
 
 
 if __name__ == "__main__":
