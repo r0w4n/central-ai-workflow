@@ -56,11 +56,12 @@ def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabo
             **change}
 
 
-def observation(prs=(), issues=(), heartbeat=None, unknowns=()):
+def observation(prs=(), issues=(), heartbeat=None, unknowns=(), recent_runs=()):
     return {"repository": REPO, "owner": "r0w4n",
             "automation_author": "central-ai-publisher[bot]",
             "approved_base": "main", "base_tip": BASE_TIP, "required_checks": ["browser"],
             "now": at(0), "pull_requests": list(prs), "issues": list(issues),
+            "recent_runs": list(recent_runs),
             "heartbeat": ({"watchdog_last_success": at(5), "reconciler_last_success": at(5)}
                           if heartbeat is None else heartbeat),
             "unknowns": list(unknowns)}
@@ -1429,6 +1430,38 @@ class ArmingObligations(unittest.TestCase):
             f"arm:{REPO}:260:policy"]["detail"], "policy-stale")
         p["statuses"][0]["state"] = "success"
         self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+
+
+class RepositoryAdvisories(unittest.TestCase):
+    """Repo-level breaks are alerted, never dispatched, and clear on success."""
+
+    def main_run(self, conclusion, name="CI", event="push", branch="main", minutes=30):
+        return {"id": 1, "name": name, "event": event, "head_branch": branch,
+                "status": "completed", "conclusion": conclusion,
+                "created_at": at(minutes), "updated_at": at(minutes)}
+
+    def test_failed_post_merge_run_is_an_advisory_and_clears(self):
+        row = liveness.audit(observation(
+            recent_runs=[self.main_run("failure")]))["advisories"][0]
+        self.assertEqual(row["id"], f"main:{REPO}:CI")
+        self.assertEqual(row["detail"], "post-merge-main-failure")
+        self.assertEqual(liveness.audit(observation(
+            recent_runs=[self.main_run("success")]))["advisories"], [])
+
+    def test_superseded_cancelled_run_does_not_alert(self):
+        self.assertEqual(liveness.audit(observation(
+            recent_runs=[self.main_run("cancelled")]))["advisories"], [])
+
+    def test_non_base_or_non_push_runs_are_ignored(self):
+        self.assertEqual(liveness.audit(observation(recent_runs=[
+            self.main_run("failure", branch="feature"),
+            self.main_run("failure", event="workflow_run")]))["advisories"], [])
+
+    def test_alert_includes_repository_advisories(self):
+        report = liveness.audit(observation(recent_runs=[self.main_run("failure")]))
+        plan = watchdog.alert_plan(report)
+        self.assertEqual(plan["action"], "create")
+        self.assertIn(f"main:{REPO}:CI", plan["body"])
 
 
 class RollingAlert(unittest.TestCase):
