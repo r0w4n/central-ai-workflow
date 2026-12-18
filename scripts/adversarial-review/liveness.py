@@ -1219,6 +1219,22 @@ def advisories(observation, now, thresholds):
                     f"Post-merge run {name} concluded {run.get('conclusion')}", [url]),
             "Automation: fix forward on main or revert through the protected path.",
             evidence=[url], detail="post-merge-main-failure"))
+    settings = observation.get("settings") or {}
+    if settings.get("allow_auto_merge") is False:
+        rows.append(obligation(
+            f"settings:{repository}:allow-auto-merge", "advisory", repository, 0, "stalled",
+            now, now, now,
+            blocker("policy", "Auto-merge is disabled for the repository"),
+            "Owner: enable Allow auto-merge in the repository settings.",
+            detail="allow-auto-merge-disabled"))
+    if settings.get("bypass_actors"):
+        rows.append(obligation(
+            f"settings:{repository}:ruleset-bypass", "advisory", repository, 0, "stalled",
+            now, now, now,
+            blocker("policy",
+                    f"{len(settings['bypass_actors'])} ruleset bypass actor(s) configured"),
+            "Owner: review the bypass actors on the approved base ruleset.",
+            detail="ruleset-bypass-non-empty"))
     return rows
 
 

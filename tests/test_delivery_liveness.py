@@ -56,12 +56,14 @@ def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabo
             **change}
 
 
-def observation(prs=(), issues=(), heartbeat=None, unknowns=(), recent_runs=()):
+def observation(prs=(), issues=(), heartbeat=None, unknowns=(), recent_runs=(),
+                settings=None):
     return {"repository": REPO, "owner": "r0w4n",
             "automation_author": "central-ai-publisher[bot]",
             "approved_base": "main", "base_tip": BASE_TIP, "required_checks": ["browser"],
             "now": at(0), "pull_requests": list(prs), "issues": list(issues),
             "recent_runs": list(recent_runs),
+            "settings": {} if settings is None else settings,
             "heartbeat": ({"watchdog_last_success": at(5), "reconciler_last_success": at(5)}
                           if heartbeat is None else heartbeat),
             "unknowns": list(unknowns)}
@@ -470,6 +472,10 @@ class Collector(unittest.TestCase):
                     comments=[command(minutes_ago=10)], created=20, updated=10)]
 
         def api(endpoint):
+            if endpoint == "repos/r0w4n/Rudiment":
+                return {"allow_auto_merge": True}
+            if endpoint.endswith("/rulesets?per_page=100"):
+                return []
             if endpoint.endswith("/git/ref/heads/main"):
                 return {"object": {"sha": BASE_TIP}}
             if endpoint.endswith("/issues/43"):
@@ -512,6 +518,8 @@ class Collector(unittest.TestCase):
             observed = watchdog.collect(api=api, pages=pages, limit=10)
         self.assertEqual(observed["repository"], REPO)
         self.assertEqual(observed["base_tip"], BASE_TIP)
+        self.assertEqual(observed["settings"],
+                         {"allow_auto_merge": True, "bypass_actors": []})
         self.assertEqual(observed["issues"][0]["number"], 43)
         self.assertEqual(observed["issues"][0]["comments"][0]["body"], "issue note")
         self.assertEqual(observed["pull_requests"][0]["runs"][0]["id"], 5)
@@ -1430,6 +1438,23 @@ class ArmingObligations(unittest.TestCase):
             f"arm:{REPO}:260:policy"]["detail"], "policy-stale")
         p["statuses"][0]["state"] = "success"
         self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+
+
+class SettingsAdvisories(unittest.TestCase):
+    """Repository settings negatives are owner-visible and clear on correction."""
+
+    def test_auto_merge_disabled_is_an_advisory_and_clears(self):
+        report = liveness.audit(observation(settings={"allow_auto_merge": False}))
+        self.assertEqual(report["advisories"][0]["detail"], "allow-auto-merge-disabled")
+        self.assertEqual(liveness.audit(
+            observation(settings={"allow_auto_merge": True}))["advisories"], [])
+
+    def test_ruleset_bypass_is_an_advisory_and_clears(self):
+        report = liveness.audit(observation(
+            settings={"allow_auto_merge": True, "bypass_actors": [{"actor_id": 5}]}))
+        self.assertEqual(report["advisories"][0]["detail"], "ruleset-bypass-non-empty")
+        self.assertEqual(liveness.audit(observation(
+            settings={"allow_auto_merge": True, "bypass_actors": []}))["advisories"], [])
 
 
 class RepositoryAdvisories(unittest.TestCase):

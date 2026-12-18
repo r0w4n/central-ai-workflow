@@ -271,7 +271,9 @@ ignored. Actionable incidents that remain unresolved are recorded in one rolling
 notification channel and it closes itself once no actionable obligation
 remains. There is no local agent or second notifier. Repository-level conditions - a failing post-merge run on the
 approved base - are advisories in the same alert: they carry no dispatch
-mechanism and clear when the next run on that workflow succeeds.
+mechanism and clear when the next run on that workflow succeeds. Repository settings negatives (auto-merge
+disabled, non-empty ruleset bypass actors) are advisories too: they name the
+owner action and clear when the setting is corrected.
 
 The watchdog does not auto-route any platform-defect class. A recurring defect
 surfaces as an unresolved obligation and an observer issue; it reaches the
