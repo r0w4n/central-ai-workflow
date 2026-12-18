@@ -1,0 +1,116 @@
+name: AI policy publication (reusable)
+
+# Exact-head publication of central-ai/ai-policy, shared by the event-driven
+# caller and available to consumers. The event is only a wake-up hint: live
+# pull request state is re-read and the decision is revalidated for the exact
+# head immediately before writing. No pull request head is checked out or
+# executed; the trusted automation revision is checked out from this repository.
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        type: string
+        required: true
+      approved_base:
+        type: string
+        required: true
+      caller_workflow:
+        description: Caller workflow filename for a targeted requeue dispatch
+        type: string
+        default: ''
+permissions: {}
+concurrency:
+  # Duplicate wake-ups for one target coalesce (every run rescans live state);
+  # different pull requests or heads never share a group, so no wake is lost.
+  group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
+  cancel-in-progress: false
+  queue: single
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - id: discover
+        name: Discover the event's pull request or sweep every open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: python3 automation/scripts/adversarial-review/policy_status.py targets
+  publish:
+    needs: discover
+    if: needs.discover.outputs.prs != '' && needs.discover.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        item: ${{ fromJSON(needs.discover.outputs.prs) }}
+    concurrency:
+      # Exact-head key in its own policy domain: superseding implementation,
+      # review or reconciliation runs can never cancel it and queue: max means
+      # a pending policy wake-up is never replaced. Runs for one head
+      # serialise, so a stale event cannot overwrite a newer decision.
+      group: ai-policy-${{ github.repository }}-${{ matrix.item.pr }}-${{ matrix.item.head }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+      # Targeted requeue dispatches this repository's own caller workflow.
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Publish the exact-head AI-policy status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.item.pr }}
+          EXPECTED_HEAD: ${{ matrix.item.head }}
+          SHARED_AI_HEAD: ${{ matrix.item.shared_ai }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          AI_POLICY_SHADOW: 'true'
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          REQUEUE_DEPTH: ${{ github.event.inputs.requeue_depth || '0' }}
+        run: |
+          set -euo pipefail
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          # The context is required by policy, so a transient API-exhaustion
+          # window must not leave a head silently unpublished.
+          for attempt in 1 2 3; do
+            if python3 automation/scripts/adversarial-review/policy_status.py publish; then
+              # A failed requeue leaves the moved head unpublished: fail loudly
+              # instead of silently falling back to the hourly sweep.
+              python3 automation/scripts/adversarial-review/policy_status.py requeue \
+                || { echo "::error::Targeted AI-policy requeue failed; the next event or sweep must republish this head"; exit 1; }
+              exit 0
+            fi
+            echo "::warning::AI-policy publication attempt ${attempt}/3 failed; retrying after backoff."
+            sleep $((attempt * 30))
+          done
+          # Never leave absence behind: an explicit pending diagnostic is
+          # fail-closed and the next event or sweep can still publish.
+          python3 automation/scripts/adversarial-review/policy_status.py fallback "AI-policy evaluation failed after retries; the next event retries" || true
+          python3 automation/scripts/adversarial-review/policy_status.py requeue \
+            || echo "::error::Targeted AI-policy requeue failed after publication failure"
+          exit 1

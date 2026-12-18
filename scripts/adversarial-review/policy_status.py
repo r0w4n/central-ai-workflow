@@ -466,6 +466,11 @@ def event_numbers(event_name, event, rows):
         # depend on issue state, and claim validity is re-read live.
         return {row["number"] for row in rows
                 if ((row.get("head") or {}).get("ref") or "") == f"ai/issue-{number}"}
+    if event_name == "workflow_dispatch":
+        value = (event.get("inputs") or {}).get("pr_number")
+        if value in (None, ""):
+            return None  # No target: sweep every open pull request.
+        return {int(value)} if re.fullmatch(r"[1-9][0-9]*", str(value)) else set()
     return None
 
 
@@ -495,6 +500,39 @@ def trusted_status(sha, creator=None):
             for r in page]
     return next((r for r in rows if r.get("context") == CONTEXT
                  and (r.get("creator") or {}).get("login") == creator), None)
+
+
+def requeue(depth, expected_head):
+    """Dispatch one targeted republish when the live head moved past this run.
+
+    The event for the new head may be missed or still queued; a bounded
+    one-hop requeue makes publication definitive instead of assuming a future
+    wake. The dispatched run re-discovers live state, so it carries no
+    authority, and ``depth`` stops a requeue chain from looping.
+    """
+    try:
+        depth = int(depth or 0)
+    except (TypeError, ValueError):
+        depth = 1  # Malformed depth fails closed: never dispatch.
+    p = review.pr()
+    head = (p.get("head") or {}).get("sha") or ""
+    if (depth >= 1 or p.get("state") != "open" or p.get("merged")
+            or not expected_head or head == expected_head):
+        return False
+    if trusted_status(head) is not None:
+        print(f"No requeue: {head} already has a trusted AI-policy status")
+        return False
+    workflow = (os.environ.get("CALLER_WORKFLOW") or "").strip()
+    review.require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow)),
+                   "Targeted requeue needs a caller workflow filename")
+    branch = review.api(review.repo()).get("default_branch") or ""
+    review.require(bool(branch), "Default branch unavailable for requeue")
+    review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST",
+              "-f", "ref=" + branch,
+              "-f", f"inputs[pr_number]={p['number']}",
+              "-f", "inputs[requeue_depth]=1")
+    print(f"Requeued AI-policy publication for PR #{p['number']} at {head}")
+    return True
 
 
 def fallback(message, expected_head=None):
@@ -537,6 +575,8 @@ if __name__ == "__main__":
             fallback(sys.argv[2] if len(sys.argv) > 2
                      else "AI-policy evaluation failed; see the workflow run",
                      os.environ.get("EXPECTED_HEAD") or None)
+        elif command == "requeue":
+            requeue(os.environ.get("REQUEUE_DEPTH"), os.environ.get("EXPECTED_HEAD"))
         else:
             raise SystemExit(f"unknown command: {command}")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
