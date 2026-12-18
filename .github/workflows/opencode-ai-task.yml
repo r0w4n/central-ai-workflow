@@ -493,11 +493,24 @@ jobs:
             # Resolve the durable implementation state before the trigger gate:
             # an automatic dispatch may resume a verified checkpoint, and that
             # fact is the only reason a bot sender is allowed to dispatch.
-            IMPL_STATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" \
+            # A failed state read is surfaced with its captured reason: under
+            # `set -e` a bare assignment discards the diagnostic output.
+            if ! IMPL_STATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" \
               BRANCH="ai/issue-${ISSUE_NUMBER}" DEFAULT_BRANCH="${APPROVED_BASE_BRANCH}" \
               MAX_ATTEMPTS="${INPUT_IMPLEMENTATION_MAX_ATTEMPTS}" \
               TRIGGER="${GATE_TRIGGER}" SENDER="${GATE_SENDER}" AUTHORISED_USER="${AUTHORISED_USER}" \
-              bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh state)"
+              bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh state)"; then
+              echo "${IMPL_STATE_OUT}"
+              echo "::error::Could not resolve the implementation lifecycle state; see the reason above."
+              {
+                echo '### Implementation state could not be resolved'
+                echo
+                echo '```'
+                echo "${IMPL_STATE_OUT}"
+                echo '```'
+              } >>"${GITHUB_STEP_SUMMARY}"
+              exit 1
+            fi
             echo "${IMPL_STATE_OUT}"
             IMPL_STATE="$(sed -n 's/^state=//p' <<<"${IMPL_STATE_OUT}")"
             IMPL_REASON="$(sed -n 's/^reason=//p' <<<"${IMPL_STATE_OUT}")"

@@ -124,7 +124,7 @@ deferral with its owning follow-up. "Deferred" is a gap, not coverage.
 | concurrency | the same generated interleavings (delivery orders) plus duplicate replay; no separate multi-process scheduler replay | none for the current candidate |
 | crash / restart | `RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost` replays a fresh `recover_live` process around the durable dispatch intent | none for the current candidate |
 | uncertain writes | `test_uncertain_write_is_retried_without_duplication` | none for the current candidate |
-| retry exhaustion | `RecoveryRestart.test_retry_exhaustion_is_reported_not_retried` (`dispatch-attempts-exhausted`) | none for the current candidate |
+| retry exhaustion | `RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying` (one `escalated-no-admission` record, no new POST) and `test_repeated_exhaustion_does_not_duplicate_the_escalation` | none for the current candidate |
 | stale identities | `StaleIdentities.test_stale_run_identity_cannot_reset_progress` | none for the current candidate |
 | dependencies | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` (linked implementation PR only; issue-to-issue `blocked-by` edges are not projected) | none for the current candidate |
 | defective Central candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` | none for the current candidate |
@@ -350,7 +350,7 @@ against the exact candidate SHA.
 | #228 repeated identical failure reset the progress clock | reconstructed replay passes (`test_reconstructed_228_livelock_escalates`) | original artifacts are unavailable; this proves the clock rule, not the historical trace, and hosted recurrence is unverified |
 | lost event / eventual redelivery | one five-event set, one order, two lost events, redelivery converges | finite evidence; duplicate and order permutations are covered, arbitrary histories are not |
 | restart / crash | a fresh `recover_live` process reads the durable dispatch intent and does not POST again (`test_restart_after_uncertain_dispatch_does_not_repost`); an uncertain write is retried by a fresh `execute_recovery` call without duplication | the full scheduler process is not restarted; claim dedupe is covered by the #237 scheduler tests |
-| retry exhaustion | `test_retry_exhaustion_is_reported_not_retried` returns `dispatch-attempts-exhausted` with no new POST | hosted retry behaviour is unverified |
+| retry exhaustion | `test_retry_exhaustion_escalates_visibly_instead_of_retrying` writes one visible escalation with no new POST; a second pass is `deduplicated-escalated` | hosted retry behaviour is unverified |
 | stale identity | `StaleIdentities.test_stale_run_identity_cannot_reset_progress` | only the run-identity boundary is covered; live stale App identities are not reproduced |
 | dependency | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` | issue-to-issue dependencies are not projected (known limitation 8) |
 | defective candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` | a real defective release candidate is rejected by the #237 release path, not this harness |

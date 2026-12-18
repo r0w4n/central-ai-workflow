@@ -477,7 +477,7 @@ class RecoveryRestart(unittest.TestCase):
         self.assertEqual([row["result"] for row in second], ["deduplicated-durable"])
         self.assertEqual(len(posts), 1, "a restart created a second dispatch")
 
-    def test_retry_exhaustion_is_reported_not_retried(self):
+    def test_retry_exhaustion_escalates_visibly_instead_of_retrying(self):
         report = dispatchable_report()
         obligation = report["obligations"][0]["id"]
         store = [durable_comment(
@@ -485,7 +485,27 @@ class RecoveryRestart(unittest.TestCase):
         posts = []
         result = self.recover(report, store, posts)
         self.assertEqual([row["result"] for row in result],
-                         ["dispatch-attempts-exhausted"])
+                         ["escalated-no-admission"])
+        self.assertEqual(posts, [])
+        escalations = [comment for comment in store
+                       if "central-ai-obligation-dispatch" in comment["body"]
+                       and "state=escalated" in comment["body"]]
+        self.assertEqual(len(escalations), 1)
+        self.assertIn("no admission claim", escalations[0]["body"])
+        self.assertIn("attempt=3", escalations[0]["body"])
+
+    def test_repeated_exhaustion_does_not_duplicate_the_escalation(self):
+        report = dispatchable_report()
+        obligation = report["obligations"][0]["id"]
+        store = [durable_comment(
+            9000, dispatch_marker(obligation, watchdog.DISPATCH_MAX_ATTEMPTS))]
+        posts = []
+        self.recover(report, store, posts)
+        written = len(store)
+        second = self.recover(report, store, posts)
+        self.assertEqual([row["result"] for row in second],
+                         ["deduplicated-escalated"])
+        self.assertEqual(len(store), written, "the escalation was duplicated")
         self.assertEqual(posts, [])
 
 
@@ -546,7 +566,7 @@ INVARIANTS = {
     "recovery-restart": (["INT-RES-011"],
                          "RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost"),
     "retry-exhaustion": (["INT-RES-011"],
-                         "RecoveryRestart.test_retry_exhaustion_is_reported_not_retried"),
+                         "RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying"),
     "dependency": (["INT-TASK-001"],
                    "Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible"),
     "defective-candidate": (["INT-REV-011"],

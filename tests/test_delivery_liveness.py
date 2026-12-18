@@ -1075,6 +1075,101 @@ class RecoveryRouting(unittest.TestCase):
                 watchdog.parse_dispatch_targets(value)
 
 
+class IssueAdmissionDispatch(unittest.TestCase):
+    """A fresh issue dispatch carries the admission the task gate verifies."""
+
+    def test_issue_obligation_requires_admission(self):
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        row = rows(liveness.audit(observation(issues=[issue])))[f"issue:{REPO}:303"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertTrue(row["requires_admission"])
+        planned = {plan["obligation"]: plan for plan in watchdog.recovery_plan(
+            liveness.audit(observation(issues=[issue])))}
+        self.assertTrue(planned[f"issue:{REPO}:303"]["requires_admission"])
+
+    def test_issue_dispatch_mints_an_admission_claim(self):
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        report = liveness.audit(observation(issues=[issue]))
+        live_issue = {"number": 303, "state": "open", "title": "t", "body": "b",
+                      "labels": [{"name": "ai-task"}]}
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [[]]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint == f"repos/{REPO}/issues/303":
+                return json.dumps(live_issue).encode()
+            if endpoint == f"repos/{REPO}/issues/303/comments" and "-X" in args:
+                return json.dumps({"id": 4242}).encode()
+            if endpoint.endswith("central-ai-task.yml/dispatches"):
+                return b""
+            raise AssertionError((endpoint, args))
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+                                     "GITHUB_RUN_ID": "1234",
+                                     "GITHUB_SERVER_URL": "https://github.com"}), \
+             patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh) as calls:
+            watchdog.recover_live(report, "implement=central-ai-task.yml")
+        claims = [call for call in calls.call_args_list
+                  if call.args[0] == f"repos/{REPO}/issues/303/comments"
+                  and any(str(arg).startswith("body=<!-- central-ai-admission")
+                          for arg in call.args)]
+        self.assertEqual(len(claims), 1)
+        dispatches = [call for call in calls.call_args_list
+                      if call.args[0].endswith("central-ai-task.yml/dispatches")]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("inputs[admission_comment_id]=4242", dispatches[0].args)
+        self.assertIn("inputs[issue_number]=303", dispatches[0].args)
+        self.assertIn("inputs[task_mode]=implementation", dispatches[0].args)
+        self.assertIn("inputs[dry_run]=false", dispatches[0].args)
+
+    def test_issue_without_admission_escalates_once(self):
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        report = liveness.audit(observation(issues=[issue]))
+        obligation = f"issue:{REPO}:303"
+        store = [comment(1, watchdog.dispatch_body(
+            obligation, "central-ai-task.yml", "requested",
+            detected=at(44), attempt=3), 30, number=303)]
+        writes = []
+
+        def pages(endpoint):
+            if "/comments" in endpoint:
+                return [store]
+            if "/runs?" in endpoint:
+                return [[]]
+            raise AssertionError(endpoint)
+
+        def gh(endpoint, *args):
+            if endpoint.endswith("/comments"):
+                body = next(str(arg)[len("body="):] for arg in args
+                            if str(arg).startswith("body="))
+                writes.append(body)
+                store.append(comment(99, body, 0, number=303))
+                return b'{"id": 99}'
+            raise AssertionError((endpoint, args))
+
+        environment = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}
+        with patch.dict(os.environ, environment), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=gh):
+            first = watchdog.recover_live(report, "implement=central-ai-task.yml")
+            second = watchdog.recover_live(report, "implement=central-ai-task.yml")
+        self.assertEqual(first[0]["result"], "escalated-no-admission")
+        self.assertEqual(second[0]["result"], "deduplicated-escalated")
+        self.assertEqual(len(writes), 1, "the escalation was duplicated")
+        self.assertIn("no admission claim", writes[0])
+        self.assertIn("central-ai-task.yml", writes[0])
+
+
 def eligible_pr():
     """One eligible orphaned command with no competing actionable row."""
     return pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",

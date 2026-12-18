@@ -207,10 +207,13 @@ The dispatch API only starts a workflow that declares `workflow_dispatch`. The
 watchdog sends the base `ref` and, for the `implement` mechanism, the task
 inputs `issue_number`, `task_mode=implementation` and `dry_run=false`: the task
 entry point defaults a dispatch to authorisation-only, so a continuation that
-omitted `dry_run=false` would not implement anything. Other targets must do
-their own discovery (as the reconciliation and branch-sync entry points do) or
-declare the inputs they need. Check the target's declared inputs before
-configuring a route.
+omitted `dry_run=false` would not implement anything. A fresh issue dispatch has
+no checkpoint the task gate can trust, so the recovery pass also mints the same
+single-attempt admission claim the maintenance scheduler uses and passes its
+comment id as `admission_comment_id`; without it the dispatched run fails
+authorisation. Other targets must do their own discovery (as the reconciliation
+and branch-sync entry points do) or declare the inputs they need. Check the
+target's declared inputs before configuring a route.
 
 A dispatch is requested only when the target workflow has no active run. A pass
 that observes an actionable obligation but defers the dispatch (an active run,
@@ -223,7 +226,11 @@ workflow, earliest first-detection time and attempt number. That record is the d
 evidence a restarted process consults: while a request is recent and unresolved,
 or the attempt cap is reached, a restart returns `deduplicated-durable` instead
 of creating a second worker. A retry is allowed only after a bounded backoff and
-only up to the attempt cap, so retries stay bounded. After the POST the watchdog
+only up to the attempt cap, so retries stay bounded. When the attempt cap is
+reached and no admission claim was minted for those requests, the pass writes one
+visible escalation (`state=escalated`) on the issue naming the failure instead of
+returning another silent no-op; later passes return `deduplicated-escalated`
+until a new admission claim appears. After the POST the watchdog
 polls the bounded run list and reports `dispatched-verified:<run>` only when a
 new run is visible; otherwise it reports `dispatched-unverified`. A dispatch
 request is not a recovery: the next audit decides whether the obligation
