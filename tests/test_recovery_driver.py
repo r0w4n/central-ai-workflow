@@ -1238,6 +1238,10 @@ class SweepIntegration(unittest.TestCase):
         self.assertRegex(example, r"(?m)^  schedule:")
         self.assertNotIn("drive:", example)
         self.assertIn("delivery-watchdog-recovery.yml@", example)
+        # A schedule has no inputs: the consumer filenames must be literals.
+        self.assertIn("remediate=opencode-ai-task.yml", example)
+        self.assertIn("revise=opencode-ai-task.yml", example)
+        self.assertNotRegex(example, r"(?m)^\s*driver_routes: \$\{\{ inputs\.driver_routes \}\}$")
 
 
 if __name__ == "__main__":
