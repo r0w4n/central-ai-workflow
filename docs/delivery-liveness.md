@@ -27,7 +27,6 @@ watchdog's own prior report.
 | `command:<repo>:<pr>:<comment-id>` | Authenticated owner comment starting `/ai` | Immutable comment id, body, author and timestamps | Existing review reconciler |
 | `pr:<repo>:<number>` | Same-repository AI branch `ai/issue-N` by the automation author | Pull request head, base, author | Existing review reconciler |
 | `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run | Existing CI remediation |
-| `sync:<repo>:<pr>` | Admitted PR behind the approved base or conflicted | Base tip and mergeability | Existing branch sync |
 | `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR | Existing task/admission path |
 | `implementation:<repo>:<pr>` | Trusted implementation lifecycle marker on an AI draft PR | Marker attempt/limit/run plus that run's conclusion | Existing implementation workflow (bounded continuation) |
 
@@ -194,7 +193,7 @@ maximum 10):
   `reconcile` mechanism; `mechanism=workflow.yml` (or `kind=workflow.yml`)
   routes one mechanism and `*=workflow.yml` is an explicit wildcard, for
   example
-  `reconcile=central-ai-reconciliation.yml,sync=central-ai-branch-sync.yml`.
+  `reconcile=central-ai-reconciliation.yml`.
   Invalid or conflicting targets are reported per obligation and never
   dispatched.
 
