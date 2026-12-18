@@ -959,3 +959,15 @@ shadow disagreements explained and a written go/no-go recommendation.
 - Exact-once issue closure when GitHub's native closure and the verified
   fallback both run.
 - Any divergence between the canary ruleset and production protection.
+
+## Executed canary evidence (2026-12-18)
+
+The isolated canary (`r0w4n/central-integration`) was pinned to Central `047923c` with the AI-policy shadow and native armer opted in and the cutover variables set.
+
+- **Independent review in the canary**: passed on integration PR #75 (engineering-review and merge-eligibility pass).
+- **Policy publication**: repeatedly cancelled by the canary's own reconciliation churn, so the canary armer never published the policy status for that head; the owner delivered #75 (`995b8fe`, issue #74 closed).
+- **Arm while a required check is pending**: with a controlled required check deliberately pending (fixture #76, since removed from the canary ruleset), native auto-merge was successfully enabled on #78 while checks were pending (`armed=true` observed, no merge).
+- **Hold invalidation**: applying `ai-no-merge` caused the trusted invalidation pass to disarm the request (`armed=false`); the pull request did not merge.
+- **Release and progression**: after releasing the hold and completing the controlled check, #78 merged and #77 closed.
+
+Limitations, recorded separately from passing evidence: the canary armer did not publish its own policy status (reconciliation cancellations), so the initial arm and the final merge were owner-performed while the disarm was automated. The classification matrix across all PR classes and the spoofed-context proof remain outstanding.
