@@ -48,7 +48,7 @@ jobs:
   observe:
     runs-on: ubuntu-latest
     # The rolling-alert audit reads live state; the heartbeat check alone was fast.
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
