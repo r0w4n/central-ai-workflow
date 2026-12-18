@@ -105,7 +105,8 @@ def finding(severity="high", path="a.py"):
 
 def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
                statuses=(("unmet", ""),), verdict="changes_required",
-               findings=(), chain_ready=False, cid=900, number=42):
+               findings=(), chain_ready=False, cid=900, number=42,
+               context="f" * 64):
     requirements = [
         {"requirement": f"Requirement {index}", "source": "issue #3",
          "status": status, "evidence": "a.py", "correction": correction}
@@ -113,7 +114,7 @@ def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
     ]
     obj = {"requirements": requirements, "findings": list(findings),
            "verdict": verdict, "coverage": ["a.py"], "limitations": []}
-    body = assessments.record(obj, str(claim), head, base, "f" * 64, policy,
+    body = assessments.record(obj, str(claim), head, base, context, policy,
                               "0" * 40, {"a.py": "1" * 40}, chain_ready=chain_ready)
     return comment(body, cid, number=number)
 
@@ -232,7 +233,9 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["hold"], "Owner merge hold (ai-no-merge label)")
 
     def test_clean_ready_pr_completes_and_unarmed_pr_hands_over(self):
-        rows = [passing_claim(), comment(
+        accepted = assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                              verdict="pass", chain_ready=True, cid=901)
+        rows = [passing_claim(), accepted, comment(
             f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
             f"policy=pass review=pass manual=0 claim=80 -->", 950)]
         clean = pr(auto_merge={"enabled_by": "armer"}, checks=green_checks(),
@@ -247,6 +250,31 @@ class Classification(unittest.TestCase):
                                   observation(), NOW, policy_revision=POLICY)
         self.assertEqual(pending["class"], "handover")
         self.assertEqual(pending["reason"], "handover-policy-pending")
+
+    def test_passed_record_requires_a_current_validated_assessment(self):
+        armed = comment(
+            f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
+            f"policy=pass review=pass manual=0 claim=80 -->", 950)
+        clean = pr(auto_merge={"enabled_by": "armer"}, checks=green_checks(),
+                   statuses=[status()])
+        # A handover record without its assessment is never a passing dispatch.
+        bare = driver.classify(clean, [passing_claim(), armed], observation(), NOW,
+                               policy_revision=POLICY)
+        self.assertEqual(bare["class"], "review")
+        self.assertEqual(bare["reason"], "review-invalid-handover")
+        # A stale-policy assessment re-opens exact-head review, not handover.
+        stale = assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                           verdict="pass", chain_ready=True, cid=901, policy=OTHER_POLICY)
+        old = driver.classify(clean, [passing_claim(), stale, armed], observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(old["class"], "review")
+        self.assertEqual(old["reason"], "review-stale-policy")
+        # A recorded key is explicitly not dispatchable again.
+        recorded = {row["episode"]["key"] for row in (bare, old)}
+        repeated = driver.classify(clean, [passing_claim(), armed], observation(), NOW,
+                                   policy_revision=POLICY, recorded=recorded)
+        self.assertTrue(repeated["episode_recorded"])
+        self.assertFalse(repeated["dispatchable"])
 
     def test_genuinely_owner_blocked_is_an_explicit_named_decision(self):
         rows = [review_claim(600),
@@ -295,11 +323,17 @@ class Episodes(unittest.TestCase):
                                 rows, seen, NOW, policy_revision=POLICY)
         policy = driver.classify(pull, rows, seen, NOW, policy_revision=OTHER_POLICY)
         clarified = driver.classify(
-            pull, rows + [owner_comment("Please continue with the implementation.", 800)],
+            pull, rows + [owner_comment("Please continue with the implementation.", 950)],
             seen, NOW, policy_revision=POLICY)
         keys = {baseline["episode"]["key"], moved["episode"]["key"],
                 policy["episode"]["key"], clarified["episode"]["key"]}
         self.assertEqual(len(keys), 4)
+        # Owner prose older than the assessment that could have seen it is
+        # history, not a fresh material input.
+        historical = driver.classify(
+            pull, rows + [owner_comment("Earlier unrelated note.", 800)],
+            seen, NOW, policy_revision=POLICY)
+        self.assertEqual(historical["episode"]["key"], baseline["episode"]["key"])
 
     def test_recorded_escalation_no_ops_and_reevaluates_on_new_key(self):
         pull, rows, seen = rudiment_352(clarification=False)
