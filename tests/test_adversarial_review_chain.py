@@ -352,10 +352,11 @@ class ChainTests(unittest.TestCase):
         self.assertIn("needs.revise2.outputs.revision_head", workflow)
         self.assertIn("needs.review3.outputs.decision", workflow)
 
-    def test_cutover_flags_reach_the_trusted_merge_from_variables(self):
+    def test_no_cutover_variable_reaches_the_trusted_merge(self):
+        # #484: there is no arming opt-in and no executor switch.
         workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
         for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
-            self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
+            self.assertNotIn(name, workflow)
 
 
     def test_armer_reads_the_policy_context_from_the_trusted_merge(self):

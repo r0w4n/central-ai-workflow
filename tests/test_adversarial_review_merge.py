@@ -369,14 +369,13 @@ class MergeGateTests(unittest.TestCase):
                 merge.patch_issue_closed("repos/r0w4n/example/issues/3")
             api.assert_not_called()
 
-    def test_cutover_flag_retires_the_direct_executor(self):
-        # The flag must disable this executor, not just permit native arming.
-        with patch.dict(os.environ, {"DIRECT_MERGE_EXECUTOR_DISABLED": "true"}), \
-                patch.object(merge.policy, "pr") as pull:
-            with self.assertRaises(merge.MergeDeclined) as caught:
-                merge.merge_candidate()
-            self.assertEqual(caught.exception.reason, "executor-disabled")
-            pull.assert_not_called()
+    def test_direct_executor_is_retired_without_configuration(self):
+        # #484: no variable can resurrect the direct executor; the gate always
+        # ends in the native-only retirement after evaluating eligibility.
+        source = (ROOT / "scripts/adversarial-review/merge.py").read_text()
+        for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertNotIn(name, source)
+        self.assertIn('"native-only"', source)
 
     def test_expected_policy_states_are_structured_declines(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
@@ -667,10 +666,10 @@ class MergeGateTests(unittest.TestCase):
                              for pattern in real))
 
 
-    def test_recovery_merge_receives_the_cutover_flags(self):
+    def test_recovery_merge_has_no_cutover_variable(self):
         workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
-            self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
+            self.assertNotIn(name, workflow)
 
 
 if __name__ == "__main__":

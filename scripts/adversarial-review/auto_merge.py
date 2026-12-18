@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Dormant native auto-merge armer, invalidation and closure verification.
+"""Native auto-merge arming, invalidation and closure verification.
 
-Stage 4 of the native lifecycle migration. Nothing enables this armer: the
-``NATIVE_AUTO_MERGE_ENABLED`` opt-in defaults to off and the direct trusted
-merge executor remains authoritative. The armer also refuses to arm while the
-direct executor is enabled, so a cutover is one configuration flip and never
-two active merge mechanisms.
-
-The policy functions are pure and unit-tested. The live commands exist for the
-future opt-in workflow and are deliberately not wired into a caller here.
+Native auto-merge is the only automatic delivery mechanism. There is no
+opt-in switch and no direct-executor fallback: arming is governed by the
+current trusted claim, the exact-head AI-policy check, the reviewed snapshot,
+owner holds, manual acceptance, escalation and GitHub's own mergeability.
 """
 import json
 import os
@@ -19,8 +15,6 @@ import sys
 import review
 from recovery_policy import ESCALATION, assessment_state, pending_handover, trusted
 
-NATIVE_OPT_IN = "NATIVE_AUTO_MERGE_ENABLED"
-EXECUTOR_DISABLED = "DIRECT_MERGE_EXECUTOR_DISABLED"
 POLICY_CONTEXT = "AI_POLICY_CHECK_CONTEXT"
 HOLD_LABEL = "ai-no-merge"
 MERGE_METHOD = "SQUASH"
@@ -32,8 +26,6 @@ CLOSURE = re.compile(
     r"<!-- central-ai-auto-merge-closure pr=[1-9][0-9]* head=([0-9a-f]{40}) issue=([1-9][0-9]*) -->")
 
 ARM_DETAIL = {
-    "opt-out": "Native auto-merge opt-in is off",
-    "executor-enabled": "The direct merge executor is still enabled",
     "not-open": "The pull request is not open",
     "draft": "A draft pull request cannot be armed",
     "head-mismatch": "The expected head does not match the pull request",
@@ -45,7 +37,6 @@ ARM_DETAIL = {
     "manual-acceptance": "Owner-declared manual acceptance prevents automatic merge",
     "changes-requested": "A human review requests changes",
     "untrusted-author": "The pull request is not a same-repository AI App PR",
-    "cutover-flags": "The cutover flags do not authorise bounded completion",
     "mergeability": "GitHub mergeability is not clean",
     "completion-attempted": "A bounded completion was already reserved for this snapshot",
     "escalated": "A trusted escalation is recorded for this snapshot",
@@ -58,18 +49,6 @@ class AutoMergeDeclined(ValueError):
     def __init__(self, reason, detail):
         super().__init__(detail)
         self.reason = reason
-
-
-def configuration(env=None):
-    """Return (native opt-in, direct executor enabled).
-
-    Both defaults preserve today's behaviour: native arming is off and the
-    direct executor is on. ``DIRECT_MERGE_EXECUTOR_DISABLED`` is the single
-    cutover flag.
-    """
-    env = os.environ if env is None else env
-    return (env.get(NATIVE_OPT_IN) == "true",
-            env.get(EXECUTOR_DISABLED) != "true")
 
 
 def has_hold(labels):
@@ -86,11 +65,6 @@ def arm_decision(state):
     Returns ``(True, "eligible")`` or ``(False, reason)``. Every refusal is a
     specific, testable state rather than a silent no-op.
     """
-    if state.get("opt_in") is not True:
-        return False, "opt-out"
-    if state.get("executor_enabled") is not False:
-        # Never leave two automatic merge mechanisms active for one repository.
-        return False, "executor-enabled"
     if state.get("merged") is True or state.get("state") != "open":
         return False, "not-open"
     if state.get("draft") is not False:
@@ -297,7 +271,6 @@ def snapshot(p, expected_head=None, expected_base=None):
     record = pending_handover(p, comments)
     issue = review.check_pr(p)
     head, base = p["head"]["sha"], p["base"]["sha"]
-    opt_in, executor_enabled = configuration()
     return {
         "number": p["number"], "id": p.get("node_id"),
         "head": head, "base": base, "base_ref": p["base"]["ref"],
@@ -317,7 +290,6 @@ def snapshot(p, expected_head=None, expected_base=None):
         "trusted_author": ((p.get("user") or {}).get("login") == os.environ["AUTOMATION_PR_AUTHOR"]
                            and (p.get("head") or {}).get("repo", {}).get("full_name")
                            == os.environ["GITHUB_REPOSITORY"]),
-        "opt_in": opt_in, "executor_enabled": executor_enabled,
         "claim": (record or {}).get("claim", "0"),
         "merge": (record or {}).get("merge", "0"),
         "escalated": escalated(comments, p),
@@ -389,8 +361,6 @@ def completion_decision(state):
     every owner gate must be clear. A pending policy keeps the native-arming
     path, which is the default.
     """
-    if state.get("opt_in") is not True or state.get("executor_enabled") is not False:
-        return False, "cutover-flags"
     if state.get("state") != "open" or state.get("merged") is True:
         return False, "not-open"
     if state.get("draft") is not False:
