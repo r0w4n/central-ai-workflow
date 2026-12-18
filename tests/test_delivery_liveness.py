@@ -592,12 +592,16 @@ class Recovery(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "live observations"):
                 watchdog.main(["recover", "--input", str(path), "--confirm"])
         with patch.object(watchdog, "collect", return_value=observation()), \
-             patch.object(watchdog, "recover_live", return_value=[]) as recover:
+             patch.object(watchdog, "recover_live", return_value=[]) as recover, \
+             patch.object(watchdog, "drive_live", return_value=[]) as drive:
             with contextlib.redirect_stdout(io.StringIO()):
                 watchdog.main(["recover"])
                 recover.assert_not_called()
+                drive.assert_not_called()
                 watchdog.main(["recover", "--confirm"])
                 recover.assert_called_once()
+                # Recovery is not opt-in (#496): the same confirmed pass drives.
+                drive.assert_called_once()
 
     def test_audit_has_no_write_path(self):
         with tempfile.TemporaryDirectory() as root:

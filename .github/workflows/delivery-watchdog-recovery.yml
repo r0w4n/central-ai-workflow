@@ -40,12 +40,8 @@ on:
         description: Existing recovery workflow to request for eligible orphaned work
         type: string
         default: ""
-      drive:
-        description: Run the bounded recovery driver (one transition per fresh episode)
-        type: boolean
-        default: false
       driver_routes:
-        description: Comma-separated mechanism=workflow.yml overrides for the driver
+        description: Comma-separated mechanism=workflow.yml overrides for the recovery driver
         type: string
         default: ""
 permissions:
@@ -83,21 +79,16 @@ jobs:
           RECONCILER_WORKFLOW: ${{ inputs.reconciler_workflow }}
           MAX_WRITES: ${{ inputs.max_writes }}
           DISPATCH_WORKFLOW: ${{ inputs.dispatch_workflow }}
-          DRIVE: ${{ inputs.drive }}
           DRIVER_ROUTES: ${{ inputs.driver_routes }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           PYTHONUNBUFFERED: "1"
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           mkdir -p "$RUNNER_TEMP/watchdog"
-          drive_args=()
-          if [ "$DRIVE" = "true" ]; then
-            drive_args=(--drive --driver-routes "$DRIVER_ROUTES")
-          fi
           python3 automation/scripts/adversarial-review/watchdog.py recover \
             --confirm --max-writes "$MAX_WRITES" \
             --dispatch-workflow "$DISPATCH_WORKFLOW" \
-            "${drive_args[@]}" \
+            --driver-routes "$DRIVER_ROUTES" \
             --thresholds "$THRESHOLDS" \
             --output "$RUNNER_TEMP/watchdog/recovery.json" \
             --markdown "$RUNNER_TEMP/watchdog/recovery.md"

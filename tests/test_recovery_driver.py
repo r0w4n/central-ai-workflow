@@ -1212,10 +1212,32 @@ class SweepIntegration(unittest.TestCase):
                            if re.search(r"^  schedule:", path.read_text(), re.M))
         self.assertEqual(scheduled, ["central-ai-reconciliation.yml"])
         sweep = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
-        self.assertIn("drive: true", sweep)
+        self.assertIsNone(re.search(r"(?m)^\s*drive:", sweep))
         recovery = (ROOT / ".github/workflows/delivery-watchdog-recovery.yml").read_text()
-        self.assertIn("--drive", recovery)
         self.assertIn("--driver-routes", recovery)
+        self.assertIsNone(re.search(r"--drive\b", recovery))
+        self.assertIsNone(re.search(r"(?m)^\s*DRIVE:", recovery))
+
+    def test_recovery_is_not_opt_in_anywhere(self):
+        paths = (list((ROOT / ".github/workflows").glob("*.yml"))
+                 + list((ROOT / "examples").glob("*.yml"))
+                 + list((ROOT / "docs").glob("*.md"))
+                 + [ROOT / "README.md"])
+        offenders = []
+        for path in paths:
+            text = path.read_text()
+            if (re.search(r"(?m)^\s*drive:\s", text)
+                    or re.search(r"(?m)^\s*DRIVE:\s", text)
+                    or re.search(r"inputs\.drive\b", text)
+                    or re.search(r"--drive\b", text)):
+                offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [])
+
+    def test_scheduled_consumer_example_runs_recovery_unattended(self):
+        example = (ROOT / "examples/delivery-watchdog-recovery.yml").read_text()
+        self.assertRegex(example, r"(?m)^  schedule:")
+        self.assertNotIn("drive:", example)
+        self.assertIn("delivery-watchdog-recovery.yml@", example)
 
 
 if __name__ == "__main__":
