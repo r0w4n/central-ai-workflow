@@ -26,6 +26,8 @@ jobs:
       automation_pr_author: central-ai-publisher[bot]
       approved_base: main
       caller_workflow: central-ai-task.yml
+      # ACK-D (#366): no continuous branch updates; conflicts still route.
+      continuous_update: false
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

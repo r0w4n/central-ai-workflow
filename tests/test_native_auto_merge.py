@@ -125,6 +125,15 @@ class ArmerTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(auto_merge.arm_decision(eligible(**change)), (False, reason))
 
+    def test_pending_policy_may_arm_but_missing_or_failed_may_not(self):
+        # Option C: arm while the required AI-policy check is legitimately
+        # pending; GitHub still refuses to merge until it passes.
+        self.assertEqual(auto_merge.arm_decision(eligible(policy="pending")),
+                         (True, "eligible"))
+        for value in ("failure", "error", "unconfigured"):
+            self.assertEqual(auto_merge.arm_decision(eligible(policy=value)),
+                             (False, "policy-check"))
+
     def test_missing_or_malformed_labels_fail_closed(self):
         for labels in (None, {}, [{}], [{"name": None}]):
             with self.subTest(labels=labels), self.assertRaises(ValueError):

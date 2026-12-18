@@ -15,6 +15,7 @@ from urllib.parse import quote
 import review as policy
 import issue_reference
 import issue_contract
+import policy_status
 from recovery_policy import assessment_state, pending_handover, trusted
 
 require = policy.require
@@ -144,8 +145,12 @@ def native_strict_checks(native, required):
     legacy = (native.get("baseRef") or {}).get("branchProtectionRule") or {}
     if legacy.get("requiresStatusChecks") is True and legacy.get("requiresStrictStatusChecks") is True:
         contexts.update(legacy.get("requiredStatusCheckContexts") or [])
-    require(set(required) <= contexts,
-            "Native strict up-to-date protection does not cover all configured checks")
+    # Strict freshness is an owner policy choice (ACK-D may turn it off). When
+    # it is on it must cover every configured check; when it is off, the
+    # gate's own base-containment validation is authoritative.
+    if contexts:
+        require(set(required) <= contexts,
+                "Native strict up-to-date protection does not cover all configured checks")
 
 
 def check_native(native, sha, base):
@@ -183,7 +188,8 @@ def assert_delivery_policy(p, sha, base):
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
     if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
-        raise MergeDeferred("base", "Approved base moved since review")
+        if not policy_status.base_contains(base, p["base"]["sha"]):
+            raise MergeDeferred("base", "Approved base moved since review")
     if not policy.same_snapshot(p, sha, base):
         raise MergeDeclined("stale", "Reviewed PR snapshot changed")
     for source, candidate in (("PR", p), ("linked issue", issue)):
@@ -195,7 +201,7 @@ def assert_delivery_policy(p, sha, base):
             raise MergeDeclined("owner-hold", f"Owner placed an auto-merge hold on {source}")
     branch = quote(os.environ["APPROVED_BASE"], safe="/")
     live = policy.api(f"{policy.repo()}/git/ref/heads/{branch}")
-    if live["object"]["sha"] != base:
+    if live["object"]["sha"] != base and not policy_status.base_contains(base, live["object"]["sha"]):
         raise MergeDeferred("base", "Approved base moved since review")
     return issue
 
@@ -394,10 +400,8 @@ def merge_candidate():
     required = json.loads(os.environ["REQUIRED_CHECKS"])
     if not policy.required_checks_green(sha, required):
         raise MergeDeferred("checks", "Mandatory CI is not green on the reviewed head")
-    comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
-    if not (comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
-            and comparison.get("merge_base_commit", {}).get("sha") == base):
-        raise MergeDeferred("base", "Reviewed head does not contain the reviewed base")
+    if not policy_status.base_contains(base, p["base"]["sha"]):
+        raise MergeDeferred("base", "Reviewed base is no longer contained in the current base")
     human_veto(p)
     assert_trust_boundary(p, sha)
     native = native_pr()
@@ -412,10 +416,8 @@ def merge_candidate():
         raise MergeDeferred("checks", "Mandatory CI changed before merge")
     human_veto(p)
     assert_trust_boundary(p, sha)
-    comparison = policy.api(f"{policy.repo()}/compare/{base}...{sha}")
-    if not (comparison.get("status") == "ahead" and comparison.get("behind_by") == 0
-            and comparison.get("merge_base_commit", {}).get("sha") == base):
-        raise MergeDeferred("base", "Reviewed head no longer contains the approved base")
+    if not policy_status.base_contains(base, p["base"]["sha"]):
+        raise MergeDeferred("base", "Reviewed base is no longer contained in the current base")
     native = native_pr()
     native_strict_checks(native, required)
     check_native(native, sha, base)
