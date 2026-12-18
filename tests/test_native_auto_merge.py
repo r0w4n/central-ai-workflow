@@ -643,8 +643,12 @@ class ReconcilerWiringTests(unittest.TestCase):
         self.assertIn("DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}", block)
         # The reconciliation pass never runs the legacy direct executor.
         self.assertNotIn("adversarial-review/merge.py", block)
-        self.assertNotIn("inputs.native_auto_merge",
-                         job_block(self.reusable, "discover_auto_merge"))
+        # The only guard is the caller's reconciliation mode (default true),
+        # never an arming opt-in: a policy-only caller must not mint the App
+        # token it was not given.
+        discover = job_block(self.reusable, "discover_auto_merge")
+        self.assertIn("if: inputs.reconcile_reviews", discover)
+        self.assertNotIn("native_auto_merge", discover)
 
     def test_no_workflow_example_or_doc_declares_the_removed_switch(self):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"),

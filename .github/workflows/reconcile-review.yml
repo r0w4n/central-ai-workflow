@@ -403,6 +403,10 @@ jobs:
   discover_auto_merge:
     # Arming is not opt-in (#495): installing the caller is the opt-in and the
     # trusted gate governs every request by claim, policy, review and holds.
+    # It still belongs to the reconciliation caller: a policy-only caller
+    # (reconcile_reviews: false) must not mint an App token it was never
+    # given. The default is true, so absence of configuration still arms.
+    if: inputs.reconcile_reviews
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
