@@ -332,11 +332,13 @@ def verify_source(environ=None):
     environ = os.environ if environ is None else environ
     central = environ.get("CENTRAL_SHA") or ""
     repository = environ.get("GITHUB_REPOSITORY") or ""
-    workflow = environ.get("GITHUB_WORKFLOW_SHA") or ""
     review.require(SHA.fullmatch(central), "Missing trusted Central revision")
     review.require(re.fullmatch(r"[\w.-]+/[\w.-]+", repository), "Invalid repository")
-    review.require(not workflow or workflow == central,
-                   "Workflow revision is not the trusted Central revision")
+    # GITHUB_WORKFLOW_SHA is deliberately not consulted: in a called workflow
+    # GitHub always sets it to the caller's workflow revision, which downstream
+    # is the consumer's own SHA, never the trusted Central revision. The
+    # publishing job checks out this reusable workflow at CENTRAL_SHA
+    # (job.workflow_sha) and asserts the checkout matches it.
     return central
 
 

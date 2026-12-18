@@ -20,12 +20,13 @@ The implementation is `scripts/adversarial-review/policy_status.py`, covered by
 
 The publisher must run trusted default-branch or pinned reusable-workflow code,
 never pull-request-head code. A candidate must not be able to approve itself.
-`verify_source()` requires a full 40-hex `CENTRAL_SHA` and, when a caller
-supplies `GITHUB_WORKFLOW_SHA`, an exact match. The reusable workflows
-deliberately do not supply it from `github.workflow_sha`: in a called workflow
-that value is the *caller's* workflow revision (a consumer SHA), not the
-trusted Central revision. `CENTRAL_SHA` comes from `job.workflow_sha`, and the
-publishing job asserts that its automation checkout is at that revision.
+`verify_source()` requires a full 40-hex `CENTRAL_SHA` and a valid repository.
+It deliberately ignores `GITHUB_WORKFLOW_SHA`: in a called workflow GitHub
+always sets that to the *caller's* workflow revision, which downstream is the
+consumer's own SHA, never the trusted Central revision. `CENTRAL_SHA` comes
+from `job.workflow_sha` (the immutable revision of the called reusable
+workflow), and the publishing job asserts that its automation checkout is at
+that revision.
 
 Positive AI provenance comes only from GitHub-provided identities:
 
