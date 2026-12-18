@@ -711,8 +711,13 @@ class TerminalOutcomes(unittest.TestCase):
         pull = pull if statuses is None else {**pull, "statuses": statuses}
         return driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
 
+    def accepted(self):
+        """The assessment that validates the passing claim's handover record."""
+        return assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                          verdict="pass", chain_ready=True, cid=901)
+
     def test_handover_arms_while_policy_pending_and_terminates_on_clean(self):
-        rows = [passing_claim()]
+        rows = [passing_claim(), self.accepted()]
         row = self.classify(pr(draft=True), rows, statuses=[status("pending")])
         self.assertEqual(row["class"], "handover")
         terminal = driver.terminal_decision(row, rows, pr())
@@ -723,7 +728,7 @@ class TerminalOutcomes(unittest.TestCase):
         self.assertEqual(terminal["request"]["inputs"]["on_clean"], "bounded-completion")
 
     def test_already_clean_pr_requests_bounded_completion(self):
-        rows = [passing_claim(), comment(
+        rows = [passing_claim(), self.accepted(), comment(
             f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
             f"policy=pass review=pass manual=0 claim=80 -->", 950)]
         pull = pr(auto_merge={"enabled_by": "armer"})
