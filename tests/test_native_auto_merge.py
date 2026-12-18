@@ -242,6 +242,7 @@ class CompletionTests(unittest.TestCase):
                 ({"expected_head": OTHER}, "head-mismatch"),
                 ({"opt_in": False}, "cutover-flags"),
                 ({"executor_enabled": True}, "cutover-flags"),
+                ({"escalated": True}, "escalated"),
                 ({"review_decision": "CHANGES_REQUESTED"}, "changes-requested")):
             with self.subTest(reason=reason):
                 ok, got = auto_merge.completion_decision({**state, **change})
@@ -262,14 +263,15 @@ class CompletionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 auto_merge.assert_completion_native({**clean, **change}, state)
 
-    def test_completion_reserves_before_one_exact_head_squash_merge(self):
+    def test_completion_reservation_precedes_one_exact_head_squash_merge(self):
         state = eligible(merge="1", claim="51")
         with patch.object(auto_merge, "comments_for", return_value=[]), \
-                patch.object(auto_merge.review, "gh") as gh, \
-                patch.object(auto_merge, "app_api",
-                             return_value={"merged": True, "sha": "d" * 40}) as api:
-            self.assertEqual(auto_merge.completion_attempt(PR, state), "d" * 40)
+                patch.object(auto_merge.review, "gh") as gh:
+            self.assertEqual(auto_merge.reserve_completion(PR, state), "3")
         self.assertIn("central-ai-bounded-completion", gh.call_args.args[-1])
+        with patch.object(auto_merge, "app_api",
+                          return_value={"merged": True, "sha": "d" * 40}) as api:
+            self.assertEqual(auto_merge.merge_reserved(PR, state, "3"), "d" * 40)
         self.assertIn("/merge", api.call_args.args[0])
         self.assertIn("sha=" + HEAD, api.call_args.args)
         self.assertIn("merge_method=squash", api.call_args.args)
@@ -282,30 +284,48 @@ class CompletionTests(unittest.TestCase):
                    "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
                    "body": marker + "\nreserved", "created_at": "a", "updated_at": "a"}
         with patch.object(auto_merge, "comments_for", return_value=[comment]), \
-                patch.object(auto_merge.review, "gh") as gh, \
-                patch.object(auto_merge, "app_api") as api:
+                patch.object(auto_merge.review, "gh") as gh:
             with self.assertRaises(auto_merge.AutoMergeDeclined):
-                auto_merge.completion_attempt(PR, state)
+                auto_merge.reserve_completion(PR, state)
             gh.assert_not_called()
-            api.assert_not_called()
 
-    def test_completion_revalidates_twice_before_the_merge(self):
+    def test_completion_reserves_before_the_final_revalidation(self):
         state = eligible(merge="1", mergeable=True, mergeable_state="clean",
                          approved_base="main")
-        clean = {"merged": False, "headRefOid": HEAD, "baseRefOid": BASE,
-                 "isDraft": False, "mergeStateStatus": "CLEAN",
-                 "autoMergeRequest": None, "viewerCanMergeAsAdmin": False,
-                 "reviewDecision": "APPROVED"}
-        calls = []
-        with patch.object(auto_merge.review, "pr", return_value=PR), \
-                patch.object(auto_merge, "snapshot",
-                             side_effect=lambda *args: calls.append("snapshot") or state), \
-                patch.object(auto_merge, "native", return_value=clean), \
-                patch.object(auto_merge, "completion_attempt",
-                             return_value="d" * 40) as attempt:
+        events = []
+        with patch.object(auto_merge, "clean_completion_snapshot",
+                          side_effect=lambda *args: events.append("snapshot") or (PR, state)), \
+                patch.object(auto_merge, "reserve_completion",
+                             side_effect=lambda *args: events.append("reserve") or "3"), \
+                patch.object(auto_merge, "merge_reserved",
+                             side_effect=lambda *args: events.append("merge") or "d" * 40):
             self.assertEqual(auto_merge.clean_completion(HEAD, BASE), "d" * 40)
-            attempt.assert_called_once()
-        self.assertEqual(calls, ["snapshot", "snapshot"])
+        self.assertEqual(events, ["snapshot", "reserve", "snapshot", "merge"])
+
+    def test_state_change_after_reservation_still_blocks_the_merge(self):
+        state = eligible(merge="1", mergeable=True, mergeable_state="clean",
+                         approved_base="main")
+        with patch.object(auto_merge, "clean_completion_snapshot",
+                          side_effect=[(PR, state),
+                                       auto_merge.AutoMergeDeclined(
+                                           "hold", "An owner hold is present")]), \
+                patch.object(auto_merge, "reserve_completion", return_value="3"), \
+                patch.object(auto_merge, "merge_reserved") as merge:
+            with self.assertRaises(auto_merge.AutoMergeDeclined):
+                auto_merge.clean_completion(HEAD, BASE)
+            merge.assert_not_called()
+
+    def test_escalation_is_explicit_for_the_exact_snapshot_only(self):
+        marker = (f"<!-- central-ai-chain-recovery-escalated head={HEAD} "
+                  f"base={BASE} -->")
+        comment = {"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                   "body": marker + "\ndetail"}
+        self.assertTrue(auto_merge.escalated([comment], PR))
+        self.assertFalse(auto_merge.escalated(
+            [comment], {**PR, "head": {**PR["head"], "sha": OTHER}}))
+        self.assertFalse(auto_merge.escalated(
+            [{**comment, "user": {"login": "attacker", "type": "User"}}], PR))
 
     def test_arming_source_only_completes_after_the_clean_refusal(self):
         source = Path(auto_merge.__file__).read_text()
@@ -314,9 +334,9 @@ class CompletionTests(unittest.TestCase):
         self.assertLess(arm.index('"clean status"'), arm.index("clean_completion("))
         # Exactly one merge call site in the whole source.
         self.assertEqual(source.count('/merge"'), 1)
-        attempt = source[source.index("def completion_attempt("):source.index(
+        merge = source[source.index("def merge_reserved("):source.index(
             "def clean_completion_snapshot(")]
-        self.assertIn('/merge"', attempt)
+        self.assertIn('/merge"', merge)
 
 
 class InvalidationTests(unittest.TestCase):

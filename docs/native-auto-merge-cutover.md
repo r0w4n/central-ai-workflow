@@ -32,13 +32,14 @@ The current status and the owner's decision are recorded on #363.
    leaves trusted evidence of what was armed.
    An already-clean reviewed AI PR cannot be armed (`Pull request is in clean
    status`). The trusted gate then performs one bounded squash merge instead
-   (#477) instead of waiting for the owner. It re-verifies twice, immediately
-   before merging: exact reviewed head/base, clean GitHub mergeability,
-   `central-ai/ai-policy` success on that head, a current bounded review claim
-   whose handover authorises `merge=1`, no hold/manual acceptance/change
-   request/draft/escalation, no bypass permission, no existing armed request,
-   and the cutover flags. It reserves a `central-ai-bounded-completion` marker
-   before the mutation so an ambiguous outcome is never replayed. A pending
+   (#477) instead of waiting for the owner. It reserves a
+   `central-ai-bounded-completion` marker first, then re-verifies every
+   condition immediately before merging: exact reviewed head/base, clean
+   GitHub mergeability, `central-ai/ai-policy` success on that head, a current
+   bounded review claim whose handover authorises `merge=1`, no hold/manual
+   acceptance/change request/draft/trusted escalation, no bypass permission,
+   no existing armed request, and the cutover flags. The reservation makes an
+   ambiguous outcome unreplayable; a decline after it is sticky. A pending
    policy never completes this way: it keeps the native-arming path.
 4. **Verify the hosted proof:** one native squash merge, linked issue
    closure, branch deletion, no direct-executor job involvement, and for the

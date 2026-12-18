@@ -45,8 +45,8 @@ GitHub refuses to enable auto-merge on an already-clean pull request. Because
 the direct executor is retired, an already-clean reviewed AI PR would otherwise
 wait for the owner. Instead, when (and only when) arming is refused solely
 because the pull request is clean, the trusted gate may perform one immediate
-squash merge. It re-reads and re-verifies every condition twice, the second
-time immediately before the single merge call:
+squash merge. It reserves the attempt first, then re-reads and re-verifies
+every condition once more immediately before the single merge call:
 
 - the exact head and base still match the reviewed handover snapshot, and the
   live head is unchanged;
@@ -56,7 +56,7 @@ time immediately before the single merge call:
 - the trusted bounded review claim is current and its handover authorises an
   automatic merge (`merge=1`);
 - no `ai-no-merge` hold, owner draft hold, manual acceptance, outstanding
-  change request, draft or escalation applies;
+  change request, draft or trusted escalation for this head and base applies;
 - the cutover flags authorise it: `NATIVE_AUTO_MERGE_ENABLED=true` and
   `DIRECT_MERGE_EXECUTOR_DISABLED=true`;
 - GitHub reports no bypass permission and no already-armed auto-merge request.
