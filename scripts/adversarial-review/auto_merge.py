@@ -158,6 +158,10 @@ def invalidation(armed, current):
         return "review-verdict-changed"
     if current.get("review_decision") == "CHANGES_REQUESTED":
         return "changes-requested"
+    # A trusted terminal escalation is an owner gate: an armed request must be
+    # removed before the PR can be marked ready or merged.
+    if current.get("escalated") is True:
+        return "escalated"
     # A pending required check is legitimate processing, not an invalidation:
     # GitHub still refuses to merge until it passes. Failed, missing,
     # unconfigured or errored evidence is invalidated.

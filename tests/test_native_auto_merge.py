@@ -350,6 +350,7 @@ class InvalidationTests(unittest.TestCase):
                                ({"hold": True}, "hold"),
                                ({"manual_acceptance": True}, "manual-acceptance-changed"),
                                ({"review_decision": "CHANGES_REQUESTED"}, "review-verdict-changed"),
+                               ({"escalated": True}, "escalated"),
                                ({"policy": "failure"}, "policy-check"),
                                ({"claim_current": False}, "claim"),
                                ({"state": "closed"}, "closed")):

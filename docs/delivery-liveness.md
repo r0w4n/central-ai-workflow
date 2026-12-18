@@ -238,6 +238,25 @@ code, approves a review, changes a check or merges. A failing or rate-limited
 write is reported and does not abort the audit. Only actionable rows are
 planned, so an intentional hold is never recovered.
 
+### Recovery driver
+
+When the caller enables it (`drive`), the same recovery pass also runs the
+bounded recovery driver for open AI pull requests
+(`recovery_driver.py`): each PR is classified from live state, a fresh episode
+is keyed by its material inputs (frozen claim, head, base, Central policy
+revision, blocker signature and recorded owner clarification), and exactly one
+transition is requested for it: a direct dispatch for remediation or revision,
+the sweep's own reconcile handlers for review, handover and completion
+(reported without consuming an episode, since a dispatch cannot name the PR),
+or one named escalation. The durable `central-ai-recovery-episode` record is
+written before the dispatch, so a duplicate sweep, a lost dispatch response or
+a restart converges on a no-op instead of a second worker. One pass has one
+write budget: a PR already acted on by the liveness recovery is excluded. A
+recorded escalation is not absorbing: a material change mints a fresh episode,
+while a genuine terminal decision names the exact owner decision. Terminal and
+held PRs plan nothing. The driver is a handler inside the sweep, not another
+watchdog and not another scheduled loop.
+
 ## Recovery latency and attribution
 
 The report keeps three stages separate instead of collapsing them into one

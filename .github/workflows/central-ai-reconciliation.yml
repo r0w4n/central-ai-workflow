@@ -230,6 +230,9 @@ jobs:
       # covers the reconcile mechanism, which made implementation
       # continuation fail with 'No dispatch workflow configured'.
       dispatch_workflow: ${{ inputs.dispatch_workflow || 'implement=central-ai-task.yml,reconcile=central-ai-review.yml' }}
+      # One bounded transition per fresh recovery episode, with a durable
+      # episode ledger so duplicate sweeps are no-ops (#482).
+      drive: true
 
   # Heartbeat obligation: runs on the schedule even when a handler failed, so a
   # broken sweep is observed instead of silently stopping. A scheduler-level

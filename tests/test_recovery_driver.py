@@ -4,15 +4,19 @@ Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
 ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
 """
 import copy
+import os
 import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments  # noqa: E402
 import recovery_driver as driver  # noqa: E402
+import watchdog  # noqa: E402
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
 REPO = "r0w4n/Rudiment"
@@ -691,7 +695,7 @@ class TransitionDispatch(unittest.TestCase):
         _, fourth = record(3)
         self.assertEqual(fourth["action"], "no-op")
 
-    def test_lost_dispatch_response_consumes_the_attempt(self):
+    def test_rejected_dispatch_is_recorded_and_retries_within_cap(self):
         pull, rows, seen = rudiment_446()
         classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
         decision = driver.episode_decision(classification, rows, pull)
@@ -701,7 +705,37 @@ class TransitionDispatch(unittest.TestCase):
             return list(store)
 
         def write(body):
-            row = comment(body, 1000, number=446)
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise ValueError("caller rejected the inputs")
+
+        result = driver.execute_episode(pull, classification, decision,
+                                        read, write, dispatch)
+        self.assertEqual(result["reason"], "dispatch-rejected")
+        # The reservation and the definite rejection are both durable: the
+        # episode is not absorbed and the bounded retry may spend its next
+        # attempt.
+        self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
+                         ["dispatched", "failed"])
+        retry = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+
+    def test_ambiguous_transport_failure_is_not_replayed(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
             store.append(row)
             return row
 
@@ -710,7 +744,10 @@ class TransitionDispatch(unittest.TestCase):
 
         with self.assertRaises(OSError):
             driver.execute_episode(pull, classification, decision, read, write, dispatch)
-        self.assertEqual(len(store), 1)
+        # A transport error is ambiguous: the dispatched reservation stands, so
+        # the sweep never creates a second worker.
+        self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
+                         ["dispatched"])
         replay = driver.episode_decision(
             driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
             rows + store, pull)
@@ -1034,6 +1071,151 @@ class TerminalOutcomes(unittest.TestCase):
         terminal = driver.terminal_decision(row, [], pr())
         self.assertEqual(terminal["outcome"], "completed")
         self.assertEqual(driver.episode_decision(row, [], pr())["action"], "skip")
+
+
+class SweepIntegration(unittest.TestCase):
+    """The Stage 9 sweep drives the recovery driver (#482)."""
+
+    def observation(self, pull):
+        return {"repository": REPO, "owner": OWNER, "automation_author": AUTHOR,
+                "approved_base": "main", "required_checks": REQUIRED,
+                "policy_context": "central-ai/ai-policy", "now": at(),
+                "pull_requests": [pull], "issues": [], "recent_runs": [],
+                "settings": {}, "merged_pull_requests": [], "heartbeat": {}}
+
+    def rudiment_446(self):
+        pull, rows, _ = rudiment_446()
+        return {**pull, "comments": rows}
+
+    def test_duplicate_sweep_creates_no_duplicate_episode(self):
+        pull, rows, _ = rudiment_352(clarification=True)
+        pull = {**pull, "comments": rows}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["class"], "conflict-remediation")
+            # The episode record the first pass writes makes the next sweep a
+            # no-op for the same material inputs.
+            record = comment(first[0]["decision"]["body"], 1000, number=352)
+            second = watchdog.driver_plan(
+                self.observation({**pull, "comments": rows + [record]}), NOW, POLICY)
+            self.assertEqual(second, [])
+
+    def test_terminal_and_held_pull_requests_plan_nothing(self):
+        base = self.rudiment_446()
+        for pull in ({**base, "state": "closed", "merged": True},
+                     {**base, "labels": [{"name": "ai-no-merge"}]}):
+            with self.subTest(pull=pull.get("state")), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+                self.assertEqual(watchdog.driver_plan(self.observation(pull), NOW, POLICY), [])
+
+    def test_dispatch_adapts_to_the_declared_caller_interface(self):
+        routes = watchdog.driver_routes()
+        with patch.object(watchdog.review, "gh") as gh:
+            watchdog.driver_dispatch(
+                {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                 "inputs": {"pr_number": "446",
+                            "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                routes, REPO, "main")
+        self.assertIn("inputs[task_mode]=revision", gh.call_args.args)
+        self.assertIn("inputs[comment_id]=950", gh.call_args.args)
+        self.assertIn("inputs[dry_run]=false", gh.call_args.args)
+        with patch.object(watchdog.review, "gh") as gh:
+            watchdog.driver_dispatch(
+                {"mechanism": "remediate", "transition": "conflict",
+                 "workflow": "central-ai-task.yml",
+                 "inputs": {"pr_number": "352", "conflict_head": HEAD,
+                            "conflict_base": BASE}},
+                routes, REPO, "main")
+        self.assertIn("inputs[remediation_event]=checks-failed", gh.call_args.args)
+        self.assertIn("inputs[conflict_head]=" + HEAD, gh.call_args.args)
+        self.assertIn("inputs[conflict_base]=" + BASE, gh.call_args.args)
+        # Every dispatched input must be declared by the real caller, and the
+        # event value must be one of its declared choices.
+        text = (ROOT / ".github/workflows/central-ai-task.yml").read_text()
+        declared = set(re.findall(r"^      ([a-z_]+):\n", text, re.M))
+        options = re.search(r"remediation_event:.*?options: \[(.*?)\]", text, re.S)[1]
+        allowed = {value.strip() for value in options.split(",")}
+        for mechanism in ("remediate", "revise"):
+            request = {"mechanism": mechanism, "workflow": "central-ai-task.yml",
+                       "inputs": {"pr_number": "42",
+                                  "expected_head": HEAD, "expected_base": BASE,
+                                  "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}}
+            adapted = watchdog.driver_inputs(request)
+            self.assertLessEqual(set(adapted), declared)
+            if "remediation_event" in adapted:
+                self.assertIn(adapted["remediation_event"], allowed)
+
+    def test_sweep_owned_classes_report_without_consuming_an_episode(self):
+        accepted = assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                              verdict="pass", chain_ready=True, cid=901)
+        armed = comment(
+            f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
+            f"policy=pass review=pass manual=0 claim=80 -->", 950)
+        fixtures = (
+            ({**pr(draft=True), "comments": [passing_claim(), accepted]}, "handover"),
+            ({**pr(auto_merge={"enabled_by": "armer"},
+                   comments=[passing_claim(), accepted, armed])}, "clean-completion"),
+            ({**pr(), "comments": []}, "review"),
+        )
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            for pull, expected in fixtures:
+                with self.subTest(expected=expected):
+                    plan = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+                    self.assertEqual(len(plan), 1)
+                    self.assertEqual(plan[0]["class"], expected)
+                    self.assertEqual(plan[0]["action"], "sweep")
+                    self.assertIsNone(plan[0]["decision"])
+
+    def test_liveness_recovery_and_driver_share_one_write_budget(self):
+        recovery = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
+                     "repository": REPO, "number": 446, "result": "dispatched-verified:1"}]
+        self.assertEqual(watchdog.driver_budget(recovery, 3), (2, {(REPO, 446)}))
+        self.assertEqual(watchdog.driver_budget([], 3), (3, set()))
+        self.assertEqual(watchdog.driver_budget(recovery * 3, 3)[0], 0)
+
+    def test_a_dispatch_episode_costs_the_comment_and_the_dispatch(self):
+        pull, rows, _ = rudiment_352(clarification=True)
+        observation = self.observation({**pull, "comments": rows})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            self.assertEqual(watchdog.driver_plan(observation, NOW, POLICY, max_writes=1), [])
+            plan = watchdog.driver_plan(observation, NOW, POLICY, max_writes=2)
+        self.assertEqual([item["action"] for item in plan], ["dispatch"])
+
+    def test_an_armed_held_or_escalated_pull_request_is_reported_for_disarm(self):
+        clarification = [review_claim(600),
+                         assessment(claim=600, cid=901, statuses=(
+                             ("owner_clarification_required",
+                              "Choose whether offline mode is in scope"),))]
+        for pull, rows in ((pr(labels=("ai-no-merge",), auto_merge={"enabled_by": "armer"}), []),
+                           (pr(auto_merge={"enabled_by": "armer"}), clarification)):
+            with self.subTest(pull=pull.get("labels")), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+                plan = watchdog.driver_plan(
+                    self.observation({**pull, "comments": rows}), NOW, POLICY)
+                self.assertEqual([item["action"] for item in plan], ["disarm"])
+
+    def test_driver_skips_a_pull_request_the_liveness_recovery_acted_on(self):
+        pull, rows, _ = rudiment_352(clarification=True)
+        observation = self.observation({**pull, "comments": rows})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                patch.object(watchdog.recovery_driver, "execute_episode",
+                             return_value={"dispatched": True}) as execute:
+            watchdog.drive_live(observation, watchdog.driver_routes(), 3,
+                                exclude={(REPO, 352)})
+            execute.assert_not_called()
+            watchdog.drive_live(observation, watchdog.driver_routes(), 3)
+            execute.assert_called_once()
+
+    def test_recovery_driver_runs_in_the_only_scheduled_sweep(self):
+        scheduled = sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+                           if re.search(r"^  schedule:", path.read_text(), re.M))
+        self.assertEqual(scheduled, ["central-ai-reconciliation.yml"])
+        sweep = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+        self.assertIn("drive: true", sweep)
+        recovery = (ROOT / ".github/workflows/delivery-watchdog-recovery.yml").read_text()
+        self.assertIn("--drive", recovery)
+        self.assertIn("--driver-routes", recovery)
 
 
 if __name__ == "__main__":

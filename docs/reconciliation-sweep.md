@@ -72,7 +72,7 @@ concurrency group.
 | `command`, `pr`, `ci`, `arm`: review, statuses, handover, arming | reconciliation caller | `reconcile` |
 | All obligations (including `implementation`): the single read-only view | liveness audit | `obligations` |
 | Heartbeat: is the sweep still succeeding? | observer caller | `observe` |
-| Actionable obligations: bounded recovery and escalation | liveness-recovery caller | `recover` |
+| Actionable obligations: bounded recovery and escalation | liveness-recovery caller | `recover` (liveness plan plus the bounded recovery driver, one transition per fresh episode) |
 
 The mapping is one-to-one: six callers became six jobs in one workflow, and no
 obligation kind lost its owner. Every kind the watchdog projects - `command`,
