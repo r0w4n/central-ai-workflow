@@ -244,6 +244,17 @@ class PublicationTests(Base):
             self.assertIsNone(policy_status.one(PR))
             publish.assert_not_called()
 
+    def test_closed_pr_is_skipped_before_any_expensive_read(self):
+        for change in ({"state": "closed"}, {"merged": True}):
+            with self.subTest(change=change), \
+                    patch.dict(os.environ, {"AI_POLICY_SHADOW": "true"}), \
+                    patch.object(policy_status, "verify_source"), \
+                    patch.object(policy_status, "provenance") as provenance, \
+                    patch.object(policy_status, "assess") as assess:
+                self.assertIsNone(policy_status.one({**PR, **change}))
+                provenance.assert_not_called()
+                assess.assert_not_called()
+
     def test_discovery_covers_every_open_pr_class(self):
         rows = [PR,
                 {**PR, "number": 43, "user": {"login": "dependabot[bot]", "type": "Bot"}},
