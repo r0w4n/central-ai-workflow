@@ -1,0 +1,139 @@
+# Reconciliation sweep
+
+This document records the consolidation of Central's self-maintenance
+reconciliation loops into one event-driven workflow with one schedule
+([#420](https://github.com/r0w4n/central-ai-workflow/issues/420)). It is the
+inventory required by the issue, the before/after obligation mapping and the
+exception register for any future loop.
+
+The design follows the repository principles: GitHub events are the normal
+path, the schedule is missed-event recovery only, and if a loop cannot be
+replaced or absorbed, that decision is recorded rather than implied.
+
+## Inventory before consolidation
+
+Six self-hosted callers ran on independent crons. All of them read overlapping
+state for the same AI pull requests and issues.
+
+| Caller | Cron | Obligations scanned | Actions | Native events already wired | Overlap |
+| --- | --- | --- | --- | --- | --- |
+| `central-ai-scheduler.yml` | `*/15` | `issue` rows: open `ai-task` issues, dependencies, assignees, AI branches/PRs, admission claims | Select and prioritise, apply `ai-task`, post one admission claim, dispatch `central-ai-task.yml` | `workflow_run` (task, review), `push` main, `issues`, `workflow_dispatch` | Same issues and AI PRs as the audit and recovery |
+| `central-ai-branch-sync.yml` | hourly `:17` | `pr` rows: base behind, conflicts | Update branch (continuous updates off since #366), record a conflict, dispatch remediation | `push` main, `workflow_run` (task, review, consumer CI) | Same PRs as reconciliation and the audit |
+| `central-ai-reconciliation.yml` | hourly `:07` | `command`, `pr`, `ci`, `arm` rows | Route reviews, publish statuses, retry handover, arm native auto-merge, close episodes | `workflow_run` (consumer CI, task), `push` main, `workflow_call` | Same PRs as sync and the audit |
+| `central-ai-liveness.yml` | `*/30` | All six obligation kinds plus heartbeat | Read-only audit and artifact | `push` main, `workflow_run` (task, review) | Scans everything |
+| `central-ai-liveness-observer.yml` | hourly `:43` | Heartbeat only (watchdog, reconciler) | Open or update one alert issue | none (schedule and dispatch) | Watches the two callers above |
+| `central-ai-liveness-recovery.yml` | hourly `:47` | All six obligation kinds | Bounded writes: durable outcomes, escalations, dispatch `implement`/`reconcile` | `workflow_run` (liveness) | Acts on what the audit sees |
+
+Observed overlaps:
+
+- Branch sync, review reconciliation and recovery all write around the same
+  pull requests. Their per-target queues serialise each loop, but not the
+  loops against each other.
+- The audit and recovery read the same obligations minutes apart, so they can
+  disagree about a moving PR.
+- Activity from one loop (for example a sync push) can look like progress to
+  another, which is the stall-masking class of defect behind the
+  `progress_time` fix.
+- The observer is the only loop whose duty is to watch the others, and it was
+  itself a separate cron.
+
+## Event-driven coverage
+
+Normal advancement now happens on the event that carries the information. The
+sweep's schedule does not take an action that an event already handles; it
+re-runs the same idempotent handlers over live state.
+
+| Event | Obligations it wakes | Handler |
+| --- | --- | --- |
+| `workflow_run` completed: Central AI task | `issue`, `command`, `pr`, `ci`, `arm` | scheduler, synchronize, reconcile, obligations, recover |
+| `workflow_run` completed: Central AI review | same | scheduler, synchronize, obligations, recover |
+| `workflow_run` completed: OpenCode AI task tests | `ci`, `pr`, `arm` | synchronize, reconcile, obligations |
+| `workflow_run` completed: Adversarial review regression tests | `ci`, `pr`, `arm` | synchronize, reconcile, obligations |
+| `push` to `main` | all | every handler |
+| `issues` opened/labeled/reopened/closed | `issue` | scheduler, obligations |
+| `workflow_call` (green CI remediation episode) | `command`, `pr`, `ci`, `arm` | reconcile |
+| `workflow_dispatch` | all | every handler (owner-controlled; the scheduler defaults to a dry run) |
+
+The hourly schedule exists because GitHub can miss or delay an event, a run can
+be cancelled, and there is no native obligation-progress primitive. It is
+recovery, not the normal path.
+
+## After consolidation
+
+`central-ai-reconciliation.yml` is the only scheduled workflow in
+`.github/workflows`. One schedule (`17 * * * *`), one trigger surface and one
+obligation view; each handler job keeps its own least-privilege token and
+concurrency group.
+
+| Obligation or duty | Before owner | After owner (job in the sweep) |
+| --- | --- | --- |
+| `issue`: admission and one bounded dispatch | scheduler caller | `scheduler` |
+| `pr`: base synchronisation and conflict handoff | branch-sync caller | `synchronize` |
+| `command`, `pr`, `ci`, `arm`: review, statuses, handover, arming | reconciliation caller | `reconcile` |
+| All obligations (including `implementation`): the single read-only view | liveness audit | `obligations` |
+| Heartbeat: is the sweep still succeeding? | observer caller | `observe` |
+| Actionable obligations: bounded recovery and escalation | liveness-recovery caller | `recover` |
+
+The mapping is one-to-one: six callers became six jobs in one workflow, and no
+obligation kind lost its owner. Every kind the watchdog projects - `command`,
+`pr`, `ci`, `issue`, `implementation` and `arm` - is owned by a named job above
+(or, for `implementation` continuations, by `recover` dispatching the task
+workflow). The `obligations` job keeps the
+`delivery-liveness-<run id>-<attempt>` artifact name, so
+`central-ai-maintenance-discovery.yml` still consumes a successful audit, now
+of the sweep run. Discovery no longer requires the whole sweep to be green: an
+unrelated handler failure must not suppress a liveness alert, while a failed
+audit has no report artifact and fails visibly instead of being mistaken for a
+healthy backlog. Both heartbeat roles resolve to the sweep workflow, so a
+single missed sweep is reported once instead of two loops accusing each other.
+
+What did **not** change: the reusable workflows (`reconcile-review.yml`,
+`sync-ready-prs.yml`, `delivery-watchdog*.yml`), their authorisation and
+bounded-write rules, the trusted `job.workflow_sha` checkout, and the trusted
+merge gate. The scheduler keeps its known-good tag pin verification and its
+`CENTRAL_MAINTENANCE_ENABLED` gate inside the sweep.
+
+## Exception register
+
+Rule: a workflow may declare its own `schedule:` only with an entry in this
+register. The entry must state (1) the obligation the loop owns, (2) why no
+GitHub event covers it, (3) why a handler in the sweep is not sufficient, and
+(4) when the exception is reviewed or expires. Without an entry, the sweep owns
+the obligation and the new loop is rejected by review. New stall patterns add
+a handler to the sweep; they do not add a loop.
+
+| Loop | Obligation | Why no event | Why not the sweep | Review/expiry | Status |
+| --- | --- | --- | --- | --- | --- |
+
+The register is empty. The only documented residual is an **external monitor**
+for a scheduler-level outage: it is not a GitHub workflow, cannot be a handler
+in a workflow that the outage also stops, and is an operational service, not a
+repository loop. It does not need a register entry, but it is the reason the
+observer inside the sweep is not claimed as complete monitoring.
+
+## Hosted scenario: a dropped event is recovered by the sweep
+
+The acceptance scenario cannot be executed from a local checkout; it needs a
+hosted run. It is catalogued as `INT-RES-001` ("Scheduled reconciliation repairs
+a missed event") in `integration/scenarios.json`. Procedure for the owner or a
+validation run:
+
+1. Create one obligation without letting its event consumer act. For example
+   post an owner `/ai review` command on a scratch AI PR while the review
+   router is disabled for that PR, or record an admission claim and remove the
+   dispatched worker before it starts.
+2. Capture the obligation view: the `obligations` artifact before recovery,
+   with the exact PR head/base and the obligation id and state.
+3. Do not deliver the event. Dispatch the sweep manually
+   (`gh workflow run central-ai-reconciliation.yml`) as the missed-event
+   analogue; the schedule runs the same code path.
+4. Verify the `recover` job routed the obligation to its mechanism and the
+   later obligation view shows a durable outcome or a new worker run, not the
+   same silent state.
+5. Record run ids, exact head/base and before/after state in
+   [delivery-liveness-validation.md](delivery-liveness-validation.md).
+
+Status: **hosted evidence pending**. The deterministic lost-event recovery is
+covered by `tests/test_lifecycle_invariants.py`
+(`test_lost_events_converge_under_eventual_redelivery`). No hosted result is
+claimed here.

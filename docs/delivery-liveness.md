@@ -83,6 +83,11 @@ Defaults (validated, not service guarantees), overridable per caller:
 | Missed watchdog heartbeat | 90 min (30 min cadence) | On-call owner / external monitor |
 | Unresolved stall surfaced as escalation | 60 min | Owner |
 
+Central's consolidated sweep runs hourly and configures **both** heartbeat
+thresholds to 90 minutes, because both heartbeat roles resolve to the one sweep
+workflow. The 65-minute reconciler default is for callers with a tighter
+cadence.
+
 Automation owns recovery and escalation while `owner="automation"`. Owner
 holds, vetoes, manual acceptance and clarification transfer the visible next
 action to `owner="owner"`. Escalation text states the exact blocker, evidence
@@ -309,17 +314,17 @@ Three independent reusable workflows, each with a caller in `examples/`:
 | --- | --- | --- |
 | `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
-| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs on liveness completion, hourly and on owner dispatch | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
+| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs after the audit in the hourly sweep and on owner dispatch | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
 
 The audit caller never receives write permission. The recovery caller in this
-repository runs after each liveness audit, hourly as reconciliation and on
-owner dispatch; the write pass is bounded and serialised. The hosted recovery
-runs observed so far were event-driven (liveness completion), not scheduled, so
+repository runs after the audit in the same sweep and on owner dispatch; the
+write pass is bounded and serialised. The hosted recovery
+runs observed so far were event-driven, not scheduled, so
 no scheduled-recovery evidence is claimed. Its workflow concurrency group
 serialises writes per repository, and dispatch deduplication makes a scheduled
-or restarted pass safe rather than duplicating workers. The observer runs on a
-different schedule and opens or updates exactly one actionable issue when a
-heartbeat is missed or unknown.
+or restarted pass safe rather than duplicating workers. The observer runs as a
+separate job of the same sweep and opens or updates exactly one actionable issue
+when a heartbeat is missed or unknown.
 
 ### Automatic recovery per scenario
 
@@ -333,17 +338,20 @@ obligation state. The three scenarios named by the acceptance criteria map as:
 
 | Scenario | Kind | Owning mechanism | Safe to automate? | Automatically invoked today? |
 | --- | --- | --- | --- | --- |
-| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires and mints an admission claim when needed; the durable intent lives on the issue because there is no PR | Yes: the recovery caller runs on liveness completion, hourly and on owner dispatch; a hosted trial dispatched a continuation automatically, but the attempt ended blocked |
-| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. Every other dispatched attempt (unobserved, stalled or interrupted before checkpoint publication) carries a minted single-attempt admission claim because the gate has no trusted resume to accept. An exhausted budget escalates to the owner. A blocked marker also escalates to the owner: the protected task gate only retries a blocked implementation for the authorised owner, so a bot continuation would be denied. An explicit owner hold (`ai-no-merge`, change-request veto, clarification or manual acceptance) keeps the row held, while the expected draft PR state is not itself a hold. | Yes: same caller (liveness completion, hourly, owner dispatch); a hosted trial dispatched one continuation after a cancellation, and it ended blocked |
-| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery evidence for this scenario yet |
-| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | Yes: same caller (liveness completion, hourly, owner dispatch); no hosted recovery evidence for this scenario yet |
+| Admitted issue stranded before PR creation | `issue` | `implement` (existing implementation workflow) | Yes: the dispatch now carries the issue number the entry point requires and mints an admission claim when needed; the durable intent lives on the issue because there is no PR | Yes: the recovery job runs in the sweep and on owner dispatch; a hosted trial dispatched a continuation automatically, but the attempt ended blocked |
+| Interrupted implementation with an existing draft PR | `implementation` | `implement` (bounded continuation) | Partly: the trusted lifecycle marker supplies the attempt, limit, run and checkpoint. An active run keeps the row in flight, so no duplicate worker is requested; a published checkpoint is dispatched as a trusted resume. Every other dispatched attempt (unobserved, stalled or interrupted before checkpoint publication) carries a minted single-attempt admission claim because the gate has no trusted resume to accept. An exhausted budget escalates to the owner. A blocked marker also escalates to the owner: the protected task gate only retries a blocked implementation for the authorised owner, so a bot continuation would be denied. An explicit owner hold (`ai-no-merge`, change-request veto, clarification or manual acceptance) keeps the row held, while the expected draft PR state is not itself a hold. | Yes: same recovery job (sweep event/schedule, owner dispatch); a hosted trial dispatched one continuation after a cancellation, and it ended blocked |
+| Abandoned checkpoint | `pr` | `reconcile` (checkpoint and abandoned-handoff handling in `reconcile.py`) | Yes: the reconciler revalidates the checkpoint before acting | Yes: same recovery job (sweep event/schedule, owner dispatch); no hosted recovery evidence for this scenario yet |
+| Eligible PR with a lost stage event | `pr` | `reconcile` | Yes: the reconciler re-reads the exact head and base | Yes: same recovery job (sweep event/schedule, owner dispatch); no hosted recovery evidence for this scenario yet |
 
-`central-ai-liveness-recovery.yml` runs after each liveness audit,
+`central-ai-reconciliation.yml` runs the liveness audit, the bounded recovery pass,
 hourly as reconciliation and on owner dispatch. The audit itself stays
 read-only; the write pass is bounded by `max_writes`, serialised by its
 concurrency group and revalidates provenance and policy before every write.
 Native schedule delivery is delayed, so the audit-completion trigger is the
-prompt path and the schedule is only a fallback. The watchdog's
+prompt path and the schedule is only a fallback. `central-ai-reconciliation.yml`
+is the only scheduled workflow in this repository; the recovery pass's own
+schedule is the same hourly sweep. See
+[reconciliation-sweep.md](reconciliation-sweep.md) for the loop inventory. The watchdog's
 implement dispatch sends the full non-dry-run payload (`issue_number`,
 `task_mode=implementation`, `dry_run=false`). A fresh attempt without a
 checkpoint mints the same single-attempt admission claim the maintenance
@@ -379,8 +387,8 @@ explicit residual gap, not a claim of end-to-end monitoring.
    evidence, next action and owner in the PR/issue and on the health report.
 5. **Verify recovery.** A new run or durable outcome with a later timestamp
    clears the finding; the same failure repeat does not reset the clock.
-6. **Watchdog outage.** The observer workflow checks the watchdog and
-   reconciler heartbeats on a separate schedule and raises one alert issue.
+6. **Watchdog outage.** The observer job checks the watchdog and
+   reconciler heartbeats in the sweep and raises one alert issue.
    Check that issue first; then inspect the Actions schedules and run the
    watchdog manually. An unknown heartbeat is not health.
 7. **Cross-consumer view.** Collect each consumer's report artifact and run

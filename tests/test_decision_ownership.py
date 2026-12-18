@@ -99,7 +99,7 @@ class DecisionOwnership(unittest.TestCase):
     def test_watchdog_audit_is_read_only(self):
         audit = (WORKFLOWS / "delivery-watchdog.yml").read_text(encoding="utf-8")
         self.assertNotIn(": write", audit)
-        recovery = (WORKFLOWS / "central-ai-liveness-recovery.yml").read_text(encoding="utf-8")
+        recovery = (WORKFLOWS / "central-ai-reconciliation.yml").read_text(encoding="utf-8")
         # Owner policy: recovery may be invoked automatically, but the audit
         # stays read-only and the write pass remains bounded and dispatchable.
         self.assertIn("workflow_dispatch:", recovery)

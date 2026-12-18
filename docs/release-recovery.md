@@ -29,10 +29,12 @@ the pin and fails closed.
 3. `scripts/central-maintenance/release.py` requires a `known-good/<name>` ref,
    full lowercase 40-character SHAs, exact equality with the pin and verified
    ancestry. Any mismatch fails closed.
-4. The scheduler workflow must exist at the resolved revision, and is dispatched
-   at that ref with a real (non-dry) run. The scheduler then dispatches the task
-   workflow at the same ref, so the whole recovery path uses the validated
-   revision.
+4. The maintenance entry point must exist at the resolved revision, and is
+   dispatched at that ref with a real (non-dry) run: the reconciliation sweep
+   when the tag carries it, otherwise the legacy scheduler caller still present
+   on tags created before the #420 consolidation. The scheduler job then
+   dispatches the task workflow at the same ref, so the whole recovery path
+   uses the validated revision.
 
 ## Owner setup
 

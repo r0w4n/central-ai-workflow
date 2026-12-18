@@ -52,15 +52,19 @@ consumer in [onboarding.md](onboarding.md), with Central-specific filenames:
 | --- | --- | --- |
 | `central-ai-task.yml` | `opencode-ai-task.yml` | Issue implementation, PR revision and CI remediation |
 | `central-ai-review.yml` | `bounded-review.yml` (+ advisory `adversarial-review.yml`) | Bounded independent review and revision chain |
-| `central-ai-reconciliation.yml` | `reconcile-review.yml` | Missed-event recovery and native statuses |
+| `central-ai-reconciliation.yml` | `reconcile-review.yml`, `sync-ready-prs.yml`, `delivery-watchdog.yml`, `delivery-watchdog-observer.yml`, `delivery-watchdog-recovery.yml` plus `scripts/central-maintenance/{schedule,admission,scheduler}.py` | The single reconciliation sweep: obligation view, backlog admission, base synchronisation, review reconciliation, bounded recovery and heartbeat observer |
 | `central-ai-policy.yml` | `reconcile-review.yml` | Event-driven exact-head `central-ai/ai-policy` publication |
-| `central-ai-branch-sync.yml` | `sync-ready-prs.yml` | Base synchronisation and conflict handoff |
 | `central-ai-ci-remediation.yml` | `ci-remediation.yml`, `opencode-ai-task.yml`, `reconcile-review.yml` | CI-failure routing and green-episode closure |
-| `central-ai-scheduler.yml` | `scripts/central-maintenance/{schedule,admission,scheduler}.py` | Backlog selection, admission claim and one bounded dispatch |
 
 The callers deliberately use different filenames from the reusable workflows
 they call. `caller_workflow` and `review_router` inputs point at the central
 caller names, not the reusable workflow names.
+
+Reconciliation is event driven in the normal case. The sweep is the only
+scheduled workflow, and its schedule is missed-event recovery for every
+obligation type. See [reconciliation-sweep.md](reconciliation-sweep.md) for the
+loop inventory, the before/after obligation mapping and the exception-register
+rule for any new scheduled loop.
 
 ## Required checks
 
@@ -177,7 +181,7 @@ Both modules are pure and covered by
 `tests/test_central_maintenance_scheduler.py` and
 `tests/test_central_maintenance_scheduler_live.py`.
 
-`central-ai-scheduler.yml` collects authoritative state (open `ai-task` issues,
+The `scheduler` job of the reconciliation sweep collects authoritative state (open `ai-task` issues,
 native dependencies, assignees, AI branches, open AI pull requests and admission
 comments), selects at most one item and, unless it is a dry run, posts the claim
 and dispatches `central-ai-task.yml` with the claim id. The task workflow
@@ -206,7 +210,7 @@ Admission without a per-item owner label:
   active claims and exhausted attempts still hold or skip an item.
 - A trusted evidence issue - authored by `github-actions[bot]`, titled P0-P1,
   carrying a maintenance-evidence marker and links to successful default-branch
-  runs of the liveness audit and of the discovery workflow in this repository,
+  runs of the reconciliation sweep and of the discovery workflow in this repository,
   created inside the discovery run's window, with fresh runs and an underlying
   obligation still open - is admitted as `trusted-evidence`. Issue text alone
   confers nothing; the recorded runs and the live obligation are re-read from
@@ -315,7 +319,9 @@ The known-good recovery authority is documented in
 5. **Recover the automation itself:** dispatch `central-ai-recovery.yml` with a
    validated `known-good/*` tag. It proves the tag matches the admin-owned
    `CENTRAL_KNOWN_GOOD_SHA` pin and is an ancestor of `main`, then dispatches
-   the scheduler at that revision. If `main` is unusable, dispatch the recovery
+   the maintenance entry point at that revision (the sweep's scheduler job, or
+   the legacy scheduler caller when the pinned tag predates the sweep). If
+   `main` is unusable, dispatch the recovery
    workflow itself at the known-good tag, or use an independently operated
    maintainer.
 
@@ -402,7 +408,8 @@ Per-criterion status and hosted run links:
 - Native schedule delivery is sporadic and delayed, not dependable. Scheduled
   runs do occur but with gaps of many hours even for high-frequency crons; an
   earlier 20-minute probe saw none. Wake-ups are therefore event-driven (issue
-  activity, default-branch pushes and workflow completion); detecting total
+  activity, default-branch pushes and workflow completion); the consolidation
+  keeps one hourly sweep schedule as missed-event recovery, and detecting total
   silence needs an external monitor, as [delivery-liveness.md](delivery-liveness.md)
   already documents for scheduler-level outages. The operational scenario record
   is [delivery-liveness-validation.md](delivery-liveness-validation.md).

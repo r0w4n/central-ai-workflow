@@ -20,13 +20,11 @@ EXPECTED_CALLERS = {
     "central-ai-task.yml",
     "central-ai-review.yml",
     "central-ai-reconciliation.yml",
-    "central-ai-branch-sync.yml",
     "central-ai-ci-remediation.yml",
-    "central-ai-scheduler.yml",
 }
-# Callers that delegate to a Central reusable workflow. The scheduler runs
-# Central's own pure selection and admission scripts instead.
-REUSABLE_CALLERS = EXPECTED_CALLERS - {"central-ai-scheduler.yml"}
+# Callers that delegate to a Central reusable workflow. The consolidated sweep
+# also runs Central's own selection and admission scripts inline.
+REUSABLE_CALLERS = EXPECTED_CALLERS
 
 
 def read(path):
@@ -172,7 +170,7 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
 
 
     def test_known_good_execution_is_pin_verified(self):
-        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        scheduler = read(WORKFLOWS / "central-ai-reconciliation.yml")
         self.assertIn("startsWith(github.ref, 'refs/tags/known-good/')", scheduler)
         self.assertIn("PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}", scheduler)
         self.assertIn('[ "${GITHUB_SHA}" = "${PINNED_SHA}" ]', scheduler)
@@ -180,14 +178,14 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
     def test_scheduler_reads_the_wip_limit_from_the_vars_context(self):
         # The REST variable endpoint returns 403 for the workflow token, so the
         # limit must arrive through the vars context to be effective.
-        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        scheduler = read(WORKFLOWS / "central-ai-reconciliation.yml")
         self.assertIn("CENTRAL_MAX_CONCURRENT_ADMISSIONS: ${{ vars.CENTRAL_MAX_CONCURRENT_ADMISSIONS }}",
                       scheduler)
 
     def test_scheduler_executes_the_revision_it_runs_at(self):
         # A known-good recovery run must execute the pinned tag's scheduler
         # scripts, never the default branch it is recovering from.
-        scheduler = read(WORKFLOWS / "central-ai-scheduler.yml")
+        scheduler = read(WORKFLOWS / "central-ai-reconciliation.yml")
         self.assertIn("ref: ${{ github.ref_name }}", scheduler)
         self.assertNotIn("ref: ${{ github.event.repository.default_branch }}", scheduler)
 

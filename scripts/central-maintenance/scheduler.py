@@ -41,7 +41,7 @@ EVIDENCE_DISCOVERY_RUN = re.compile(
 EVIDENCE_TITLE = re.compile(r"^\[(P[01])\] ")
 EVIDENCE_OBLIGATION = re.compile(r"^- Obligation: `([^`]+)` \(([a-z]+)\)$", re.M)
 EVIDENCE_FRESH = timedelta(hours=24)
-LIVENESS_WORKFLOW = "Central AI liveness"
+LIVENESS_WORKFLOW = "Central AI reconciliation sweep"
 DISCOVERY_WORKFLOW = "Central AI maintenance discovery"
 DISCOVERY_WINDOW = timedelta(minutes=15)
 

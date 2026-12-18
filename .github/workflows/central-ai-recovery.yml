@@ -43,7 +43,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
           PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}
-          WORKFLOW: central-ai-scheduler.yml
         run: |
           set -euo pipefail
           [[ "${KNOWN_GOOD_REF}" =~ ^known-good/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
@@ -68,20 +67,33 @@ jobs:
             --ref "${KNOWN_GOOD_REF}" --ref-sha "${REF_SHA}" \
             --pinned-sha "${PINNED_SHA}" --main-tip "${MAIN_TIP}" \
             --ancestor-ok "${ANCESTOR}"
-          gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/${WORKFLOW}?ref=${REF_SHA}" \
+          # A pinned known-good tag is immutable and may predate the #420
+          # consolidation of the six callers into the reconciliation sweep.
+          # Execute whichever entry point exists at that exact revision: the
+          # legacy scheduler caller when the tag still carries it, otherwise the
+          # consolidated sweep (whose scheduler job is the only job allowed to
+          # run from a known-good tag).
+          ENTRYPOINT=central-ai-reconciliation.yml
+          if gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/central-ai-scheduler.yml?ref=${REF_SHA}" \
+              >/dev/null 2>&1; then
+            ENTRYPOINT=central-ai-scheduler.yml
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/${ENTRYPOINT}?ref=${REF_SHA}" \
             >/dev/null || {
-            echo "::error::${WORKFLOW} does not exist at ${KNOWN_GOOD_REF}"
+            echo "::error::${ENTRYPOINT} does not exist at ${KNOWN_GOOD_REF}"
             exit 1
           }
-          echo "ref_sha=${REF_SHA}" >>"${GITHUB_OUTPUT}" 
-      - name: Dispatch the known-good scheduler
+          echo "entrypoint=${ENTRYPOINT}" >>"${GITHUB_OUTPUT}"
+          echo "ref_sha=${REF_SHA}" >>"${GITHUB_OUTPUT}"
+      - name: Dispatch the known-good maintenance entry point
         env:
           GH_TOKEN: ${{ github.token }}
           KNOWN_GOOD_REF: ${{ inputs.known_good_ref }}
           REF_SHA: ${{ steps.verify.outputs.ref_sha }}
+          ENTRYPOINT: ${{ steps.verify.outputs.entrypoint }}
         run: |
           set -euo pipefail
-          gh workflow run central-ai-scheduler.yml \
+          gh workflow run "${ENTRYPOINT}" \
             --repo "${GITHUB_REPOSITORY}" --ref "${KNOWN_GOOD_REF}" \
             -f dry_run=false
           # A dispatch request is not a started recovery. The known-good
@@ -92,7 +104,7 @@ jobs:
           for _ in $(seq 1 18); do
             sleep 5
             row="$(gh run list --repo "${GITHUB_REPOSITORY}" \
-              --workflow central-ai-scheduler.yml --limit 10 \
+              --workflow "${ENTRYPOINT}" --limit 10 \
               --json databaseId,headSha,status,conclusion,url \
               --jq "[.[] | select(.headSha == \"${REF_SHA}\")][0] // empty")"
             if [ -n "${row}" ]; then
