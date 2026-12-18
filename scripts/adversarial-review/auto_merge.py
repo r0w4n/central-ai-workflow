@@ -154,7 +154,10 @@ def invalidation(armed, current):
         return "review-verdict-changed"
     if current.get("review_decision") == "CHANGES_REQUESTED":
         return "changes-requested"
-    if current.get("policy") != "success":
+    # A pending required check is legitimate processing, not an invalidation:
+    # GitHub still refuses to merge until it passes. Failed, missing,
+    # unconfigured or errored evidence is invalidated.
+    if current.get("policy") in ("failure", "error", "unconfigured", "missing"):
         return "policy-check"
     if current.get("claim_current") is not True:
         return "claim"

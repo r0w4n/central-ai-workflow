@@ -465,5 +465,48 @@ class AppApiDiagnosticsTests(unittest.TestCase):
             self.assertEqual(auto_merge.app_api("graphql", "-f", "query=x"),
                              {"data": {"ok": True}})
 
+
+class PolicySequenceTests(unittest.TestCase):
+    """The complete reader -> arming -> invalidation sequence together."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ, {"AI_POLICY_CHECK_CONTEXT": "central-ai/ai-policy",
+                                        "GITHUB_REPOSITORY": REPO})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def read(self, status):
+        pages = [[{"check_runs": []}],
+                 [[{"context": "central-ai/ai-policy", "state": status}]]]
+        with patch.object(auto_merge.review, "pages", side_effect=pages):
+            return auto_merge.policy_state(HEAD)
+
+    def test_pending_is_read_armed_and_retained(self):
+        state = self.read("pending")
+        self.assertEqual(state, "pending")
+        self.assertEqual(auto_merge.arm_decision(eligible(policy=state)),
+                         (True, "eligible"))
+        record = {"head": HEAD, "base": BASE, "base_ref": "main", "policy": state,
+                  "review_decision": "APPROVED", "manual_acceptance": False, "claim": "1"}
+        self.assertIsNone(auto_merge.invalidation(record, current(policy=state)))
+
+    def test_failure_is_read_rejected_and_invalidated(self):
+        state = self.read("failure")
+        self.assertEqual(state, "failure")
+        self.assertEqual(auto_merge.arm_decision(eligible(policy=state)),
+                         (False, "policy-check"))
+        record = {"head": HEAD, "base": BASE, "base_ref": "main", "policy": "success",
+                  "review_decision": "APPROVED", "manual_acceptance": False, "claim": "1"}
+        self.assertEqual(auto_merge.invalidation(record, current(policy=state)),
+                         "policy-check")
+
+    def test_missing_context_is_still_rejected(self):
+        pages = [[{"check_runs": []}], []]
+        with patch.object(auto_merge.review, "pages", side_effect=pages):
+            state = auto_merge.policy_state(HEAD)
+        self.assertEqual(state, "missing")
+        self.assertEqual(auto_merge.arm_decision(eligible(policy=state)),
+                         (False, "policy-check"))
+
 if __name__ == "__main__":
     unittest.main()
