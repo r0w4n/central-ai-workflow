@@ -657,5 +657,11 @@ class MergeGateTests(unittest.TestCase):
                              for pattern in real))
 
 
+    def test_recovery_merge_receives_the_cutover_flags(self):
+        workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
