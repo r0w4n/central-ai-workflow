@@ -373,6 +373,11 @@ jobs:
           EXPECTED_ROUND: ${{ steps.final.outputs.round }}
           EXPECTED_AUTO_MERGE: ${{ steps.final.outputs.auto_merge }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
+          # The armer hook needs all four; without them it silently returned.
+          AUTO_MERGE_TOKEN: ${{ steps.handover-token.outputs.token }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
+          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
+          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
         run: python3 automation/scripts/adversarial-review/handover.py
       - name: Report independent review outcome
         if: always()
