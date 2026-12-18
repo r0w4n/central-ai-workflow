@@ -20,10 +20,12 @@ The implementation is `scripts/adversarial-review/policy_status.py`, covered by
 
 The publisher must run trusted default-branch or pinned reusable-workflow code,
 never pull-request-head code. A candidate must not be able to approve itself.
-`verify_source()` requires a full 40-hex `CENTRAL_SHA` and, when
-`GITHUB_WORKFLOW_SHA` is present, an exact match. The calling workflow is also
-expected to assert that its automation checkout is at that revision, as the
-existing reusable jobs do.
+`verify_source()` requires a full 40-hex `CENTRAL_SHA` and, when a caller
+supplies `GITHUB_WORKFLOW_SHA`, an exact match. The reusable workflows
+deliberately do not supply it from `github.workflow_sha`: in a called workflow
+that value is the *caller's* workflow revision (a consumer SHA), not the
+trusted Central revision. `CENTRAL_SHA` comes from `job.workflow_sha`, and the
+publishing job asserts that its automation checkout is at that revision.
 
 Positive AI provenance comes only from GitHub-provided identities:
 
@@ -37,20 +39,33 @@ on an untrusted actor only makes the decision ambiguous and fail closed.
 ## Event-driven exact-head publication
 
 Publication is woken by pull request activity instead of waiting for the
-hourly sweep. `central-ai-policy.yml` forwards `workflow_run` activity from
-Central's own workflows (the run head SHA identifies its open pull request),
-pull request reviews and comments, linked issue label/state changes,
-default-branch pushes and manual dispatch. Every trigger runs default-branch
-workflow code; no pull request head is checked out or executed.
+hourly sweep. `central-ai-policy.yml` wakes on native `pull_request_target`
+events (opened, synchronise, reopened, ready for review, draft conversion,
+label and edit changes), `workflow_run` activity from Central's own workflows
+(the run head SHA identifies its open pull request), pull request reviews and
+comments, linked issue label/state changes, default-branch pushes and manual
+dispatch. `pull_request_target` is deliberate: it runs the default branch's
+workflow file with a write token, whereas `pull_request` would run a
+candidate's workflow file. The dedicated `ai-policy.yml` reusable workflow
+checks out this repository at the trusted workflow revision only; no pull
+request head is checked out or executed.
 
-Each publication job is keyed by repository, pull request and live head SHA
-(`ai-policy-<repo>-<pr>-<head>`), separate from the implementation/review
-writer queue. Superseding runs for other purposes cannot cancel it; runs for
+Publication has its own concurrency domain: each job is keyed by repository,
+pull request and live head SHA (`ai-policy-<repo>-<pr>-<head>`) with
+`cancel-in-progress: false` and `queue: max`, separate from the full
+reconciliation's coalescing group. Superseding runs for other purposes cannot
+cancel it, and a queued publication is never replaced. Duplicate wake-ups for
+one target coalesce before a job starts (the survivor rescans live state);
+wake-ups for different pull requests or heads never share a group. Runs for
 one head serialise so a stale event cannot overwrite a newer decision; a new
 head is a different key that must earn its own result. The job is bound to the
 discovered head: if the live head moved before the job started, it publishes
-nothing and the newer head's own event publishes itself. Duplicate events are
-idempotent: an identical latest trusted status is not republished.
+nothing for the old head. It does not assume a future wake: it dispatches one
+targeted republish for the live head, bounded to one hop and only when that
+head has no trusted status yet. The dispatched run re-discovers live state
+and carries no authority; a failed dispatch fails the run explicitly instead
+of silently falling back to the sweep. Duplicate events are idempotent: an
+identical latest trusted status is not republished.
 
 Results are definitive:
 
@@ -169,11 +184,11 @@ Merging this policy to Central `main` must not silently change every consumer
 surface. The reusable publication job is therefore gated by the opt-in input
 `publish_ai_policy_shadow` (default `false`), and its caller grants only the
 permissions it needs. `AI_POLICY_SHADOW=true` is a second guard: without it the
-publisher is a no-op. Central enables the opt-in from both its event caller
-(`central-ai-policy.yml`) and its reconciliation caller
-(`central-ai-reconciliation.yml`); other consumers keep the default off. The
-event caller also sets `reconcile_reviews: false`, so it runs only the policy
-publisher and cannot duplicate review or stale-status reconciliation.
+publisher is a no-op. Central's event caller (`central-ai-policy.yml`) uses
+the dedicated `ai-policy.yml` reusable and cannot reach review or stale-status
+reconciliation; its reconciliation caller (`central-ai-reconciliation.yml`)
+enables the same opt-in for the recovery sweep. Other consumers keep the
+default off.
 
 The wiring followed the protected-change route: the exact workflow change was
 made by the authorised maintenance agent on protected `main`. Central's main
