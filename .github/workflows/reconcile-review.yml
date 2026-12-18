@@ -205,6 +205,10 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           COMPLETION_POLICY: ${{ inputs.completion_policy }}
+          # The cutover flags must reach every merge path, not just the
+          # bounded review, or recovery can still execute the direct merge.
+          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
+          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
