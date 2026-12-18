@@ -119,7 +119,8 @@ class DecisionOwnership(unittest.TestCase):
 
     def test_delivery_issue_closure_has_exactly_one_writer(self):
         # Delivery issues are closed only by the verified merge/closure path.
-        self.assertEqual(self.owners(r"state=closed"),
+        # Match the API field argument (a write), not a ?state=closed read filter.
+        self.assertEqual(self.owners(r'"-f", "state=closed"'),
                          {"scripts/adversarial-review/merge.py"})
 
     def test_watchdog_alert_closure_is_separate_from_delivery(self):
