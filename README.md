@@ -639,6 +639,9 @@ Recommended:
   match organizational policy.
 
 Release and pin-update instructions are in [docs/RELEASING.md](docs/RELEASING.md).
+Per-consumer native auto-merge rollout, including the settings verification
+checklist and the AI-policy sequencing rule, is in
+[native auto-merge consumer migration](docs/native-auto-merge-consumer-migration.md).
 
 
 ### Agent diagnostic guardrails
