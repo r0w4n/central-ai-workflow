@@ -29,14 +29,12 @@ RECOVERY_MECHANISMS = {
     "command": "reconcile",
     "pr": "reconcile",
     "ci": "remediate",
-    "sync": "sync",
     "issue": "implement",
     "implementation": "implement",
 }
 DISPATCH_ACTIONS = {
     "reconcile": "reconcile-existing-recovery",
     "remediate": "remediate-existing-recovery",
-    "sync": "sync-existing-recovery",
     "implement": "implement-existing-recovery",
 }
 COMMAND = re.compile(r"^/ai(?:\s+([a-z][a-z-]*))?(?:\s|$)")
@@ -561,29 +559,6 @@ def project_checks(pr, observation, now, thresholds):
     return rows
 
 
-def project_sync(pr, observation, now, thresholds):
-    if not (pr.get("behind_base") or pr.get("conflict") or pr.get("mergeable_state") == "dirty"):
-        return []
-    obligation_id = f"sync:{observation['repository']}:{pr['number']}"
-    created = parse_time(pr.get("updated_at")) or now
-    if pr.get("conflict"):
-        state = "stalled"
-        detail = "PR has merge conflicts"
-        next_action = "Automation: attempt the trusted conflict handoff or escalate with the conflict evidence."
-    elif seconds_between(now, created) > thresholds["work_idle_seconds"]:
-        state = "stalled"
-        detail = "PR branch is behind the approved base"
-        next_action = "Automation: synchronise the branch through the existing trusted sync path."
-    else:
-        state = "waiting"
-        detail = "PR branch is behind the approved base"
-        next_action = ""
-    return [obligation(obligation_id, "sync", observation["repository"], pr["number"],
-                       state, now, created, created,
-                       blocker("unknown", detail) if state == "stalled" else None,
-                       next_action, detail=detail)]
-
-
 def implementation_status(comments, p):
     """Newest trusted implementation lifecycle record for this pull request."""
     repository = ((p.get("base") or {}).get("repo") or {}).get("full_name") or ""
@@ -833,7 +808,6 @@ def discover(observation, now, thresholds):
         admitted = bool(owner_commands(pr, observation["owner"])) or is_automation_pr(pr, observation)
         if admitted and is_open(pr):
             obligations.extend(project_checks(pr, observation, now, thresholds))
-            obligations.extend(project_sync(pr, observation, now, thresholds))
     obligations.extend(project_issues(observation, now, thresholds, prs))
     seen, unique = set(), []
     for row in obligations:

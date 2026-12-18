@@ -117,7 +117,7 @@ class ObligationDiscovery(unittest.TestCase):
         self.assertIn("No durable delivery report", command_row["detail"])
         # Distinct blockers stay distinct from the lost review obligation.
         self.assertEqual(found[f"ci:{REPO}:260:browser"]["state"], "orphaned")
-        self.assertEqual(found[f"sync:{REPO}:260"]["state"], "stalled")
+        self.assertNotIn(f"sync:{REPO}:260", found)
         self.assertEqual(
             [row["action"] for row in watchdog.recovery_plan(report)
              if row["obligation"] == f"command:{REPO}:260:{COMMAND_ID}"],
@@ -531,10 +531,10 @@ class Recovery(unittest.TestCase):
             comments.append(comment(1000 + len(comments), body, 0))
 
         plan = watchdog.recovery_plan(report)
-        self.assertEqual(len(plan), 3)
-        self.assertEqual(len(watchdog.execute_recovery(plan, lambda row: comments, write)), 3)
+        self.assertEqual(len(plan), 2)
+        self.assertEqual(len(watchdog.execute_recovery(plan, lambda row: comments, write)), 2)
         self.assertEqual(watchdog.execute_recovery(plan, lambda row: comments, write), [])
-        self.assertEqual(len(comments), 3)
+        self.assertEqual(len(comments), 2)
 
     def test_recovery_is_capped(self):
         report = liveness.audit(observation(prs=[pr260()]))
@@ -690,9 +690,9 @@ class RecoveryHardening(unittest.TestCase):
                 raise OSError("rate limited")
 
         done = watchdog.execute_recovery(watchdog.recovery_plan(report), lambda row: [], write)
-        self.assertEqual(len(done), 3)
+        self.assertEqual(len(done), 2)
         self.assertTrue(done[0]["result"].startswith("failed:"))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
 
     def test_dispatch_uses_a_validated_workflow_name(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
@@ -742,9 +742,9 @@ class RecoveryHardening(unittest.TestCase):
         done = watchdog.execute_recovery(
             watchdog.recovery_plan(report), read,
             lambda row, body: written.append(row["obligation"]))
-        self.assertEqual(len(done), 3)
+        self.assertEqual(len(done), 2)
         self.assertTrue(done[0]["result"].startswith("failed:"))
-        self.assertEqual(len(written), 2)
+        self.assertEqual(len(written), 1)
 
     def test_durable_escalation_keeps_ineligibility(self):
         marker = comment(90, f"<!-- central-ai-obligation-escalated "
@@ -1025,8 +1025,7 @@ class RecoveryRouting(unittest.TestCase):
         self.assertEqual(plan[f"ci:{REPO}:301:browser"]["mechanism"], "remediate")
         self.assertEqual(plan[f"ci:{REPO}:301:browser"]["action"],
                          "remediate-existing-recovery")
-        self.assertEqual(plan[f"sync:{REPO}:302"]["mechanism"], "sync")
-        self.assertEqual(plan[f"sync:{REPO}:302"]["action"], "sync-existing-recovery")
+        self.assertNotIn(f"sync:{REPO}:302", plan)
         self.assertEqual(plan[f"issue:{REPO}:303"]["mechanism"], "implement")
         self.assertEqual(plan[f"issue:{REPO}:303"]["action"], "implement-existing-recovery")
 
@@ -1046,11 +1045,11 @@ class RecoveryRouting(unittest.TestCase):
         self.assertEqual(watchdog.parse_dispatch_targets("*=all.yml"), {"*": "all.yml"})
         self.assertEqual(
             watchdog.parse_dispatch_targets(
-                "reconcile=reconcile-review.yml,sync=sync-ready-prs.yml"),
-            {"reconcile": "reconcile-review.yml", "sync": "sync-ready-prs.yml"})
+                "reconcile=reconcile-review.yml,remediate=ai-ci-remediation.yml"),
+            {"reconcile": "reconcile-review.yml", "remediate": "ai-ci-remediation.yml"})
         self.assertEqual(watchdog.parse_dispatch_targets("ci=ci-remediation.yml"),
                          {"remediate": "ci-remediation.yml"})
-        for value in ("../../evil.yml", "unknown=ok.yml", "sync=a.yml,sync=b.yml"):
+        for value in ("../../evil.yml", "unknown=ok.yml", "reconcile=a.yml,reconcile=b.yml"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 watchdog.parse_dispatch_targets(value)
 
@@ -1176,11 +1175,11 @@ class DispatchVerification(unittest.TestCase):
                  [{"total_count": 0, "workflow_runs": []}])), \
              patch.object(watchdog.review, "gh") as write:
             result = watchdog.recover_live(
-                report, "reconcile=reconcile-review.yml,sync=sync-ready-prs.yml",
+                report, "reconcile=reconcile-review.yml",
                 max_actions=4)
         endpoints = [call.args[0] for call in write.call_args_list]
         self.assertEqual(sum("reconcile-review.yml/dispatches" in row for row in endpoints), 1)
-        self.assertEqual(sum("sync-ready-prs.yml/dispatches" in row for row in endpoints), 1)
+        self.assertEqual(sum("sync-ready-prs.yml/dispatches" in row for row in endpoints), 0)
         self.assertTrue(any(row["result"].startswith("failed:") for row in result))
 
 
