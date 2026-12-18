@@ -42,7 +42,8 @@ actually authorised.
 
 A head push (trusted or not), base change, base switch, draft conversion,
 owner draft hold, hold label, manual-acceptance change, review-verdict change,
-policy-check loss or claim loss invalidates an armed request. The bot disarms
+policy-check loss or claim loss invalidates an armed request. A hold or draft
+conversion applied after arming disarms the request. The bot disarms
 rather than overriding an owner draft conversion. Because webhook delivery can
 be missed, reconciliation compares the durable armed record with live state
 for each open PR; an unreadable PR is disarmed rather than assumed eligible.
