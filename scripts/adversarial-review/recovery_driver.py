@@ -98,8 +98,7 @@ RETRY_REASONS = frozenset(("ci-remediation-budget-remaining",
 TRANSITION_REQUESTS = {
     "conflict": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
                  "entrypoint": "task:remediation",
-                 "inputs": {"task_mode": "remediation",
-                            "remediation_event": "conflict", "dry_run": "false"}},
+                 "inputs": {"task_mode": "remediation", "dry_run": "false"}},
     "ci": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
            "entrypoint": "task:remediation",
            "inputs": {"task_mode": "remediation",
@@ -989,6 +988,10 @@ def dispatch_request(classification):
             "workflow": template["workflow"],
             "entrypoint": template["entrypoint"],
             "requires_reservation": bool(template.get("requires_reservation")),
+            # Inputs the caller must add after its trusted reservation step.
+            "deferred_inputs": ({"reservation_id":
+                                 "minted from a durable reservation immediately before dispatch"}
+                                if template.get("requires_reservation") else {}),
             "inputs": inputs}
 
 
@@ -1013,8 +1016,10 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
         return {"dispatched": False, "reason": "no-transition"}
     record = write(decision["body"])
     mine = record.get("id") if isinstance(record, dict) else record
+    # The race is only among records written after the decision's previous
+    # record: an earlier attempt of this same episode must not defeat its retry.
     rows = [row for row in episode_records(read_comments(), pr)
-            if row["key"] == decision["key"]]
+            if row["key"] == decision["key"] and row["id"] > previous_id]
     winner = min(rows, key=lambda row: row["id"]) if rows else None
     if winner is not None and mine is not None and winner["id"] != mine:
         return {"dispatched": False, "reason": "lost-race", "record": record,
@@ -1036,8 +1041,10 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
                          policy_revision="", review_mode=assessments.CONSUMER_POLICY):
     """Classify and execute at most one bounded transition per fresh episode.
 
-    The production-callable sweep entrypoint: I/O is injected and the caller
-    owns credentials and repository scoping. It returns one row per PR.
+    The production-callable sweep entrypoint. ``read_comments(pr)`` and
+    ``write(pr, body)`` are per-PR so one sweep can cover many pull requests;
+    ``dispatch(request)`` is shared. The caller owns credentials, repository
+    scoping and per-PR serialisation. It returns one row per PR.
     """
     now = now or liveness.parse_time(observation.get("now")) \
         or datetime.now(timezone.utc)
@@ -1053,7 +1060,9 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
         rows.append({"number": pr["number"], "class": classification["class"],
                      "action": decision["action"],
                      **execute_episode(pr, classification, decision,
-                                       read_comments, write, dispatch)})
+                                       lambda pr=pr: read_comments(pr),
+                                       lambda body, pr=pr: write(pr, body),
+                                       dispatch)})
     return rows
 
 
