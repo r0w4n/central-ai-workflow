@@ -29,6 +29,7 @@ watchdog's own prior report.
 | `ci:<repo>:<pr>:<check>` | Required check on an admitted PR | Exact-head check run | Existing CI remediation |
 | `issue:<repo>:<number>` | Open issue labelled `ai-task` | Issue state and linked AI PR | Existing task/admission path |
 | `implementation:<repo>:<pr>` | Trusted implementation lifecycle marker on an AI draft PR | Marker attempt/limit/run plus that run's conclusion | Existing implementation workflow (bounded continuation) |
+| `arm:<repo>:<pr>:<draft\|stuck\|policy>` | Armed native auto-merge on an admitted PR, or the required AI-policy context missing/stale on the exact head | autoMergeRequest, draft and mergeable state, exact-head policy check/status | Existing review reconciler (armer) |
 
 The mechanism column is an inventory of who owns the next step, not a second
 policy. The watchdog requests a mechanism and revalidates afterwards; the
@@ -265,9 +266,10 @@ and the report does not claim one.
 Durable records are trusted bot markers on the exact issue/PR. A dispatch
 record (`central-ai-obligation-dispatch`) proves only that a request was made;
 a terminal outcome record proves the durable resolution. Untrusted comments are
-ignored. Actionable incidents that remain unresolved are recorded in GitHub
-issues by the observer, which is also the only notification channel; there is
-no local agent or second notifier.
+ignored. Actionable incidents that remain unresolved are recorded in one rolling
+`Delivery liveness alert` issue maintained by the recovery pass; it is the only
+notification channel and it closes itself once no actionable obligation
+remains. There is no local agent or second notifier.
 
 The watchdog does not auto-route any platform-defect class. A recurring defect
 surfaces as an unresolved obligation and an observer issue; it reaches the

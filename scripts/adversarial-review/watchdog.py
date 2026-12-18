@@ -196,6 +196,11 @@ def collect(limit=50, api=None, pages=None):
             except (ValueError, OSError, review.subprocess.SubprocessError):
                 row["checks_unavailable"] = True
                 unknowns.append(f"check runs unavailable for PR #{number}")
+            try:
+                row["statuses"] = flatten_pages(pages(
+                    f"{endpoint}/commits/{head}/statuses?per_page=100"))
+            except (ValueError, OSError, review.subprocess.SubprocessError):
+                unknowns.append(f"commit statuses unavailable for PR #{number}")
         match = liveness.AI_BRANCH.fullmatch((pr.get("head") or {}).get("ref") or "")
         if match:
             try:
@@ -229,6 +234,7 @@ def collect(limit=50, api=None, pages=None):
     heartbeat = read_heartbeat(api, endpoint)
     return {"repository": repository, "owner": owner, "automation_author": automation,
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
+            "policy_context": os.environ.get("AI_POLICY_CHECK_CONTEXT", liveness.POLICY_CONTEXT),
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
             "heartbeat": heartbeat, "unknowns": unknowns}
 
@@ -670,11 +676,38 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 
+ALERT_TITLE = "Delivery liveness alert"
+ALERT_LIMIT = 50
+
+
+def alert_plan(report, existing=None):
+    """Maintain ONE rolling alert issue instead of filing per stall.
+
+    Returns ``action`` (none/create/update/close), ``title`` and ``body``. The
+    alert carries no authority: recovery stays with the watchdog's plan, and
+    the issue closes by itself once no actionable obligation remains.
+    """
+    rows = [row for row in report.get("obligations") or []
+            if isinstance(row, dict) and row.get("state") in liveness.ACTIONABLE]
+    if not rows:
+        return {"action": "close" if existing else "none", "title": ALERT_TITLE, "body": ""}
+    lines = [f"<!-- central-ai-liveness-alert rows={len(rows)} -->",
+             "Unresolved delivery-liveness obligations. The watchdog owns recovery; "
+             "this issue is the rolling alert and closes automatically when clear.", ""]
+    for row in rows[:ALERT_LIMIT]:
+        lines.append(f"- `{row.get('id')}` **{row.get('state')}**: {row.get('detail') or ''}"
+                     f" (next: {row.get('next_action') or 'n/a'})")
+    if len(rows) > ALERT_LIMIT:
+        lines.append(f"- and {len(rows) - ALERT_LIMIT} more")
+    return {"action": "update" if existing else "create", "title": ALERT_TITLE,
+            "body": "\n".join(lines)}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="audit",
                         choices=("audit", "heartbeat", "self-check", "recover-plan",
-                                 "recover", "aggregate"))
+                                 "recover", "aggregate", "alert-plan"))
     parser.add_argument("--input", help="Replay a captured observation JSON instead of live reads")
     parser.add_argument("--output", help="Write the JSON report here")
     parser.add_argument("--markdown", help="Write the Markdown report here")
@@ -688,6 +721,8 @@ def main(argv=None):
     parser.add_argument("--dispatch-workflow", default="",
                         help="recover: existing workflow to request, or comma-separated "
                              "mechanism=workflow.yml routes for eligible orphaned work")
+    parser.add_argument("--existing", type=int, default=0,
+                        help="alert-plan: existing rolling alert issue number")
     parser.add_argument("--registry", help="aggregate: consumer registry JSON file")
     parser.add_argument("--registry-root", default=".",
                         help="aggregate: root for relative report paths")
@@ -704,6 +739,13 @@ def main(argv=None):
         return 0
     if args.mode == "recover" and args.input:
         raise ValueError("Recovery requires live observations")
+    if args.mode == "alert-plan":
+        if not args.input:
+            raise ValueError("Alert planning requires a captured report")
+        plan = alert_plan(json.loads(Path(args.input).read_text(encoding="utf-8")),
+                          args.existing or None)
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
     if args.mode == "aggregate":
         if not args.registry:
             raise ValueError("Aggregate requires a registry")

@@ -1,6 +1,7 @@
 # Independent heartbeat observer. Run this on a different schedule (and
 # ideally from a different workflow) than the watchdog: it detects a missed
-# watchdog/reconciler heartbeat and opens or updates one actionable issue.
+# watchdog/reconciler heartbeat and maintains ONE rolling alert issue for
+# unresolved obligations, closing it automatically when clear.
 # A scheduler-level outage affecting both still requires an external monitor.
 name: Delivery liveness observer
 on:
@@ -14,6 +15,8 @@ jobs:
       contents: read
       actions: read
       issues: write
+      pull-requests: read
+      statuses: read
     uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-observer.yml@main
     with:
       approved_base: ${{ github.event.repository.default_branch }}
@@ -21,3 +24,6 @@ jobs:
       # sweeps hourly and the audit runs every 30 minutes.
       watchdog_stale_seconds: 5400
       reconciler_stale_seconds: 3900
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
