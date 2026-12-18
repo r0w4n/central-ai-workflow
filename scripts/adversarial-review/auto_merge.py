@@ -666,7 +666,7 @@ def main():
     entry = {"arm": arm, "invalidate": invalidate, "closure": closure,
              "disarm": disarm_live}.get(command)
     if entry is None:
-        print("usage: auto_merge.py arm|invalidate|closure", file=sys.stderr)
+        print("usage: auto_merge.py arm|invalidate|closure|disarm", file=sys.stderr)
         return 2
     try:
         entry()

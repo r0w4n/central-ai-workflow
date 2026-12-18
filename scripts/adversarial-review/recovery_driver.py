@@ -998,6 +998,11 @@ def dispatch_request(classification):
             "workflow": template["workflow"],
             "entrypoint": template["entrypoint"],
             "followup": template.get("followup", ""),
+            # reconcile-review.yml supplies these through the step env, not
+            # workflow_dispatch inputs; the episode record is written before
+            # any revision dispatch.
+            "env": ["PR_NUMBER"] if template["workflow"] == "reconcile-review.yml" else [],
+            "episode_before_dispatch": True,
             "requires_reservation": bool(template.get("requires_reservation")),
             # Inputs the caller must add after its trusted reservation step.
             "deferred_inputs": ({"reservation_id":
@@ -1018,7 +1023,9 @@ def terminal_decision(classification, comments, p):
     """
     kind = classification.get("class")
     key = classification["episode"]["key"]
-    armed = _armed_record(comments, p)
+    # Live arming counts even when the durable marker is missing or pruned:
+    # a held or escalated PR must never stay armed on GitHub's side.
+    armed = _armed_record(comments, p) is not None or p.get("auto_merge") is not None
     recorded = key in episode_ledger(comments, p)
 
     def disarm():
@@ -1067,7 +1074,8 @@ def terminal_observation(observation, now=None, policy_revision="",
         or datetime.now(timezone.utc)
     rows = []
     for pr in observation.get("pull_requests") or []:
-        if not pr.get("number"):
+        if not pr.get("number") or not open_pr(pr) \
+                or not liveness.is_automation_pr(pr, observation):
             continue
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
