@@ -409,5 +409,21 @@ class ReconcilerWiringTests(unittest.TestCase):
         self.assertNotIn("adversarial-review/merge.py", block)
         self.assertIn("      native_auto_merge: true\n", self.caller)
 
+
+class AppApiDiagnosticsTests(unittest.TestCase):
+    def test_failure_surfaces_githubs_static_diagnostic(self):
+        import subprocess
+        failed = subprocess.CompletedProcess(
+            ["gh"], 1, "", "GraphQL: Pull request is in unstable status (enablePullRequestAutoMerge)")
+        with patch.dict(os.environ, {"AUTO_MERGE_TOKEN": "app-token"}), \
+                patch.object(auto_merge.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(ValueError, "unstable status"):
+                auto_merge.app_api("graphql", "-f", "query=x")
+        ok = subprocess.CompletedProcess(["gh"], 0, '{"data": {"ok": true}}', "")
+        with patch.dict(os.environ, {"AUTO_MERGE_TOKEN": "app-token"}), \
+                patch.object(auto_merge.subprocess, "run", return_value=ok):
+            self.assertEqual(auto_merge.app_api("graphql", "-f", "query=x"),
+                             {"data": {"ok": True}})
+
 if __name__ == "__main__":
     unittest.main()
