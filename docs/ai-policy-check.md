@@ -179,3 +179,10 @@ Not yet run: the hosted classification matrix with run IDs and exact SHAs,
 hosted spoofing proof, and hosted parity. They require the protected workflow
 wiring above and a real repository event stream; local mocks do not prove event
 delivery or status source restriction.
+
+The hosted evidence ledger is the embedded record in
+[native-auto-merge-stage-5.md](native-auto-merge-stage-5.md#operational-validation-record-406),
+tracked by #406 (with #404's live scope folded in). It is checked by
+`scripts/check-ai-policy-validation.py`: a scenario cannot be marked passed, and
+#362's capability cannot be declared complete, without exact hosted run, head
+and base evidence.
