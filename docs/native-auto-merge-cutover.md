@@ -39,6 +39,7 @@ The current status and the owner's decision are recorded on #363.
 
 1. `gh pr merge --disable-auto` for every armed PR (or the armer's disarm path).
 2. `gh variable set DIRECT_MERGE_EXECUTOR_DISABLED --body false`
+   Setting `DIRECT_MERGE_EXECUTOR_DISABLED=false` restores the direct executor.
 3. `gh variable set NATIVE_AUTO_MERGE_ENABLED --body false`
 4. Only then adjust the ruleset if needed.
 
