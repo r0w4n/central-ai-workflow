@@ -86,19 +86,49 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm()
             api.assert_not_called()
 
-    def test_clean_status_is_a_graceful_skip(self):
-        # GitHub cannot enable auto-merge on an already-mergeable PR; the
-        # owner merges it (the direct executor is retired). No record is left.
-        current = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
-                   "autoMergeRequest": None}
+    def test_clean_status_completes_boundedly_only_when_all_gates_hold(self):
+        # GitHub cannot enable auto-merge on an already-clean PR. The trusted
+        # gate may complete it bounded instead (#477), but never arms it.
+        clean = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
+                 "autoMergeRequest": None, "mergeStateStatus": "CLEAN",
+                 "viewerCanMergeAsAdmin": False, "reviewDecision": "APPROVED",
+                 "merged": False}
+        state = eligible(merge="1", mergeable=True, mergeable_state="clean",
+                         approved_base="main")
+        refusal = review.ReviewPolicyError(
+            "Auto-merge API request failed: gh: Pull request Pull request is in clean status")
         with patch.object(auto_merge.review, "pr", return_value=PR), \
-                patch.object(auto_merge, "snapshot", return_value=eligible()), \
-                patch.object(auto_merge, "native", return_value=current), \
+                patch.object(auto_merge, "snapshot", return_value=state), \
+                patch.object(auto_merge, "native", return_value=clean), \
+                patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge.review, "gh"), \
                 patch.object(auto_merge, "record_arm") as record, \
-                patch.object(auto_merge, "app_api", side_effect=review.ReviewPolicyError(
-                    "Auto-merge API request failed: gh: Pull request Pull request is in clean status")):
-            self.assertIsNone(auto_merge.arm(HEAD, BASE))
+                patch.object(auto_merge, "app_api",
+                             side_effect=[refusal, {"merged": True, "sha": "d" * 40}]) as api:
+            self.assertEqual(auto_merge.arm(HEAD, BASE), HEAD)
             record.assert_not_called()
+            self.assertIn("/merge", api.call_args.args[0])
+            self.assertIn("sha=" + HEAD, api.call_args.args)
+
+    def test_clean_status_with_a_pending_policy_declines_without_merging(self):
+        clean = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
+                 "autoMergeRequest": None, "mergeStateStatus": "CLEAN",
+                 "viewerCanMergeAsAdmin": False, "reviewDecision": "APPROVED",
+                 "merged": False}
+        state = eligible(merge="1", mergeable=True, mergeable_state="clean",
+                         approved_base="main", policy="pending")
+        refusal = review.ReviewPolicyError(
+            "Auto-merge API request failed: gh: Pull request Pull request is in clean status")
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot", return_value=state), \
+                patch.object(auto_merge, "native", return_value=clean), \
+                patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge.review, "gh") as gh, \
+                patch.object(auto_merge, "app_api", side_effect=refusal) as api:
+            with self.assertRaises(auto_merge.AutoMergeDeclined):
+                auto_merge.arm(HEAD, BASE)
+            gh.assert_not_called()
+            self.assertEqual(api.call_count, 1)
 
     def test_arm_skips_a_non_candidate_instead_of_failing(self):
         with patch.object(auto_merge.review, "pr", return_value=PR), \
@@ -185,6 +215,108 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm(HEAD, BASE)
             # The durable record exists even though confirmation failed.
             record.assert_called_once()
+
+
+class CompletionTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, ENV)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_completion_requires_definitive_policy_current_claim_and_owner_gates(self):
+        state = eligible(merge="1", mergeable=True, mergeable_state="clean",
+                         approved_base="main")
+        self.assertEqual(auto_merge.completion_decision(state), (True, "eligible"))
+        for change, reason in (
+                ({"policy": "pending"}, "policy-check"),
+                ({"policy": "failure"}, "policy-check"),
+                ({"policy": "missing"}, "policy-check"),
+                ({"claim_current": False}, "claim"),
+                ({"merge": "0"}, "claim"),
+                ({"hold": True}, "hold"),
+                ({"owner_draft_hold": True}, "hold"),
+                ({"manual_acceptance": True}, "manual-acceptance"),
+                ({"draft": True}, "draft"),
+                ({"mergeable": False}, "mergeability"),
+                ({"mergeable_state": "blocked"}, "mergeability"),
+                ({"expected_head": OTHER}, "head-mismatch"),
+                ({"opt_in": False}, "cutover-flags"),
+                ({"executor_enabled": True}, "cutover-flags"),
+                ({"review_decision": "CHANGES_REQUESTED"}, "changes-requested")):
+            with self.subTest(reason=reason):
+                ok, got = auto_merge.completion_decision({**state, **change})
+                self.assertFalse(ok)
+                self.assertEqual(got, reason)
+
+    def test_completion_native_gates_reject_an_armed_or_moved_snapshot(self):
+        state = eligible(merge="1")
+        clean = {"merged": False, "headRefOid": HEAD, "baseRefOid": BASE,
+                 "isDraft": False, "mergeStateStatus": "CLEAN",
+                 "autoMergeRequest": None, "viewerCanMergeAsAdmin": False,
+                 "reviewDecision": "APPROVED"}
+        auto_merge.assert_completion_native(clean, state)
+        for change in ({"autoMergeRequest": {"mergeMethod": "SQUASH"}},
+                       {"headRefOid": OTHER}, {"isDraft": True},
+                       {"mergeStateStatus": "BLOCKED"},
+                       {"viewerCanMergeAsAdmin": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                auto_merge.assert_completion_native({**clean, **change}, state)
+
+    def test_completion_reserves_before_one_exact_head_squash_merge(self):
+        state = eligible(merge="1", claim="51")
+        with patch.object(auto_merge, "comments_for", return_value=[]), \
+                patch.object(auto_merge.review, "gh") as gh, \
+                patch.object(auto_merge, "app_api",
+                             return_value={"merged": True, "sha": "d" * 40}) as api:
+            self.assertEqual(auto_merge.completion_attempt(PR, state), "d" * 40)
+        self.assertIn("central-ai-bounded-completion", gh.call_args.args[-1])
+        self.assertIn("/merge", api.call_args.args[0])
+        self.assertIn("sha=" + HEAD, api.call_args.args)
+        self.assertIn("merge_method=squash", api.call_args.args)
+
+    def test_a_reserved_completion_is_never_replayed(self):
+        state = eligible(merge="1", claim="51")
+        marker = (f"<!-- central-ai-bounded-completion head={HEAD} base={BASE} "
+                  "claim=51 -->")
+        comment = {"id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+                   "body": marker + "\nreserved", "created_at": "a", "updated_at": "a"}
+        with patch.object(auto_merge, "comments_for", return_value=[comment]), \
+                patch.object(auto_merge.review, "gh") as gh, \
+                patch.object(auto_merge, "app_api") as api:
+            with self.assertRaises(auto_merge.AutoMergeDeclined):
+                auto_merge.completion_attempt(PR, state)
+            gh.assert_not_called()
+            api.assert_not_called()
+
+    def test_completion_revalidates_twice_before_the_merge(self):
+        state = eligible(merge="1", mergeable=True, mergeable_state="clean",
+                         approved_base="main")
+        clean = {"merged": False, "headRefOid": HEAD, "baseRefOid": BASE,
+                 "isDraft": False, "mergeStateStatus": "CLEAN",
+                 "autoMergeRequest": None, "viewerCanMergeAsAdmin": False,
+                 "reviewDecision": "APPROVED"}
+        calls = []
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot",
+                             side_effect=lambda *args: calls.append("snapshot") or state), \
+                patch.object(auto_merge, "native", return_value=clean), \
+                patch.object(auto_merge, "completion_attempt",
+                             return_value="d" * 40) as attempt:
+            self.assertEqual(auto_merge.clean_completion(HEAD, BASE), "d" * 40)
+            attempt.assert_called_once()
+        self.assertEqual(calls, ["snapshot", "snapshot"])
+
+    def test_arming_source_only_completes_after_the_clean_refusal(self):
+        source = Path(auto_merge.__file__).read_text()
+        arm = source[source.index("def arm("):source.index("def disarm(")]
+        self.assertIn('if "clean status" in str(exc):', arm)
+        self.assertLess(arm.index('"clean status"'), arm.index("clean_completion("))
+        # Exactly one merge call site in the whole source.
+        self.assertEqual(source.count('/merge"'), 1)
+        attempt = source[source.index("def completion_attempt("):source.index(
+            "def clean_completion_snapshot(")]
+        self.assertIn('/merge"', attempt)
 
 
 class InvalidationTests(unittest.TestCase):

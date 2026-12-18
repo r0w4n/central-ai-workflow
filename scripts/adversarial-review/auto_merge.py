@@ -45,6 +45,9 @@ ARM_DETAIL = {
     "manual-acceptance": "Owner-declared manual acceptance prevents automatic merge",
     "changes-requested": "A human review requests changes",
     "untrusted-author": "The pull request is not a same-repository AI App PR",
+    "cutover-flags": "The cutover flags do not authorise bounded completion",
+    "mergeability": "GitHub mergeability is not clean",
+    "completion-attempted": "A bounded completion was already reserved for this snapshot",
 }
 
 
@@ -284,6 +287,8 @@ def snapshot(p, expected_head=None, expected_base=None):
         "expected_base": expected_base or (record or {}).get("base") or "",
         "draft": p.get("draft"), "state": p.get("state"),
         "merged": p.get("merged") is True,
+        "mergeable": p.get("mergeable") is True,
+        "mergeable_state": p.get("mergeable_state"),
         "policy": policy_state(head),
         "claim_current": claim_current(p, comments, record),
         "hold": has_hold(p.get("labels")) or has_hold(issue.get("labels")),
@@ -295,6 +300,7 @@ def snapshot(p, expected_head=None, expected_base=None):
                            == os.environ["GITHUB_REPOSITORY"]),
         "opt_in": opt_in, "executor_enabled": executor_enabled,
         "claim": (record or {}).get("claim", "0"),
+        "merge": (record or {}).get("merge", "0"),
     }
 
 
@@ -318,7 +324,7 @@ query($owner:String!, $name:String!, $number:Int!) {
     pullRequest(number:$number) {
       id headRefOid baseRefOid isDraft state merged
       autoMergeRequest { enabledAt mergeMethod }
-      reviewDecision
+      reviewDecision mergeStateStatus viewerCanMergeAsAdmin
     }
   }
 }
@@ -348,6 +354,121 @@ def native(p):
                      "-F", "number=" + str(p["number"]))
     review.require(not result.get("errors"), "GitHub native auto-merge query failed")
     return result["data"]["repository"]["pullRequest"]
+
+
+BOUNDED_COMPLETION = re.compile(
+    r"<!-- central-ai-bounded-completion head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
+    r"claim=([1-9][0-9]*) -->")
+
+
+def completion_decision(state):
+    """Whether an already-clean AI pull request may be squash-merged.
+
+    Stricter than arming: the AI policy must be definitively successful (never
+    pending), the trusted handover must authorise an automatic merge, and
+    every owner gate must be clear. A pending policy keeps the native-arming
+    path, which is the default.
+    """
+    if state.get("opt_in") is not True or state.get("executor_enabled") is not False:
+        return False, "cutover-flags"
+    if state.get("state") != "open" or state.get("merged") is True:
+        return False, "not-open"
+    if state.get("draft") is not False:
+        return False, "draft"
+    if state.get("head") != state.get("expected_head"):
+        return False, "head-mismatch"
+    if state.get("base") != state.get("expected_base"):
+        return False, "base-mismatch"
+    if state.get("base_ref") != state.get("approved_base"):
+        return False, "base-not-approved"
+    if state.get("mergeable") is not True or state.get("mergeable_state") != "clean":
+        return False, "mergeability"
+    if state.get("policy") != "success":
+        return False, "policy-check"
+    if state.get("claim_current") is not True or state.get("merge") != "1":
+        return False, "claim"
+    if state.get("hold") is True or state.get("owner_draft_hold") is True:
+        return False, "hold"
+    if state.get("manual_acceptance") is True:
+        return False, "manual-acceptance"
+    if state.get("review_decision") == "CHANGES_REQUESTED":
+        return False, "changes-requested"
+    if state.get("trusted_author") is not True:
+        return False, "untrusted-author"
+    return True, "eligible"
+
+
+def assert_completion_native(native, state):
+    """GitHub's own snapshot must still be clean, unarmed and mergeable."""
+    review.require(native.get("merged") is not True, "Pull request is already merged")
+    review.require(native.get("headRefOid") == state["head"]
+                   and native.get("baseRefOid") == state["base"],
+                   "Native pull request snapshot changed")
+    review.require(native.get("isDraft") is False, "Pull request is a draft")
+    if native.get("mergeStateStatus") != "CLEAN":
+        raise AutoMergeDeclined("mergeability", "GitHub merge state is not clean")
+    # Arming was refused because the PR is clean; an armed request means the
+    # native mechanism owns delivery and this bounded path must not race it.
+    review.require(native.get("autoMergeRequest") is None,
+                   "Native auto-merge is armed; it owns delivery")
+    review.require(native.get("viewerCanMergeAsAdmin") is False,
+                   "Merge App can bypass protections or bypass permission is unverified")
+    if native.get("reviewDecision") == "CHANGES_REQUESTED":
+        raise AutoMergeDeclined("changes-requested", "Human review requests changes")
+
+
+def completion_attempt(p, state):
+    """Reserve and perform exactly one bounded squash merge.
+
+    The reservation marker is durable evidence distinguishing bounded
+    completion from native auto-merge and from the retired direct executor.
+    It is written before the mutation, so an ambiguous outcome is never
+    replayed; a later scan leaves the pull request to manual inspection.
+    """
+    marker = (f"<!-- central-ai-bounded-completion head={state['head']} "
+              f"base={state['base']} claim={state['claim']} -->")
+    comments = comments_for(p)
+    if any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == marker
+           for c in comments if c.get("body")):
+        raise AutoMergeDeclined("completion-attempted",
+                                "A bounded completion was already reserved for this snapshot")
+    match = re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])
+    review.require(match, "Bounded completion requires an AI delivery branch")
+    review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+              "body=" + marker + "\nTrusted gate reserved one bounded squash merge for "
+              "an already-clean AI pull request.\n")
+    answer = app_api(f"{review.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
+                     "-f", "sha=" + state["head"], "-f", "merge_method=squash",
+                     "-f", f"commit_message=Closes #{match[1]}")
+    review.require(answer.get("merged") is True
+                   and re.fullmatch(r"[0-9a-f]{40}", answer.get("sha") or ""),
+                   "GitHub did not confirm the bounded merge")
+    return answer["sha"]
+
+
+def clean_completion_snapshot(expected_head, expected_base):
+    """One live revalidation of every bounded-completion condition."""
+    p = review.pr()
+    if p.get("state") != "open" or p.get("merged"):
+        raise AutoMergeDeclined("not-open", ARM_DETAIL["not-open"])
+    state = snapshot(p, expected_head, expected_base)
+    ok, reason = completion_decision(state)
+    if not ok:
+        raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
+    assert_completion_native(native(p), state)
+    return p, state
+
+
+def clean_completion(expected_head=None, expected_base=None):
+    """Bounded completion after arming was refused because the PR is clean.
+
+    Re-reads and re-verifies every condition twice, the second time
+    immediately before the single merge call. Any failing condition declines
+    and leaves the pull request to reconciliation or the owner.
+    """
+    clean_completion_snapshot(expected_head, expected_base)
+    p, state = clean_completion_snapshot(expected_head, expected_base)
+    return completion_attempt(p, state)
 
 
 def armed_marker(state):
@@ -408,12 +529,12 @@ def arm(expected_head=None, expected_base=None):
                          "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
     except review.ReviewPolicyError as exc:
         if "clean status" in str(exc):
-            # GitHub cannot enable auto-merge on an already-mergeable PR.
-            # Nothing is armed, so nothing is left behind; the owner merges it
-            # (the direct executor is retired, #365).
-            print(f"Native auto-merge not required for #{p['number']}: "
-                  "the pull request is already clean and can be merged by the owner")
-            return None
+            # GitHub cannot enable auto-merge on an already-clean PR. The
+            # trusted gate may complete it bounded (#477), which re-verifies
+            # every condition live twice before its single merge call.
+            commit = clean_completion(state["expected_head"], state["expected_base"])
+            print(f"Bounded completion squash-merged {state['head']} as {commit}")
+            return state["head"]
         raise
     review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
     try:
