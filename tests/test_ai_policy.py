@@ -515,6 +515,17 @@ class ShadowWiringTests(unittest.TestCase):
         self.assertIn("REQUEUE_DEPTH: ${{ github.event.inputs.requeue_depth || '0' }}", publish)
         self.assertIn("CALLER_WORKFLOW: ${{ inputs.caller_workflow }}", publish)
         self.assertIn("caller_workflow: central-ai-policy.yml", self.policy_caller)
+        # A failed requeue is visible, not a warning-only fallback to the sweep.
+        self.assertIn("::error::Targeted AI-policy requeue failed", publish)
+        self.assertNotIn("::warning::Targeted AI-policy requeue", publish)
+
+    def test_duplicate_wakeups_coalesce_per_target_without_replacement(self):
+        reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        self.assertIn("group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-"
+                      "${{ github.event.pull_request.number || github.event.issue.number || "
+                      "github.event.workflow_run.head_sha || 'sweep' }}", reusable)
+        self.assertIn("queue: single", reusable)
+        self.assertIn("cancel-in-progress: false", reusable)
 
 
 if __name__ == "__main__":

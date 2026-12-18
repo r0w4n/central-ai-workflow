@@ -19,6 +19,12 @@ on:
         type: string
         default: ''
 permissions: {}
+concurrency:
+  # Duplicate wake-ups for one target coalesce (every run rescans live state);
+  # different pull requests or heads never share a group, so no wake is lost.
+  group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
+  cancel-in-progress: false
+  queue: single
 jobs:
   discover:
     runs-on: ubuntu-latest
@@ -93,8 +99,10 @@ jobs:
           # window must not leave a head silently unpublished.
           for attempt in 1 2 3; do
             if python3 automation/scripts/adversarial-review/policy_status.py publish; then
+              # A failed requeue leaves the moved head unpublished: fail loudly
+              # instead of silently falling back to the hourly sweep.
               python3 automation/scripts/adversarial-review/policy_status.py requeue \
-                || echo "::warning::Targeted AI-policy requeue was not dispatched"
+                || { echo "::error::Targeted AI-policy requeue failed; the next event or sweep must republish this head"; exit 1; }
               exit 0
             fi
             echo "::warning::AI-policy publication attempt ${attempt}/3 failed; retrying after backoff."
@@ -103,5 +111,6 @@ jobs:
           # Never leave absence behind: an explicit pending diagnostic is
           # fail-closed and the next event or sweep can still publish.
           python3 automation/scripts/adversarial-review/policy_status.py fallback "AI-policy evaluation failed after retries; the next event retries" || true
-          python3 automation/scripts/adversarial-review/policy_status.py requeue || true
+          python3 automation/scripts/adversarial-review/policy_status.py requeue \
+            || echo "::error::Targeted AI-policy requeue failed after publication failure"
           exit 1

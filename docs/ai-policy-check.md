@@ -52,15 +52,18 @@ Publication has its own concurrency domain: each job is keyed by repository,
 pull request and live head SHA (`ai-policy-<repo>-<pr>-<head>`) with
 `cancel-in-progress: false` and `queue: max`, separate from the full
 reconciliation's coalescing group. Superseding runs for other purposes cannot
-cancel it, and a pending policy wake-up is never replaced. Runs for one head
-serialise so a stale event cannot overwrite a newer decision; a new head is a
-different key that must earn its own result. The job is bound to the
+cancel it, and a queued publication is never replaced. Duplicate wake-ups for
+one target coalesce before a job starts (the survivor rescans live state);
+wake-ups for different pull requests or heads never share a group. Runs for
+one head serialise so a stale event cannot overwrite a newer decision; a new
+head is a different key that must earn its own result. The job is bound to the
 discovered head: if the live head moved before the job started, it publishes
 nothing for the old head. It does not assume a future wake: it dispatches one
 targeted republish for the live head, bounded to one hop and only when that
 head has no trusted status yet. The dispatched run re-discovers live state
-and carries no authority. Duplicate events are idempotent: an identical latest
-trusted status is not republished.
+and carries no authority; a failed dispatch fails the run explicitly instead
+of silently falling back to the sweep. Duplicate events are idempotent: an
+identical latest trusted status is not republished.
 
 Results are definitive:
 
