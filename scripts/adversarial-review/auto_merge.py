@@ -362,7 +362,14 @@ def record_arm(state):
 def arm(expected_head=None, expected_base=None):
     """Arm native squash auto-merge for one eligible, ready AI PR."""
     p = review.pr()
-    state = snapshot(p, expected_head, expected_base)
+    try:
+        state = snapshot(p, expected_head, expected_base)
+    except review.ReviewPolicyError as exc:
+        # No longer an active authorised AI delivery (for example its linked
+        # issue closed). That is not a candidate, and it must never fail the
+        # reconciliation matrix for every other PR.
+        print(f"Native auto-merge not applicable: {exc}")
+        return None
     ok, reason = arm_decision(state)
     if not ok:
         raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
