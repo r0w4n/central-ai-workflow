@@ -86,6 +86,14 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm()
             api.assert_not_called()
 
+    def test_arm_skips_a_non_candidate_instead_of_failing(self):
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot",
+                             side_effect=review.ReviewPolicyError("Linked issue is not active and authorised")), \
+                patch.object(auto_merge, "app_api") as api:
+            self.assertIsNone(auto_merge.arm(HEAD, BASE))
+            api.assert_not_called()
+
     def test_arm_requires_ready_policy_claim_hold_and_review(self):
         self.assertEqual(auto_merge.arm_decision(eligible()), (True, "eligible"))
         for change, reason in (({"draft": True}, "draft"),
