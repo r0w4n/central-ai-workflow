@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 import assessments
 import liveness
-from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION,
+from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
                              failure, first, pending_handover,
                              remediation_active, review_claim_active, trusted)
@@ -155,9 +155,13 @@ def latest_revision(comments, p):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
-def latest_remediation(comments, p):
-    rows = [(c["id"], m, c) for c in trusted_rows(comments, p)
+def remediation_records(comments, p):
+    return [(c["id"], m, c) for c in trusted_rows(comments, p)
             if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
+
+
+def latest_remediation(comments, p):
+    rows = remediation_records(comments, p)
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
@@ -223,33 +227,48 @@ def policy_state(pr, observation):
     return max(rows, key=lambda row: row["at"] or "")["state"]
 
 
-def review_state(pr, comments, review_mode):
+def review_state(pr, comments, review_mode, current_policy=None):
     """Latest trusted review evidence for this snapshot.
 
-    ``passed`` requires the exact-head/base handover record. A newer assessment
-    on the same snapshot outranks an older passing record: it is the latest
-    trusted evidence, not the older verdict.
+    A passing handover record is only ``passed`` when the matching assessment
+    still validates under the current policy (context, digest, verdict,
+    findings). A record whose assessment is stale or invalid is never
+    dispatched as a passing handover; it becomes a fresh exact-head review.
     """
     rows = trusted_rows(comments, pr)
     latest = assessments.latest(comments, issue_url(pr))
     record = pending_handover(pr, rows)
-    record_id = int(record["claim"]) if record and str(record.get("claim", "")).isdigit() else 0
-    if latest is not None and latest.get("head") == pr["head"]["sha"] \
-            and latest.get("base") == pr["base"]["sha"] and latest["id"] > record_id:
-        criteria = latest.get("criteria") or []
-        statuses = {row.get("status") for row in criteria}
-        blocking = [row for row in criteria
-                    if row.get("status") == "unmet"
-                    or (row.get("status") == "unverified"
-                        and (row.get("correction") or "").strip())]
-        findings = assessments.blocking_findings(latest.get("findings") or [], review_mode)
+    exact = (latest is not None and latest.get("head") == pr["head"]["sha"]
+             and latest.get("base") == pr["base"]["sha"])
+    criteria = (latest or {}).get("criteria") or []
+    statuses = {row.get("status") for row in criteria}
+    blocking = [row for row in criteria
+                if row.get("status") == "unmet"
+                or (row.get("status") == "unverified"
+                    and (row.get("correction") or "").strip())]
+    findings = assessments.blocking_findings((latest or {}).get("findings") or [],
+                                             review_mode)
+    blocks = bool(exact and (blocking or findings
+                             or (latest or {}).get("verdict") != "pass"
+                             or "owner_clarification_required" in statuses
+                             or "manual_required" in statuses))
+    if record is not None:
+        verdict = assessments.passing_state(latest, record, current_policy or "",
+                                            review_mode)
+        if verdict == "current":
+            return {"state": "passed", "record": record, "assessment": latest}
+        if not blocks:
+            return {"state": "stale-policy" if verdict == "stale-policy"
+                    else "invalid-handover", "record": record, "assessment": latest}
+    if exact:
         return {"state": "assessed", "record": record, "assessment": latest,
                 "verdict": latest.get("verdict"), "blocking": blocking,
                 "findings": findings,
                 "owner_clarification": "owner_clarification_required" in statuses,
-                "manual": "manual_required" in statuses}
-    if record is not None:
-        return {"state": "passed", "record": record, "assessment": latest}
+                "manual": "manual_required" in statuses,
+                "pass": (latest.get("verdict") == "pass" and not blocking
+                         and not findings and "owner_clarification_required" not in statuses
+                         and "manual_required" not in statuses)}
     claims = [c for c in rows if CLAIM.fullmatch(first(c))]
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
@@ -355,6 +374,13 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
                     "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
                     "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
                     "class_is_ambiguous": False}
+    if recorded is not None and candidate["episode"]["key"] in set(recorded):
+        # A dispatchable class whose exact episode is already recorded is not
+        # dispatchable again. The class stays truthful; the no-op is explicit.
+        candidate["episode_recorded"] = True
+        candidate["dispatchable"] = False
+    else:
+        candidate["episode_recorded"] = False
     return candidate
 
 
@@ -379,10 +405,16 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
     conflict = pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty"
     if conflict:
         identity, attempt, maximum, status = "none", 0, 0, ""
-        if remediation and (remediation[1][8] or "ci") == "conflict":
-            attempt, maximum = int(remediation[1][3]), int(remediation[1][4])
-            identity = remediation[1][9] or "none"
-            status = remediation[1][5]
+        # Only a conflict remediation for this exact head describes this
+        # conflict; an exhausted attempt on an older head is not binding.
+        current = [row for row in remediation_records(comments, pr)
+                   if (row[1][8] or "ci") == "conflict" and row[1][7] == head]
+        conflict_remediation = max(current, key=lambda row: row[0]) if current else None
+        if conflict_remediation:
+            attempt, maximum = (int(conflict_remediation[1][3]),
+                                int(conflict_remediation[1][4]))
+            identity = conflict_remediation[1][9] or "none"
+            status = conflict_remediation[1][5]
         exhausted = status == "escalated" and bool(maximum) and attempt >= maximum
         if exhausted and owner_after == "none":
             return _escalate(
@@ -393,13 +425,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                 "Decide how to resolve the remaining conflict with base "
                 f"{base[:12]}: accept a manual resolution, narrow the change, or "
                 "approve a different strategy.",
-                evidence=[remediation[2].get("html_url")] if remediation else [])
+                evidence=[conflict_remediation[2].get("html_url")]
+                        if conflict_remediation else [])
         reason = ("conflict-owner-input" if exhausted and owner_after != "none"
                   else "conflict-remediation")
         row = _base(pr, observation, "conflict-remediation", reason,
                     dispatchable=True,
                     detail="The pull request does not merge cleanly with its base.",
-                    evidence=[remediation[2].get("html_url")] if remediation else [],
+                    evidence=[conflict_remediation[2].get("html_url")]
+                             if conflict_remediation else [],
                     blocker_class="deterministic")
         row["conflict_identity"] = identity
         return row
@@ -410,10 +444,13 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                          "Restore check-run visibility for this head before recovery can decide.")
     if checks["state"] == "failed":
         attempt, maximum, status = 0, 0, ""
-        if remediation and (remediation[1][8] or "ci") == "ci" \
-                and remediation[1][7] == head:
-            attempt, maximum, status = (int(remediation[1][3]),
-                                        int(remediation[1][4]), remediation[1][5])
+        current_ci = [row for row in remediation_records(comments, pr)
+                      if (row[1][8] or "ci") == "ci" and row[1][7] == head]
+        ci_remediation = max(current_ci, key=lambda row: row[0]) if current_ci else None
+        if ci_remediation:
+            attempt, maximum, status = (int(ci_remediation[1][3]),
+                                        int(ci_remediation[1][4]),
+                                        ci_remediation[1][5])
         if status == "escalated" and maximum and attempt >= maximum \
                 and owner_after == "none":
             return _escalate(
@@ -423,14 +460,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                 "Decompose the failing CI scope, approve a narrower change, or correct "
                 "the consumer test/policy that cannot be satisfied in this pull request.",
                 evidence=[row["url"] for row in checks["failed"]]
-                         + ([remediation[2].get("html_url")] if remediation else []))
+                         + ([ci_remediation[2].get("html_url")] if ci_remediation else []))
         reason = ("ci-remediation-budget-remaining" if status == "escalated"
                   else "ci-owner-input" if status and owner_after != "none"
                   else "ci-remediation")
         return _base(pr, observation, "ci-remediation", reason, dispatchable=True,
                      detail="A required check is failing on the exact head.",
                      evidence=[row["url"] for row in checks["failed"]]
-                              + ([remediation[2].get("html_url")] if remediation else []),
+                              + ([ci_remediation[2].get("html_url")]
+                                 if ci_remediation else []),
                      blocker_class="deterministic",
                      snapshot={"failed": [(row["name"], row["conclusion"])
                                           for row in checks["failed"]]})
@@ -461,9 +499,20 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
         return _base(pr, observation, "waiting", "required-check-queued",
                      detail="A required check has not reported yet.")
 
-    review = review_state(pr, comments, review_mode)
+    review = review_state(pr, comments, review_mode, policy_revision)
     state = review["state"]
     assessment = review.get("assessment")
+    if state == "assessed" and review.get("pass") and review.get("record") is None:
+        return _base(pr, observation, "review", "review-pass-without-handover",
+                     dispatchable=True,
+                     detail="A passing assessment has no trusted handover record.",
+                     evidence=[_comment_url(assessment)], blocker_class="unknown")
+    if state in ("stale-policy", "invalid-handover"):
+        return _base(pr, observation, "review", f"review-{state}", dispatchable=True,
+                     detail="The recorded handover cannot authorise delivery under "
+                            "the current policy or evidence.",
+                     evidence=[_comment_url(review.get("record"))],
+                     blocker_class="deterministic")
     if state == "assessed":
         if review.get("manual"):
             return _base(pr, observation, "held", "manual-acceptance-required",
@@ -635,6 +684,23 @@ def _escalate(pr, comments, observation, policy_revision, reason, detail, decisi
     return row
 
 
+def owner_anchor(comments, p):
+    """Owner input already consumed by the latest trusted review evidence.
+
+    A clarification is material only when it is newer than the assessment (or
+    review request) that could have seen it. Older owner prose is history, not
+    a fresh input, so unrelated chatter cannot mint episodes.
+    """
+    anchor = 0
+    latest = assessments.latest(comments or [], issue_url(p))
+    if latest:
+        anchor = latest["id"]
+    for c in trusted_rows(comments, p):
+        if REQUEST.fullmatch(first(c)):
+            anchor = max(anchor, c["id"])
+    return anchor
+
+
 def episode(pr, comments, observation, classification, policy_revision="", work=None):
     """Material inputs that distinguish one bounded recovery episode.
 
@@ -647,7 +713,9 @@ def episode(pr, comments, observation, classification, policy_revision="", work=
                       "reason": classification.get("reason"),
                       "blocker": classification.get("blocker"),
                       "conflict_identity": classification.get("conflict_identity")})
-    owners = owner_inputs(comments or [], pr, observation)
+    anchor = owner_anchor(comments, pr)
+    owners = [row for row in owner_inputs(comments or [], pr, observation)
+              if row["id"] > anchor]
     payload = {
         "schema": 1,
         "repository": observation.get("repository") or "",
