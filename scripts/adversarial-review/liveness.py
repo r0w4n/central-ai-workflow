@@ -895,8 +895,12 @@ def discover(observation, now, thresholds):
         obligations.extend(project_ai_pr(pr, observation, now, thresholds, trusted_rows))
         obligations.extend(project_implementation(pr, observation, now, thresholds, trusted_rows))
         admitted = bool(owner_commands(pr, observation["owner"])) or is_automation_pr(pr, observation)
+        held = hold_reason(pr, observation, trusted_rows, draft_is_hold=True)
         if admitted and is_open(pr):
-            obligations.extend(project_checks(pr, observation, now, thresholds))
+            if not held:
+                obligations.extend(project_checks(pr, observation, now, thresholds))
+            # Arming invariants still run for drafts: armed-on-draft is itself
+            # the obligation, and the projection skips the rest once held.
             obligations.extend(project_arming(pr, observation, now, thresholds, trusted_rows))
     obligations.extend(project_issues(observation, now, thresholds, prs))
     seen, unique = set(), []

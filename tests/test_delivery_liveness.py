@@ -1508,6 +1508,17 @@ class RepositoryAdvisories(unittest.TestCase):
         self.assertIn(f"main:{REPO}:CI", plan["body"])
 
 
+class HeldPullRequests(unittest.TestCase):
+    """A held or draft PR needs no CI, but an armed draft is still reported."""
+
+    def test_held_draft_projects_no_ci_but_an_armed_draft_is_still_reported(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
+               auto_merge={"merge_method": "squash"}, created=80, updated=70)
+        found = rows(liveness.audit(observation(prs=[p])))
+        self.assertEqual([key for key in found if key.startswith("ci:")], [])
+        self.assertEqual(found[f"arm:{REPO}:260:draft"]["detail"], "armed-on-draft")
+
+
 class RollingAlert(unittest.TestCase):
     """One auto-closing alert issue instead of one filing per stall."""
 
