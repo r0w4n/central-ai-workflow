@@ -87,8 +87,10 @@ jobs:
           SHARED_AI_HEAD: ${{ matrix.item.shared_ai }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
+          # CENTRAL_SHA is this reusable workflow's own revision. Do not pass
+          # github.workflow_sha: in a called workflow that is the caller's file
+          # revision (a consumer SHA), not the trusted Central revision.
           CENTRAL_SHA: ${{ job.workflow_sha }}
-          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
           AI_POLICY_SHADOW: 'true'
           CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
           REQUEUE_DEPTH: ${{ github.event.inputs.requeue_depth || '0' }}
