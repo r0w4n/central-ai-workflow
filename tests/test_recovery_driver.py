@@ -4,6 +4,7 @@ Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
 ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
 """
 import copy
+import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -541,6 +542,36 @@ class EpisodeLedger(unittest.TestCase):
         self.assertIn("Episode key", marker["body"])
 
 
+def workflow_inputs(text):
+    """Parse workflow_dispatch inputs (name -> required/options) without YAML deps."""
+    rows, current, in_inputs = {}, None, False
+    for line in text.splitlines():
+        if re.match(r"^  workflow_dispatch:\s*$", line):
+            in_inputs, current = False, None
+            continue
+        if in_inputs and re.match(r"^[A-Za-z]", line):
+            break  # left the on: block
+        if re.match(r"^    inputs:\s*$", line):
+            in_inputs, current = True, None
+            continue
+        if not in_inputs:
+            continue
+        match = re.match(r"^      ([a-z_][a-z0-9_]*):\s*$", line)
+        if match:
+            current = match[1]
+            rows[current] = {"required": False, "options": []}
+            continue
+        if current is None:
+            continue
+        match = re.match(r"^        required: (true|false)\s*$", line)
+        if match:
+            rows[current]["required"] = match[1] == "true"
+        match = re.match(r"^        options: \[(.*)\]\s*$", line)
+        if match:
+            rows[current]["options"] = [value.strip() for value in match[1].split(",")]
+    return rows
+
+
 class TransitionDispatch(unittest.TestCase):
     """Exactly one bounded transition per episode (#480)."""
 
@@ -558,7 +589,8 @@ class TransitionDispatch(unittest.TestCase):
         self.assertEqual((ci["mechanism"], ci["workflow"]), ("remediate", "central-ai-task.yml"))
         self.assertEqual(ci["inputs"]["remediation_event"], "checks-failed")
         conflict = driver.dispatch_request(self.classify(rudiment_352(clarification=True)))
-        self.assertEqual(conflict["inputs"]["remediation_event"], "conflict")
+        self.assertEqual(conflict["inputs"]["conflict_head"], R352_HEAD)
+        self.assertEqual(conflict["inputs"]["conflict_base"], R352_BASE)
         rows = [review_claim(600),
                 assessment(claim=600, cid=901,
                            statuses=(("unmet", "Finish the criterion"),))]
@@ -704,6 +736,152 @@ class TransitionDispatch(unittest.TestCase):
             classification, [], pull)["action"], "skip")
 
 
+    def test_interleaved_concurrent_execution_loses_the_race(self):
+        pull = pr()
+        classification = driver.classify(pull, [], observation(), NOW,
+                                         policy_revision=POLICY)
+        decision = driver.episode_decision(classification, [], pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            # Another execution's record lands first between write and re-read.
+            store.append(comment(body, 999, number=pull["number"]))
+            mine = comment(body, 1000, number=pull["number"])
+            store.append(mine)
+            return mine
+
+        result = driver.execute_episode(pull, classification, decision, read, write,
+                                        lambda request: calls.append(request))
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "lost-race")
+        self.assertEqual(result["winner"], 999)
+        self.assertEqual(calls, [])
+
+    def test_definite_dispatch_rejection_is_recorded_and_retried(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def reject(request):
+            raise ValueError("workflow input rejected")
+
+        result = driver.execute_episode(pull, classification, decision, read, write, reject)
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "dispatch-rejected")
+        self.assertEqual(len(store), 2)  # reservation + failed outcome
+        retry = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+
+    def test_requests_pin_declared_workflow_inputs(self):
+        root = Path(__file__).resolve().parents[1]
+        declared_inputs = {
+            name: workflow_inputs((root / ".github/workflows" / name).read_text())
+            for name in ("central-ai-task.yml", "central-ai-review.yml")}
+        requests = [
+            driver.dispatch_request(self.classify(rudiment_466())),
+            driver.dispatch_request(self.classify(rudiment_352(clarification=True))),
+            driver.dispatch_request(self.classify(rudiment_446())),
+            driver.dispatch_request(driver.classify(
+                pr(), [review_claim(600), assessment(claim=600, cid=901)],
+                observation(), NOW, policy_revision=POLICY)),
+        ]
+        for request in requests:
+            self.assertIsNotNone(request)
+            declared = declared_inputs[request["workflow"]]
+            supplied = set(request["inputs"]) | set(request.get("deferred_inputs") or {})
+            for key in supplied:
+                self.assertIn(key, declared, f"{request['entrypoint']}:{key}")
+            for key, spec in declared.items():
+                if spec["required"]:
+                    self.assertIn(key, supplied, f"{request['entrypoint']}:required:{key}")
+            for key, value in request["inputs"].items():
+                if declared[key]["options"]:
+                    self.assertIn(value, declared[key]["options"],
+                                  f"{request['entrypoint']}:{key}={value}")
+
+    def test_dispatch_observation_runs_one_transition(self):
+        pull, rows, seen = rudiment_446()
+        pull = {**pull, "comments": rows}
+        store, calls = [], []
+
+        def read_comments(target):
+            self.assertEqual(target["number"], 446)
+            return list(store)
+
+        def write(target, body):
+            row = comment(body, 1000 + len(store), number=target["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        result = driver.dispatch_observation(
+            {**seen, "pull_requests": [pull]}, read_comments, write, dispatch,
+            now=NOW, policy_revision=POLICY)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result[0]["dispatched"])
+        again = driver.dispatch_observation(
+            {**seen, "pull_requests": [{**pull, "comments": rows + store}]},
+            read_comments, write, dispatch, now=NOW, policy_revision=POLICY)
+        self.assertFalse(again[0]["dispatched"])
+        self.assertEqual(len(calls), 1)
+
+    def test_retry_attempt_executes_with_exactly_one_dispatch(self):
+        pull = pr(number=466, head=R466_HEAD, base=R466_BASE, draft=True,
+                  checks=[check("Browser correctness and accessibility", "failure",
+                                head=R466_HEAD, minutes_ago=30)], updated=30)
+        seen = observation(required=["Browser correctness and accessibility"])
+
+        def remediation_row(attempt):
+            return remediation(number=466, head=R466_HEAD, attempt=attempt,
+                               maximum=3, status="escalated", cid=500 + attempt)
+
+        store, calls = [], []
+
+        def read_comments(target):
+            return list(store)
+
+        def write(target, body):
+            row = comment(body, 1000 + len(store), number=target["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        first_rows = [remediation_row(1)]
+        first_class = driver.classify(pull, first_rows, seen, NOW, policy_revision=POLICY)
+        first = driver.episode_decision(first_class, first_rows, pull)
+        driver.execute_episode(pull, first_class, first,
+                               lambda: read_comments(pull), lambda body: write(pull, body),
+                               dispatch)
+        second_rows = first_rows + [remediation_row(2)]
+        second_class = driver.classify(pull, second_rows + store, seen, NOW,
+                                       policy_revision=POLICY)
+        second = driver.episode_decision(second_class, second_rows + store, pull)
+        self.assertEqual((second["action"], second["attempt"]), ("create", 2))
+        result = driver.execute_episode(
+            pull, second_class, second,
+            lambda: read_comments(pull), lambda body: write(pull, body), dispatch)
+        self.assertTrue(result["dispatched"])
+        self.assertEqual(len(calls), 2)
 class TerminalOutcomes(unittest.TestCase):
     """Handover, clean completion and genuine escalation (#481)."""
 

@@ -98,8 +98,7 @@ RETRY_REASONS = frozenset(("ci-remediation-budget-remaining",
 TRANSITION_REQUESTS = {
     "conflict": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
                  "entrypoint": "task:remediation",
-                 "inputs": {"task_mode": "remediation",
-                            "remediation_event": "conflict", "dry_run": "false"}},
+                 "inputs": {"task_mode": "remediation", "dry_run": "false"}},
     "ci": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
            "entrypoint": "task:remediation",
            "inputs": {"task_mode": "remediation",
@@ -975,9 +974,9 @@ def dispatch_request(classification):
     """The single bounded mechanism request for this classification.
 
     Every request names a real workflow entrypoint and only inputs that
-    workflow declares (or the PR_NUMBER the reconciliation env supplies).
-    Slice 3 owns conflict, CI, review and revision/clarification; handover and
-    completion are slice 4.
+    workflow declares (or the PR_NUMBER the reconciliation env supplies), plus
+    explicitly deferred inputs the caller adds after a trusted reservation. The
+    slice-5 caller enforces the episode record before any revision dispatch.
     """
     template = TRANSITION_REQUESTS.get(classification.get("transition"))
     if not template:
@@ -1000,6 +999,10 @@ def dispatch_request(classification):
             "entrypoint": template["entrypoint"],
             "followup": template.get("followup", ""),
             "requires_reservation": bool(template.get("requires_reservation")),
+            # Inputs the caller must add after its trusted reservation step.
+            "deferred_inputs": ({"reservation_id":
+                                 "minted from a durable reservation immediately before dispatch"}
+                                if template.get("requires_reservation") else {}),
             "inputs": inputs}
 
 
@@ -1079,9 +1082,11 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     """Reserve one episode attempt, then dispatch exactly one transition.
 
     The durable record is written before the dispatch, so a lost response
-    consumes the attempt instead of replaying it. ``read_comments``, ``write``
-    and ``dispatch`` are injected: the audit path has no writer and a duplicate
-    scan is provably a no-op.
+    consumes the attempt instead of replaying it. After writing, the earliest
+    record for the key wins: an interleaved concurrent execution loses the race
+    and does not dispatch. A definite pre-dispatch rejection (``ValueError``) is
+    recorded as a failed attempt so it can be retried within the bound; a
+    transport error is ambiguous and leaves the dispatched record in place.
     """
     if decision.get("action") != "create":
         return {"dispatched": False, "reason": decision.get("action") or "skip"}
@@ -1093,10 +1098,55 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     if request is None and classification["class"] != "escalated":
         return {"dispatched": False, "reason": "no-transition"}
     record = write(decision["body"])
+    mine = record.get("id") if isinstance(record, dict) else record
+    # The race is only among records written after the decision's previous
+    # record: an earlier attempt of this same episode must not defeat its retry.
+    rows = [row for row in episode_records(read_comments(), pr)
+            if row["key"] == decision["key"] and row["id"] > previous_id]
+    winner = min(rows, key=lambda row: row["id"]) if rows else None
+    if winner is not None and mine is not None and winner["id"] != mine:
+        return {"dispatched": False, "reason": "lost-race", "record": record,
+                "winner": winner["id"]}
     if request is None:
         return {"dispatched": False, "reason": "no-transition", "record": record}
-    result = dispatch(request)
+    try:
+        result = dispatch(request)
+    except ValueError as exc:
+        failed = write(episode_body(
+            classification, decision.get("changed") or [],
+            outcome="failed", attempt=decision.get("attempt") or 1))
+        return {"dispatched": False, "reason": "dispatch-rejected",
+                "error": str(exc), "record": record, "failed_record": failed}
     return {"dispatched": True, "record": record, "result": result}
+
+
+def dispatch_observation(observation, read_comments, write, dispatch, now=None,
+                         policy_revision="", review_mode=assessments.CONSUMER_POLICY):
+    """Classify and execute at most one bounded transition per fresh episode.
+
+    The production-callable sweep entrypoint. ``read_comments(pr)`` and
+    ``write(pr, body)`` are per-PR so one sweep can cover many pull requests;
+    ``dispatch(request)`` is shared. The caller owns credentials, repository
+    scoping and per-PR serialisation. It returns one row per PR.
+    """
+    now = now or liveness.parse_time(observation.get("now")) \
+        or datetime.now(timezone.utc)
+    rows = []
+    for pr in observation.get("pull_requests") or []:
+        if not pr.get("number"):
+            continue
+        comments = pr.get("comments") or []
+        classification = classify_with_ledger(
+            pr, comments, observation, now, policy_revision=policy_revision,
+            review_mode=review_mode)
+        decision = episode_decision(classification, comments, pr, now)
+        rows.append({"number": pr["number"], "class": classification["class"],
+                     "action": decision["action"],
+                     **execute_episode(pr, classification, decision,
+                                       lambda pr=pr: read_comments(pr),
+                                       lambda body, pr=pr: write(pr, body),
+                                       dispatch)})
+    return rows
 
 
 def ensure_episode(pr, decision, read_comments, write):
