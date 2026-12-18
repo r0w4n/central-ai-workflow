@@ -30,8 +30,21 @@ The current status and the owner's decision are recorded on #363.
    `central-ai-auto-merge-armed` record comment binding the head, base, policy,
    review decision and claim, so a crash or timeout after the mutation still
    leaves trusted evidence of what was armed.
+   An already-clean reviewed AI PR cannot be armed (`Pull request is in clean
+   status`). The trusted gate then performs one bounded squash merge instead
+   (#477) instead of waiting for the owner. It reserves a
+   `central-ai-bounded-completion` marker first, then re-verifies every
+   condition immediately before merging: exact reviewed head/base, clean
+   GitHub mergeability, `central-ai/ai-policy` success on that head, a current
+   bounded review claim whose handover authorises `merge=1`, no hold/manual
+   acceptance/change request/draft/trusted escalation, no bypass permission,
+   no existing armed request, and the cutover flags. The reservation makes an
+   ambiguous outcome unreplayable; a decline after it is sticky. A pending
+   policy never completes this way: it keeps the native-arming path.
 4. **Verify the hosted proof:** one native squash merge, linked issue
-   closure, branch deletion, and no direct-executor job involvement.
+   closure, branch deletion, no direct-executor job involvement, and for the
+   clean case the `central-ai-bounded-completion` marker recorded before the
+   merge.
 5. **Hold-conversion proof:** on a second armed PR, add `ai-no-merge` (or
    convert to draft) and confirm the request is disarmed and no merge occurs.
 6. **Rollback drill (rehearsed in-window):** disarm all pending requests,
@@ -46,6 +59,8 @@ The current status and the owner's decision are recorded on #363.
    After #365 the direct executor is deleted, so rollback is a revert within an
    ACK-C window rather than a flag flip.
 3. `gh variable set NATIVE_AUTO_MERGE_ENABLED --body false`
+   This flag also gates bounded clean completion, so setting it false stops
+   both mechanisms.
 4. Only then adjust the ruleset if needed.
 
 ## Open decision

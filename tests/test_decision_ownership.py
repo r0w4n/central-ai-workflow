@@ -66,10 +66,13 @@ class DecisionOwnership(unittest.TestCase):
     READY_WRITES = r'"pr", "ready"|\bgh pr ready\b|\bmarkPullRequestReadyForReview\b'
     BRANCH_WRITES = r"update-branch|\bupdatePullRequestBranch\b"
 
-    def test_no_direct_merge_writer_remains(self):
-        # #365 retired the direct executor: native auto-merge is the only
-        # mechanism, so no source may write a pull-request merge.
-        self.assertEqual(self.line_owners(self.MERGE_WRITES), set())
+    def test_bounded_merge_writer_has_exactly_one_owner(self):
+        # #365 retired the direct executor and #477 added one bounded
+        # completion after arming was refused for an already-clean PR. That is
+        # the only source allowed to write a pull-request merge; native
+        # auto-merge is GitHub-owned and writes none from here.
+        self.assertEqual(self.line_owners(self.MERGE_WRITES),
+                         {"scripts/adversarial-review/auto_merge.py"})
 
     def test_forward_ready_transition_has_exactly_one_owner(self):
         # ``--undo`` is the reverse transition owned by review/return-to-draft.
