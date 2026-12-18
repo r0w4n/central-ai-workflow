@@ -410,6 +410,69 @@ class EpisodeLedger(unittest.TestCase):
         store.append({**store[0], "id": 2000})
         self.assertEqual(len(driver.episode_ledger(store, pull)), 1)
 
+    def test_concurrent_duplicates_converge_on_the_earliest_record(self):
+        pull = pr()
+        decision = driver.episode_decision(self.classify(pull, []), [], pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            # A concurrent trigger lands first while this writer is in POST.
+            store.append(comment(body, 999))
+            mine = comment(body, 1000)
+            store.append(mine)
+            return mine
+
+        result = driver.ensure_episode(pull, decision, read, write)
+        self.assertFalse(result["created"])
+        self.assertTrue(result["lost_race"])
+        self.assertEqual(result["winner"], 999)
+        self.assertEqual(len(driver.episode_ledger(store, pull)), 1)
+
+    def test_claim_work_and_repository_are_reported_material_inputs(self):
+        pull, rows, _ = rudiment_352(clarification=False)
+        old = self.classify(pull, rows)
+        rows = rows + [self.recorded(old, number=352)]
+        claimed = {**pull, "body": pull["body"] +
+                   f"\n<!-- central-ai-issue-claim id=12 sha256={'a' * 64} -->"}
+        decision = driver.episode_decision(self.classify(claimed, rows), rows, pull)
+        self.assertIn("claim", decision["changed"])
+        worked = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY,
+                                 work={"signature": "f" * 64, "scope": "0" * 64})
+        self.assertIn("work", driver.episode_decision(worked, rows, pull)["changed"])
+        other_repo = driver.classify(pull, rows, observation(repository="r0w4n/other"),
+                                     NOW, policy_revision=POLICY)
+        self.assertIn("repo", driver.episode_decision(other_repo, rows, pull)["changed"])
+
+    def test_malformed_trusted_record_cannot_no_op_an_episode(self):
+        pull = pr()
+        classification = self.classify(pull, [])
+        valid = self.recorded(classification)
+        malformed = {**valid, "body": valid["body"].replace(
+            "class=review", "class=bogus", 1)}
+        self.assertEqual(driver.episode_records([malformed], pull), [])
+        self.assertEqual(driver.episode_decision(classification, [malformed], pull)["action"],
+                         "create")
+        unknown_outcome = {**valid, "body": valid["body"].replace(
+            "outcome=planned", "outcome=guessed", 1)}
+        self.assertEqual(driver.episode_records([unknown_outcome], pull), [])
+
+    def test_ledger_adapter_reevaluates_without_owner_comment(self):
+        rows = [comment(f"<!-- central-ai-chain-recovery-escalated head={HEAD} "
+                        f"base={BASE} signature={'7' * 64} scope={'8' * 64} "
+                        f"reason=signature -->", 400)]
+        first = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(first["class"], "escalated")
+        stored = rows + [self.recorded(first)]
+        self.assertEqual(driver.classify_with_ledger(
+            pr(), stored, observation(), NOW, policy_revision=POLICY)["class"], "escalated")
+        fresh = driver.classify_with_ledger(
+            pr(), stored, observation(), NOW, policy_revision=OTHER_POLICY)
+        self.assertEqual(fresh["class"], "review")
+        self.assertTrue(fresh["dispatchable"])
+
     def test_holds_never_create_an_episode(self):
         for pull in (pr(labels=("ai-no-merge",)),
                      pr(assignees=[{"login": OWNER}])):
@@ -429,6 +492,8 @@ class EpisodeLedger(unittest.TestCase):
         self.assertEqual(records[0]["policy"], POLICY)
         self.assertEqual(records[0]["head"], HEAD)
         self.assertEqual(records[0]["base"], BASE)
+        self.assertEqual(records[0]["repo"], REPO)
+        self.assertEqual(records[0]["claim"], driver.short("none"))
         self.assertIn("Episode key", marker["body"])
 
 
