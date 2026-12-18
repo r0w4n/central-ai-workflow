@@ -71,10 +71,12 @@ scenario, and `capability_complete` cannot become true without the exact hosted
 run, head and base evidence.
 
 Local unit coverage is listed per scenario as `local_evidence`; it is not
-hosted evidence and never changes a status. No hosted run has been recorded
-from this offline implementation snapshot, so every scenario remains
-`not-run`. Evidence is sequenced against the live cutover regime (ai-policy
-required, the direct executor retired), not the pre-cutover path.
+hosted evidence and never changes a status. No hosted run with exact
+head/base/run evidence is recorded in this record, so every scenario remains
+`not-run`. Owner-reported canary activity without those identifiers is noted
+only as a limitation and cannot change a status. Evidence is sequenced against
+the live cutover regime (ai-policy required, the direct executor retired), not
+the pre-cutover path.
 
 Merging this record does not complete the acceptance criteria and must not
 close #406: the tracking issue stays open until `capability_complete` is
@@ -223,7 +225,7 @@ enforce.
         "test_ai_policy.ReviewValidityTests.test_holds_include_draft_owner_hold_and_labels"
       ],
       "evidence": [],
-      "limitations": "App-authored AI PRs and real review handovers have not been exercised hosted for this record.",
+      "limitations": "App-authored AI PRs and real review handovers have not been exercised hosted for this record. An owner report describes a canary integration PR whose policy publication was repeatedly cancelled, with the owner delivering it; no exact head/base/run id or URL was captured, so it is not evidence.",
       "next_action": "On an eligible AI PR, record the success with its claim, review round, exact head/base and run id, then repeat with a hold applied."
     },
     {
@@ -279,7 +281,7 @@ enforce.
         "test_native_auto_merge.ArmerTests"
       ],
       "evidence": [],
-      "limitations": "No pending-then-green native arm has been observed hosted, and two merge mechanisms must never be enabled at once.",
+      "limitations": "No pending-then-green native arm has been recorded with exact evidence, and two merge mechanisms must never be enabled at once. An owner report describes arming while a controlled check was pending on canary #78, a hold disarming it and a later merge, but no head/base/run ids or URLs were captured and the initial arm and final merge were owner-performed; exactly-once merge, deletion and closure remain unverified.",
       "next_action": "On the canary with the executor disabled, arm a pending eligible PR, let checks go green, and record exactly-once merge, deletion and closure."
     },
     {
@@ -495,7 +497,7 @@ enforce.
       ],
       "local_evidence": [],
       "evidence": [],
-      "limitations": "No hosted invalidation race or lag sample has been recorded for #406.",
+      "limitations": "No hosted invalidation race or lag sample has been recorded for #406. An owner report describes a hold disarming an armed canary request, but no event/invalidation timestamps, run id or lag sample were captured.",
       "next_action": "Trigger the race on the canary and record t_event, t_invalidate, t_arm and lag with the run id."
     },
     {
@@ -920,10 +922,10 @@ Unexplained disagreements block ACK-B.
 
 | Field | Value |
 | --- | --- |
-| Candidate SHA | _none pinned for #406: no hosted run has been recorded_ |
+| Candidate SHA | _none pinned for #406: no hosted run is recorded in this record_ |
 | All scenarios passed or accepted residual risk? | no - every #406 scenario is `not-run` |
 | Residual risks accepted (with #356 sign-off) | none accepted |
-| Shadow parity disagreements | none recorded (no hosted runs) |
+| Shadow parity disagreements | none recorded in this record |
 | Broken-main threshold recorded and met? | no - the threshold is not yet recorded from #356 |
 | Rollback drill rehearsed in the mandated order? | no |
 | Recommendation | **no-go** |
@@ -933,7 +935,8 @@ Unexplained disagreements block ACK-B.
 because:
 
 1. The #360 policy check and #361 armer are delivered, but no hosted scenario
-   for #406 has been executed, so operational validation is unproven.
+   for #406 is recorded with exact evidence, so operational validation is
+   unproven.
 2. Every scenario in the #406 record is `not-run`; none is passed and none is
    recorded as an accepted residual risk signed off on #356.
 3. The broken-main failure threshold from #356 is not yet recorded as a number,
@@ -959,15 +962,3 @@ shadow disagreements explained and a written go/no-go recommendation.
 - Exact-once issue closure when GitHub's native closure and the verified
   fallback both run.
 - Any divergence between the canary ruleset and production protection.
-
-## Executed canary evidence (2026-12-18)
-
-The isolated canary (`r0w4n/central-integration`) was pinned to Central `047923c` with the AI-policy shadow and native armer opted in and the cutover variables set.
-
-- **Independent review in the canary**: passed on integration PR #75 (engineering-review and merge-eligibility pass).
-- **Policy publication**: repeatedly cancelled by the canary's own reconciliation churn, so the canary armer never published the policy status for that head; the owner delivered #75 (`995b8fe`, issue #74 closed).
-- **Arm while a required check is pending**: with a controlled required check deliberately pending (fixture #76, since removed from the canary ruleset), native auto-merge was successfully enabled on #78 while checks were pending (`armed=true` observed, no merge).
-- **Hold invalidation**: applying `ai-no-merge` caused the trusted invalidation pass to disarm the request (`armed=false`); the pull request did not merge.
-- **Release and progression**: after releasing the hold and completing the controlled check, #78 merged and #77 closed.
-
-Limitations, recorded separately from passing evidence: the canary armer did not publish its own policy status (reconciliation cancellations), so the initial arm and the final merge were owner-performed while the disarm was automated. The classification matrix across all PR classes and the spoofed-context proof remain outstanding.
