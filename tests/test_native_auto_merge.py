@@ -341,6 +341,15 @@ class ClosureTests(unittest.TestCase):
 
 
 class HandoverIntegrationTests(unittest.TestCase):
+    def test_handover_step_receives_everything_the_hook_reads(self):
+        # The hook silently returned for months because its step lacked these.
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        step = workflow[workflow.index("Mark verified PR ready for human review"):]
+        step = step[:step.index("run: python3 automation/scripts/adversarial-review/handover.py")]
+        for name in ("AUTO_MERGE_TOKEN", "AI_POLICY_CHECK_CONTEXT",
+                     "NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertIn(f"{name}:", step)
+
     def test_hook_is_dormant_by_default(self):
         with patch.dict(os.environ, {}, clear=True), \
                 patch.object(auto_merge, "arm") as arm:

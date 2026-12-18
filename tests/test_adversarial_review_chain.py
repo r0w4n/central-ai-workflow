@@ -362,7 +362,7 @@ class ChainTests(unittest.TestCase):
         # Without this the armer fails closed as "unconfigured" and can never
         # arm, no matter how many reviews pass.
         workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
-        self.assertEqual(workflow.count("AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy"), 3)
+        self.assertGreaterEqual(workflow.count("AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy"), 3)
 
 
 if __name__ == "__main__":
