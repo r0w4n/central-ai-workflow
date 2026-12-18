@@ -962,7 +962,7 @@ shadow disagreements explained and a written go/no-go recommendation.
 
 ## Executed canary evidence (2026-12-18)
 
-The isolated canary (`r0w4n/central-integration`) was pinned to Central `047923c` with the AI-policy shadow and native armer opted in and the cutover variables set.
+The isolated canary (`r0w4n/central-integration`) was pinned to Central `047923c` with the AI-policy shadow and the native armer enabled. The temporary cutover variables used at the time were removed in #484.
 
 - **Independent review in the canary**: passed on integration PR #75 (engineering-review and merge-eligibility pass).
 - **Policy publication**: repeatedly cancelled by the canary's own reconciliation churn, so the canary armer never published the policy status for that head; the owner delivered #75 (`995b8fe`, issue #74 closed).

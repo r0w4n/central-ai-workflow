@@ -30,7 +30,7 @@ ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
 
 
 def eligible(**changes):
-    state = {"id": "PR_node", "opt_in": True, "executor_enabled": False, "state": "open", "merged": False,
+    state = {"id": "PR_node", "state": "open", "merged": False,
              "draft": False, "head": HEAD, "expected_head": HEAD,
              "base": BASE, "expected_base": BASE, "base_ref": "main",
              "approved_base": "main", "policy": "success", "claim_current": True,
@@ -62,30 +62,25 @@ class ArmerTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def test_defaults_are_dormant_and_direct_executor_stays_active(self):
-        self.assertEqual(auto_merge.configuration({}), (False, True))
-        self.assertEqual(auto_merge.configuration(
-            {"NATIVE_AUTO_MERGE_ENABLED": "true"}), (True, True))
-        self.assertEqual(auto_merge.configuration(
-            {"NATIVE_AUTO_MERGE_ENABLED": "true", "DIRECT_MERGE_EXECUTOR_DISABLED": "true"}),
-            (True, False))
-        self.assertEqual(auto_merge.arm_decision(eligible(opt_in=False)), (False, "opt-out"))
-        with patch.object(auto_merge.review, "pr", return_value=PR), \
-                patch.object(auto_merge, "snapshot", return_value=eligible(opt_in=False)), \
-                patch.object(auto_merge, "app_api") as api:
-            with self.assertRaises(auto_merge.AutoMergeDeclined):
-                auto_merge.arm()
-            api.assert_not_called()
-
-    def test_no_arm_path_while_executor_is_enabled(self):
-        self.assertEqual(auto_merge.arm_decision(eligible(executor_enabled=True)),
-                         (False, "executor-enabled"))
-        with patch.object(auto_merge.review, "pr", return_value=PR), \
-                patch.object(auto_merge, "snapshot", return_value=eligible(executor_enabled=True)), \
-                patch.object(auto_merge, "app_api") as api:
-            with self.assertRaises(auto_merge.AutoMergeDeclined):
-                auto_merge.arm()
-            api.assert_not_called()
+    def test_no_cutover_configuration_exists(self):
+        # #484: absence means native arming is on and the executor is gone.
+        for name in ("configuration", "NATIVE_OPT_IN", "EXECUTOR_DISABLED",
+                     "opt_in", "executor_enabled"):
+            self.assertFalse(hasattr(auto_merge, name), name)
+        self.assertEqual(auto_merge.arm_decision(eligible()), (True, "eligible"))
+        before = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
+                  "autoMergeRequest": None}
+        after = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
+                 "autoMergeRequest": {"mergeMethod": "SQUASH"}}
+        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "false",
+                                    "DIRECT_MERGE_EXECUTOR_DISABLED": "false"}), \
+                patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot", return_value=eligible()), \
+                patch.object(auto_merge, "native", side_effect=[before, after]), \
+                patch.object(auto_merge, "record_arm"), \
+                patch.object(auto_merge, "app_api", return_value={}) as api:
+            self.assertEqual(auto_merge.arm(HEAD, BASE), HEAD)
+            self.assertTrue(api.called)
 
     def test_clean_status_completes_boundedly_only_when_all_gates_hold(self):
         # GitHub cannot enable auto-merge on an already-clean PR. The trusted
@@ -241,8 +236,6 @@ class CompletionTests(unittest.TestCase):
                 ({"mergeable": False}, "mergeability"),
                 ({"mergeable_state": "blocked"}, "mergeability"),
                 ({"expected_head": OTHER}, "head-mismatch"),
-                ({"opt_in": False}, "cutover-flags"),
-                ({"executor_enabled": True}, "cutover-flags"),
                 ({"escalated": True}, "escalated"),
                 ({"review_decision": "CHANGES_REQUESTED"}, "changes-requested")):
             with self.subTest(reason=reason):
@@ -430,8 +423,7 @@ class InvalidationTests(unittest.TestCase):
         issue = {"number": 42, "state": "open", "labels": [],
                  "body": "- [ ] [manual] Owner must listen and approve"}
         record = {"head": HEAD, "base": BASE, "claim": "51", "digest": "d" * 64}
-        env = {**ENV, "NATIVE_AUTO_MERGE_ENABLED": "true",
-               "DIRECT_MERGE_EXECUTOR_DISABLED": "true"}
+        env = {**ENV}
         with patch.dict(os.environ, env), \
                 patch.object(auto_merge, "comments_for", return_value=[]), \
                 patch.object(auto_merge, "pending_handover", return_value=record), \
@@ -527,8 +519,6 @@ class HandoverIntegrationTests(unittest.TestCase):
         expected = {
             "AUTO_MERGE_TOKEN": "${{ steps.handover-token.outputs.token }}",
             "AI_POLICY_CHECK_CONTEXT": "central-ai/ai-policy",
-            "NATIVE_AUTO_MERGE_ENABLED": "${{ vars.NATIVE_AUTO_MERGE_ENABLED }}",
-            "DIRECT_MERGE_EXECUTOR_DISABLED": "${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}",
         }
         for path, step_name in (
                 ("bounded-review.yml", "Mark verified PR ready for human review"),
@@ -544,14 +534,9 @@ class HandoverIntegrationTests(unittest.TestCase):
                 self.assertIn("permission-contents: write", token)
                 self.assertIn("permission-pull-requests: write", token)
 
-    def test_hook_is_dormant_by_default(self):
+    def test_hook_arms_an_authorised_automatic_handover_without_a_switch(self):
+        # #484: absence of any cutover variable means arming is on.
         with patch.dict(os.environ, {}, clear=True), \
-                patch.object(auto_merge, "arm") as arm:
-            handover.arm_native_auto_merge(HEAD, BASE, "1", False)
-            arm.assert_not_called()
-
-    def test_hook_arms_with_exact_snapshot_only_when_opted_in(self):
-        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
                 patch.object(auto_merge, "arm") as arm:
             handover.arm_native_auto_merge(HEAD, BASE, "1", False)
             arm.assert_called_once_with(HEAD, BASE)
@@ -559,14 +544,14 @@ class HandoverIntegrationTests(unittest.TestCase):
     def test_hook_never_arms_a_manual_acceptance_or_merge_zero_handover(self):
         for merge_flag, manual in (("1", True), ("0", False)):
             with self.subTest(merge_flag=merge_flag, manual=manual), \
-                    patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+                    patch.dict(os.environ, {}, clear=True), \
                     patch.object(auto_merge, "arm") as arm:
                 handover.arm_native_auto_merge(HEAD, BASE, merge_flag, manual)
                 arm.assert_not_called()
 
-    def test_hold_disarms_a_previously_armed_native_auto_merge(self):
+    def test_hold_disarms_a_previously_armed_native_auto_merge_unconditionally(self):
         armed_current = {"autoMergeRequest": {"mergeMethod": "SQUASH"}, "id": "PR_node"}
-        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.object(handover.review, "pr", return_value=PR), \
                 patch.object(auto_merge, "native", return_value=armed_current), \
                 patch.object(auto_merge, "disarm") as disarm:
@@ -574,7 +559,7 @@ class HandoverIntegrationTests(unittest.TestCase):
             disarm.assert_called_once_with(PR, armed_current, "manual-acceptance")
 
     def test_hold_does_not_disarm_when_nothing_is_armed(self):
-        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.object(handover.review, "pr", return_value=PR), \
                 patch.object(auto_merge, "native", return_value={"autoMergeRequest": None}), \
                 patch.object(auto_merge, "disarm") as disarm:
@@ -582,9 +567,9 @@ class HandoverIntegrationTests(unittest.TestCase):
             disarm.assert_not_called()
 
     def test_hook_never_raises_from_a_policy_decline(self):
-        with patch.dict(os.environ, {"NATIVE_AUTO_MERGE_ENABLED": "true"}), \
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.object(auto_merge, "arm", side_effect=auto_merge.AutoMergeDeclined(
-                    "executor-enabled", "executor enabled")):
+                    "hold", "owner hold")):
             handover.arm_native_auto_merge(HEAD, BASE, "1", False)
 
 
@@ -639,8 +624,8 @@ class ReconcilerWiringTests(unittest.TestCase):
         # Unconditional disarm: a hold or moved head is removed before arming.
         self.assertLess(block.index("auto_merge.py invalidate"),
                         block.index("auto_merge.py arm"))
-        self.assertIn("NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}", block)
-        self.assertIn("DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}", block)
+        for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertNotIn(name, block)
         # The reconciliation pass never runs the legacy direct executor.
         self.assertNotIn("adversarial-review/merge.py", block)
         # The only guard is the caller's reconciliation mode (default true),
@@ -660,6 +645,30 @@ class ReconcilerWiringTests(unittest.TestCase):
             text = path.read_text()
             # Test-module names such as test_native_auto_merge are unrelated.
             self.assertIsNone(re.search(r"native_auto_merge(?=[:\s`])", text), path.name)
+
+    def test_cutover_variables_are_absent_from_callers_examples_and_docs(self):
+        # #484: absence is the contract. No caller or example passes them and no
+        # document tells a consumer to create them.
+        names = ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED")
+        callers = [*(ROOT / ".github/workflows").glob("*.yml"),
+                   *(ROOT / "examples").glob("*.yml")]
+        self.assertTrue(callers)
+        for path in callers:
+            text = path.read_text()
+            for name in names:
+                with self.subTest(path=path.name, name=name):
+                    self.assertNotIn(name, text)
+        for path in [*(ROOT / "docs").glob("*.md"), ROOT / "README.md",
+                     ROOT / "TESTING.md", ROOT / "SECURITY.md"]:
+            text = path.read_text()
+            for name in names:
+                with self.subTest(path=path.name, name=name):
+                    self.assertNotIn(name, text)
+        for path in (ROOT / "scripts/adversarial-review").glob("*.py"):
+            text = path.read_text()
+            for name in names:
+                with self.subTest(path=path.name, name=name):
+                    self.assertNotIn(name, text)
 
 
 class AppApiDiagnosticsTests(unittest.TestCase):

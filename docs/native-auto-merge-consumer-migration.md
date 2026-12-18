@@ -36,12 +36,10 @@ authored by `r0w4n` on 2026-12-18:
   document.
 - **Merge mechanism:** native auto-merge is the only delivery mechanism. Per
   the owner decision of 2026-12-18 (#484), consumers create **no cutover
-  variables**: do not set `NATIVE_AUTO_MERGE_ENABLED` or
-  `DIRECT_MERGE_EXECUTOR_DISABLED`, and never gate work or a proof on them. The
-  direct merge executor is retired and both variables are being removed from
-  code, workflows, examples and docs. A downstream proof run must have neither
-  variable present. Central's own repository still carries transitional values
-  until #484 lands; that is not a consumer template.
+  variables** and never gate work or a proof on one. The direct merge executor
+  is retired. A downstream proof run must have no cutover variable present.
+  Central's own transitional values are removed with #484; they are not a
+  consumer template.
 
 ## Non-negotiable sequencing
 
@@ -224,13 +222,11 @@ publisher to publish with an App token; that is not part of this migration.
 
 ### 8. No cutover variables; one merge mechanism
 
-- [ ] Confirm neither `NATIVE_AUTO_MERGE_ENABLED` nor
-      `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the consumer
-      (`gh variable list`). Consumers create no cutover variables (#484).
+- [ ] Confirm no cutover variable exists in the consumer
+      (`gh variable list`). Consumers create none (#484).
 - [ ] No workflow switch is required: installing the reconciliation caller is
-      the opt-in (#495). Do not create either variable to make a proof run; a
-      proof with either variable present is invalid and must be rerun with
-      neither.
+      the opt-in (#495). Do not create a cutover variable to make a proof run;
+      a proof with one present is invalid and must be rerun without it.
 - [ ] Arming and disarm are governed by the frozen claim, exact-head
       `central-ai/ai-policy`, bounded review, holds/manual acceptance/
       escalation and the exact head.
@@ -275,10 +271,9 @@ scratch PR and delete its branch. Record the exact head, base and timestamps.
 Owner-executed, canary repository first. No cutover variable is created
 (#484):
 
-1. Confirm the Phase 0 inventory and that neither `NATIVE_AUTO_MERGE_ENABLED`
-   nor `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the repository. No workflow
-   switch is required: installing the reconciliation caller is the opt-in
-   (#495).
+1. Confirm the Phase 0 inventory and that no cutover variable exists in the
+   repository. No workflow switch is required: installing the reconciliation
+   caller is the opt-in (#495).
 2. Let reconciliation perform the arming pass for an eligible reviewed AI pull
    request (current claim, policy not failed, no hold, exact head and base).
 3. Confirm the durable `central-ai-auto-merge-armed` record comment binds the
@@ -290,9 +285,9 @@ Owner-executed, canary repository first. No cutover variable is created
    one merged event, one squash merge commit, head branch deleted, linked issue
    closed once.
 
-If the running Central revision still reads the transitional flags (#484 not
-yet landed), record that as a dependency and do not manufacture the proof by
-creating them.
+If the running Central revision still contains the transitional cutover code
+(#484 not yet deployed), record that as a dependency and do not manufacture the
+proof by creating a variable.
 
 A pending `central-ai/ai-policy` check must keep the native path waiting; an
 already-clean reviewed PR goes through bounded clean completion instead
@@ -319,12 +314,12 @@ Order is mandatory:
 1. Inventory and disarm every pending request
    (`gh pr merge <n> --disable-auto`, or the armer's disarm path). Verify a zero
    inventory.
-2. Owner rollback in Central: disable the armer before restoring any previous
-   merge mechanism. The transitional `NATIVE_AUTO_MERGE_ENABLED` and
-   `DIRECT_MERGE_EXECUTOR_DISABLED` flags exist only in Central until #484
-   lands; consumers must not create them.
+2. Owner rollback in Central: stop automatic delivery with `ai-no-merge` or
+   manual acceptance, and disarm requests. There is no cutover switch to flip;
+   consumers never create one. To change running behaviour, pin or revert to a
+   known-good Central revision ([release-recovery.md](release-recovery.md)).
 3. Only after step 1, restore a previous merge mechanism if the owner decides
-   to roll back.
+   to roll back, or turn off the repository's **Allow auto-merge** setting.
 4. Only then adjust the ruleset or required contexts.
 
 Never remove the AI-policy required context while requests depend on it: an
@@ -340,9 +335,8 @@ the publisher rather than deleting the context first.
   equivalent change is done.
 - No downstream repository has proven the native arming path; no hosted native
   merge is recorded there. The three-concurrent armed drill is not started.
-- Consumers create no cutover variables (#484). The transitional flag reads in
-  the running Central revision are a dependency to record, never a reason to
-  create a variable.
+- Consumers create no cutover variables (#484). The running Central revision
+  is never a reason to create one.
 - App installation permissions are owner-verified only; the API refuses user
   tokens.
 - The admission cap remains 2 (`CENTRAL_MAX_CONCURRENT_ADMISSIONS=2`); lifting

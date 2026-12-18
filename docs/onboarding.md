@@ -204,11 +204,12 @@ required checks before they have ever run, the bootstrap PR cannot merge.
 | Allow squash merging | Enabled | The trusted merge gate uses a squash merge |
 | Allow merge commits | Consumer choice | Branch synchronisation creates normal merge commits on PR branches, not on main |
 
-Native auto-merge arming is a separate, owner-gated migration from the direct
-trusted merge executor. Do not enable it or make `central-ai/ai-policy`
-required from this guide alone: a required context with no publisher blocks
-every merge. The per-consumer settings checklist, loose-check decision and
-arming proof are in
+Native auto-merge is the only automatic merge mechanism. The direct trusted
+merge executor is retired, and consumers create **no cutover variables**: there
+is no arming opt-in and no executor switch to set. Do not enable it or make
+`central-ai/ai-policy` required from this guide alone: a required context with
+no publisher blocks every merge. The per-consumer settings checklist,
+loose-check decision and arming proof are in
 [native auto-merge consumer migration](native-auto-merge-consumer-migration.md).
 
 ## 10. Preflight checklist

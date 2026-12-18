@@ -138,12 +138,9 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
-          # The armer hook needs all four; without them it silently returned
-          # and a manual-acceptance handover was never disarmed.
+          # The armer hook needs the App token and the policy context.
           AUTO_MERGE_TOKEN: ${{ steps.handover-token.outputs.token }}
           AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
-          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
-          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/handover.py recover
@@ -219,10 +216,6 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           COMPLETION_POLICY: ${{ inputs.completion_policy }}
-          # The cutover flags must reach every merge path, not just the
-          # bounded review, or recovery can still execute the direct merge.
-          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
-          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
@@ -469,8 +462,6 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
-          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
-          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail

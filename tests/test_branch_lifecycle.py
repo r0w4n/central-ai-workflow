@@ -619,7 +619,7 @@ class Lifecycle(unittest.TestCase):
         env = {**ENV, "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE,
                "EXPECTED_REQUEST_ID": "7", "EXPECTED_CLAIM_ID": "8",
                "EXPECTED_ROUND": "1", "EXPECTED_CONTEXT_DIGEST": "d" * 64,
-               "EXPECTED_AUTO_MERGE": "0",
+               "EXPECTED_AUTO_MERGE": "0", "AUTO_MERGE_TOKEN": "app-token",
                "REQUIRED_CHECKS": '["CI"]', "HANDOVER_TOKEN": "app-token", "CENTRAL_SHA": "f" * 40}
         issue_url = f"https://api.github.com/repos/{REPO}/issues/42"
         request = {"id": 7, "issue_url": issue_url, "created_at": "2026-12-06T09:00:00Z",
@@ -643,13 +643,14 @@ class Lifecycle(unittest.TestCase):
         def api(endpoint):
             return {f"repos/{REPO}/issues/comments/7": request,
                     f"repos/{REPO}/issues/comments/8": claim}[endpoint]
-        with patch.dict(os.environ, env), patch.object(handover.review, "pr", side_effect=[draft, draft, PR]), \
+        with patch.dict(os.environ, env), patch.object(handover.review, "pr", side_effect=[draft, draft, draft, PR]), \
                 patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
                 patch.object(handover.review, "pages", return_value=[rows]), \
                 patch.object(handover.review, "api", side_effect=api), \
                 patch.object(handover.review, "review_context", return_value={}), \
                 patch.object(handover.review, "context_digest", return_value="d" * 64), \
                 patch.object(handover.review, "required_checks_green", return_value=True), \
+                patch("auto_merge.native", return_value={"autoMergeRequest": None}), \
                 patch.object(handover.subprocess, "check_call") as ready:
             handover.handover()
             ready.assert_called_once()
@@ -662,6 +663,7 @@ class Lifecycle(unittest.TestCase):
                 patch.object(handover.review, "context_digest", return_value="d" * 64), \
                 patch.object(handover.review, "required_checks_green", return_value=True), \
                 patch.object(handover.review, "owner_draft_hold", return_value=True), \
+                patch("auto_merge.native", return_value={"autoMergeRequest": None}), \
                 patch.object(handover.subprocess, "check_call") as ready:
             handover.handover()
             ready.assert_not_called()

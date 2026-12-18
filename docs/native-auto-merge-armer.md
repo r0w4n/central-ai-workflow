@@ -3,22 +3,20 @@
 This is the armer, invalidation, bounded clean completion and
 closure-verification policy for the native lifecycle migration. It is
 implemented in `scripts/adversarial-review/auto_merge.py` and tested by
-`tests/test_native_auto_merge.py`. It is active only behind the owner-controlled
-cutover flags; native auto-merge remains the default delivery mechanism and the
-direct trusted merge executor is retired.
+`tests/test_native_auto_merge.py`. Native auto-merge is the only automatic
+delivery mechanism; the direct trusted merge executor is retired and there are
+no cutover variables.
 
 ## Configuration
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `NATIVE_AUTO_MERGE_ENABLED` | unset (off) | Explicit opt-in to arming native auto-merge. |
-| `DIRECT_MERGE_EXECUTOR_DISABLED` | unset (executor on) | The single cutover flag. Arming is refused unless it is `true`. |
 | `AI_POLICY_CHECK_CONTEXT` | unset | Exact-head AI-policy check from the preceding stage; unset fails closed. |
 | `AUTO_MERGE_TOKEN` | unset | App token used only for the GraphQL arm/disarm mutations and the bounded completion merge. |
 
-With the opt-in off, the handover hook returns before doing any work. With both
-the native opt-in and the direct executor enabled, the armer declines with
-`executor-enabled`; it never leaves two automatic merge mechanisms active.
+No repository variable enables or disables arming. The handover hook always
+checks for a previously armed request before a manual handover, and arms only
+an authorised automatic handover.
 
 ## Arming
 
@@ -57,8 +55,6 @@ every condition once more immediately before the single merge call:
   automatic merge (`merge=1`);
 - no `ai-no-merge` hold, owner draft hold, manual acceptance, outstanding
   change request, draft or trusted escalation for this head and base applies;
-- the cutover flags authorise it: `NATIVE_AUTO_MERGE_ENABLED=true` and
-  `DIRECT_MERGE_EXECUTOR_DISABLED=true`;
 - GitHub reports no bypass permission and no already-armed auto-merge request.
 
 A reservation comment (`<!-- central-ai-bounded-completion head=... base=...
@@ -92,9 +88,13 @@ reservation before closing the issue and verifying the closed state.
 
 ## Rollback
 
-Set `NATIVE_AUTO_MERGE_ENABLED=false`: it gates both arming and bounded
-completion. Disarm pending requests (`gh pr merge --disable-auto` or the
-armer's disarm path) before restoring any other merge mechanism, and never
-remove the required AI-policy context while requests depend on it. A reserved
+There is no cutover flag to turn off. To stop automatic delivery, apply
+`ai-no-merge` or record manual acceptance (a handover then disarms any armed
+request), and disarm pending requests (`gh pr merge --disable-auto` or the
+armer's disarm path). If no native auto-merge should run in the repository,
+turn off GitHub's **Allow auto-merge** setting. To change the running
+behaviour, pin or revert to a known-good Central revision
+([release-recovery.md](release-recovery.md)). Never remove the required
+AI-policy context while requests depend on it. A reserved
 `central-ai-bounded-completion` marker is never replayed; inspect the pull
 request state manually.

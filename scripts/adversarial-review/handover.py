@@ -92,13 +92,12 @@ def recover():
 def ensure_native_auto_merge_disarmed(reason):
     """A hold must never inherit a previously armed native auto-merge.
 
-    Arming is dormant unless enabled, but when it is enabled an earlier run
-    may have armed the PR. A later manual acceptance or merge=0 handover has to
-    remove that arming before the PR can be marked ready, or GitHub could merge
-    immediately and bypass the owner gate.
+    An earlier run may have armed the PR. A later manual acceptance, hold or
+    merge=0 handover has to remove that arming before the PR can be marked
+    ready, or GitHub could merge immediately and bypass the owner gate. This
+    runs unconditionally: native auto-merge is the only mechanism and there is
+    no opt-in switch to check.
     """
-    if os.environ.get("NATIVE_AUTO_MERGE_ENABLED") != "true":
-        return
     import auto_merge
     p = review.pr()
     current = auto_merge.native(p)
@@ -108,19 +107,15 @@ def ensure_native_auto_merge_disarmed(reason):
 
 
 def arm_native_auto_merge(sha, base, auto_merge_flag, manual_acceptance):
-    """Dormant Stage 4 hook; the direct merge executor remains authoritative."""
+    """Arm native auto-merge only for an authorised automatic handover."""
     if auto_merge_flag != "1" or manual_acceptance:
         # Only an authorised automatic handover may be armed. A manual
         # acceptance or merge=0 handover belongs to the owner.
-        return
-    if os.environ.get("NATIVE_AUTO_MERGE_ENABLED") != "true":
         return
     import auto_merge
     try:
         auto_merge.arm(sha, base)
     except auto_merge.AutoMergeDeclined as exc:
-        # A conflicting executor configuration must be visible, but the
-        # handover itself is already verified and must not be undone.
         print(f"Native auto-merge not armed: {exc}")
 
 
