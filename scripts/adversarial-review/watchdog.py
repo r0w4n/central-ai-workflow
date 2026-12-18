@@ -325,6 +325,45 @@ def dispatch_body(obligation, workflow, state, detected=None, attempt=None, run=
     return "".join(parts) + " -->"
 
 
+def dispatch_escalation_body(row, workflow, attempts):
+    """Visible escalation when bounded dispatches never produced admission.
+
+    The first line stays a dispatch record with ``state=escalated``. A later
+    pass therefore recognises an exhausted episode instead of replaying the
+    request, and no terminal-outcome marker resets the attempt ledger.
+    """
+    lines = [
+        dispatch_body(row["obligation"], workflow, "escalated", attempt=attempts),
+        "### AI delivery obligation: no admission claim was created",
+        "",
+        f"`{attempts}` dispatch attempt(s) of `{workflow}` were recorded for this "
+        "obligation, but no admission claim exists for them, so the task workflow "
+        "could not authorise an implementation run.",
+        "",
+        f"- Obligation: `{row['obligation']}`",
+        f"- Workflow: `{workflow}`",
+        f"- Dispatch attempts: {attempts} of {DISPATCH_MAX_ATTEMPTS}",
+    ]
+    if row.get("detail"):
+        lines.append(f"- Observed state: {row['detail']}")
+    if row.get("next_action"):
+        lines.append(f"- Next action: {row['next_action']}")
+    evidence = [link for link in row.get("evidence") or []
+                if str(link).startswith("https://")]
+    if evidence:
+        lines += ["", "Evidence:"] + [f"- {link}" for link in evidence[:5]]
+    lines += [
+        "",
+        "Recovery stops dispatching for this episode until a new admission "
+        "claim appears. Inspect the dispatched runs and remove the blocker "
+        "(for example a stale `ai/issue-<n>` branch without an open pull "
+        "request) before retrying.",
+        "",
+        "This durable record is idempotent and changes no code, check or merge state.",
+    ]
+    return "\n".join(lines)
+
+
 def parse_dispatch_targets(value):
     """Resolve ``--dispatch-workflow`` to mechanism -> workflow.
 
@@ -639,6 +678,15 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             requested = liveness.parse_time(record.get("dispatched_at"))
             attempt = record.get("dispatch_attempt") or 0
 
+            def claims_since(moment):
+                """Admission claims minted at or after a durable record."""
+                claims = admission.claim_list(comments, row["repository"],
+                                              row["number"], now)
+                if moment is None:
+                    return claims
+                return [claim for claim in claims
+                        if (liveness.parse_time(claim.get("created_at")) or now) >= moment]
+
             def note_detection():
                 """Record first detection before a deferred dispatch.
 
@@ -654,17 +702,35 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
                 return detected
 
             if requested is not None:
-                age = (now - requested).total_seconds()
-                if attempt >= DISPATCH_MAX_ATTEMPTS:
-                    note_detection()
-                    return "dispatch-attempts-exhausted"
-                if age < DISPATCH_RETRY_AFTER_SECONDS:
-                    # A durable request already exists and no run has been
-                    # proven absent for long enough: never create a second
-                    # worker after a restart or an ambiguous POST.
-                    note_detection()
-                    dispatched[workflow] = "durable"
-                    return "deduplicated-durable"
+                if record.get("dispatch_state") == "escalated":
+                    # The escalation is durable and idempotent. Only new
+                    # authority (an admission claim minted after it) starts a
+                    # fresh bounded cycle; otherwise a restart is a no-op.
+                    if not claims_since(requested):
+                        note_detection()
+                        return "deduplicated-escalated"
+                    record = {}
+                    requested = None
+                    attempt = 0
+                else:
+                    age = (now - requested).total_seconds()
+                    if attempt >= DISPATCH_MAX_ATTEMPTS:
+                        note_detection()
+                        if not claims_since(detected or requested):
+                            # Bounded dispatches without a claim are a visible
+                            # failure, not another silent no-op.
+                            write(row, dispatch_escalation_body(
+                                row, workflow, attempt))
+                            dispatched[workflow] = "escalated"
+                            return "escalated-no-admission"
+                        return "dispatch-attempts-exhausted"
+                    if age < DISPATCH_RETRY_AFTER_SECONDS:
+                        # A durable request already exists and no run has been
+                        # proven absent for long enough: never create a second
+                        # worker after a restart or an ambiguous POST.
+                        note_detection()
+                        dispatched[workflow] = "durable"
+                        return "deduplicated-durable"
             if workflow in dispatched:
                 note_detection()
                 return "deduplicated-this-run"

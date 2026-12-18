@@ -245,10 +245,13 @@ export MOCK_COMMIT_MESSAGE='chore: start AI implementation for issue #7'
 out="$(bash "$here/implementation-lifecycle.sh" state)"
 check "early branch without PR is recovered" "grep -qx 'state=resume' <<<'$out'"
 export MOCK_COMMIT_MESSAGE='feat: implement issue #7'
-if bash "$here/implementation-lifecycle.sh" state >/dev/null 2>&1; then
+if out="$(bash "$here/implementation-lifecycle.sh" state 2>&1)"; then
   ko "unrecognised branch without PR is refused"
 else
   ok "unrecognised branch without PR is refused"
+  grep -q 'exists without an open pull request' <<<"$out" &&
+    ok "the refused branch reports its exact reason" ||
+    ko "the refused branch reports its exact reason"
 fi
 
 # 7. The status writer publishes the required initial facts once and patches

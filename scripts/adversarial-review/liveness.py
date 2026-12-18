@@ -872,10 +872,14 @@ def project_issues(observation, now, thresholds, prs):
             action = "Automation: start the implementation or escalate with the exact blocker."
         else:
             state, detail, action = "waiting", "Within intake threshold", ""
+        # A fresh issue dispatch has no checkpoint the task gate can trust, so
+        # the recovery pass must mint an admission claim before requesting the
+        # implementation workflow. Without it the dispatched run fails
+        # authorisation and the obligation never advances.
         rows.append(obligation(obligation_id, "issue", observation["repository"],
                                number, state, now, created, progress,
                                blocker("unknown", detail) if state == "stalled" else None,
-                               action, detail=detail))
+                               action, detail=detail, requires_admission=True))
     return rows
 
 
@@ -978,7 +982,10 @@ def recovery_records(comments_by_number, repository, numbers=None):
             if match:
                 record = records.setdefault(match[1], {})
                 previous = parse_time(record.get("dispatched_at"))
-                if previous is None or stamp > previous:
+                # Comments arrive oldest first, so an equal timestamp (the
+                # format has second precision) is still newer evidence: keep
+                # the later record instead of letting the first one win.
+                if previous is None or stamp >= previous:
                     record["dispatched_at"] = iso(stamp)
                     record["dispatch_state"] = match[3]
                     record["dispatch_attempt"] = int(match[5]) if match[5] else None

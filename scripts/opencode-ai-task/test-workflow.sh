@@ -277,6 +277,8 @@ fi
 # --- Early draft PR and implementation recovery --------------------------------
 assert_in "$workflow" "implementation state is resolved before the trigger gate" \
   'implementation-lifecycle\.sh state'
+assert_in "$workflow" "a failed lifecycle state read is surfaced before exit" \
+  'Could not resolve the implementation lifecycle state'
 assert_in "$workflow" "the early draft PR is prepared before implementation" \
   'implementation-lifecycle\.sh prepare'
 assert_in "$workflow" "a bot dispatch is authorised only for a verified resume" \
