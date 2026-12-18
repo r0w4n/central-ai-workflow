@@ -493,6 +493,9 @@ class Collector(unittest.TestCase):
                 return [[comment(1, "issue note", 3, number=43)]]
             if "/check-runs" in endpoint:
                 raise ValueError("checks unavailable")
+            if "/statuses" in endpoint:
+                return [[{"context": "central-ai/ai-policy", "state": "success",
+                          "updated_at": at(5)}]]
             if "/actions/runs/5/jobs" in endpoint:
                 return [{"total_count": 1,
                          "jobs": [{"name": "review", "conclusion": "skipped"}]}]
@@ -1382,6 +1385,65 @@ class RecoveryMetrics(unittest.TestCase):
         self.assertEqual(attribution["scheduler_heartbeat_missed"], ["watchdog"])
         self.assertEqual(attribution["api_degraded"],
                          ["comments unavailable for PR #260"])
+
+
+class ArmingObligations(unittest.TestCase):
+    """Armed native auto-merge invariants and the required AI-policy context."""
+
+    def armed(self, **change):
+        return pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
+                  created=80, updated=70, **change)
+
+    def test_armed_on_draft_is_stalled_and_clears_when_ready(self):
+        p = self.armed(draft=True, auto_merge={"merge_method": "squash"})
+        row = rows(liveness.audit(observation(prs=[p])))[f"arm:{REPO}:260:draft"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertEqual(row["detail"], "armed-on-draft")
+        p["draft"] = False
+        self.assertNotIn(f"arm:{REPO}:260:draft", rows(liveness.audit(observation(prs=[p]))))
+
+    def test_armed_but_stuck_clears_when_progress_is_possible(self):
+        p = self.armed(auto_merge={"merge_method": "squash"}, mergeable_state="blocked")
+        self.assertEqual(rows(liveness.audit(observation(prs=[p])))[
+            f"arm:{REPO}:260:stuck"]["state"], "stalled")
+        p["mergeable_state"] = "clean"
+        self.assertNotIn(f"arm:{REPO}:260:stuck", rows(liveness.audit(observation(prs=[p]))))
+
+    def test_unarmed_pr_projects_no_arming_obligation(self):
+        found = rows(liveness.audit(observation(
+            prs=[self.armed(mergeable_state="blocked")])))
+        self.assertEqual([key for key in found if key.startswith("arm:")], [])
+
+    def test_missing_policy_is_stalled_then_clears_on_success(self):
+        p = self.armed(statuses=[])
+        self.assertEqual(rows(liveness.audit(observation(prs=[p])))[
+            f"arm:{REPO}:260:policy"]["detail"], "policy-missing")
+        p["statuses"] = [{"context": "central-ai/ai-policy", "state": "success",
+                          "updated_at": at(1)}]
+        self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+
+    def test_stale_pending_policy_clears_on_success(self):
+        p = self.armed(statuses=[{"context": "central-ai/ai-policy", "state": "pending",
+                                  "updated_at": at(90)}])
+        self.assertEqual(rows(liveness.audit(observation(prs=[p])))[
+            f"arm:{REPO}:260:policy"]["detail"], "policy-stale")
+        p["statuses"][0]["state"] = "success"
+        self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+
+
+class RollingAlert(unittest.TestCase):
+    """One auto-closing alert issue instead of one filing per stall."""
+
+    def report(self, states):
+        return {"obligations": [{"id": f"pr:{REPO}:{index}", "state": state,
+                                 "detail": "detail", "next_action": "next"}
+                                for index, state in enumerate(states)]}
+
+    def test_plan_creates_updates_and_closes(self):
+        self.assertEqual(watchdog.alert_plan(self.report(["waiting"]))["action"], "none")
+        self.assertEqual(watchdog.alert_plan(self.report(["stalled"]))["action"], "create")
+        self.assertEqual(watchdog.alert_plan(self.report(["stalled"]), 7)["action"], "update")
+        self.assertEqual(watchdog.alert_plan(self.report(["waiting"]), 7)["action"], "close")
 
 
 if __name__ == "__main__":

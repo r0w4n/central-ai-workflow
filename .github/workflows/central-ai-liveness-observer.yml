@@ -15,6 +15,8 @@ jobs:
       contents: read
       actions: read
       issues: write
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/delivery-watchdog-observer.yml
     with:
       approved_base: main
@@ -24,3 +26,6 @@ jobs:
       # hourly and the audit runs every 30 minutes.
       watchdog_stale_seconds: 5400
       reconciler_stale_seconds: 3900
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'

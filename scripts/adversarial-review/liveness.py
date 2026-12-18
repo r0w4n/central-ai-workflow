@@ -28,6 +28,7 @@ ACTIONABLE = frozenset(("unacknowledged", "orphaned", "stalled", "escalated"))
 RECOVERY_MECHANISMS = {
     "command": "reconcile",
     "pr": "reconcile",
+    "arm": "reconcile",
     "ci": "remediate",
     "issue": "implement",
     "implementation": "implement",
@@ -43,6 +44,10 @@ ACTIVE_RUN = frozenset(("queued", "in_progress", "waiting", "pending", "requeste
 FAILED_RUN = frozenset(("failure", "cancelled", "timed_out", "startup_failure",
                        "action_required", "stale"))
 AI_BRANCH = re.compile(r"^ai/issue-([1-9][0-9]*)$")
+# The trusted AI-policy context is published as a commit status (or check) by
+# the policy shadow. It is required before a merge, so its absence or a stale
+# pending result is a delivery obligation, not background noise.
+POLICY_CONTEXT = "central-ai/ai-policy"
 
 # Trusted bot markers. They are evidence of durable state, never instructions.
 DELIVERY_STATUS = re.compile(r"<!-- central-ai-delivery-status pr=([1-9][0-9]*) -->")
@@ -503,6 +508,88 @@ def project_command(command, pr, observation, now, thresholds, comments, runs):
                       now, command["created_at"], progress, eligible=eligible, evidence=evidence)
 
 
+def policy_evidence(pr, context):
+    """Exact-head AI-policy results from check runs and commit statuses."""
+    head = (pr.get("head") or {}).get("sha")
+    rows = []
+    for row in pr.get("checks") or []:
+        if row.get("name") != context or row.get("head_sha") not in (None, head):
+            continue
+        status = (row.get("status") or "").lower()
+        state = ("success" if status == "completed" and row.get("conclusion") == "success"
+                 else "pending" if status != "completed" else "failure")
+        rows.append({"state": state, "at": row.get("updated_at") or row.get("started_at"),
+                     "url": row.get("html_url")})
+    for row in pr.get("statuses") or []:
+        if row.get("context") != context:
+            continue
+        state = row.get("state") if row.get("state") in ("success", "pending") else "failure"
+        rows.append({"state": state, "at": row.get("updated_at") or row.get("created_at"),
+                     "url": row.get("target_url")})
+    return rows
+
+
+def project_arming(pr, observation, now, thresholds, comments):
+    """An armed native auto-merge request must be able to progress.
+
+    The armer owns the request; this projection only notices states it must
+    reconcile (armed on a draft, stuck behind a non-progressing gate) and a
+    required AI-policy context that is missing or stale on the exact head.
+    Every row disappears as soon as its condition clears.
+    """
+    if not is_open(pr) or not is_automation_pr(pr, observation):
+        return []
+    repository = observation["repository"]
+    number = pr["number"]
+    updated = parse_time(pr.get("updated_at")) or now
+    head_at = parse_time(pr.get("head_committed_at")) or updated
+    idle = seconds_between(now, updated)
+    rows = []
+    armed = pr.get("auto_merge") is not None
+    if armed and pr.get("draft"):
+        rows.append(obligation(f"arm:{repository}:{number}:draft", "arm", repository, number,
+                               "stalled", now, updated, updated,
+                               blocker("deterministic", "Auto-merge is armed on a draft pull request"),
+                               "Automation: disarm or ready the pull request through the trusted armer.",
+                               detail="armed-on-draft"))
+    elif armed:
+        merge_state = pr.get("mergeable_state") or "unknown"
+        if merge_state in ("blocked", "dirty", "behind") and idle > thresholds["work_idle_seconds"]:
+            rows.append(obligation(
+                f"arm:{repository}:{number}:stuck", "arm", repository, number, "stalled",
+                now, updated, updated,
+                blocker("unknown", f"Armed auto-merge has not progressed ({merge_state})"),
+                "Automation: revalidate the armed request and its blocking checks; escalate "
+                "with the evidence if nothing is progressing.",
+                detail="armed-but-stuck"))
+    if pr.get("draft") or hold_reason(pr, observation, comments, draft_is_hold=False):
+        return rows
+    if "statuses" not in pr:
+        return rows
+    context = observation.get("policy_context") or POLICY_CONTEXT
+    evidence = policy_evidence(pr, context)
+    if evidence:
+        latest = max(evidence, key=lambda row: row["at"] or "")
+        if latest["state"] == "pending":
+            at = parse_time(latest["at"]) or head_at
+            if seconds_between(now, at) > thresholds["surface_stall_seconds"]:
+                rows.append(obligation(
+                    f"arm:{repository}:{number}:policy", "arm", repository, number, "stalled",
+                    now, head_at, at,
+                    blocker("unknown", "The AI-policy check has been pending too long",
+                            [latest["url"] or ""]),
+                    "Automation: inspect the trusted policy publisher; never merge without it.",
+                    evidence=[latest["url"] or ""], detail="policy-stale"))
+    elif seconds_between(now, head_at) > thresholds["work_idle_seconds"]:
+        rows.append(obligation(
+            f"arm:{repository}:{number}:policy", "arm", repository, number, "stalled",
+            now, head_at, head_at,
+            blocker("deterministic", "The AI-policy check is missing on the exact head"),
+            "Automation: run the trusted policy publisher for this head.",
+            detail="policy-missing"))
+    return rows
+
+
 def project_checks(pr, observation, now, thresholds):
     rows = []
     required = observation.get("required_checks") or []
@@ -808,6 +895,7 @@ def discover(observation, now, thresholds):
         admitted = bool(owner_commands(pr, observation["owner"])) or is_automation_pr(pr, observation)
         if admitted and is_open(pr):
             obligations.extend(project_checks(pr, observation, now, thresholds))
+            obligations.extend(project_arming(pr, observation, now, thresholds, trusted_rows))
     obligations.extend(project_issues(observation, now, thresholds, prs))
     seen, unique = set(), []
     for row in obligations:

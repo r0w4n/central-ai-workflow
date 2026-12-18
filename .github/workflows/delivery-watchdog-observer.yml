@@ -22,10 +22,24 @@ on:
         description: Reconciler heartbeat age that counts as missed (must exceed its sweep cadence)
         type: number
         default: 3900
+      owner:
+        description: Repository owner whose commands are trusted
+        type: string
+        default: r0w4n
+      automation_pr_author:
+        description: App bot login that authors automation PRs
+        type: string
+        default: central-ai-publisher[bot]
+      required_checks:
+        description: JSON list of required check names for the alert audit
+        type: string
+        default: '[]'
 permissions:
   contents: read
   actions: read
   issues: write
+  pull-requests: read
+  statuses: read
 concurrency:
   group: delivery-watchdog-observer-${{ github.repository }}
   cancel-in-progress: false
@@ -120,3 +134,51 @@ jobs:
               --body "Heartbeat healthy again at Central SHA \`${CENTRAL_SHA}\`. Observer run: ${RUN_URL}"
             gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --reason completed
           fi
+
+      # The rolling alert aggregates every unresolved actionable obligation
+      # into one issue that closes itself when clear. The audit is read-only;
+      # this job owns only the alert issue writes.
+      - name: Audit obligations for the rolling alert
+        id: alert-audit
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          OWNER: ${{ inputs.owner }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          WATCHDOG_WORKFLOW: ${{ inputs.watchdog_workflow }}
+          RECONCILER_WORKFLOW: ${{ inputs.reconciler_workflow }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/watchdog.py audit \
+            --output "$RUNNER_TEMP/alert-report.json" \
+            --markdown "$RUNNER_TEMP/alert-report.md"
+      - name: Maintain the rolling liveness alert
+        if: always() && steps.alert-audit.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/alert-report.json"
+          if [ ! -s "$report" ]; then echo "no report; leaving the alert unchanged"; exit 0; fi
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search '"Delivery liveness alert" in:title' --json number,title \
+            --jq '[.[] | select(.title == "Delivery liveness alert")][0].number // empty')"
+          plan="$(python3 automation/scripts/adversarial-review/watchdog.py alert-plan \
+            --input "$report" --existing "${existing:-0}")"
+          action="$(jq -r .action <<<"$plan")"
+          title="$(jq -r .title <<<"$plan")"
+          body="$(jq -r .body <<<"$plan")"
+          case "$action" in
+            none) echo "no alert action" ;;
+            create) gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" ;;
+            update) gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body" ;;
+            close)
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" \
+                --body "No actionable delivery-liveness obligation remains; closing the rolling alert."
+              gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --reason completed ;;
+            *) echo "unknown alert action: $action"; exit 1 ;;
+          esac
