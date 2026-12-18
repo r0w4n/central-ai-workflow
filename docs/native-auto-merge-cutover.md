@@ -26,7 +26,10 @@ The current status and the owner's decision are recorded on #363.
    `gh variable set DIRECT_MERGE_EXECUTOR_DISABLED --body true`
    The armer becomes active for the proof PR. Reconciliation performs the
    arming pass for eligible PRs: it invalidates any stale request first, then
-   arms the current head and base.
+   arms the current head and base. Before arming, the armer writes a durable
+   `central-ai-auto-merge-armed` record comment binding the head, base, policy,
+   review decision and claim, so a crash or timeout after the mutation still
+   leaves trusted evidence of what was armed.
 4. **Verify the hosted proof:** one native squash merge, linked issue
    closure, branch deletion, and no direct-executor job involvement.
 5. **Hold-conversion proof:** on a second armed PR, add `ai-no-merge` (or
