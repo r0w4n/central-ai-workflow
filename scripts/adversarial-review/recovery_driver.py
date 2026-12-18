@@ -104,6 +104,10 @@ TRANSITION_REQUESTS = {
                "requires_reservation": True},
     "revision": {"mechanism": "revise", "workflow": "central-ai-task.yml",
                  "mode": "revision"},
+    "handover": {"mechanism": "handover", "workflow": "reconcile-review.yml",
+                 "action": "handover", "on_clean": "bounded-completion"},
+    "completion": {"mechanism": "complete", "workflow": "reconcile-review.yml",
+                   "action": "completion"},
 }
 ACTIVE_RUN = liveness.ACTIVE_RUN
 REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
@@ -914,6 +918,17 @@ def dispatch_request(classification):
     elif template.get("requires_reservation"):
         inputs.update({"expected_head": material["head"],
                        "expected_base": material["base"]})
+    elif template.get("mechanism") in ("handover", "complete"):
+        inputs.update({"expected_head": material["head"],
+                       "expected_base": material["base"],
+                       "episode": classification["episode"]["key"]})
+        if template.get("on_clean"):
+            # Arming a genuinely clean PR is refused by GitHub; the trusted
+            # handover then terminates in bounded completion (#477) rather
+            # than retrying the arming forever.
+            inputs["on_clean"] = template["on_clean"]
+        if classification["class"] == "handover":
+            inputs["arm_native_auto_merge"] = True
     return {"episode": classification["episode"]["key"],
             "class": classification["class"],
             "transition": classification["transition"],
@@ -921,6 +936,55 @@ def dispatch_request(classification):
             "workflow": template["workflow"],
             "requires_reservation": bool(template.get("requires_reservation")),
             "inputs": inputs}
+
+
+def terminal_decision(classification, comments, p):
+    """The one terminal outcome this classification asks for.
+
+    Handover may arm native auto-merge while policy is pending and terminates
+    in bounded completion when the PR is already clean. A hold or manual
+    acceptance never hands over; if such a PR is armed, the decision requires
+    disarm first so GitHub cannot merge past the owner gate. A genuine
+    escalation carries exactly one named owner decision.
+    """
+    kind = classification.get("class")
+    armed = _armed_record(comments, p)
+    if kind == "handover":
+        request = dispatch_request(classification)
+        return {"outcome": "handover", "request": request,
+                "arms": bool((request or {}).get("inputs", {}).get("arm_native_auto_merge")),
+                "on_clean": "bounded-completion", "disarm_required": False,
+                "owner_decision": "", "record_key": classification["episode"]["key"]}
+    if kind == "clean-completion":
+        return {"outcome": "completion", "request": dispatch_request(classification),
+                "arms": False, "on_clean": "", "disarm_required": False,
+                "owner_decision": "", "record_key": classification["episode"]["key"]}
+    if kind == "escalated":
+        return {"outcome": "escalated", "request": None, "arms": False,
+                "on_clean": "", "disarm_required": False,
+                "owner_decision": classification.get("owner_decision") or
+                "Decide whether to retry, decompose or accept this work manually.",
+                "record_key": classification["episode"]["key"],
+                "body": episode_body(classification, ["initial"], outcome="escalated")}
+    if kind == "held":
+        hold = classification.get("hold") or ""
+        manual = "manual" in hold.lower()
+        return {"outcome": "held", "request": (
+                    {"mechanism": "handover", "workflow": "reconcile-review.yml",
+                     "action": "disarm", "inputs": {"pr_number": str(p["number"]),
+                                                    "expected_head": p["head"]["sha"],
+                                                    "expected_base": p["base"]["sha"]}}
+                    if armed and manual else None),
+                "arms": False, "on_clean": "",
+                "disarm_required": bool(armed and manual),
+                "owner_decision": "", "record_key": classification["episode"]["key"]}
+    if kind == "completed":
+        return {"outcome": "completed", "request": None, "arms": False,
+                "on_clean": "", "disarm_required": False, "owner_decision": "",
+                "record_key": classification["episode"]["key"]}
+    return {"outcome": "none", "request": None, "arms": False, "on_clean": "",
+            "disarm_required": False, "owner_decision": "",
+            "record_key": classification["episode"]["key"]}
 
 
 def execute_episode(pr, classification, decision, read_comments, write, dispatch):

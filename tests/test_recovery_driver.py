@@ -670,5 +670,80 @@ class TransitionDispatch(unittest.TestCase):
             classification, [], pull)["action"], "skip")
 
 
+class TerminalOutcomes(unittest.TestCase):
+    """Handover, clean completion and genuine escalation (#481)."""
+
+    def classify(self, pull, rows, statuses=None):
+        pull = pull if statuses is None else {**pull, "statuses": statuses}
+        return driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+
+    def test_handover_arms_while_policy_pending_and_terminates_on_clean(self):
+        rows = [passing_claim()]
+        row = self.classify(pr(draft=True), rows, statuses=[status("pending")])
+        self.assertEqual(row["class"], "handover")
+        terminal = driver.terminal_decision(row, rows, pr())
+        self.assertEqual(terminal["outcome"], "handover")
+        self.assertTrue(terminal["arms"])
+        self.assertEqual(terminal["on_clean"], "bounded-completion")
+        self.assertEqual(terminal["request"]["workflow"], "reconcile-review.yml")
+        self.assertEqual(terminal["request"]["inputs"]["on_clean"], "bounded-completion")
+
+    def test_already_clean_pr_requests_bounded_completion(self):
+        rows = [passing_claim(), comment(
+            f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
+            f"policy=pass review=pass manual=0 claim=80 -->", 950)]
+        pull = pr(auto_merge={"enabled_by": "armer"})
+        row = self.classify(pull, rows)
+        self.assertEqual(row["class"], "clean-completion")
+        terminal = driver.terminal_decision(row, rows, pull)
+        self.assertEqual(terminal["outcome"], "completion")
+        self.assertEqual(terminal["request"]["inputs"]["pr_number"], "42")
+        self.assertFalse(terminal["arms"])
+
+    def test_genuine_escalation_names_one_decision_and_records_once(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("owner_clarification_required",
+                                      "Choose whether offline mode is in scope"),))]
+        pull = pr()
+        row = self.classify(pull, rows)
+        self.assertEqual(row["class"], "escalated")
+        terminal = driver.terminal_decision(row, rows, pull)
+        self.assertEqual(terminal["outcome"], "escalated")
+        self.assertIn("Choose whether offline mode is in scope", terminal["owner_decision"])
+        marker = comment(terminal["body"], 1000)
+        self.assertEqual(len(driver.episode_records([marker], pull)), 1)
+
+    def test_holds_and_manual_acceptance_never_bypass_the_owner_gate(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("manual_required", "Owner must listen and approve"),),
+                           verdict="pass")]
+        armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
+                        f"base_ref=main policy=pass review=pass manual=0 claim=80 -->", 950)
+        pull = pr(auto_merge={"enabled_by": "armer"})
+        held = self.classify(pull, rows + [armed])
+        self.assertEqual(held["class"], "held")
+        terminal = driver.terminal_decision(held, rows + [armed], pull)
+        self.assertEqual(terminal["outcome"], "held")
+        self.assertTrue(terminal["disarm_required"])
+        self.assertEqual(terminal["request"]["action"], "disarm")
+        self.assertFalse(terminal["arms"])
+        unarmed = driver.terminal_decision(held, rows, pull)
+        self.assertFalse(unarmed["disarm_required"])
+        self.assertIsNone(unarmed["request"])
+        merge_hold = self.classify(pr(labels=("ai-no-merge",)), [])
+        terminal = driver.terminal_decision(merge_hold, [], pull)
+        self.assertEqual(terminal["outcome"], "held")
+        self.assertIsNone(terminal["request"])
+
+    def test_closed_pr_is_terminal_without_an_episode(self):
+        row = self.classify({**pr(), "state": "closed"}, [])
+        self.assertEqual(row["class"], "completed")
+        terminal = driver.terminal_decision(row, [], pr())
+        self.assertEqual(terminal["outcome"], "completed")
+        self.assertEqual(driver.episode_decision(row, [], pr())["action"], "skip")
+
+
 if __name__ == "__main__":
     unittest.main()
