@@ -370,6 +370,21 @@ class InvalidationTests(unittest.TestCase):
         # that was armed, including a push from an untrusted actor.
         self.assertEqual(auto_merge.invalidation(armed(), current(head=OTHER)), "head-changed")
 
+    def test_explicit_disarm_command_removes_an_armed_request(self):
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "native", side_effect=[
+                    {"autoMergeRequest": {"mergeMethod": "SQUASH"}, "id": "NODE"},
+                    {"autoMergeRequest": None}]), \
+                patch.object(auto_merge, "app_api", return_value={}) as api:
+            auto_merge.disarm_live()
+            self.assertIn("id=NODE", api.call_args.args)
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "native",
+                             return_value={"autoMergeRequest": None}), \
+                patch.object(auto_merge, "disarm") as disarm:
+            auto_merge.disarm_live()
+            disarm.assert_not_called()
+
     def test_hold_after_arm_and_draft_after_arm_disarm_live(self):
         for change in ({"hold": True}, {"draft": True}, {"owner_draft_hold": True}):
             with self.subTest(change=change), patch.dict(os.environ, ENV), \
