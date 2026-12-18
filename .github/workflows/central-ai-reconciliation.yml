@@ -1,19 +1,52 @@
-name: Reconcile Central AI reviews
+name: Central AI reconciliation sweep
 
-# Self-hosted missed-event recovery for Central's own AI pull requests (#237).
-# Installed alongside central-ai-review.yml; both must track the same central
-# main revision.
+# One scheduled reconciliation loop for Central's self-maintenance (#420).
+#
+# Normal advancement is event driven: a reliable native event (workflow
+# completion, issue or label change, default-branch push) wakes the owning
+# handler immediately. The hourly schedule is missed-event recovery only and
+# owns every remaining obligation type:
+#
+#   obligations  - the single obligation view (read-only watchdog audit)
+#   scheduler    - issue admission and one bounded dispatch
+#   synchronize  - base synchronisation and conflict handoff
+#   reconcile    - review routing, statuses, handover and auto-merge arming
+#   recover      - bounded recovery for actionable obligations
+#   observe      - independent heartbeat check of this sweep
+#
+# Overlaps, the before/after obligation mapping and the exception-register
+# rule for any new loop are recorded in docs/reconciliation-sweep.md.
 on:
+  schedule:
+    # Missed-event recovery for every obligation type; see docs/reconciliation-sweep.md.
+    - cron: '17 * * * *'
   workflow_run:
-    # Mandatory CI workflow display names, plus the AI task caller whose
-    # close-episode run must wake reconciliation.
-    workflows: [OpenCode AI task tests, Adversarial review regression tests, Central AI task]
+    # Delivery workflows whose completion can advance an obligation.
+    workflows: [Central AI task, Central AI review, OpenCode AI task tests,
+                Adversarial review regression tests]
     types: [completed]
   push:
+    # GitHub delivers scheduled triggers in this repository only with long
+    # delays, so every default-branch change is also a bounded wake-up.
     branches: [main]
-  schedule:
-    - cron: '7 * * * *'
+  issues:
+    # Backlog changes are wake-ups: a new or reopened authorised issue, a hold
+    # released by a label change, or a closed dependency. The scheduler still
+    # revalidates live state and skips in-progress items.
+    types: [opened, labeled, reopened, closed]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report the scheduler decision without admitting or dispatching work
+        required: false
+        default: true
+        type: boolean
+      max_writes:
+        description: Maximum recovery writes (1-10)
+        default: '3'
+      dispatch_workflow:
+        description: Existing recovery workflow to request (optional)
+        default: ''
   # Required when the CI-remediation caller closes a green episode by calling
   # this workflow directly (GitHub emits no workflow_run for that dispatch).
   workflow_call:
@@ -24,12 +57,126 @@ on:
         required: true
 permissions: {}
 jobs:
+  # The single obligation view. Every handler below revalidates the live
+  # obligation it acts on; this read-only projection is the one report the
+  # sweep publishes for all obligation types, and the artifact the maintenance
+  # discovery workflow consumes.
+  obligations:
+    # A known-good tag dispatch is the scheduler-only recovery path: execute
+    # exactly what the pinned revision's scheduler needs, nothing else.
+    if: ${{ !startsWith(github.ref, 'refs/tags/known-good/') }}
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    uses: ./.github/workflows/delivery-watchdog.yml
+    with:
+      approved_base: main
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      # After consolidation both heartbeat roles resolve to this one workflow.
+      # The threshold covers a delayed hourly run instead of alerting every hour.
+      thresholds: '{"watchdog_heartbeat_seconds": 5400, "reconciler_heartbeat_seconds": 5400}'
+      watchdog_workflow: central-ai-reconciliation.yml
+      reconciler_workflow: central-ai-reconciliation.yml
+
+  # issue obligations: select, claim and dispatch at most one authorised item.
+  scheduler:
+    if: >-
+      github.event_name != 'workflow_call' &&
+      (github.event_name != 'workflow_run' ||
+       contains(fromJSON('["Central AI task", "Central AI review"]'), github.event.workflow_run.name)) &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/known-good/'))) &&
+      (github.event_name == 'workflow_dispatch' || vars.CENTRAL_MAINTENANCE_ENABLED == 'true')
+    concurrency:
+      group: central-ai-scheduler
+      cancel-in-progress: false
+      queue: single
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Check out trusted Central automation
+        uses: actions/checkout@v7
+        with:
+          # The executed revision, not the default branch: a known-good
+          # recovery run must execute the pinned tag's scheduler, never main's.
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify the known-good execution ref
+        if: startsWith(github.ref, 'refs/tags/known-good/')
+        env:
+          PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::unexpected execution SHA"
+            exit 1
+          }
+          [ "${GITHUB_SHA}" = "${PINNED_SHA}" ] || {
+            echo "::error::known-good tag commit does not match CENTRAL_KNOWN_GOOD_SHA"
+            exit 1
+          }
+      - name: Select and admit the next authorised item
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORISED_USER: r0w4n
+          # Read from the vars context: the REST variable endpoint is not
+          # readable with the workflow token, which made the owner-set limit
+          # silently ineffective.
+          CENTRAL_MAX_CONCURRENT_ADMISSIONS: ${{ vars.CENTRAL_MAX_CONCURRENT_ADMISSIONS }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = true ]; then
+            python3 scripts/central-maintenance/scheduler.py run --markdown | tee -a "${GITHUB_STEP_SUMMARY}"
+          else
+            python3 scripts/central-maintenance/scheduler.py run --markdown --apply \
+              --run-id "${RUN_ID}" --run-url "${RUN_URL}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          fi
+
+  # pr/base obligations: synchronise an eligible branch or hand off a conflict.
+  synchronize:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      contains(fromJSON('["schedule", "push", "workflow_run", "workflow_dispatch"]'), github.event_name)
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+    uses: ./.github/workflows/sync-ready-prs.yml
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      caller_workflow: central-ai-task.yml
+      # ACK-D (#366): no continuous branch updates; conflicts still route.
+      continuous_update: false
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  # command, pr, ci and arm obligations: route reviews, publish statuses,
+  # retry handovers and reconcile native auto-merge arming.
   reconcile:
     if: >-
-      github.event_name != 'workflow_run' ||
-      github.event.workflow_run.name != 'Central AI task' ||
-      (github.event.workflow_run.event == 'workflow_dispatch' &&
-       startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #'))
+      !startsWith(github.ref, 'refs/tags/known-good/') &&
+      contains(fromJSON('["schedule", "push", "workflow_run", "workflow_dispatch", "workflow_call"]'), github.event_name) &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.name != 'Central AI review' &&
+        (github.event.workflow_run.name != 'Central AI task' ||
+         (github.event.workflow_run.event == 'workflow_dispatch' &&
+          startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #')))))
     permissions:
       contents: read
       pull-requests: write
@@ -52,3 +199,60 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  # Actionable obligations, after the view: bounded writes, revalidated live,
+  # routed to the existing mechanism per obligation type. It never merges.
+  recover:
+    needs: obligations
+    if: >-
+      !startsWith(github.ref, 'refs/tags/known-good/') &&
+      always() &&
+      (contains(fromJSON('["schedule", "push", "workflow_dispatch"]'), github.event_name) ||
+       (github.event_name == 'workflow_run' &&
+        contains(fromJSON('["Central AI task", "Central AI review"]'), github.event.workflow_run.name)))
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: write
+    uses: ./.github/workflows/delivery-watchdog-recovery.yml
+    with:
+      approved_base: main
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      thresholds: '{"watchdog_heartbeat_seconds": 5400, "reconciler_heartbeat_seconds": 5400}'
+      watchdog_workflow: central-ai-reconciliation.yml
+      reconciler_workflow: central-ai-reconciliation.yml
+      max_writes: ${{ fromJSON(inputs.max_writes || '3') }}
+      # Route each recovery mechanism to its own workflow: a bare name only
+      # covers the reconcile mechanism, which made implementation
+      # continuation fail with 'No dispatch workflow configured'.
+      dispatch_workflow: ${{ inputs.dispatch_workflow || 'implement=central-ai-task.yml,reconcile=central-ai-review.yml' }}
+
+  # Heartbeat obligation: runs on the schedule even when a handler failed, so a
+  # broken sweep is observed instead of silently stopping. A scheduler-level
+  # outage still needs the documented external monitor.
+  observe:
+    if: >-
+      !startsWith(github.ref, 'refs/tags/known-good/') &&
+      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+      pull-requests: read
+      statuses: read
+    uses: ./.github/workflows/delivery-watchdog-observer.yml
+    with:
+      approved_base: main
+      watchdog_workflow: central-ai-reconciliation.yml
+      reconciler_workflow: central-ai-reconciliation.yml
+      # Both heartbeats resolve to this workflow; keep both thresholds above
+      # the hourly sweep cadence.
+      watchdog_stale_seconds: 5400
+      reconciler_stale_seconds: 5400
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'

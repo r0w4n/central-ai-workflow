@@ -29,7 +29,7 @@ def node(number, title=None, body="Details", labels=("ai-task",), blocked=(),
 
 
 EVIDENCE_RUNS = {
-    111: {"name": "Central AI liveness", "conclusion": "success",
+    111: {"name": "Central AI reconciliation sweep", "conclusion": "success",
           "head_branch": "main", "created_at": "2026-12-14T11:00:00Z",
           "updated_at": "2026-12-14T11:05:00Z"},
     222: {"name": "Central AI maintenance discovery", "conclusion": "success",

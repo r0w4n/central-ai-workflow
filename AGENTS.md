@@ -105,6 +105,13 @@ which revalidates the exact head and base, independent review, mandatory checks,
 native protection and owner approval for any change to the maintenance trust
 boundary (see `docs/central-maintenance.md`).
 
+Reconciliation has one owner: `central-ai-reconciliation.yml` is the only
+scheduled workflow, its hourly sweep is missed-event recovery for every
+obligation type, and normal advancement is event driven. A new scheduled loop
+requires an exception-register entry in `docs/reconciliation-sweep.md`
+justifying why the sweep cannot own the obligation; otherwise add a handler to
+the sweep.
+
 The owner retains product and priority decisions, approval of trust-boundary
 changes, promotion of a known-good release, credential or repository-policy
 changes, and any explicit hold or veto (`ai-no-merge`, an assignee hold, or a

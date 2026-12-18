@@ -16,7 +16,7 @@ on:
     # unrelated completion resolves to no target. Never list this workflow.
     workflows: [OpenCode AI task tests, Adversarial review regression tests,
                 Central AI task, Central AI review, Central AI CI remediation,
-                Synchronize Central AI PRs]
+                Central AI reconciliation sweep]
     types: [requested, completed]
   pull_request_review:
     types: [submitted, dismissed]
