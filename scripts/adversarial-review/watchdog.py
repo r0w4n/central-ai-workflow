@@ -546,6 +546,7 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
             outcome = "failed: " + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
+                     "repository": row.get("repository"), "number": row.get("number"),
                      "result": outcome})
     return done
 
@@ -723,14 +724,11 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
 
 DRIVER_MAX_ACTIONS = 3
 # Where a fresh driver episode is routed. Review, handover and completion are
-# executed by the sweep's own handlers, so the targeted republish is the sweep;
-# remediation and revision have direct task-caller entry points.
+# owned by the sweep's own reconcile job (SWEEP_OWNED) and are never dispatched
+# from here; remediation and revision have direct task-caller entry points.
 DRIVER_ROUTES = {
     "remediate": "central-ai-task.yml",
     "revise": "central-ai-task.yml",
-    "review": "central-ai-reconciliation.yml",
-    "handover": "central-ai-reconciliation.yml",
-    "complete": "central-ai-reconciliation.yml",
 }
 
 
@@ -769,20 +767,35 @@ def driver_inputs(request):
     return {key: value for key, value in values.items() if value not in (None, "")}
 
 
+# Classes whose transition is executed by the sweep's own reconcile job (review
+# routing, handover retry, auto-merge arming and bounded completion). The driver
+# cannot name them in a dispatch, so it reports them without consuming an
+# episode: a later pass re-evaluates instead of losing the transition.
+SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
+
+
 def driver_plan(observation, now=None, policy_revision="", max_actions=DRIVER_MAX_ACTIONS):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
-    a repeated plan contains nothing already handled.
+    a repeated plan contains nothing already handled. Sweep-owned classes are
+    reported with ``action="sweep"`` and never consume an episode.
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
         review_mode=assessments.review_policy())
-    plan = []
+    plan, actions = [], 0
     for row in classifications:
         pull = next((p for p in observation.get("pull_requests") or []
                      if p.get("number") == row.get("number")), None)
         if pull is None or row["class"] not in recovery_driver.EPISODE_CLASSES:
+            continue
+        request = recovery_driver.dispatch_request(row)
+        if row["class"] in SWEEP_OWNED:
+            plan.append({"number": row["number"], "class": row["class"],
+                         "reason": row["reason"], "pull": pull,
+                         "owner_decision": "", "action": "sweep",
+                         "classification": row, "decision": None, "request": request})
             continue
         comments = pull.get("comments") or []
         decision = recovery_driver.episode_decision(row, comments, pull, now)
@@ -791,9 +804,11 @@ def driver_plan(observation, now=None, policy_revision="", max_actions=DRIVER_MA
         plan.append({"number": row["number"], "class": row["class"],
                      "reason": row["reason"], "pull": pull,
                      "owner_decision": row.get("owner_decision") or "",
+                     "action": "dispatch" if request else "escalate",
                      "classification": row, "decision": decision,
-                     "request": recovery_driver.dispatch_request(row)})
-        if len(plan) >= max_actions:
+                     "request": request})
+        actions += 1
+        if actions >= max_actions:
             break
     return plan
 
@@ -812,18 +827,34 @@ def driver_dispatch(request, routes, repository, base):
     return {"workflow": workflow, "inputs": inputs}
 
 
-def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None):
+def driver_budget(recovery_result, max_writes):
+    """Remaining driver actions and targets the liveness recovery acted on.
+
+    One pass has one write budget: a pull request that already received a
+    liveness action must not also receive a driver transition.
+    """
+    rows = list(recovery_result or ())
+    acted = {(row.get("repository"), row.get("number")) for row in rows
+             if row.get("number") is not None}
+    return max(int(max_writes) - len(rows), 0), acted
+
+
+def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
+               exclude=frozenset()):
     """Execute the driver inside this recovery pass.
 
     One bounded transition per fresh episode. The episode record is written
     before its dispatch, so a lost response consumes the attempt instead of
-    replaying it, and a duplicate sweep converges on a no-op.
+    replaying it, and a duplicate sweep converges on a no-op. ``exclude``
+    holds targets another handler already acted on in this pass.
     """
     repository = observation.get("repository") or ""
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
-    plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "", max_actions)
+    plan = [item for item in
+            driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "", max_actions)
+            if (repository, item["number"]) not in set(exclude)]
     results = []
     cache = {}
 
@@ -835,6 +866,10 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None):
 
     for item in plan:
         number = item["number"]
+        if item.get("action") == "sweep":
+            results.append({"number": number, "class": item["class"],
+                            "reason": item["reason"], "sweep_owned": True})
+            continue
 
         def write(body, number=number):
             review.gh(f"repos/{repository}/issues/{number}/comments",
@@ -860,7 +895,8 @@ def render_driver_markdown(results):
              "| PR | Class | Result |", "| --- | --- | --- |"]
     for row in results:
         result = row.get("result") or {}
-        detail = (f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
+        detail = ("reconcile handlers own the transition" if row.get("sweep_owned")
+                  else f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
                   else row.get("reason") or "no transition")
         lines.append(f"| #{row['number']} | `{row['class']}` | {detail} |")
     if not results:
@@ -976,9 +1012,10 @@ def main(argv=None):
         report["recovery_result"] = recover_live(
             report, args.dispatch_workflow, args.max_writes)
         if args.drive:
+            budget, acted = driver_budget(report["recovery_result"], args.max_writes)
             report["driver_result"] = drive_live(
                 observation, driver_routes(args.driver_routes),
-                min(args.max_writes, DRIVER_MAX_ACTIONS))
+                min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:

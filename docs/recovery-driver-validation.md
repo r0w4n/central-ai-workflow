@@ -18,21 +18,31 @@ exact run ids, head/base SHAs and before/after state.
 | Sweep | `central-ai-reconciliation.yml` (the only scheduled loop) |
 | Evidence issue | #466 (slices: #478-#482) |
 
+The driver dispatches only directly targetable transitions (remediation and
+revision). Review, handover and completion are reported to the sweep's own
+reconcile handlers without consuming an episode; a genuine escalation is
+recorded once with the named owner decision.
+
 ## Readiness survey (2026-12-18, read-only)
 
-| Repository | Central pin | `central-ai/ai-policy` required | Policy publisher enabled | Native auto-merge enabled (repository) | Required checks defined | Armer cutover flags |
+| Repository | Central pin | `central-ai/ai-policy` required | Policy publisher enabled | Native auto-merge enabled (repository) | Required checks defined | Armer / driver wiring |
 | --- | --- | --- | --- | --- | --- | --- |
-| `r0w4n/Rudiment` | all AI callers `@main` | no | no | yes | yes (5 native contexts) | unset |
-| `r0w4n/central-ai-workflow` | local callers, executes `job.workflow_sha` on `main` | yes (integration 15368) | yes (sweep + event caller) | yes | yes (3 native contexts) | `NATIVE_AUTO_MERGE_ENABLED=true`, `DIRECT_MERGE_EXECUTOR_DISABLED=true` |
-| `r0w4n/drum-converter` | all AI callers `@main` | no | no | yes | yes (2 native contexts) | unset |
+| `r0w4n/Rudiment` | all AI callers `@main` | no | no (publisher PR #471 opened after this survey) | yes | yes (5 native contexts) | `native_auto_merge` not passed; `drive` not enabled |
+| `r0w4n/central-ai-workflow` | local callers, executes `job.workflow_sha` on `main` | yes (integration 15368) | yes (sweep + event caller) | yes | yes (3 native contexts) | armer and driver enabled by the sweep |
+| `r0w4n/drum-converter` | all AI callers `@main` | no | no | yes | yes (2 native contexts) | `native_auto_merge` not passed; `drive` not enabled |
 
 Gaps that prevent an unattended terminal outcome in the two consumers:
 
 1. no `central-ai/ai-policy` publisher is enabled, so the armer refuses on a
    missing policy context even when it runs;
-2. the native-auto-merge armer input is not passed by their reconciliation
-   callers, and both cutover flags are unset;
-3. neither ruleset requires the AI-policy context.
+2. their reconciliation callers do not pass `native_auto_merge`, so no arming
+   pass exists. Per #484 no `NATIVE_AUTO_MERGE_ENABLED` or
+   `DIRECT_MERGE_EXECUTOR_DISABLED` variable is required and none should be
+   created - the armer is wired through the caller input instead;
+3. neither ruleset requires the AI-policy context;
+4. the recovery driver is itself opt-in (`drive: true`): a consumer's recovery
+   caller that does not enable it runs no driver downstream, regardless of the
+   other rows.
 
 These are recorded, not changed by this slice: consumer settings are owner
 decisions. Until they are resolved (or accepted as limitations), hosted
