@@ -53,7 +53,7 @@ consumer in [onboarding.md](onboarding.md), with Central-specific filenames:
 | `central-ai-task.yml` | `opencode-ai-task.yml` | Issue implementation, PR revision and CI remediation |
 | `central-ai-review.yml` | `bounded-review.yml` (+ advisory `adversarial-review.yml`) | Bounded independent review and revision chain |
 | `central-ai-reconciliation.yml` | `reconcile-review.yml`, `sync-ready-prs.yml`, `delivery-watchdog.yml`, `delivery-watchdog-observer.yml`, `delivery-watchdog-recovery.yml` plus `scripts/central-maintenance/{schedule,admission,scheduler}.py` | The single reconciliation sweep: obligation view, backlog admission, base synchronisation, review reconciliation, bounded recovery and heartbeat observer |
-| `central-ai-policy.yml` | `reconcile-review.yml` | Event-driven exact-head `central-ai/ai-policy` publication |
+| `central-ai-policy.yml` | `ai-policy.yml` | Event-driven exact-head `central-ai/ai-policy` publication |
 | `central-ai-ci-remediation.yml` | `ci-remediation.yml`, `opencode-ai-task.yml`, `reconcile-review.yml` | CI-failure routing and green-episode closure |
 
 The callers deliberately use different filenames from the reusable workflows

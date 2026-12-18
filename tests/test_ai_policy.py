@@ -305,6 +305,51 @@ class PublicationTests(Base):
         self.assertEqual(self.targets(
             rows, "workflow_run", {"workflow_run": {"head_sha": "0" * 40}}), [])
 
+    def test_a_targeted_dispatch_publication_scopes_to_its_pull_request(self):
+        rows = [PR, {**PR, "number": 43}]
+        self.assertEqual([item["pr"] for item in self.targets(
+            rows, "workflow_dispatch",
+            {"inputs": {"pr_number": "43", "requeue_depth": "1"}})], [43])
+        self.assertEqual(self.targets(
+            rows, "workflow_dispatch", {"inputs": {"pr_number": "nope"}}), [])
+        # No pull request input is the full sweep.
+        self.assertEqual(len(self.targets(rows, "workflow_dispatch", {"inputs": {}})), 2)
+
+    def test_requeue_dispatches_once_only_for_a_moved_unpublished_head(self):
+        moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status.review, "api",
+                          return_value={"default_branch": "main"}), \
+             patch.object(policy_status.review, "gh") as gh, \
+             patch.dict(os.environ, {"CALLER_WORKFLOW": "central-ai-policy.yml"}):
+            self.assertTrue(policy_status.requeue("0", HEAD))
+        self.assertIn("/actions/workflows/central-ai-policy.yml/dispatches",
+                      gh.call_args.args[0])
+        self.assertIn("inputs[pr_number]=42", gh.call_args.args)
+        self.assertIn("inputs[requeue_depth]=1", gh.call_args.args)
+        # One hop only: a requeued run never dispatches again.
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertFalse(policy_status.requeue("1", HEAD))
+            gh.assert_not_called()
+        # A head that already has a trusted status is not requeued.
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status, "trusted_status", return_value={"state": "pending"}), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertFalse(policy_status.requeue("0", HEAD))
+            gh.assert_not_called()
+        # An unchanged head, or a sweep with no expected head, does nothing.
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertFalse(policy_status.requeue("0", HEAD))
+            gh.assert_not_called()
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertFalse(policy_status.requeue("0", ""))
+            gh.assert_not_called()
+
     def test_publication_is_bound_to_the_discovered_head(self):
         # A head moved between discovery and job start must not publish its
         # new decision under the old head's concurrency key.
@@ -409,6 +454,16 @@ class ShadowWiringTests(unittest.TestCase):
         self.assertIn("if: inputs.publish_ai_policy_shadow", discover)
         self.assertIn("policy_status.py targets", discover)
 
+    def test_reusable_publishers_do_not_compare_the_caller_revision(self):
+        # github.workflow_sha is the caller's workflow revision. Downstream
+        # that is the consumer's own SHA, never Central's, so comparing it
+        # would fail every consumer publication. CENTRAL_SHA
+        # (job.workflow_sha) is the trusted revision and the checkout is
+        # asserted against it.
+        policy = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        for text in (self.reusable, policy):
+            self.assertNotIn("GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}", text)
+
     def test_central_enables_the_shadow_but_it_stays_advisory(self):
         self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
 
@@ -427,25 +482,60 @@ class ShadowWiringTests(unittest.TestCase):
         self.assertIn("EXPECTED_HEAD: ${{ matrix.item.head }}", shadow)
 
     def test_policy_caller_cannot_reach_review_reconciliation(self):
-        self.assertIn("      reconcile_reviews: false\n", self.policy_caller)
+        # The event caller reaches only the dedicated policy reusable, so it
+        # cannot duplicate review or stale-status reconciliation.
+        self.assertIn("uses: ./.github/workflows/ai-policy.yml", self.policy_caller)
+        self.assertNotIn("reconcile-review.yml", self.policy_caller)
+        # The recovery sweep keeps its opt-in and event gating in the
+        # reconciliation caller.
+        self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
         for name in ("discover_status", "reconcile"):
             self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
-        # The reconciliation caller preserves the default behaviour.
-        self.assertNotIn("reconcile_reviews:", self.caller)
 
     def test_event_caller_is_prompt_and_never_checks_out_the_head(self):
-        for trigger in ("workflow_run:", "pull_request_review:",
+        for trigger in ("pull_request_target:", "workflow_run:", "pull_request_review:",
                         "issue_comment:", "issues:", "push:", "workflow_dispatch:"):
             self.assertIn(trigger, self.policy_caller)
-        # The banned candidate-context triggers must stay absent.
+        for action in ("opened", "synchronize", "reopened", "ready_for_review"):
+            self.assertIn(action, self.policy_caller)
+        # pull_request_target runs base-branch code; pull_request would run the
+        # candidate's workflow file and stays banned.
         self.assertNotIn("  pull_request:\n", self.policy_caller)
-        self.assertNotIn("  pull_request_target:\n", self.policy_caller)
-        self.assertIn("uses: ./.github/workflows/reconcile-review.yml", self.policy_caller)
+        self.assertIn("uses: ./.github/workflows/ai-policy.yml", self.policy_caller)
         # Base-branch code only: no step and no checkout runs candidate content.
         self.assertNotIn("actions/checkout", self.policy_caller)
         self.assertNotIn("github.event.pull_request.head.sha", self.policy_caller)
         self.assertIn("statuses: write", self.policy_caller)
         self.assertNotIn("contents: write", self.policy_caller)
+
+    def test_policy_publication_has_its_own_lossless_concurrency_domain(self):
+        reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        publish = job(reusable, "publish")
+        self.assertIn("group: ai-policy-${{ github.repository }}-"
+                      "${{ matrix.item.pr }}-${{ matrix.item.head }}", publish)
+        self.assertIn("cancel-in-progress: false", publish)
+        self.assertIn("queue: max", publish)
+        # Separated from the full reconciliation's coalescing domain.
+        self.assertNotIn("review-reconcile-", reusable)
+
+    def test_a_targeted_requeue_is_bounded_and_authority_free(self):
+        reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        publish = job(reusable, "publish")
+        self.assertIn("policy_status.py requeue", publish)
+        self.assertIn("REQUEUE_DEPTH: ${{ github.event.inputs.requeue_depth || '0' }}", publish)
+        self.assertIn("CALLER_WORKFLOW: ${{ inputs.caller_workflow }}", publish)
+        self.assertIn("caller_workflow: central-ai-policy.yml", self.policy_caller)
+        # A failed requeue is visible, not a warning-only fallback to the sweep.
+        self.assertIn("::error::Targeted AI-policy requeue failed", publish)
+        self.assertNotIn("::warning::Targeted AI-policy requeue", publish)
+
+    def test_duplicate_wakeups_coalesce_per_target_without_replacement(self):
+        reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        self.assertIn("group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-"
+                      "${{ github.event.pull_request.number || github.event.issue.number || "
+                      "github.event.workflow_run.head_sha || 'sweep' }}", reusable)
+        self.assertIn("queue: single", reusable)
+        self.assertIn("cancel-in-progress: false", reusable)
 
 
 if __name__ == "__main__":
