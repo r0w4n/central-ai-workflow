@@ -233,6 +233,24 @@ def collect(limit=50, api=None, pages=None):
         if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
             row["conflict"] = True
         observed.append(row)
+    merged = []
+    try:
+        recent_merged = api(f"{endpoint}/pulls?state=closed&base={base}&sort=updated"
+                            f"&direction=desc&per_page={MERGED_LIMIT}") or []
+        for row in recent_merged[:MERGED_LIMIT]:
+            if not row.get("merged_at"):
+                continue
+            match = liveness.AI_BRANCH.fullmatch(((row.get("head") or {}).get("ref")) or "")
+            if not match:
+                continue
+            issue_number = int(match[1])
+            issue_row = api(f"{endpoint}/issues/{issue_number}")
+            merged.append({"number": row.get("number"), "issue": issue_number,
+                           "issue_state": issue_row.get("state"),
+                           "merged_at": row.get("merged_at"),
+                           "html_url": row.get("html_url")})
+    except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("merged pull request linkage unavailable")
     issues = []
     try:
         issues = [issue for issue in flatten_pages(pages(
@@ -258,6 +276,7 @@ def collect(limit=50, api=None, pages=None):
             "policy_context": os.environ.get("AI_POLICY_CHECK_CONTEXT", liveness.POLICY_CONTEXT),
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
             "recent_runs": recent_runs, "settings": settings,
+            "merged_pull_requests": merged,
             "heartbeat": heartbeat, "unknowns": unknowns}
 
 
@@ -267,6 +286,7 @@ WRITE_CAP = 3
 # runs. Anything beyond these bounds is recorded as unknown, never as healthy.
 HEARTBEAT_PAGE_SIZE = 1
 RULESET_LIMIT = 5
+MERGED_LIMIT = 5
 RUN_PAGE_SIZE = 100
 LINKED_RUN_LIMIT = 20
 JOB_DETAIL_LIMIT = 10

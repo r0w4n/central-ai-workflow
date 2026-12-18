@@ -1219,6 +1219,19 @@ def advisories(observation, now, thresholds):
                     f"Post-merge run {name} concluded {run.get('conclusion')}", [url]),
             "Automation: fix forward on main or revert through the protected path.",
             evidence=[url], detail="post-merge-main-failure"))
+    for row in observation.get("merged_pull_requests") or []:
+        if not isinstance(row, dict) or row.get("issue_state") != "open":
+            continue
+        number = row.get("number") or 0
+        at = parse_time(row.get("merged_at")) or now
+        url = row.get("html_url") or ""
+        rows.append(obligation(
+            f"merge:{repository}:{number}", "advisory", repository, number, "stalled",
+            now, at, at,
+            blocker("deterministic",
+                    f"Merged pull request #{number} left issue #{row.get('issue')} open", [url]),
+            "Automation: close the delivery issue through the verified closure path.",
+            evidence=[url], detail="merged-but-issue-not-closed"))
     settings = observation.get("settings") or {}
     if settings.get("allow_auto_merge") is False:
         rows.append(obligation(

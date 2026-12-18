@@ -57,13 +57,14 @@ def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabo
 
 
 def observation(prs=(), issues=(), heartbeat=None, unknowns=(), recent_runs=(),
-                settings=None):
+                settings=None, merged_pull_requests=()):
     return {"repository": REPO, "owner": "r0w4n",
             "automation_author": "central-ai-publisher[bot]",
             "approved_base": "main", "base_tip": BASE_TIP, "required_checks": ["browser"],
             "now": at(0), "pull_requests": list(prs), "issues": list(issues),
             "recent_runs": list(recent_runs),
             "settings": {} if settings is None else settings,
+            "merged_pull_requests": list(merged_pull_requests),
             "heartbeat": ({"watchdog_last_success": at(5), "reconciler_last_success": at(5)}
                           if heartbeat is None else heartbeat),
             "unknowns": list(unknowns)}
@@ -472,6 +473,9 @@ class Collector(unittest.TestCase):
                     comments=[command(minutes_ago=10)], created=20, updated=10)]
 
         def api(endpoint):
+            if "/pulls?state=closed" in endpoint:
+                return [{"number": 99, "merged_at": at(30), "html_url": "u",
+                         "head": {"ref": "ai/issue-362"}}]
             if endpoint == "repos/r0w4n/Rudiment":
                 return {"allow_auto_merge": True}
             if endpoint.endswith("/rulesets?per_page=100"):
@@ -518,6 +522,7 @@ class Collector(unittest.TestCase):
             observed = watchdog.collect(api=api, pages=pages, limit=10)
         self.assertEqual(observed["repository"], REPO)
         self.assertEqual(observed["base_tip"], BASE_TIP)
+        self.assertEqual(observed["merged_pull_requests"][0]["issue_state"], "open")
         self.assertEqual(observed["settings"],
                          {"allow_auto_merge": True, "bypass_actors": []})
         self.assertEqual(observed["issues"][0]["number"], 43)
@@ -1438,6 +1443,20 @@ class ArmingObligations(unittest.TestCase):
             f"arm:{REPO}:260:policy"]["detail"], "policy-stale")
         p["statuses"][0]["state"] = "success"
         self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+
+
+class MergedClosureAdvisories(unittest.TestCase):
+    """A merged AI PR whose delivery issue is still open is visible, then clears."""
+
+    def merged(self, state):
+        return {"number": 99, "issue": 86, "issue_state": state,
+                "merged_at": at(30), "html_url": "u"}
+
+    def test_merged_pr_with_open_issue_is_an_advisory_and_clears(self):
+        report = liveness.audit(observation(merged_pull_requests=[self.merged("open")]))
+        self.assertEqual(report["advisories"][0]["detail"], "merged-but-issue-not-closed")
+        self.assertEqual(liveness.audit(observation(
+            merged_pull_requests=[self.merged("closed")]))["advisories"], [])
 
 
 class SettingsAdvisories(unittest.TestCase):
