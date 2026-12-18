@@ -368,6 +368,15 @@ class MergeGateTests(unittest.TestCase):
                 merge.patch_issue_closed("repos/r0w4n/example/issues/3")
             api.assert_not_called()
 
+    def test_cutover_flag_retires_the_direct_executor(self):
+        # The flag must disable this executor, not just permit native arming.
+        with patch.dict(os.environ, {"DIRECT_MERGE_EXECUTOR_DISABLED": "true"}), \
+                patch.object(merge.policy, "pr") as pull:
+            with self.assertRaises(merge.MergeDeclined) as caught:
+                merge.merge_candidate()
+            self.assertEqual(caught.exception.reason, "executor-disabled")
+            pull.assert_not_called()
+
     def test_expected_policy_states_are_structured_declines(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
