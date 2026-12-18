@@ -695,7 +695,37 @@ class TransitionDispatch(unittest.TestCase):
         _, fourth = record(3)
         self.assertEqual(fourth["action"], "no-op")
 
-    def test_failed_dispatch_is_recorded_and_retries_within_cap(self):
+    def test_rejected_dispatch_is_recorded_and_retries_within_cap(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise ValueError("caller rejected the inputs")
+
+        result = driver.execute_episode(pull, classification, decision,
+                                        read, write, dispatch)
+        self.assertEqual(result["reason"], "dispatch-rejected")
+        # The reservation and the definite rejection are both durable: the
+        # episode is not absorbed and the bounded retry may spend its next
+        # attempt.
+        self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
+                         ["dispatched", "failed"])
+        retry = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+
+    def test_ambiguous_transport_failure_is_not_replayed(self):
         pull, rows, seen = rudiment_446()
         classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
         decision = driver.episode_decision(classification, rows, pull)
@@ -714,14 +744,14 @@ class TransitionDispatch(unittest.TestCase):
 
         with self.assertRaises(OSError):
             driver.execute_episode(pull, classification, decision, read, write, dispatch)
-        # The reservation and the failure are both durable: the episode is not
-        # absorbed, and the bounded retry may spend its next attempt.
+        # A transport error is ambiguous: the dispatched reservation stands, so
+        # the sweep never creates a second worker.
         self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
-                         ["dispatched", "failed"])
-        retry = driver.episode_decision(
+                         ["dispatched"])
+        replay = driver.episode_decision(
             driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
             rows + store, pull)
-        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+        self.assertEqual(replay["action"], "no-op")
 
     def test_failed_dispatch_retries_within_cap(self):
         pull, rows, seen = rudiment_446()
@@ -1094,8 +1124,8 @@ class SweepIntegration(unittest.TestCase):
             watchdog.driver_dispatch(
                 {"mechanism": "remediate", "transition": "conflict",
                  "workflow": "central-ai-task.yml",
-                 "inputs": {"pr_number": "352", "expected_head": HEAD,
-                            "expected_base": BASE}},
+                 "inputs": {"pr_number": "352", "conflict_head": HEAD,
+                            "conflict_base": BASE}},
                 routes, REPO, "main")
         self.assertIn("inputs[remediation_event]=checks-failed", gh.call_args.args)
         self.assertIn("inputs[conflict_head]=" + HEAD, gh.call_args.args)

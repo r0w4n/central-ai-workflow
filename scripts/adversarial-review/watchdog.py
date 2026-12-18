@@ -756,8 +756,8 @@ def driver_inputs(request):
         values = {"task_mode": "remediation", "pr_number": raw.get("pr_number"),
                   "remediation_event": "checks-failed", "dry_run": "false"}
         if request.get("transition") == "conflict":
-            values["conflict_head"] = raw.get("expected_head")
-            values["conflict_base"] = raw.get("expected_base")
+            values["conflict_head"] = raw.get("conflict_head")
+            values["conflict_base"] = raw.get("conflict_base")
     elif mechanism == "revise":
         values = {"task_mode": "revision", "pr_number": raw.get("pr_number"),
                   "dry_run": "false"}
