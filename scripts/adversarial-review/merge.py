@@ -376,6 +376,12 @@ def complete_issue(p, number, commit, body_digest):
 def merge_candidate():
     if os.environ.get("AUTO_MERGE_ENABLED") != "true":
         raise MergeDeclined("auto-merge-disabled", "Auto-merge is not enabled")
+    if (os.environ.get("DIRECT_MERGE_EXECUTOR_DISABLED") or "").lower() == "true":
+        # The cutover flag must actually retire this executor, not merely
+        # permit native arming: otherwise both mechanisms stay live.
+        raise MergeDeclined(
+            "executor-disabled",
+            "The direct merge executor is disabled; native auto-merge owns delivery")
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
         raise MergeDeclined("rerun", "A rerun cannot auto-merge")
     p = policy.pr()
