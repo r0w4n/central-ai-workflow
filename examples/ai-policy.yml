@@ -43,3 +43,5 @@ jobs:
       approved_base: ${{ github.event.repository.default_branch }}
       required_checks: '["CI"]'
       publish_ai_policy_shadow: true
+      # Policy publication only; the reconciliation caller owns review recovery.
+      reconcile_reviews: false

@@ -369,12 +369,18 @@ def publish(sha, state, description, creator=None):
     return True
 
 
-def one(p):
+def one(p, expected_head=None):
     if not shadow_enabled():
         return None
     verify_source()
     if p.get("state") != "open" or p.get("merged"):
         # Discovery listed it while open; it closed before this matrix job.
+        return None
+    # The concurrency key is the discovered head: never publish a different
+    # head under it, or the newer head's own job races this one in parallel.
+    if expected_head and (p.get("head") or {}).get("sha") != expected_head:
+        print(f"PR #{p['number']}: live head is not the discovered head; "
+              "the newer head publishes its own decision")
         return None
     if os.environ.get("SHARED_AI_HEAD") == "true":
         print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
@@ -482,19 +488,36 @@ def targets():
         print(value)
 
 
-def fallback(message):
-    """Publish an explicit pending diagnostic instead of silent absence.
+def trusted_status(sha, creator=None):
+    """Latest status for this context written by the trusted creator."""
+    creator = creator or os.environ.get("AI_POLICY_STATUS_CREATOR", DEFAULT_STATUS_CREATOR)
+    rows = [r for page in review.pages(f"{review.repo()}/commits/{sha}/statuses?per_page=100")
+            for r in page]
+    return next((r for r in rows if r.get("context") == CONTEXT
+                 and (r.get("creator") or {}).get("login") == creator), None)
+
+
+def fallback(message, expected_head=None):
+    """Publish an explicit pending diagnostic only when nothing is published.
 
     Called only after publication failed every retry. A required context that
     is missing blocks a merge just like a pending one, but a missing context
-    gives the owner no evidence; this makes the failure explicit and the next
-    event can still publish a definitive result.
+    gives the owner no evidence. Never overwrite an existing trusted result (a
+    retry failure does not invalidate an earlier decision) and never write a
+    head this run was not keyed for.
     """
     p = review.pr()
+    head = (p.get("head") or {}).get("sha") or ""
     if p.get("state") != "open" or p.get("merged"):
         print("AI-policy fallback skipped: the pull request is no longer open")
         return False
-    head = (p.get("head") or {}).get("sha") or ""
+    if expected_head and head != expected_head:
+        print(f"AI-policy fallback skipped: head moved to {head}; "
+              "the newer head publishes its own decision")
+        return False
+    if trusted_status(head) is not None:
+        print("AI-policy fallback skipped: a trusted status already exists for this head")
+        return False
     publish(head, "pending", message[:140])
     print(f"::error::AI-policy publication failed; published a pending diagnostic "
           f"for {head}: {message}")
@@ -509,10 +532,11 @@ if __name__ == "__main__":
         elif command == "report":
             print(json.dumps(assess(review.pr()).__dict__, sort_keys=True))
         elif command == "publish":
-            one(review.pr())
+            one(review.pr(), os.environ.get("EXPECTED_HEAD") or None)
         elif command == "fallback":
             fallback(sys.argv[2] if len(sys.argv) > 2
-                     else "AI-policy evaluation failed; see the workflow run")
+                     else "AI-policy evaluation failed; see the workflow run",
+                     os.environ.get("EXPECTED_HEAD") or None)
         else:
             raise SystemExit(f"unknown command: {command}")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:

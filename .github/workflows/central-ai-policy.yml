@@ -51,3 +51,4 @@ jobs:
       required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
       # Only the AI-policy publisher: no review, arming or merge recovery.
       publish_ai_policy_shadow: true
+      reconcile_reviews: false

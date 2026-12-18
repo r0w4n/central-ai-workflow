@@ -305,6 +305,16 @@ class PublicationTests(Base):
         self.assertEqual(self.targets(
             rows, "workflow_run", {"workflow_run": {"head_sha": "0" * 40}}), [])
 
+    def test_publication_is_bound_to_the_discovered_head(self):
+        # A head moved between discovery and job start must not publish its
+        # new decision under the old head's concurrency key.
+        with patch.object(policy_status, "verify_source"), \
+             patch.object(policy_status, "assess") as assess, \
+             patch.object(policy_status, "publish") as publish:
+            self.assertIsNone(policy_status.one(PR, expected_head="0" * 40))
+            assess.assert_not_called()
+            publish.assert_not_called()
+
     def test_a_moved_head_is_not_overwritten_by_a_stale_event(self):
         moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
         with patch.object(policy_status, "verify_source"), \
@@ -313,16 +323,38 @@ class PublicationTests(Base):
             self.assertIsNone(policy_status.one(PR))
             publish.assert_not_called()
 
-    def test_fallback_publishes_an_explicit_pending_diagnostic(self):
+    def test_fallback_publishes_only_when_nothing_is_published(self):
         with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status", return_value=None), \
              patch.object(policy_status, "publish") as publish:
             self.assertTrue(policy_status.fallback("evaluation failed"))
             publish.assert_called_once_with(HEAD, "pending", "evaluation failed")
+        # A retry failure never overwrites an earlier trusted result.
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status",
+                          return_value={"state": "success"}), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertFalse(policy_status.fallback("evaluation failed"))
+            publish.assert_not_called()
+        # Never write a head this run was not keyed for.
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status") as trusted, \
+             patch.object(policy_status, "publish") as publish:
+            self.assertFalse(policy_status.fallback("evaluation failed",
+                                                    expected_head="0" * 40))
+            trusted.assert_not_called()
+            publish.assert_not_called()
         with patch.object(policy_status.review, "pr",
                           return_value={**PR, "state": "closed"}), \
              patch.object(policy_status, "publish") as publish:
             self.assertFalse(policy_status.fallback("evaluation failed"))
             publish.assert_not_called()
+
+    def test_fallback_ignores_an_untrusted_same_name_status(self):
+        untrusted = {"context": policy_status.CONTEXT, "state": "success",
+                     "creator": {"login": "attacker"}}
+        with patch.object(policy_status.review, "pages", return_value=[[untrusted]]):
+            self.assertIsNone(policy_status.trusted_status(HEAD))
 
     def test_ordinary_pr_sharing_an_ai_head_does_not_publish(self):
         with patch.dict(os.environ, {"SHARED_AI_HEAD": "true"}), \
@@ -392,6 +424,14 @@ class ShadowWiringTests(unittest.TestCase):
         shadow = job(self.reusable, "ai_policy_shadow")
         self.assertIn("policy_status.py fallback", shadow)
         self.assertIn("|| true", shadow)
+        self.assertIn("EXPECTED_HEAD: ${{ matrix.item.head }}", shadow)
+
+    def test_policy_caller_cannot_reach_review_reconciliation(self):
+        self.assertIn("      reconcile_reviews: false\n", self.policy_caller)
+        for name in ("discover_status", "reconcile"):
+            self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
+        # The reconciliation caller preserves the default behaviour.
+        self.assertNotIn("reconcile_reviews:", self.caller)
 
     def test_event_caller_is_prompt_and_never_checks_out_the_head(self):
         for trigger in ("workflow_run:", "pull_request_review:",

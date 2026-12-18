@@ -38,6 +38,10 @@ on:
         description: Reconcile native auto-merge arming for open AI pull requests
         type: boolean
         default: false
+      reconcile_reviews:
+        description: Run review and stale-status reconciliation in addition to policy publication
+        type: boolean
+        default: true
     secrets:
       APP_ID:
         required: false
@@ -50,9 +54,10 @@ permissions:
   actions: write
   checks: read
 concurrency:
-  # Scope coalescing to the event's exact target: a burst of events for
-  # different pull requests or heads must not cancel each other's pending run.
-  group: review-reconcile-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
+  # Scope coalescing to the event's exact target, prefixed by event kind so an
+  # issue and a pull request with the same number never share a group: a burst
+  # of events for different targets must not cancel each other's pending run.
+  group: review-reconcile-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
   cancel-in-progress: false
   # Every run rescans live PR state; older pending wake-ups for the same
   # target add no information.
@@ -244,10 +249,11 @@ jobs:
           pr-number: ${{ matrix.pr }}
   discover_status:
     if: >-
-      github.event_name == 'schedule' ||
+      inputs.reconcile_reviews &&
+      (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
       github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -363,6 +369,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ matrix.item.pr }}
+          EXPECTED_HEAD: ${{ matrix.item.head }}
           SHARED_AI_HEAD: ${{ matrix.item.shared_ai }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
@@ -460,10 +467,11 @@ jobs:
           python3 automation/scripts/adversarial-review/auto_merge.py arm
   reconcile:
     if: >-
-      github.event_name == 'schedule' ||
+      inputs.reconcile_reviews &&
+      (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' && github.event.action == 'completed') ||
       github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n')
+      (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:

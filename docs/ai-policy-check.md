@@ -47,7 +47,9 @@ Each publication job is keyed by repository, pull request and live head SHA
 (`ai-policy-<repo>-<pr>-<head>`), separate from the implementation/review
 writer queue. Superseding runs for other purposes cannot cancel it; runs for
 one head serialise so a stale event cannot overwrite a newer decision; a new
-head is a different key that must earn its own result. Duplicate events are
+head is a different key that must earn its own result. The job is bound to the
+discovered head: if the live head moved before the job started, it publishes
+nothing and the newer head's own event publishes itself. Duplicate events are
 idempotent: an identical latest trusted status is not republished.
 
 Results are definitive:
@@ -57,8 +59,9 @@ Results are definitive:
 - AI pull requests publish `pending` while evidence is incomplete, then
   `success`/`failure` from the exact-head decision;
 - unreadable evidence is `pending`/`failure`, never an absent context;
-- after every retry fails, an explicit `pending` diagnostic is published
-  instead of leaving the head silently unpublished.
+- after every retry fails, an explicit `pending` diagnostic is published for
+  the expected head only when no trusted status exists yet; an earlier
+  decision is never overwritten.
 
 Reconciliation (`central-ai-reconciliation.yml` calling `reconcile-review.yml`)
 remains the missed-event recovery sweep: it publishes for every open pull
@@ -168,7 +171,9 @@ surface. The reusable publication job is therefore gated by the opt-in input
 permissions it needs. `AI_POLICY_SHADOW=true` is a second guard: without it the
 publisher is a no-op. Central enables the opt-in from both its event caller
 (`central-ai-policy.yml`) and its reconciliation caller
-(`central-ai-reconciliation.yml`); other consumers keep the default off.
+(`central-ai-reconciliation.yml`); other consumers keep the default off. The
+event caller also sets `reconcile_reviews: false`, so it runs only the policy
+publisher and cannot duplicate review or stale-status reconciliation.
 
 The wiring followed the protected-change route: the exact workflow change was
 made by the authorised maintenance agent on protected `main`. Central's main
