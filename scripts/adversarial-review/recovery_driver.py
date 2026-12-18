@@ -108,7 +108,17 @@ TRANSITION_REQUESTS = {
     "revision": {"mechanism": "revise", "workflow": "central-ai-task.yml",
                  "entrypoint": "task:revision",
                  "inputs": {"task_mode": "revision", "dry_run": "false"}},
+    # The handover job readies the PR and then the arming step owns native
+    # auto-merge. On an already-clean PR GitHub refuses to arm, and
+    # auto_merge.arm terminates in bounded completion (#477) itself.
+    "handover": {"mechanism": "handover", "workflow": "reconcile-review.yml",
+                 "entrypoint": "handover.py recover",
+                 "followup": "auto_merge.py arm"},
+    "completion": {"mechanism": "complete", "workflow": "reconcile-review.yml",
+                   "entrypoint": "auto_merge.py arm"},
 }
+DISARM_REQUEST = {"mechanism": "handover", "workflow": "reconcile-review.yml",
+                  "entrypoint": "auto_merge.py disarm"}
 ACTIVE_RUN = liveness.ACTIVE_RUN
 REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
                             "published-pending-reconciliation"))
@@ -964,9 +974,9 @@ def dispatch_request(classification):
     """The single bounded mechanism request for this classification.
 
     Every request names a real workflow entrypoint and only inputs that
-    workflow declares. Slice 3 owns conflict, CI, review and revision; the
-    clarification is carried by the revision assessment already on the PR, not
-    by an invented dispatch input.
+    workflow declares (or the PR_NUMBER the reconciliation env supplies), plus
+    explicitly deferred inputs the caller adds after a trusted reservation. The
+    slice-5 caller enforces the episode record before any revision dispatch.
     """
     template = TRANSITION_REQUESTS.get(classification.get("transition"))
     if not template:
@@ -987,12 +997,93 @@ def dispatch_request(classification):
             "mechanism": template["mechanism"],
             "workflow": template["workflow"],
             "entrypoint": template["entrypoint"],
+            "followup": template.get("followup", ""),
+            # reconcile-review.yml supplies these through the step env, not
+            # workflow_dispatch inputs; the episode record is written before
+            # any revision dispatch.
+            "env": ["PR_NUMBER"] if template["workflow"] == "reconcile-review.yml" else [],
+            "episode_before_dispatch": True,
             "requires_reservation": bool(template.get("requires_reservation")),
             # Inputs the caller must add after its trusted reservation step.
             "deferred_inputs": ({"reservation_id":
                                  "minted from a durable reservation immediately before dispatch"}
                                 if template.get("requires_reservation") else {}),
             "inputs": inputs}
+
+
+def terminal_decision(classification, comments, p):
+    """The one terminal outcome this classification asks for.
+
+    Handover may arm native auto-merge while policy is pending and terminates
+    in bounded completion when the PR is already clean (auto_merge.arm owns
+    that fallback). Any held or escalated PR that is armed is disarmed first so
+    GitHub cannot merge past the owner gate. A genuine escalation carries
+    exactly one named owner decision, and its body is returned only until the
+    episode is recorded.
+    """
+    kind = classification.get("class")
+    key = classification["episode"]["key"]
+    # Live arming counts even when the durable marker is missing or pruned:
+    # a held or escalated PR must never stay armed on GitHub's side.
+    armed = _armed_record(comments, p) is not None or p.get("auto_merge") is not None
+    recorded = key in episode_ledger(comments, p)
+
+    def disarm():
+        return {**DISARM_REQUEST,
+                "inputs": {"pr_number": str(p["number"])}} if armed else None
+
+    if kind == "handover":
+        request = dispatch_request(classification)
+        return {"outcome": "handover", "request": request,
+                "on_clean": "bounded-completion", "disarm_required": False,
+                "owner_decision": "", "record_key": key, "recorded": recorded}
+    if kind == "clean-completion":
+        return {"outcome": "completion", "request": dispatch_request(classification),
+                "on_clean": "", "disarm_required": False,
+                "owner_decision": "", "record_key": key, "recorded": recorded}
+    if kind == "escalated":
+        return {"outcome": "escalated", "request": disarm(),
+                "on_clean": "", "disarm_required": bool(armed),
+                "owner_decision": classification.get("owner_decision") or
+                "Decide whether to retry, decompose or accept this work manually.",
+                "record_key": key, "recorded": recorded,
+                "body": None if recorded else episode_body(
+                    classification, ["initial"], outcome="escalated")}
+    if kind == "held":
+        return {"outcome": "held", "request": disarm(), "on_clean": "",
+                "disarm_required": bool(armed),
+                "owner_decision": "", "record_key": key, "recorded": recorded}
+    if kind == "completed":
+        return {"outcome": "completed", "request": None, "on_clean": "",
+                "disarm_required": False, "owner_decision": "",
+                "record_key": key, "recorded": recorded}
+    return {"outcome": "none", "request": None, "on_clean": "",
+            "disarm_required": False, "owner_decision": "",
+            "record_key": key, "recorded": recorded}
+
+
+def terminal_observation(observation, now=None, policy_revision="",
+                         review_mode=assessments.CONSUMER_POLICY):
+    """Terminal decision for every open AI PR in one observation.
+
+    Pure adapter for the slice-5 recovery pass: it classifies with the durable
+    ledger and returns one terminal outcome per PR. It performs no writes and
+    dispatches nothing.
+    """
+    now = now or liveness.parse_time(observation.get("now")) \
+        or datetime.now(timezone.utc)
+    rows = []
+    for pr in observation.get("pull_requests") or []:
+        if not pr.get("number") or not open_pr(pr) \
+                or not liveness.is_automation_pr(pr, observation):
+            continue
+        comments = pr.get("comments") or []
+        classification = classify_with_ledger(
+            pr, comments, observation, now, policy_revision=policy_revision,
+            review_mode=review_mode)
+        rows.append({"number": pr["number"], "class": classification["class"],
+                     **terminal_decision(classification, comments, pr)})
+    return rows
 
 
 def execute_episode(pr, classification, decision, read_comments, write, dispatch):

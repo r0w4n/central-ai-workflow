@@ -590,6 +590,22 @@ def disarm(p, current, reason):
     print(f"Disarmed native auto-merge for PR #{p['number']}: {reason}")
 
 
+def disarm_live():
+    """Explicit disarm for a held or escalated PR.
+
+    ``invalidate`` only disarms when a live invalidation reason exists. A hold
+    or escalation must never leave an armed request behind even when the PR
+    otherwise still looks eligible, so the recovery driver requests this
+    command directly before handing the PR to its owner.
+    """
+    p = review.pr()
+    current = native(p)
+    if current.get("autoMergeRequest"):
+        disarm(p, current, "recovery-hold")
+    else:
+        print(f"Native auto-merge is not armed for PR #{p['number']}")
+
+
 def invalidate():
     """Invalidate one armed PR from live state, repairing a missed event."""
     p = review.pr()
@@ -647,9 +663,10 @@ def closure():
 
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    entry = {"arm": arm, "invalidate": invalidate, "closure": closure}.get(command)
+    entry = {"arm": arm, "invalidate": invalidate, "closure": closure,
+             "disarm": disarm_live}.get(command)
     if entry is None:
-        print("usage: auto_merge.py arm|invalidate|closure", file=sys.stderr)
+        print("usage: auto_merge.py arm|invalidate|closure|disarm", file=sys.stderr)
         return 2
     try:
         entry()

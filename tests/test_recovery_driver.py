@@ -882,6 +882,158 @@ class TransitionDispatch(unittest.TestCase):
             lambda: read_comments(pull), lambda body: write(pull, body), dispatch)
         self.assertTrue(result["dispatched"])
         self.assertEqual(len(calls), 2)
+class TerminalOutcomes(unittest.TestCase):
+    """Handover, clean completion and genuine escalation (#481)."""
+
+    def classify(self, pull, rows, statuses=None):
+        pull = pull if statuses is None else {**pull, "statuses": statuses}
+        return driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+
+    def accepted(self):
+        """The assessment that validates the passing claim's handover record."""
+        return assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                          verdict="pass", chain_ready=True, cid=901)
+
+    def test_handover_arms_while_policy_pending_and_terminates_on_clean(self):
+        rows = [passing_claim(), self.accepted()]
+        row = self.classify(pr(draft=True), rows, statuses=[status("pending")])
+        self.assertEqual(row["class"], "handover")
+        terminal = driver.terminal_decision(row, rows, pr())
+        self.assertEqual(terminal["outcome"], "handover")
+        self.assertEqual(terminal["on_clean"], "bounded-completion")
+        self.assertEqual(terminal["request"]["workflow"], "reconcile-review.yml")
+        self.assertEqual(terminal["request"]["entrypoint"], "handover.py recover")
+        self.assertEqual(terminal["request"]["followup"], "auto_merge.py arm")
+
+    def test_already_clean_pr_requests_bounded_completion(self):
+        rows = [passing_claim(), self.accepted(), comment(
+            f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
+            f"policy=pass review=pass manual=0 claim=80 -->", 950)]
+        pull = pr(auto_merge={"enabled_by": "armer"})
+        row = self.classify(pull, rows)
+        self.assertEqual(row["class"], "clean-completion")
+        terminal = driver.terminal_decision(row, rows, pull)
+        self.assertEqual(terminal["outcome"], "completion")
+        self.assertEqual(terminal["request"]["inputs"]["pr_number"], "42")
+        self.assertEqual(terminal["request"]["entrypoint"], "auto_merge.py arm")
+
+    def test_genuine_escalation_names_one_decision_and_records_once(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("owner_clarification_required",
+                                      "Choose whether offline mode is in scope"),))]
+        pull = pr()
+        row = self.classify(pull, rows)
+        self.assertEqual(row["class"], "escalated")
+        terminal = driver.terminal_decision(row, rows, pull)
+        self.assertEqual(terminal["outcome"], "escalated")
+        self.assertIn("Choose whether offline mode is in scope", terminal["owner_decision"])
+        marker = comment(terminal["body"], 1000)
+        self.assertEqual(len(driver.episode_records([marker], pull)), 1)
+        # The second pass reports the terminal state without a duplicate body.
+        again = driver.terminal_decision(row, rows + [marker], pull)
+        self.assertTrue(again["recorded"])
+        self.assertIsNone(again["body"])
+
+    def test_any_armed_hold_or_escalation_disarms_before_handover(self):
+        armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
+                        f"base_ref=main policy=pass review=pass manual=0 claim=80 -->", 950)
+        pull = pr(auto_merge={"enabled_by": "armer"})
+        escalation = [review_claim(600),
+                      assessment(claim=600, cid=901,
+                                 statuses=(("owner_clarification_required",
+                                            "Choose the scope"),))]
+        for labels, rows in ((("ai-no-merge",), []), ((), escalation)):
+            row = self.classify(pr(labels=labels), rows + [armed])
+            terminal = driver.terminal_decision(row, rows + [armed], pull)
+            self.assertIn(terminal["outcome"], ("held", "escalated"))
+            self.assertTrue(terminal["disarm_required"])
+            self.assertEqual(terminal["request"]["entrypoint"], "auto_merge.py disarm")
+            # Live arming counts even when the durable marker is missing.
+            live = driver.terminal_decision(row, rows, pull)
+            self.assertTrue(live["disarm_required"])
+            self.assertEqual(live["request"]["entrypoint"], "auto_merge.py disarm")
+        manual = [review_claim(600),
+                  assessment(claim=600, cid=901,
+                             statuses=(("manual_required", "Owner must listen"),),
+                             verdict="pass")]
+        held = self.classify(pull, manual + [armed])
+        self.assertEqual(driver.terminal_decision(
+            held, manual + [armed], pull)["request"]["entrypoint"], "auto_merge.py disarm")
+        unarmed = driver.terminal_decision(held, manual, pr())
+        self.assertFalse(unarmed["disarm_required"])
+        self.assertIsNone(unarmed["request"])
+
+    def test_requests_pin_real_mechanism_inputs(self):
+        root = Path(__file__).resolve().parents[1]
+        workflows = {name: (root / ".github/workflows" / name).read_text()
+                     for name in ("central-ai-task.yml", "central-ai-review.yml",
+                                  "reconcile-review.yml")}
+        declared = {name: workflow_inputs(workflows[name])
+                    for name in ("central-ai-task.yml", "central-ai-review.yml")}
+        armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
+                        f"base_ref=main policy=pass review=pass manual=0 claim=80 -->", 950)
+
+        def fixture(value):
+            pull, rows, seen = value
+            return driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+
+        cases = {
+            "ci": fixture(rudiment_466()),
+            "conflict": fixture(rudiment_352(clarification=True)),
+            "review": fixture(rudiment_446()),
+            "revision": self.classify(pr(), [review_claim(600),
+                                             assessment(claim=600, cid=901)]),
+            "handover": self.classify(pr(draft=True), [passing_claim(), self.accepted()],
+                                      statuses=[status("pending")]),
+            "completion": self.classify(pr(auto_merge={"enabled_by": "armer"}),
+                                        [passing_claim(), self.accepted(), armed]),
+        }
+        for name, row in cases.items():
+            request = driver.dispatch_request(row)
+            self.assertIsNotNone(request, name)
+            self.assertTrue(request["episode_before_dispatch"], name)
+            if request["workflow"] == "reconcile-review.yml":
+                self.assertEqual(request["env"], ["PR_NUMBER"], name)
+                self.assertIn("PR_NUMBER:", workflows["reconcile-review.yml"])
+                continue
+            inputs = declared[request["workflow"]]
+            supplied = set(request["inputs"]) | set(request.get("deferred_inputs") or {})
+            for key in supplied:
+                self.assertIn(key, inputs, f"{name}:{key}")
+            for key, spec in inputs.items():
+                if spec["required"]:
+                    self.assertIn(key, supplied, f"{name}:required:{key}")
+            for key, value in request["inputs"].items():
+                if inputs[key]["options"]:
+                    self.assertIn(value, inputs[key]["options"], f"{name}:{key}={value}")
+        reconcile = workflows["reconcile-review.yml"]
+        self.assertIn("handover.py recover", reconcile)
+        self.assertIn("auto_merge.py arm", reconcile)
+        self.assertIn('"disarm": disarm_live',
+                      (root / "scripts/adversarial-review/auto_merge.py").read_text())
+
+    def test_terminal_observation_is_a_read_only_adapter(self):
+        armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
+                        f"base_ref=main policy=pass review=pass manual=0 claim=80 -->", 950)
+        pull = pr(auto_merge={"enabled_by": "armer"},
+                  comments=[passing_claim(), self.accepted(), armed])
+        foreign = pr(number=43, comments=[],
+                     user={"login": "someone", "type": "User"})
+        closed = {**pr(number=44), "state": "closed"}
+        rows = driver.terminal_observation(
+            {**observation(), "pull_requests": [pull, foreign, closed]},
+            now=NOW, policy_revision=POLICY)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["number"], 42)
+        self.assertEqual(rows[0]["outcome"], "completion")
+
+    def test_closed_pr_is_terminal_without_an_episode(self):
+        row = self.classify({**pr(), "state": "closed"}, [])
+        self.assertEqual(row["class"], "completed")
+        terminal = driver.terminal_decision(row, [], pr())
+        self.assertEqual(terminal["outcome"], "completed")
+        self.assertEqual(driver.episode_decision(row, [], pr())["action"], "skip")
 
 
 if __name__ == "__main__":
