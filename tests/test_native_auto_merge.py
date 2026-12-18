@@ -86,6 +86,14 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm()
             api.assert_not_called()
 
+    def test_arm_skips_a_non_candidate_instead_of_failing(self):
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot",
+                             side_effect=review.ReviewPolicyError("Linked issue is not active and authorised")), \
+                patch.object(auto_merge, "app_api") as api:
+            self.assertIsNone(auto_merge.arm(HEAD, BASE))
+            api.assert_not_called()
+
     def test_arm_requires_ready_policy_claim_hold_and_review(self):
         self.assertEqual(auto_merge.arm_decision(eligible()), (True, "eligible"))
         for change, reason in (({"draft": True}, "draft"),
@@ -378,6 +386,52 @@ class PolicyStateTests(unittest.TestCase):
                 patch.object(auto_merge.review, "pages", side_effect=[[checks], [[]]]):
             self.assertEqual(auto_merge.policy_state(HEAD), "missing")
 
+
+
+def job_block(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+    end = next((j for j in range(start + 1, len(lines))
+                if lines[j].startswith("  ") and lines[j].rstrip().endswith(":")
+                and not lines[j].startswith("   ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
+class ReconcilerWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+
+    def test_arming_reconciliation_is_opt_in_and_scoped(self):
+        self.assertIn("      native_auto_merge:\n", self.reusable)
+        block = job_block(self.reusable, "reconcile_auto_merge")
+        self.assertIn("actions/create-github-app-token", block)
+        self.assertIn("auto_merge.py invalidate", block)
+        self.assertIn("auto_merge.py arm", block)
+        # A hold or moved head must disarm before anything can arm.
+        self.assertLess(block.index("auto_merge.py invalidate"),
+                        block.index("auto_merge.py arm"))
+        self.assertIn("NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}", block)
+        self.assertIn("DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}", block)
+        # The reconciliation pass never runs the legacy direct executor.
+        self.assertNotIn("adversarial-review/merge.py", block)
+        self.assertIn("      native_auto_merge: true\n", self.caller)
+
+
+class AppApiDiagnosticsTests(unittest.TestCase):
+    def test_failure_surfaces_githubs_static_diagnostic(self):
+        import subprocess
+        failed = subprocess.CompletedProcess(
+            ["gh"], 1, "", "GraphQL: Pull request is in unstable status (enablePullRequestAutoMerge)")
+        with patch.dict(os.environ, {"AUTO_MERGE_TOKEN": "app-token"}), \
+                patch.object(auto_merge.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(ValueError, "unstable status"):
+                auto_merge.app_api("graphql", "-f", "query=x")
+        ok = subprocess.CompletedProcess(["gh"], 0, '{"data": {"ok": true}}', "")
+        with patch.dict(os.environ, {"AUTO_MERGE_TOKEN": "app-token"}), \
+                patch.object(auto_merge.subprocess, "run", return_value=ok):
+            self.assertEqual(auto_merge.app_api("graphql", "-f", "query=x"),
+                             {"data": {"ok": True}})
 
 if __name__ == "__main__":
     unittest.main()

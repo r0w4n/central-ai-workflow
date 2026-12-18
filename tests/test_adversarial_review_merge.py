@@ -368,6 +368,15 @@ class MergeGateTests(unittest.TestCase):
                 merge.patch_issue_closed("repos/r0w4n/example/issues/3")
             api.assert_not_called()
 
+    def test_cutover_flag_retires_the_direct_executor(self):
+        # The flag must disable this executor, not just permit native arming.
+        with patch.dict(os.environ, {"DIRECT_MERGE_EXECUTOR_DISABLED": "true"}), \
+                patch.object(merge.policy, "pr") as pull:
+            with self.assertRaises(merge.MergeDeclined) as caught:
+                merge.merge_candidate()
+            self.assertEqual(caught.exception.reason, "executor-disabled")
+            pull.assert_not_called()
+
     def test_expected_policy_states_are_structured_declines(self):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
@@ -512,7 +521,8 @@ class MergeGateTests(unittest.TestCase):
                 else:
                     self.assertNotIn("MERGE_TOKEN:", block)
 
-    def test_native_merge_called_once_only_after_checks(self):
+    def test_direct_merge_is_retired(self):
+        # Eligibility is still evaluated, but the executor never merges.
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={"number": 3, "body": "spec"}), \
              patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
@@ -521,28 +531,11 @@ class MergeGateTests(unittest.TestCase):
              patch.object(merge, "native_pr", return_value=NATIVE), \
              patch.object(merge, "native_strict_checks"), \
              patch.object(review, "pages", return_value=[[]]), \
-             patch.object(review, "gh"), \
-             patch.object(review, "required_checks_green", side_effect=[True, True]), \
-             patch.object(merge, "app_api", return_value={"merged": True, "sha": COMMIT}) as api:
-            self.assertEqual(merge.merge_candidate(), (COMMIT, HEAD, BASE, PR, 3, merge.issue_body_digest("spec")))
-            api.assert_called_once_with("repos/r0w4n/example/pulls/42/merge", "-X", "PUT",
-                                        "-f", "sha=" + HEAD, "-f", "merge_method=squash", "-f", "commit_message=Closes #3")
-        attempt = {"user": {"login": "github-actions[bot]", "type": "Bot"},
-                   "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
-                   "body": f"<!-- central-ai-merge-attempt head={HEAD} base={BASE} claim=51 -->"}
-        with patch.object(review, "pr", return_value=PR), \
-             patch.object(merge, "assert_live_candidate", return_value={"number": 3, "body": "spec"}), \
-             patch.object(merge, "verify_context"), patch.object(merge, "human_veto"), \
-             patch.object(review, "api", side_effect=[{"status": "ahead", "behind_by": 0,
-                                                      "merge_base_commit": {"sha": BASE}}]*2 + [{"default_branch": "main"}]), \
-             patch.object(merge, "native_pr", return_value=NATIVE), \
-             patch.object(merge, "native_strict_checks"), \
-             patch.object(review, "pages", return_value=[[attempt]]), \
              patch.object(review, "required_checks_green", return_value=True), \
              patch.object(merge, "app_api") as api:
             with self.assertRaises(merge.MergeDeclined) as caught:
                 merge.merge_candidate()
-            self.assertEqual(caught.exception.reason, "merge-attempted")
+            self.assertEqual(caught.exception.reason, "native-only")
             api.assert_not_called()
         with patch.object(review, "pr", return_value=PR), \
              patch.object(merge, "assert_live_candidate", return_value={}), \
@@ -646,6 +639,12 @@ class MergeGateTests(unittest.TestCase):
                             path)
         self.assertFalse(any(merge.fnmatchcase("docs/readme.md", pattern)
                              for pattern in real))
+
+
+    def test_recovery_merge_receives_the_cutover_flags(self):
+        workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        for name in ("NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+            self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
 
 
 if __name__ == "__main__":

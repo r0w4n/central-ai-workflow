@@ -371,6 +371,13 @@ def one(p):
     if not shadow_enabled():
         return None
     verify_source()
+    if p.get("state") != "open" or p.get("merged"):
+        # Discovery listed it while open; it closed before this matrix job.
+        return None
+    if os.environ.get("SHARED_AI_HEAD") == "true":
+        print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
+              "the AI assessment is the authoritative publisher")
+        return None
     prov = provenance(p, os.environ["GITHUB_REPOSITORY"], os.environ["AUTOMATION_PR_AUTHOR"])
     comments = (comments_for(p) if prov["trusted_app"] and prov["ai_branch"] else [])
     decision = assess(p, comments)
@@ -391,14 +398,26 @@ def one(p):
 
 
 def discover():
-    """Every open pull request, including forks and bots, for shadow coverage."""
-    numbers = []
-    for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100"):
-        for row in page:
-            number = row.get("number")
-            if type(number) is int and number > 0:
-                numbers.append(number)
-    value = json.dumps(sorted(set(numbers)), separators=(",", ":"))
+    """Every open pull request, annotated when its head is shared with an AI PR.
+
+    Commit statuses are per SHA. When an ordinary PR shares a head with an AI
+    PR, only the AI PR's assessment may publish so the required context keeps
+    one authoritative decision.
+    """
+    rows = [row for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
+            for row in page]
+    ai_heads = {(row.get("head") or {}).get("sha") for row in rows
+                if ((row.get("head") or {}).get("ref") or "").startswith("ai/issue-")}
+    items = {}
+    for row in rows:
+        number = row.get("number")
+        if type(number) is not int or number <= 0:
+            continue
+        head = row.get("head") or {}
+        is_ai = (head.get("ref") or "").startswith("ai/issue-")
+        items[number] = {"pr": number,
+                         "shared_ai": bool(head.get("sha") in ai_heads and not is_ai)}
+    value = json.dumps([items[n] for n in sorted(items)], separators=(",", ":"))
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a") as out:

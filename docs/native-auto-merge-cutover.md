@@ -24,7 +24,12 @@ The current status and the owner's decision are recorded on #363.
    head and not a draft.
 3. **Disable the executor in the same window.**
    `gh variable set DIRECT_MERGE_EXECUTOR_DISABLED --body true`
-   The armer becomes active for the proof PR.
+   The armer becomes active for the proof PR. Reconciliation performs the
+   arming pass for eligible PRs: it invalidates any stale request first, then
+   arms the current head and base. Before arming, the armer writes a durable
+   `central-ai-auto-merge-armed` record comment binding the head, base, policy,
+   review decision and claim, so a crash or timeout after the mutation still
+   leaves trusted evidence of what was armed.
 4. **Verify the hosted proof:** one native squash merge, linked issue
    closure, branch deletion, and no direct-executor job involvement.
 5. **Hold-conversion proof:** on a second armed PR, add `ai-no-merge` (or
@@ -37,6 +42,9 @@ The current status and the owner's decision are recorded on #363.
 
 1. `gh pr merge --disable-auto` for every armed PR (or the armer's disarm path).
 2. `gh variable set DIRECT_MERGE_EXECUTOR_DISABLED --body false`
+   Setting `DIRECT_MERGE_EXECUTOR_DISABLED=false` restores the direct executor.
+   After #365 the direct executor is deleted, so rollback is a revert within an
+   ACK-C window rather than a flag flip.
 3. `gh variable set NATIVE_AUTO_MERGE_ENABLED --body false`
 4. Only then adjust the ruleset if needed.
 

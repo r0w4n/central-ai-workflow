@@ -244,16 +244,38 @@ class PublicationTests(Base):
             self.assertIsNone(policy_status.one(PR))
             publish.assert_not_called()
 
+    def test_closed_pr_is_skipped_before_any_expensive_read(self):
+        for change in ({"state": "closed"}, {"merged": True}):
+            with self.subTest(change=change), \
+                    patch.dict(os.environ, {"AI_POLICY_SHADOW": "true"}), \
+                    patch.object(policy_status, "verify_source"), \
+                    patch.object(policy_status, "provenance") as provenance, \
+                    patch.object(policy_status, "assess") as assess:
+                self.assertIsNone(policy_status.one({**PR, **change}))
+                provenance.assert_not_called()
+                assess.assert_not_called()
+
     def test_discovery_covers_every_open_pr_class(self):
         rows = [PR,
                 {**PR, "number": 43, "user": {"login": "dependabot[bot]", "type": "Bot"}},
-                {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/repo"}}}]
+                {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/repo"}}},
+                {**PR, "number": 45, "head": {**PR["head"], "ref": "ai/issue-9"}}]
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "output"
             with patch.object(policy_status.review, "pages", return_value=[rows]), \
                  patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
                 policy_status.discover()
-            self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), [42, 43, 44])
+            self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), [
+                {"pr": 42, "shared_ai": True}, {"pr": 43, "shared_ai": True},
+                {"pr": 44, "shared_ai": True}, {"pr": 45, "shared_ai": False}])
+
+    def test_ordinary_pr_sharing_an_ai_head_does_not_publish(self):
+        with patch.dict(os.environ, {"SHARED_AI_HEAD": "true"}), \
+                patch.object(policy_status, "publish") as publish, \
+                patch.object(policy_status, "assess") as assess:
+            self.assertIsNone(policy_status.one(PR))
+            publish.assert_not_called()
+            assess.assert_not_called()
 
     def test_parity_explains_known_disagreements_and_flags_unknown(self):
         self.assertTrue(policy_status.parity("ordinary", "success", "success")[0])

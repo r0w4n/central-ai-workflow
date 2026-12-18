@@ -50,9 +50,13 @@ fail() { echo "::error::$1" >&2; exit 1; }
 # Read-only GitHub calls are retried with backoff: a transient API failure
 # must not be reported as an authorisation or implementation failure.
 gh_read() {
-  local attempt
+  local attempt err
   for attempt in 1 2 3; do
-    if gh api "$@"; then return 0; fi
+    err="$(mktemp)"
+    if gh api "$@" 2>"$err"; then rm -f "$err"; return 0; fi
+    # Static gh diagnostic only; bounded and never the token.
+    echo "::warning::GitHub read failed (attempt ${attempt}/3): $(tr '\n' ' ' <"$err" | cut -c1-300)" >&2
+    rm -f "$err"
     sleep $((attempt * 5))
   done
   return 1

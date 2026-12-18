@@ -283,9 +283,15 @@ def snapshot(p, expected_head=None, expected_base=None):
 def app_api(endpoint, *args):
     token = os.environ.get("AUTO_MERGE_TOKEN", "")
     review.require(bool(token), "Auto-merge App token unavailable")
-    raw = subprocess.check_output(["gh", "api", endpoint, *args],
-                                  env={**os.environ, "GH_TOKEN": token}, timeout=60)
-    return json.loads(raw)
+    result = subprocess.run(["gh", "api", endpoint, *args],
+                            env={**os.environ, "GH_TOKEN": token},
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        # Surface GitHub's own static diagnostic; never print the token.
+        detail = " ".join((result.stderr or "").split())[:300]
+        raise review.ReviewPolicyError(
+            f"Auto-merge API request failed: {detail or 'no diagnostic'}")
+    return json.loads(result.stdout or "null")
 
 
 NATIVE_QUERY = """
@@ -356,7 +362,14 @@ def record_arm(state):
 def arm(expected_head=None, expected_base=None):
     """Arm native squash auto-merge for one eligible, ready AI PR."""
     p = review.pr()
-    state = snapshot(p, expected_head, expected_base)
+    try:
+        state = snapshot(p, expected_head, expected_base)
+    except review.ReviewPolicyError as exc:
+        # No longer an active authorised AI delivery (for example its linked
+        # issue closed). That is not a candidate, and it must never fail the
+        # reconciliation matrix for every other PR.
+        print(f"Native auto-merge not applicable: {exc}")
+        return None
     ok, reason = arm_decision(state)
     if not ok:
         raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
@@ -372,13 +385,14 @@ def arm(expected_head=None, expected_base=None):
                        "A different auto-merge method is already armed")
         record_arm(state)
         return state["head"]
+    # Write the durable trusted record BEFORE the mutation. A crash, timeout
+    # or failed confirmation after arming must never leave the PR armed with
+    # no evidence of who armed it and for what snapshot. The record claims an
+    # intent that the live state then either confirms or invalidates.
+    record_arm(state)
     result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
                      "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
     review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
-    # Write the durable trusted record immediately: a later read failure must
-    # never leave the PR armed without evidence of who armed it and for what
-    # snapshot. Confirmation below is still mandatory and can still fail.
-    record_arm(state)
     after = native(p)
     request = after.get("autoMergeRequest") or {}
     review.require(request.get("mergeMethod") == MERGE_METHOD

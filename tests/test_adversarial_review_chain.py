@@ -358,5 +358,12 @@ class ChainTests(unittest.TestCase):
             self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", workflow)
 
 
+    def test_armer_reads_the_policy_context_from_the_trusted_merge(self):
+        # Without this the armer fails closed as "unconfigured" and can never
+        # arm, no matter how many reviews pass.
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        self.assertEqual(workflow.count("AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,10 @@ on:
         description: Publish the advisory AI-policy shadow status on every open PR
         type: boolean
         default: false
+      native_auto_merge:
+        description: Reconcile native auto-merge arming for open AI pull requests
+        type: boolean
+        default: false
     secrets:
       APP_ID:
         required: false
@@ -201,6 +205,10 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           COMPLETION_POLICY: ${{ inputs.completion_policy }}
+          # The cutover flags must reach every merge path, not just the
+          # bounded review, or recovery can still execute the direct merge.
+          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
+          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
@@ -323,9 +331,9 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        pr: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
+        item: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
     concurrency:
-      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.item.pr }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
@@ -346,15 +354,99 @@ jobs:
       - name: Publish the advisory AI-policy shadow status
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ matrix.pr }}
+          PR_NUMBER: ${{ matrix.item.pr }}
+          SHARED_AI_HEAD: ${{ matrix.item.shared_ai }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
           AI_POLICY_SHADOW: 'true'
         run: |
+          set -euo pipefail
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          python3 automation/scripts/adversarial-review/policy_status.py publish
+          # The publisher is advisory but its context is required by policy, so
+          # a transient API-exhaustion window must not leave a head unpublished.
+          for attempt in 1 2 3; do
+            if python3 automation/scripts/adversarial-review/policy_status.py publish; then
+              exit 0
+            fi
+            echo "::warning::AI-policy shadow attempt ${attempt}/3 failed; retrying after backoff."
+            sleep $((attempt * 30))
+          done
+          exit 1
+  discover_auto_merge:
+    if: inputs.native_auto_merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+    steps:
+      - id: discover
+        name: Discover open AI pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          value="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --limit 100 \
+            --json number,headRefName \
+            --jq '[.[] | select(.headRefName | test("^ai/issue-[0-9]+$")) | .number]')"
+          echo "prs=${value}" >>"${GITHUB_OUTPUT}"
+  reconcile_auto_merge:
+    needs: discover_auto_merge
+    if: needs.discover_auto_merge.outputs.prs != '' && needs.discover_auto_merge.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pr: ${{ fromJSON(needs.discover_auto_merge.outputs.prs) }}
+    concurrency:
+      group: central-ai-branch-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Mint scoped auto-merge App token
+        id: merge-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - name: Reconcile native auto-merge for this exact head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_MERGE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
+          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
+          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          # Invalidate first: a hold or a moved head must disarm before any arm.
+          python3 automation/scripts/adversarial-review/auto_merge.py invalidate
+          python3 automation/scripts/adversarial-review/auto_merge.py arm
   reconcile:
     if: >-
       github.event_name == 'schedule' ||

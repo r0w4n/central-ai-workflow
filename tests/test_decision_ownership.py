@@ -66,10 +66,10 @@ class DecisionOwnership(unittest.TestCase):
     READY_WRITES = r'"pr", "ready"|\bgh pr ready\b|\bmarkPullRequestReadyForReview\b'
     BRANCH_WRITES = r"update-branch|\bupdatePullRequestBranch\b"
 
-    def test_native_merge_has_exactly_one_writer(self):
-        # The pull-request merge endpoint, not a status or issue-closing write.
-        self.assertEqual(self.line_owners(self.MERGE_WRITES),
-                         {"scripts/adversarial-review/merge.py"})
+    def test_no_direct_merge_writer_remains(self):
+        # #365 retired the direct executor: native auto-merge is the only
+        # mechanism, so no source may write a pull-request merge.
+        self.assertEqual(self.line_owners(self.MERGE_WRITES), set())
 
     def test_forward_ready_transition_has_exactly_one_owner(self):
         # ``--undo`` is the reverse transition owned by review/return-to-draft.
