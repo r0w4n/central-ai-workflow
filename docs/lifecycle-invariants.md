@@ -156,6 +156,7 @@ report, never a silent success.
 | CI, sync and AI-PR projection | `project_checks`, `project_sync`, `project_ai_pr`, `project_issues` | `tests/test_delivery_liveness.py` |
 | summary and degraded health | `summary`, `audit` | `tests/test_delivery_liveness.py` |
 | bounded recovery writes | `watchdog.recovery_plan`, `execute_recovery`, `recover_live` | `tests/test_delivery_liveness.py`, harness |
+| recovery driver classification, episodes and sweep wiring | `recovery_driver.classify`, `episode_decision`, `watchdog.driver_plan`, `drive_live` | `tests/test_recovery_driver.py` |
 | controller loop under fault injection | `reconcile`, `review` | `tests/test_review_event_recovery.py` |
 | #237 self-maintenance admission/scheduling | `scripts/central-maintenance/*.py` | `tests/test_central_maintenance*.py` |
 | conflict identity and branch sync | `scripts/branch-sync/sync.py` | `tests/test_branch_lifecycle.py` |

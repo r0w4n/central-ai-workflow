@@ -21,7 +21,9 @@ if str(_CENTRAL_MAINTENANCE) not in sys.path:
     sys.path.insert(0, str(_CENTRAL_MAINTENANCE))
 
 import admission  # noqa: E402
+import assessments  # noqa: E402
 import liveness  # noqa: E402
+import recovery_driver  # noqa: E402
 import review  # noqa: E402
 
 
@@ -719,6 +721,153 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
     return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
 
 
+DRIVER_MAX_ACTIONS = 3
+# Where a fresh driver episode is routed. Review, handover and completion are
+# executed by the sweep's own handlers, so the targeted republish is the sweep;
+# remediation and revision have direct task-caller entry points.
+DRIVER_ROUTES = {
+    "remediate": "central-ai-task.yml",
+    "revise": "central-ai-task.yml",
+    "review": "central-ai-reconciliation.yml",
+    "handover": "central-ai-reconciliation.yml",
+    "complete": "central-ai-reconciliation.yml",
+}
+
+
+def driver_routes(value=""):
+    """Mechanism routes for the recovery driver; defaults cover every mechanism."""
+    routes = dict(DRIVER_ROUTES)
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        mechanism, _, workflow = item.partition("=")
+        if not mechanism.strip() or not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow.strip()):
+            raise ValueError(f"Invalid driver route: {item}")
+        routes[mechanism.strip()] = workflow.strip()
+    return routes
+
+
+def driver_inputs(request):
+    """Only inputs the dispatched caller declares. It revalidates live state."""
+    raw = request.get("inputs") or {}
+    mechanism = request.get("mechanism")
+    if mechanism == "remediate":
+        values = {"task_mode": "remediation", "pr_number": raw.get("pr_number"),
+                  "remediation_event": raw.get("remediation_event") or "checks-failed",
+                  "dry_run": "false"}
+    elif mechanism == "revise":
+        values = {"task_mode": "revision", "pr_number": raw.get("pr_number"),
+                  "dry_run": "false"}
+        # Owner evidence is "<kind>:<comment id>:<timestamp>"; revision mode
+        # takes the immutable feedback comment id.
+        match = re.fullmatch(r"[a-z]+:([1-9][0-9]*):.*", raw.get("owner_evidence") or "")
+        if match:
+            values["comment_id"] = match[1]
+    else:
+        values = {}
+    return {key: value for key, value in values.items() if value not in (None, "")}
+
+
+def driver_plan(observation, now=None, policy_revision="", max_actions=DRIVER_MAX_ACTIONS):
+    """One bounded transition per fresh recovery episode, from one observation.
+
+    Read-only: the durable episode ledger makes a duplicate sweep explicit, so
+    a repeated plan contains nothing already handled.
+    """
+    classifications = recovery_driver.classify_observation(
+        observation, now, policy_revision=policy_revision,
+        review_mode=assessments.review_policy())
+    plan = []
+    for row in classifications:
+        pull = next((p for p in observation.get("pull_requests") or []
+                     if p.get("number") == row.get("number")), None)
+        if pull is None or row["class"] not in recovery_driver.EPISODE_CLASSES:
+            continue
+        comments = pull.get("comments") or []
+        decision = recovery_driver.episode_decision(row, comments, pull, now)
+        if decision.get("action") != "create":
+            continue
+        plan.append({"number": row["number"], "class": row["class"],
+                     "reason": row["reason"], "pull": pull,
+                     "owner_decision": row.get("owner_decision") or "",
+                     "classification": row, "decision": decision,
+                     "request": recovery_driver.dispatch_request(row)})
+        if len(plan) >= max_actions:
+            break
+    return plan
+
+
+def driver_dispatch(request, routes, repository, base):
+    """Dispatch the one mechanism the driver requested, with declared inputs."""
+    mechanism = (request or {}).get("mechanism") or ""
+    workflow = routes.get(mechanism) or (request or {}).get("workflow") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
+        raise ValueError("Invalid driver recovery workflow")
+    args = ["-X", "POST", "-f", "ref=" + base]
+    inputs = driver_inputs(request)
+    for key, value in sorted(inputs.items()):
+        args += ["-f", f"inputs[{key}]={value}"]
+    review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    return {"workflow": workflow, "inputs": inputs}
+
+
+def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None):
+    """Execute the driver inside this recovery pass.
+
+    One bounded transition per fresh episode. The episode record is written
+    before its dispatch, so a lost response consumes the attempt instead of
+    replaying it, and a duplicate sweep converges on a no-op.
+    """
+    repository = observation.get("repository") or ""
+    if repository != os.environ.get("GITHUB_REPOSITORY"):
+        raise ValueError("Driver target is outside this repository")
+    base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
+    plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "", max_actions)
+    results = []
+    cache = {}
+
+    def read_comments(number):
+        if number not in cache:
+            cache[number] = [c for page in review.pages(
+                f"repos/{repository}/issues/{number}/comments?per_page=100") for c in page]
+        return cache[number]
+
+    for item in plan:
+        number = item["number"]
+
+        def write(body, number=number):
+            review.gh(f"repos/{repository}/issues/{number}/comments",
+                      "-X", "POST", "-f", "body=" + body)
+
+        def dispatch(request, number=number):
+            return driver_dispatch(request, routes, repository, base)
+
+        try:
+            result = recovery_driver.execute_episode(
+                item["pull"], item["classification"], item["decision"],
+                lambda number=number: read_comments(number), write, dispatch)
+        except (ValueError, KeyError, TypeError, OSError,
+                review.subprocess.SubprocessError) as exc:
+            result = {"dispatched": False, "reason": "failed: " + review.diagnostic(exc)}
+        results.append({"number": number, "class": item["class"],
+                        "reason": item["reason"], **result})
+    return results
+
+
+def render_driver_markdown(results):
+    lines = ["", "## Recovery driver", "",
+             "| PR | Class | Result |", "| --- | --- | --- |"]
+    for row in results:
+        result = row.get("result") or {}
+        detail = (f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
+                  else row.get("reason") or "no transition")
+        lines.append(f"| #{row['number']} | `{row['class']}` | {detail} |")
+    if not results:
+        lines.append("| - | - | No fresh episode this pass |")
+    return "\n".join(lines) + "\n"
+
+
 ALERT_TITLE = "Delivery liveness alert"
 ALERT_LIMIT = 50
 
@@ -770,6 +919,10 @@ def main(argv=None):
     parser.add_argument("--registry", help="aggregate: consumer registry JSON file")
     parser.add_argument("--registry-root", default=".",
                         help="aggregate: root for relative report paths")
+    parser.add_argument("--drive", action="store_true",
+                        help="recover: also run the bounded recovery driver")
+    parser.add_argument("--driver-routes", default="",
+                        help="recover: comma-separated mechanism=workflow.yml overrides")
     args = parser.parse_args(argv)
     thresholds = json.loads(args.thresholds)
     if args.mode == "heartbeat":
@@ -822,12 +975,19 @@ def main(argv=None):
             raise ValueError("max-writes must be between 1 and 10")
         report["recovery_result"] = recover_live(
             report, args.dispatch_workflow, args.max_writes)
+        if args.drive:
+            report["driver_result"] = drive_live(
+                observation, driver_routes(args.driver_routes),
+                min(args.max_writes, DRIVER_MAX_ACTIONS))
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     if args.markdown:
-        Path(args.markdown).write_text(liveness.render_markdown(report), encoding="utf-8")
+        markdown = liveness.render_markdown(report)
+        if report.get("driver_result") is not None:
+            markdown += render_driver_markdown(report["driver_result"])
+        Path(args.markdown).write_text(markdown, encoding="utf-8")
     if args.mode == "self-check":
         states = {name: beat["state"] for name, beat in report["heartbeat"].items()}
         if "missed" in states.values():

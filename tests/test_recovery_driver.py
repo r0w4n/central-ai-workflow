@@ -4,15 +4,19 @@ Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
 ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
 """
 import copy
+import os
 import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments  # noqa: E402
 import recovery_driver as driver  # noqa: E402
+import watchdog  # noqa: E402
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
 REPO = "r0w4n/Rudiment"
@@ -1034,6 +1038,71 @@ class TerminalOutcomes(unittest.TestCase):
         terminal = driver.terminal_decision(row, [], pr())
         self.assertEqual(terminal["outcome"], "completed")
         self.assertEqual(driver.episode_decision(row, [], pr())["action"], "skip")
+
+
+class SweepIntegration(unittest.TestCase):
+    """The Stage 9 sweep drives the recovery driver (#482)."""
+
+    def observation(self, pull):
+        return {"repository": REPO, "owner": OWNER, "automation_author": AUTHOR,
+                "approved_base": "main", "required_checks": REQUIRED,
+                "policy_context": "central-ai/ai-policy", "now": at(),
+                "pull_requests": [pull], "issues": [], "recent_runs": [],
+                "settings": {}, "merged_pull_requests": [], "heartbeat": {}}
+
+    def rudiment_446(self):
+        pull, rows, _ = rudiment_446()
+        return {**pull, "comments": rows}
+
+    def test_duplicate_sweep_creates_no_duplicate_episode(self):
+        pull = self.rudiment_446()
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["class"], "review")
+            # The episode record the first pass writes makes the next sweep a
+            # no-op for the same material inputs.
+            record = comment(first[0]["decision"]["body"], 1000, number=446)
+            second = watchdog.driver_plan(
+                self.observation({**pull, "comments": pull["comments"] + [record]}), NOW, POLICY)
+            self.assertEqual(second, [])
+
+    def test_terminal_and_held_pull_requests_plan_nothing(self):
+        base = self.rudiment_446()
+        for pull in ({**base, "state": "closed", "merged": True},
+                     {**base, "labels": [{"name": "ai-no-merge"}]}):
+            with self.subTest(pull=pull.get("state")), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+                self.assertEqual(watchdog.driver_plan(self.observation(pull), NOW, POLICY), [])
+
+    def test_dispatch_adapts_to_the_declared_caller_interface(self):
+        routes = watchdog.driver_routes()
+        with patch.object(watchdog.review, "gh") as gh:
+            watchdog.driver_dispatch(
+                {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                 "inputs": {"pr_number": "446",
+                            "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                routes, REPO, "main")
+        self.assertIn("inputs[task_mode]=revision", gh.call_args.args)
+        self.assertIn("inputs[comment_id]=950", gh.call_args.args)
+        self.assertIn("inputs[dry_run]=false", gh.call_args.args)
+        with patch.object(watchdog.review, "gh") as gh:
+            watchdog.driver_dispatch(
+                {"mechanism": "handover", "workflow": "reconcile-review.yml",
+                 "inputs": {"pr_number": "446", "arm_native_auto_merge": True}},
+                routes, REPO, "main")
+        self.assertIn(f"repos/{REPO}/actions/workflows/central-ai-reconciliation.yml/dispatches",
+                      gh.call_args.args[0])
+
+    def test_recovery_driver_runs_in_the_only_scheduled_sweep(self):
+        scheduled = sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+                           if re.search(r"^  schedule:", path.read_text(), re.M))
+        self.assertEqual(scheduled, ["central-ai-reconciliation.yml"])
+        sweep = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+        self.assertIn("drive: true", sweep)
+        recovery = (ROOT / ".github/workflows/delivery-watchdog-recovery.yml").read_text()
+        self.assertIn("--drive", recovery)
+        self.assertIn("--driver-routes", recovery)
 
 
 if __name__ == "__main__":
