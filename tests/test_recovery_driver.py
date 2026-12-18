@@ -1,0 +1,347 @@
+"""Deterministic recovery classification and episode keying (#478).
+
+Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
+ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
+"""
+import copy
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import assessments  # noqa: E402
+import recovery_driver as driver  # noqa: E402
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+REPO = "r0w4n/Rudiment"
+OWNER = "r0w4n"
+AUTHOR = "central-ai-publisher[bot]"
+HEAD, BASE = "a" * 40, "b" * 40
+POLICY = "c" * 40
+OTHER_POLICY = "e" * 40
+REQUIRED = ["review-policy", "OpenCode AI task security regression tests"]
+
+
+def at(minutes_ago=0):
+    return (NOW - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+
+
+def issue_url(number):
+    return f"https://api.github.com/repos/{REPO}/issues/{number}"
+
+
+def comment(body, cid, minutes_ago=10, login="github-actions[bot]", kind="Bot", number=42):
+    stamp = at(minutes_ago)
+    return {"id": cid, "body": body, "user": {"login": login, "type": kind},
+            "issue_url": issue_url(number), "created_at": stamp, "updated_at": stamp,
+            "html_url": f"https://github.com/{REPO}/pull/{number}#issuecomment-{cid}"}
+
+
+def owner_comment(body, cid, number=42, minutes_ago=5):
+    return comment(body, cid, minutes_ago, login=OWNER, kind="User", number=number)
+
+
+def check(name, conclusion="success", status="completed", head=HEAD, minutes_ago=10):
+    return {"name": name, "status": status, "conclusion": conclusion,
+            "head_sha": head, "updated_at": at(minutes_ago),
+            "html_url": f"https://github.com/{REPO}/actions/runs/1/job/2"}
+
+
+def green_checks(head=HEAD, names=REQUIRED):
+    return [check(name, head=head) for name in names]
+
+
+def status(state="success", head=HEAD):
+    return {"context": "central-ai/ai-policy", "state": state, "head_sha": head,
+            "updated_at": at(10), "target_url": "https://example.test/policy"}
+
+
+def pr(number=42, head=HEAD, base=BASE, draft=False, labels=(), mergeable=True,
+       mergeable_state="clean", checks=None, statuses=None, auto_merge=None,
+       reviews=(), runs=(), body=None, updated=10, **extra):
+    return {
+        "number": number, "state": "open", "merged": False, "draft": draft,
+        "user": {"login": AUTHOR, "type": "Bot"},
+        "body": body if body is not None else "<!-- central-ai-generated-pr -->",
+        "labels": [{"name": name} for name in labels],
+        "head": {"ref": f"ai/issue-{number}", "sha": head, "repo": {"full_name": REPO}},
+        "base": {"ref": "main", "sha": base, "repo": {"full_name": REPO}},
+        "mergeable": mergeable, "mergeable_state": mergeable_state,
+        "auto_merge": auto_merge, "reviews": list(reviews), "runs": list(runs),
+        "checks": green_checks(head) if checks is None else checks,
+        "statuses": [status(head=head)] if statuses is None else statuses,
+        "created_at": at(600), "updated_at": at(updated), "head_committed_at": at(updated),
+        **extra,
+    }
+
+
+def observation(required=REQUIRED, owner=OWNER, repository=REPO):
+    return {"repository": repository, "owner": owner, "automation_author": AUTHOR,
+            "approved_base": "main", "required_checks": required,
+            "policy_context": "central-ai/ai-policy", "now": at()}
+
+
+def review_claim(cid, head=HEAD, base=BASE, verdict="changes_required", number=42):
+    return comment(f"<!-- central-ai-advisory-review comment={cid} -->\n"
+                   f"### Independent AI review: {verdict}\n"
+                   f"Reviewed commit: `{head}` (base `{base}`).\n\n"
+                   f"```text\nCoverage: a.py\n```", cid, number=number)
+
+
+def passing_claim(cid=80, head=HEAD, base=BASE, merge="1", number=42):
+    return comment(f"<!-- central-ai-advisory-review comment={cid} -->\n"
+                   f"### Independent AI review: pass\n"
+                   f"Reviewed commit: `{head}` (base `{base}`).\n\n"
+                   f"```text\nCoverage: a.py\n```\n"
+                   f"<!-- central-ai-review-ready head={head} base={base} round=1 "
+                   f"digest={'d' * 64} merge={merge} -->", cid, number=number)
+
+
+def finding(severity="high", path="a.py"):
+    return {"severity": severity, "path": path, "line": 1, "evidence": "bad",
+            "impact": "breaks delivery", "correction": "fix it"}
+
+
+def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
+               statuses=(("unmet", ""),), verdict="changes_required",
+               findings=(), chain_ready=False, cid=900, number=42):
+    requirements = [
+        {"requirement": f"Requirement {index}", "source": "issue #3",
+         "status": status, "evidence": "a.py", "correction": correction}
+        for index, (status, correction) in enumerate(statuses)
+    ]
+    obj = {"requirements": requirements, "findings": list(findings),
+           "verdict": verdict, "coverage": ["a.py"], "limitations": []}
+    body = assessments.record(obj, str(claim), head, base, "f" * 64, policy,
+                              "0" * 40, {"a.py": "1" * 40}, chain_ready=chain_ready)
+    return comment(body, cid, number=number)
+
+
+def remediation(number=42, head=HEAD, attempt=1, maximum=3, status="escalated",
+                kind=None, identity=None, run=50174652867, cid=500):
+    marker = (f"<!-- central-ai-remediation pr={number} episode={head} "
+              f"attempt={attempt} max={maximum} status={status} run={run} head={head}")
+    if kind:
+        marker += f" kind={kind} identity={identity or '0' * 64}"
+    return comment(marker + " -->", cid, number=number)
+
+
+def paused(number=42, head=HEAD, cid=501):
+    return comment(f"<!-- central-ai-remediation-paused pr={number} kind=ci "
+                   f"identity=none head={head} reason=9a438a8b76c3195b -->",
+                   cid, number=number)
+
+
+# --- The three live Rudiment patterns -------------------------------------
+
+R466_HEAD, R466_BASE = "1" * 40, "2" * 40
+R352_HEAD, R352_BASE = "3" * 40, "4" * 40
+R446_HEAD, R446_BASE = "5" * 40, "6" * 40
+
+
+def rudiment_466():
+    """Scope-rejected CI remediation with an assessment full of unmet criteria."""
+    rows = [remediation(number=466, head=R466_HEAD, attempt=1, maximum=3,
+                        status="escalated", cid=500)]
+    rows.append(review_claim(600, head=R466_HEAD, base=R466_BASE, number=466))
+    rows.append(assessment(head=R466_HEAD, base=R466_BASE, claim=600,
+                           statuses=tuple(("unmet", f"Correct criterion {i}")
+                                          for i in range(17)),
+                           cid=901, number=466))
+    checks = [check("Browser correctness and accessibility", "failure", head=R466_HEAD, minutes_ago=30),
+              check("Code quality, unit tests, and build", head=R466_HEAD, minutes_ago=30)]
+    return (pr(number=466, head=R466_HEAD, base=R466_BASE, draft=True, checks=checks),
+            rows,
+            observation(required=["Browser correctness and accessibility",
+                                  "Code quality, unit tests, and build"]))
+
+
+def rudiment_352(clarification=True):
+    """Conflict remediation exhausted, with the owner clarification recorded."""
+    rows = [comment(f"<!-- central-ai-chain-recovery-escalated head={R352_HEAD} "
+                    f"base={R352_BASE} signature={'7' * 64} scope={'8' * 64} "
+                    f"reason=signature -->", 400, number=352),
+            remediation(number=352, head=R352_HEAD, attempt=3, maximum=3,
+                        status="escalated", kind="conflict", identity="9" * 64,
+                        cid=500)]
+    rows.append(review_claim(600, head=R352_HEAD, base=R352_BASE, number=352))
+    rows.append(assessment(head=R352_HEAD, base=R352_BASE, claim=600, cid=901,
+                           statuses=(("owner_clarification_required", "Decide install scope"),),
+                           verdict="changes_required", number=352))
+    if clarification:
+        rows.append(owner_comment(
+            "Owner revision request: deliver issue #264 as written, resolving "
+            "conflicts onto current main.", 950, number=352))
+    return pr(number=352, head=R352_HEAD, base=R352_BASE, draft=True,
+              mergeable=False, mergeable_state="dirty", updated=60), rows, observation()
+
+
+def rudiment_446():
+    """Green checks and a stale paused remediation, but no review on this head."""
+    rows = [remediation(number=446, head=R446_HEAD, attempt=1, maximum=3,
+                        status="ready-for-review", cid=500),
+            paused(number=446, head=R446_HEAD, cid=501)]
+    rows.append(owner_comment("Recovery request: re-run the trusted review chain "
+                              "on the exact current head.", 700, number=446))
+    return pr(number=446, head=R446_HEAD, base=R446_BASE, draft=True,
+              updated=120), rows, observation()
+
+
+class Classification(unittest.TestCase):
+    def classify(self, fixture, **kwargs):
+        pull, rows, seen = fixture
+        return driver.classify(pull, rows, seen, NOW, policy_revision=POLICY, **kwargs)
+
+    def test_466_scope_rejected_remediation_is_redriven_not_absorbed(self):
+        row = self.classify(rudiment_466())
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertTrue(row["dispatchable"])
+        self.assertEqual(row["reason"], "ci-remediation-budget-remaining")
+        self.assertEqual(row["transition"], "ci")
+
+    def test_352_recorded_clarification_creates_a_fresh_conflict_episode(self):
+        blocked = self.classify(rudiment_352(clarification=False))
+        self.assertEqual(blocked["class"], "escalated")
+        self.assertFalse(blocked["dispatchable"])
+        self.assertIn("conflict", blocked["owner_decision"])
+        fresh = self.classify(rudiment_352(clarification=True))
+        self.assertEqual(fresh["class"], "conflict-remediation")
+        self.assertTrue(fresh["dispatchable"])
+        self.assertEqual(fresh["reason"], "conflict-owner-input")
+        self.assertNotEqual(blocked["episode"]["key"], fresh["episode"]["key"])
+
+    def test_352_clarification_is_not_demanded_again(self):
+        row = self.classify(rudiment_352(clarification=True))
+        self.assertNotIn("clarification", row["owner_decision"].lower())
+        self.assertEqual(row["class"], "conflict-remediation")
+
+    def test_446_green_checks_with_missing_review_dispatches_review(self):
+        row = self.classify(rudiment_446())
+        self.assertEqual(row["class"], "review")
+        self.assertTrue(row["dispatchable"])
+        self.assertEqual(row["reason"], "review-missing")
+
+    def test_held_ai_no_merge_is_a_deliberate_hold(self):
+        pull = pr(labels=("ai-no-merge",))
+        row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "held")
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["hold"], "Owner merge hold (ai-no-merge label)")
+
+    def test_clean_ready_pr_completes_and_unarmed_pr_hands_over(self):
+        rows = [passing_claim(), comment(
+            f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} base_ref=main "
+            f"policy=pass review=pass manual=0 claim=80 -->", 950)]
+        clean = pr(auto_merge={"enabled_by": "armer"}, checks=green_checks(),
+                   statuses=[status()])
+        row = driver.classify(clean, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "clean-completion")
+        self.assertTrue(row["dispatchable"])
+        handover = driver.classify({**clean, "draft": True}, rows, observation(), NOW,
+                                   policy_revision=POLICY)
+        self.assertEqual(handover["class"], "handover")
+        pending = driver.classify({**clean, "statuses": [status("pending")]}, rows,
+                                  observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(pending["class"], "handover")
+        self.assertEqual(pending["reason"], "handover-policy-pending")
+
+    def test_genuinely_owner_blocked_is_an_explicit_named_decision(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("owner_clarification_required",
+                                      "Choose whether offline mode is in scope"),))]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+        self.assertIn("Choose whether offline mode is in scope", row["owner_decision"])
+
+    def test_ambiguous_state_escalates_and_never_dispatches(self):
+        pull = pr(checks_unavailable=True)
+        row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+        self.assertTrue(row["class_is_ambiguous"])
+        bad = {**pr(), "head": {"sha": "not-a-sha"}}
+        row = driver.classify(bad, [], observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+
+
+class Episodes(unittest.TestCase):
+    def test_same_material_key_is_idempotent(self):
+        pull, rows, seen = rudiment_466()
+        first = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        again = driver.classify(copy.deepcopy(pull), copy.deepcopy(rows), seen, NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(first["episode"]["key"], again["episode"]["key"])
+        self.assertTrue(driver.no_op(first["episode"], [first["episode"]["key"]]))
+        self.assertFalse(driver.no_op(first["episode"], []))
+
+    def test_material_changes_mint_a_new_episode(self):
+        pull, rows, seen = rudiment_466()
+        baseline = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        moved = driver.classify({**pull, "head": {**pull["head"], "sha": "7" * 40}},
+                                rows, seen, NOW, policy_revision=POLICY)
+        policy = driver.classify(pull, rows, seen, NOW, policy_revision=OTHER_POLICY)
+        clarified = driver.classify(
+            pull, rows + [owner_comment("Please continue with the implementation.", 800)],
+            seen, NOW, policy_revision=POLICY)
+        keys = {baseline["episode"]["key"], moved["episode"]["key"],
+                policy["episode"]["key"], clarified["episode"]["key"]}
+        self.assertEqual(len(keys), 4)
+
+    def test_recorded_escalation_no_ops_and_reevaluates_on_new_key(self):
+        pull, rows, seen = rudiment_352(clarification=False)
+        row = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        recorded = {row["episode"]["key"]}
+        same = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY,
+                               recorded=recorded)
+        self.assertEqual(same["class"], "escalated")
+        fresh = driver.classify(pull, rows, seen, NOW, policy_revision=OTHER_POLICY,
+                                recorded=recorded)
+        # A new policy revision is a fresh episode, not a no-op, even when the
+        # exhausted conflict mechanism still classifies as an escalation.
+        self.assertNotEqual(fresh["episode"]["key"], row["episode"]["key"])
+        self.assertFalse(driver.no_op(fresh["episode"], recorded))
+
+    def test_policy_revision_redrives_review_after_chain_escalation(self):
+        rows = [comment(f"<!-- central-ai-chain-recovery-escalated head={HEAD} "
+                        f"base={BASE} signature={'7' * 64} scope={'8' * 64} "
+                        f"reason=signature -->", 400)]
+        recorded = {driver.classify(pr(), rows, observation(), NOW,
+                                    policy_revision=POLICY)["episode"]["key"]}
+        same = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
+                               recorded=recorded)
+        self.assertEqual(same["class"], "escalated")
+        fresh = driver.classify(pr(), rows, observation(), NOW,
+                                policy_revision=OTHER_POLICY, recorded=recorded)
+        self.assertEqual(fresh["class"], "review")
+        self.assertTrue(fresh["dispatchable"])
+
+    def test_episode_key_binds_claim_and_work_signature(self):
+        pull, rows, seen = rudiment_466()
+        claimed = {**pull, "body": pull["body"] +
+                   f"\n<!-- central-ai-issue-claim id=12 sha256={'a' * 64} -->"}
+        one = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        two = driver.classify(claimed, rows, seen, NOW, policy_revision=POLICY)
+        three = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY,
+                                work={"signature": "f" * 64, "scope": "0" * 64})
+        self.assertEqual(len({one["episode"]["key"], two["episode"]["key"],
+                              three["episode"]["key"]}), 3)
+
+    def test_classify_observation_is_read_only_and_deterministic(self):
+        pull, rows, seen = rudiment_446()
+        pull = {**pull, "comments": rows}
+        first = driver.classify_observation({**seen, "pull_requests": [pull]},
+                                            now=NOW, policy_revision=POLICY)
+        second = driver.classify_observation({**seen, "pull_requests": [copy.deepcopy(pull)]},
+                                             now=NOW, policy_revision=POLICY)
+        self.assertEqual([row["class"] for row in first], ["review"])
+        self.assertEqual(first[0]["episode"]["key"], second[0]["episode"]["key"])
+        self.assertNotIn("central-ai", first[0]["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()
