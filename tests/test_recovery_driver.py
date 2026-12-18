@@ -4,6 +4,7 @@ Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
 ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
 """
 import copy
+import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -141,10 +142,10 @@ R352_HEAD, R352_BASE = "3" * 40, "4" * 40
 R446_HEAD, R446_BASE = "5" * 40, "6" * 40
 
 
-def rudiment_466():
+def rudiment_466(remediation_attempt=1):
     """Scope-rejected CI remediation with an assessment full of unmet criteria."""
-    rows = [remediation(number=466, head=R466_HEAD, attempt=1, maximum=3,
-                        status="escalated", cid=500)]
+    rows = [remediation(number=466, head=R466_HEAD, attempt=remediation_attempt,
+                        maximum=3, status="escalated", cid=500)]
     rows.append(review_claim(600, head=R466_HEAD, base=R466_BASE, number=466))
     rows.append(assessment(head=R466_HEAD, base=R466_BASE, claim=600,
                            statuses=tuple(("unmet", f"Correct criterion {i}")
@@ -174,6 +175,8 @@ def rudiment_352(clarification=True):
         rows.append(owner_comment(
             "Owner revision request: deliver issue #264 as written, resolving "
             "conflicts onto current main.", 950, number=352))
+    rows.append(comment("<!-- central-ai-revision comment=951 status=failed run=50084841244 -->",
+                        980, number=352))
     return pr(number=352, head=R352_HEAD, base=R352_BASE, draft=True,
               mergeable=False, mergeable_state="dirty", updated=60), rows, observation()
 
@@ -294,6 +297,14 @@ class Classification(unittest.TestCase):
         row = driver.classify(bad, [], observation(), NOW, policy_revision=POLICY)
         self.assertEqual(row["class"], "escalated")
         self.assertFalse(row["dispatchable"])
+
+    def test_check_without_exact_head_binding_is_not_trusted(self):
+        unbound = [{"name": name, "status": "completed", "conclusion": "success",
+                    "updated_at": at(5)} for name in REQUIRED]
+        pull = pr(checks=unbound, updated=30)
+        row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertEqual(row["reason"], "required-check-missing")
 
 
 class Episodes(unittest.TestCase):
@@ -529,6 +540,348 @@ class EpisodeLedger(unittest.TestCase):
         self.assertEqual(records[0]["repo"], REPO)
         self.assertEqual(records[0]["claim"], driver.short("none"))
         self.assertIn("Episode key", marker["body"])
+
+
+def workflow_inputs(text):
+    """Parse workflow_dispatch inputs (name -> required/options) without YAML deps."""
+    rows, current, in_inputs = {}, None, False
+    for line in text.splitlines():
+        if re.match(r"^  workflow_dispatch:\s*$", line):
+            in_inputs, current = False, None
+            continue
+        if in_inputs and re.match(r"^[A-Za-z]", line):
+            break  # left the on: block
+        if re.match(r"^    inputs:\s*$", line):
+            in_inputs, current = True, None
+            continue
+        if not in_inputs:
+            continue
+        match = re.match(r"^      ([a-z_][a-z0-9_]*):\s*$", line)
+        if match:
+            current = match[1]
+            rows[current] = {"required": False, "options": []}
+            continue
+        if current is None:
+            continue
+        match = re.match(r"^        required: (true|false)\s*$", line)
+        if match:
+            rows[current]["required"] = match[1] == "true"
+        match = re.match(r"^        options: \[(.*)\]\s*$", line)
+        if match:
+            rows[current]["options"] = [value.strip() for value in match[1].split(",")]
+    return rows
+
+
+class TransitionDispatch(unittest.TestCase):
+    """Exactly one bounded transition per episode (#480)."""
+
+    def classify(self, fixture, policy_revision=POLICY):
+        pull, rows, seen = fixture
+        return driver.classify(pull, rows, seen, NOW, policy_revision=policy_revision)
+
+    def test_each_transition_maps_to_one_existing_mechanism(self):
+        review = driver.dispatch_request(self.classify(rudiment_446()))
+        self.assertEqual(review["mechanism"], "review")
+        self.assertEqual(review["workflow"], "central-ai-review.yml")
+        self.assertTrue(review["requires_reservation"])
+        self.assertEqual(review["inputs"]["expected_head"], R446_HEAD)
+        ci = driver.dispatch_request(self.classify(rudiment_466()))
+        self.assertEqual((ci["mechanism"], ci["workflow"]), ("remediate", "central-ai-task.yml"))
+        self.assertEqual(ci["inputs"]["remediation_event"], "checks-failed")
+        conflict = driver.dispatch_request(self.classify(rudiment_352(clarification=True)))
+        self.assertEqual(conflict["inputs"]["conflict_head"], R352_HEAD)
+        self.assertEqual(conflict["inputs"]["conflict_base"], R352_BASE)
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("unmet", "Finish the criterion"),))]
+        revision = driver.dispatch_request(
+            driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY))
+        self.assertEqual(revision["mechanism"], "revise")
+        self.assertEqual(revision["inputs"]["task_mode"], "revision")
+
+    def test_one_transition_per_episode(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=pull["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"workflow": request["workflow"]}
+
+        first = driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        self.assertTrue(first["dispatched"])
+        later_rows = rows + store
+        again = driver.episode_decision(
+            driver.classify(pull, later_rows, seen, NOW, policy_revision=POLICY),
+            later_rows, pull)
+        second = driver.execute_episode(pull, classification, again, read, write, dispatch)
+        self.assertFalse(second["dispatched"])
+        self.assertEqual(len(calls), 1)
+
+    def test_concurrent_transitions_do_not_both_dispatch(self):
+        pull = pr()
+        classification = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+        first = driver.episode_decision(classification, [], pull)
+        second = driver.episode_decision(classification, [], pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=pull["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {}
+
+        self.assertTrue(driver.execute_episode(
+            pull, classification, first, read, write, dispatch)["dispatched"])
+        lost = driver.execute_episode(pull, classification, second, read, write, dispatch)
+        self.assertFalse(lost["dispatched"])
+        self.assertEqual(lost["reason"], "concurrent-episode")
+        self.assertEqual(len(calls), 1)
+
+    def test_scope_rejected_remediation_spends_bounded_retries(self):
+        pull = pr(number=466, head=R466_HEAD, base=R466_BASE, draft=True,
+                  checks=[check("Browser correctness and accessibility", "failure",
+                                head=R466_HEAD, minutes_ago=30)],
+                  updated=30)
+        seen = observation(required=["Browser correctness and accessibility"])
+        store = []
+
+        def record(attempt):
+            rows = [remediation(number=466, head=R466_HEAD, attempt=attempt,
+                                maximum=3, status="escalated", cid=500 + attempt)]
+            classification = driver.classify(pull, rows + store, seen, NOW,
+                                             policy_revision=POLICY)
+            decision = driver.episode_decision(classification, rows + store, pull)
+            if decision["action"] == "create":
+                store.append(comment(decision["body"], 1000 + attempt, number=466))
+            return classification, decision
+
+        classification, first = record(1)
+        self.assertEqual(classification["reason"], "ci-remediation-budget-remaining")
+        self.assertEqual(first["action"], "create")
+        self.assertEqual(first["attempt"], 1)
+        # The mechanism has not moved past the recorded attempt: no replay.
+        _, unchanged = record(1)
+        self.assertEqual(unchanged["action"], "no-op")
+        # A rejected candidate with budget left gets exactly one more attempt.
+        _, second = record(2)
+        self.assertEqual((second["action"], second["attempt"]), ("create", 2))
+        # The mechanism is now exhausted: classification escalates, no dispatch.
+        exhausted, third = record(3)
+        self.assertEqual(exhausted["class"], "escalated")
+        self.assertFalse(exhausted["dispatchable"])
+        self.assertIsNone(driver.dispatch_request(exhausted))
+        # The escalation is recorded explicitly once, then it is a no-op.
+        self.assertEqual(third["action"], "create")
+        _, fourth = record(3)
+        self.assertEqual(fourth["action"], "no-op")
+
+    def test_lost_dispatch_response_consumes_the_attempt(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000, number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise OSError("connection lost after POST")
+
+        with self.assertRaises(OSError):
+            driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        self.assertEqual(len(store), 1)
+        replay = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual(replay["action"], "no-op")
+
+    def test_failed_dispatch_retries_within_cap(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        failed = comment(driver.episode_body(classification, ["initial"],
+                                             outcome="failed", attempt=1), 1000, number=446)
+        retry = driver.episode_decision(classification, rows + [failed], pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+        capped = comment(driver.episode_body(classification, ["initial"],
+                                             outcome="failed", attempt=3), 1001, number=446)
+        self.assertEqual(driver.episode_decision(
+            classification, rows + [failed, capped], pull)["action"], "no-op")
+
+    def test_held_never_dispatches(self):
+        pull = pr(labels=("ai-no-merge",))
+        classification = driver.classify(pull, [], observation(), NOW,
+                                         policy_revision=POLICY)
+        self.assertEqual(driver.episode_decision(
+            classification, [], pull)["action"], "skip")
+
+
+    def test_interleaved_concurrent_execution_loses_the_race(self):
+        pull = pr()
+        classification = driver.classify(pull, [], observation(), NOW,
+                                         policy_revision=POLICY)
+        decision = driver.episode_decision(classification, [], pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            # Another execution's record lands first between write and re-read.
+            store.append(comment(body, 999, number=pull["number"]))
+            mine = comment(body, 1000, number=pull["number"])
+            store.append(mine)
+            return mine
+
+        result = driver.execute_episode(pull, classification, decision, read, write,
+                                        lambda request: calls.append(request))
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "lost-race")
+        self.assertEqual(result["winner"], 999)
+        self.assertEqual(calls, [])
+
+    def test_definite_dispatch_rejection_is_recorded_and_retried(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def reject(request):
+            raise ValueError("workflow input rejected")
+
+        result = driver.execute_episode(pull, classification, decision, read, write, reject)
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "dispatch-rejected")
+        self.assertEqual(len(store), 2)  # reservation + failed outcome
+        retry = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+
+    def test_requests_pin_declared_workflow_inputs(self):
+        root = Path(__file__).resolve().parents[1]
+        declared_inputs = {
+            name: workflow_inputs((root / ".github/workflows" / name).read_text())
+            for name in ("central-ai-task.yml", "central-ai-review.yml")}
+        requests = [
+            driver.dispatch_request(self.classify(rudiment_466())),
+            driver.dispatch_request(self.classify(rudiment_352(clarification=True))),
+            driver.dispatch_request(self.classify(rudiment_446())),
+            driver.dispatch_request(driver.classify(
+                pr(), [review_claim(600), assessment(claim=600, cid=901)],
+                observation(), NOW, policy_revision=POLICY)),
+        ]
+        for request in requests:
+            self.assertIsNotNone(request)
+            declared = declared_inputs[request["workflow"]]
+            supplied = set(request["inputs"]) | set(request.get("deferred_inputs") or {})
+            for key in supplied:
+                self.assertIn(key, declared, f"{request['entrypoint']}:{key}")
+            for key, spec in declared.items():
+                if spec["required"]:
+                    self.assertIn(key, supplied, f"{request['entrypoint']}:required:{key}")
+            for key, value in request["inputs"].items():
+                if declared[key]["options"]:
+                    self.assertIn(value, declared[key]["options"],
+                                  f"{request['entrypoint']}:{key}={value}")
+
+    def test_dispatch_observation_runs_one_transition(self):
+        pull, rows, seen = rudiment_446()
+        pull = {**pull, "comments": rows}
+        store, calls = [], []
+
+        def read_comments(target):
+            self.assertEqual(target["number"], 446)
+            return list(store)
+
+        def write(target, body):
+            row = comment(body, 1000 + len(store), number=target["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        result = driver.dispatch_observation(
+            {**seen, "pull_requests": [pull]}, read_comments, write, dispatch,
+            now=NOW, policy_revision=POLICY)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result[0]["dispatched"])
+        again = driver.dispatch_observation(
+            {**seen, "pull_requests": [{**pull, "comments": rows + store}]},
+            read_comments, write, dispatch, now=NOW, policy_revision=POLICY)
+        self.assertFalse(again[0]["dispatched"])
+        self.assertEqual(len(calls), 1)
+
+    def test_retry_attempt_executes_with_exactly_one_dispatch(self):
+        pull = pr(number=466, head=R466_HEAD, base=R466_BASE, draft=True,
+                  checks=[check("Browser correctness and accessibility", "failure",
+                                head=R466_HEAD, minutes_ago=30)], updated=30)
+        seen = observation(required=["Browser correctness and accessibility"])
+
+        def remediation_row(attempt):
+            return remediation(number=466, head=R466_HEAD, attempt=attempt,
+                               maximum=3, status="escalated", cid=500 + attempt)
+
+        store, calls = [], []
+
+        def read_comments(target):
+            return list(store)
+
+        def write(target, body):
+            row = comment(body, 1000 + len(store), number=target["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        first_rows = [remediation_row(1)]
+        first_class = driver.classify(pull, first_rows, seen, NOW, policy_revision=POLICY)
+        first = driver.episode_decision(first_class, first_rows, pull)
+        driver.execute_episode(pull, first_class, first,
+                               lambda: read_comments(pull), lambda body: write(pull, body),
+                               dispatch)
+        second_rows = first_rows + [remediation_row(2)]
+        second_class = driver.classify(pull, second_rows + store, seen, NOW,
+                                       policy_revision=POLICY)
+        second = driver.episode_decision(second_class, second_rows + store, pull)
+        self.assertEqual((second["action"], second["attempt"]), ("create", 2))
+        result = driver.execute_episode(
+            pull, second_class, second,
+            lambda: read_comments(pull), lambda body: write(pull, body), dispatch)
+        self.assertTrue(result["dispatched"])
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":
