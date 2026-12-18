@@ -74,6 +74,16 @@ REMEDIATION_PAUSED = re.compile(
     r"identity=([^ ]+) head=([0-9a-f]{40}) reason=([0-9a-f]+) -->")
 ARMED = re.compile(
     r"<!-- central-ai-auto-merge-armed head=([0-9a-f]{40}) base=([0-9a-f]{40}) ")
+# Durable, auditable recovery episode ledger. One trusted comment records the
+# material key and the inputs that produced it, so a later sweep can prove that
+# the same key is a no-op and that a changed key is a genuine re-evaluation.
+EPISODE = re.compile(
+    r"<!-- central-ai-recovery-episode pr=([1-9][0-9]*) key=([0-9a-f]{64}) "
+    r"class=([a-z-]+) outcome=([a-z-]+) policy=([0-9a-f]{40}|none) "
+    r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) blocker=([0-9a-f]{64}) "
+    r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16}) -->")
+OUTCOMES = ("planned", "dispatched", "completed", "escalated")
+EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
 ACTIVE_RUN = liveness.ACTIVE_RUN
 REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
                             "published-pending-reconciliation"))
@@ -269,6 +279,12 @@ def review_state(pr, comments, review_mode):
 
 def hold_state(pr, comments, observation):
     """Explicit holds only; a draft is a delivery state, not an owner hold."""
+    owner = (observation.get("owner") or "").lower()
+    assigned = list(pr.get("assignees") or []) \
+        + list((pr.get("linked_issue") or {}).get("assignees") or [])
+    if owner and any(((row or {}).get("login") or "").lower() == owner
+                     for row in assigned):
+        return "held", "Owner assignment hold"
     reason = liveness.hold_reason(pr, observation, comments, draft_is_hold=False)
     if reason == "Owner clarification required":
         return "owner-clarification", reason
@@ -668,6 +684,129 @@ def episode(pr, comments, observation, classification, policy_revision="", work=
 def no_op(episode_row, recorded):
     """True when this exact episode key was already durably handled."""
     return episode_row["key"] in set(recorded or ())
+
+
+def short(value):
+    """Bounded identity for audit fields that do not need the full value."""
+    return hashlib.sha256(str(value or "").encode()).hexdigest()[:16]
+
+
+def episode_records(comments, p):
+    """Trusted durable episode records for this PR, oldest first."""
+    rows = []
+    for c in trusted_rows(comments, p):
+        match = EPISODE.fullmatch(first(c))
+        if not match or int(match[1]) != p["number"]:
+            continue
+        rows.append({"id": c["id"], "comment": c, "match": match,
+                     "key": match[2], "class": match[3], "outcome": match[4],
+                     "policy": match[5], "head": match[6], "base": match[7],
+                     "blocker": match[8], "owner": match[9],
+                     "clarification": match[10]})
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def episode_ledger(comments, p):
+    """Latest durable record per episode key; duplicates collapse to one."""
+    ledger = {}
+    for row in episode_records(comments, p):
+        ledger[row["key"]] = row
+    return ledger
+
+
+def material_changes(previous, classification):
+    """Which material inputs differ from the previous recorded episode."""
+    if previous is None:
+        return ["initial"]
+    material = classification["episode"]["material"]
+    current = {
+        "policy": material["policy"] or "none",
+        "head": material["head"],
+        "base": material["base"],
+        "blocker": material["blocker"],
+        "owner": short(material["owner"]),
+        "clarification": short(material["clarification"]),
+    }
+    return [name for name in ("policy", "head", "base", "blocker", "owner", "clarification")
+            if current[name] != previous[name]]
+
+
+def episode_outcome(classification):
+    return "escalated" if classification["class"] == "escalated" else "planned"
+
+
+def episode_body(classification, changed):
+    """Auditable episode record: trusted marker plus bounded static text.
+
+    It contains no model prose and no untrusted text. The marker is the
+    machine-readable state; the lines below it explain the decision to the owner.
+    """
+    material = classification["episode"]["material"]
+    key = classification["episode"]["key"]
+    marker = (f"<!-- central-ai-recovery-episode pr={classification['number']} "
+              f"key={key} class={classification['class']} "
+              f"outcome={episode_outcome(classification)} "
+              f"policy={material['policy'] or 'none'} head={material['head']} "
+              f"base={material['base']} blocker={material['blocker']} "
+              f"owner={short(material['owner'])} "
+              f"clarification={short(material['clarification'])} -->")
+    lines = [marker,
+             f"### AI recovery episode: {classification['class']}",
+             "",
+             f"- Outcome: {episode_outcome(classification)}",
+             f"- Reason: {classification['reason']}",
+             f"- Material change: {', '.join(changed) or 'none'}",
+             f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
+             f"Central revision `{material['policy'][:12] or 'unknown'}`",
+             f"- Episode key: `{key[:16]}`"]
+    if classification.get("detail"):
+        lines.append(f"- Detail: {classification['detail']}")
+    if classification.get("owner_decision"):
+        lines.append(f"- Owner decision needed: {classification['owner_decision']}")
+    lines += ["",
+              "This durable record is idempotent. The same episode key is a no-op; "
+              "only a material input change starts a new bounded episode."]
+    return "\n".join(lines)
+
+
+def episode_decision(classification, comments, p):
+    """Create a fresh episode or prove the current key is a no-op.
+
+    Terminal/held/in-flight/waiting states have no dispatch episode. A key that
+    is already recorded is never re-dispatched. A different key is a fresh
+    bounded episode and carries the audit list of changed material inputs.
+    """
+    kind = classification.get("class")
+    key = (classification.get("episode") or {}).get("key")
+    if kind not in EPISODE_CLASSES:
+        return {"action": "skip", "key": key, "reason": kind or "none"}
+    ledger = episode_ledger(comments, p)
+    if key in ledger:
+        return {"action": "no-op", "key": key, "record": ledger[key]}
+    records = episode_records(comments, p)
+    previous = records[-1] if records else None
+    changed = material_changes(previous, classification)
+    return {"action": "create", "key": key, "previous": previous, "changed": changed,
+            "body": episode_body(classification, changed)}
+
+
+def ensure_episode(pr, decision, read_comments, write):
+    """Write an episode record once; duplicate triggers are idempotent.
+
+    ``read_comments`` and ``write`` are injected so this is provably a no-op
+    without a writer. The repository serialises recovery per PR; even if two
+    concurrent readers both write, the ledger collapses duplicate keys and
+    every later decision is a no-op.
+    """
+    if decision.get("action") != "create":
+        return {"created": False, "action": decision.get("action"),
+                "key": decision.get("key")}
+    if decision["key"] in episode_ledger(read_comments(), pr):
+        return {"created": False, "action": "no-op", "duplicate": True,
+                "key": decision["key"]}
+    created = write(decision["body"])
+    return {"created": True, "action": "created", "key": decision["key"],
+            "id": created.get("id") if isinstance(created, dict) else created}
 
 
 def classify_observation(observation, now=None, policy_revision="", recorded=None,
