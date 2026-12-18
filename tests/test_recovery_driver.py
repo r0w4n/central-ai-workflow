@@ -704,5 +704,104 @@ class TransitionDispatch(unittest.TestCase):
             classification, [], pull)["action"], "skip")
 
 
+    def test_interleaved_concurrent_execution_loses_the_race(self):
+        pull = pr()
+        classification = driver.classify(pull, [], observation(), NOW,
+                                         policy_revision=POLICY)
+        decision = driver.episode_decision(classification, [], pull)
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            # Another execution's record lands first between write and re-read.
+            store.append(comment(body, 999, number=pull["number"]))
+            mine = comment(body, 1000, number=pull["number"])
+            store.append(mine)
+            return mine
+
+        result = driver.execute_episode(pull, classification, decision, read, write,
+                                        lambda request: calls.append(request))
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "lost-race")
+        self.assertEqual(result["winner"], 999)
+        self.assertEqual(calls, [])
+
+    def test_definite_dispatch_rejection_is_recorded_and_retried(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def reject(request):
+            raise ValueError("workflow input rejected")
+
+        result = driver.execute_episode(pull, classification, decision, read, write, reject)
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "dispatch-rejected")
+        self.assertEqual(len(store), 2)  # reservation + failed outcome
+        retry = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
+
+    def test_requests_pin_real_mechanism_inputs(self):
+        root = Path(__file__).resolve().parents[1]
+        workflows = {name: (root / ".github/workflows" / name).read_text()
+                     for name in ("central-ai-task.yml", "central-ai-review.yml")}
+        requests = [
+            driver.dispatch_request(self.classify(rudiment_466())),
+            driver.dispatch_request(self.classify(rudiment_352(clarification=True))),
+            driver.dispatch_request(self.classify(rudiment_446())),
+            driver.dispatch_request(driver.classify(
+                pr(), [review_claim(600), assessment(claim=600, cid=901)],
+                observation(), NOW, policy_revision=POLICY)),
+        ]
+        for request in requests:
+            self.assertIsNotNone(request)
+            text = workflows[request["workflow"]]
+            for key in request["inputs"]:
+                self.assertIn(key + ":", text, f"{request['entrypoint']}:{key}")
+        self.assertNotIn("owner_evidence", "".join(
+            str(request["inputs"]) for request in requests))
+
+    def test_dispatch_observation_runs_one_transition(self):
+        pull, rows, seen = rudiment_446()
+        pull = {**pull, "comments": rows}
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        result = driver.dispatch_observation(
+            {**seen, "pull_requests": [pull]}, read, write, dispatch,
+            now=NOW, policy_revision=POLICY)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result[0]["dispatched"])
+        again = driver.dispatch_observation(
+            {**seen, "pull_requests": [{**pull, "comments": rows + store}]},
+            read, write, dispatch, now=NOW, policy_revision=POLICY)
+        self.assertFalse(again[0]["dispatched"])
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

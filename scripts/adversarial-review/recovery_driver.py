@@ -97,13 +97,18 @@ RETRY_REASONS = frozenset(("ci-remediation-budget-remaining",
 # completion are owned by slice 4.
 TRANSITION_REQUESTS = {
     "conflict": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
-                 "mode": "remediation", "event": "conflict"},
+                 "entrypoint": "task:remediation",
+                 "inputs": {"task_mode": "remediation",
+                            "remediation_event": "conflict", "dry_run": "false"}},
     "ci": {"mechanism": "remediate", "workflow": "central-ai-task.yml",
-           "mode": "remediation", "event": "checks-failed"},
+           "entrypoint": "task:remediation",
+           "inputs": {"task_mode": "remediation",
+                      "remediation_event": "checks-failed", "dry_run": "false"}},
     "review": {"mechanism": "review", "workflow": "central-ai-review.yml",
-               "requires_reservation": True},
+               "entrypoint": "review:reservation", "requires_reservation": True},
     "revision": {"mechanism": "revise", "workflow": "central-ai-task.yml",
-                 "mode": "revision"},
+                 "entrypoint": "task:revision",
+                 "inputs": {"task_mode": "revision", "dry_run": "false"}},
 }
 ACTIVE_RUN = liveness.ACTIVE_RUN
 REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
@@ -959,27 +964,22 @@ def _episode_intent(classification):
 def dispatch_request(classification):
     """The single bounded mechanism request for this classification.
 
-    Slice 3 owns conflict, CI, review and revision/clarification. Handover and
-    completion are slice 4 and deliberately have no request here.
+    Every request names a real workflow entrypoint and only inputs that
+    workflow declares. Slice 3 owns conflict, CI, review and revision; the
+    clarification is carried by the revision assessment already on the PR, not
+    by an invented dispatch input.
     """
     template = TRANSITION_REQUESTS.get(classification.get("transition"))
     if not template:
         return None
     material = classification["episode"]["material"]
-    number = str(classification["number"])
-    inputs = {"pr_number": number}
-    if template.get("mode") == "remediation":
-        inputs.update({"task_mode": "remediation",
-                       "remediation_event": template["event"],
-                       "caller_workflow": "central-ai-task.yml",
-                       "expected_head": material["head"],
-                       "expected_base": material["base"]})
-    elif template.get("mode") == "revision":
-        inputs.update({"task_mode": "revision", "expected_head": material["head"],
-                       "expected_base": material["base"]})
-        if material["clarification"] != "none":
-            inputs["owner_evidence"] = material["clarification"]
+    inputs = {"pr_number": str(classification["number"]), **template.get("inputs", {})}
+    if classification.get("transition") == "conflict":
+        inputs.update({"conflict_head": material["head"],
+                       "conflict_base": material["base"]})
     elif template.get("requires_reservation"):
+        # reservation_id is minted from a durable reservation immediately
+        # before dispatch; the caller adds it to these exact-head inputs.
         inputs.update({"expected_head": material["head"],
                        "expected_base": material["base"]})
     return {"episode": classification["episode"]["key"],
@@ -987,6 +987,7 @@ def dispatch_request(classification):
             "transition": classification["transition"],
             "mechanism": template["mechanism"],
             "workflow": template["workflow"],
+            "entrypoint": template["entrypoint"],
             "requires_reservation": bool(template.get("requires_reservation")),
             "inputs": inputs}
 
@@ -995,9 +996,11 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     """Reserve one episode attempt, then dispatch exactly one transition.
 
     The durable record is written before the dispatch, so a lost response
-    consumes the attempt instead of replaying it. ``read_comments``, ``write``
-    and ``dispatch`` are injected: the audit path has no writer and a duplicate
-    scan is provably a no-op.
+    consumes the attempt instead of replaying it. After writing, the earliest
+    record for the key wins: an interleaved concurrent execution loses the race
+    and does not dispatch. A definite pre-dispatch rejection (``ValueError``) is
+    recorded as a failed attempt so it can be retried within the bound; a
+    transport error is ambiguous and leaves the dispatched record in place.
     """
     if decision.get("action") != "create":
         return {"dispatched": False, "reason": decision.get("action") or "skip"}
@@ -1009,10 +1012,49 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     if request is None and classification["class"] != "escalated":
         return {"dispatched": False, "reason": "no-transition"}
     record = write(decision["body"])
+    mine = record.get("id") if isinstance(record, dict) else record
+    rows = [row for row in episode_records(read_comments(), pr)
+            if row["key"] == decision["key"]]
+    winner = min(rows, key=lambda row: row["id"]) if rows else None
+    if winner is not None and mine is not None and winner["id"] != mine:
+        return {"dispatched": False, "reason": "lost-race", "record": record,
+                "winner": winner["id"]}
     if request is None:
         return {"dispatched": False, "reason": "no-transition", "record": record}
-    result = dispatch(request)
+    try:
+        result = dispatch(request)
+    except ValueError as exc:
+        failed = write(episode_body(
+            classification, decision.get("changed") or [],
+            outcome="failed", attempt=decision.get("attempt") or 1))
+        return {"dispatched": False, "reason": "dispatch-rejected",
+                "error": str(exc), "record": record, "failed_record": failed}
     return {"dispatched": True, "record": record, "result": result}
+
+
+def dispatch_observation(observation, read_comments, write, dispatch, now=None,
+                         policy_revision="", review_mode=assessments.CONSUMER_POLICY):
+    """Classify and execute at most one bounded transition per fresh episode.
+
+    The production-callable sweep entrypoint: I/O is injected and the caller
+    owns credentials and repository scoping. It returns one row per PR.
+    """
+    now = now or liveness.parse_time(observation.get("now")) \
+        or datetime.now(timezone.utc)
+    rows = []
+    for pr in observation.get("pull_requests") or []:
+        if not pr.get("number"):
+            continue
+        comments = pr.get("comments") or []
+        classification = classify_with_ledger(
+            pr, comments, observation, now, policy_revision=policy_revision,
+            review_mode=review_mode)
+        decision = episode_decision(classification, comments, pr, now)
+        rows.append({"number": pr["number"], "class": classification["class"],
+                     "action": decision["action"],
+                     **execute_episode(pr, classification, decision,
+                                       read_comments, write, dispatch)})
+    return rows
 
 
 def ensure_episode(pr, decision, read_comments, write):
