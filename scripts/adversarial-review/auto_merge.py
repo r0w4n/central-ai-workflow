@@ -385,20 +385,30 @@ def arm(expected_head=None, expected_base=None):
                        "A different auto-merge method is already armed")
         record_arm(state)
         return state["head"]
-    # Write the durable trusted record BEFORE the mutation. A crash, timeout
-    # or failed confirmation after arming must never leave the PR armed with
-    # no evidence of who armed it and for what snapshot. The record claims an
-    # intent that the live state then either confirms or invalidates.
-    record_arm(state)
-    result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
-                     "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
+    try:
+        result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
+                         "-f", "id=" + state["id"], "-f", "oid=" + state["head"])
+    except review.ReviewPolicyError as exc:
+        if "clean status" in str(exc):
+            # GitHub cannot enable auto-merge on an already-mergeable PR.
+            # Nothing is armed, so nothing is left behind; the owner merges it
+            # (the direct executor is retired, #365).
+            print(f"Native auto-merge not required for #{p['number']}: "
+                  "the pull request is already clean and can be merged by the owner")
+            return None
+        raise
     review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
-    after = native(p)
-    request = after.get("autoMergeRequest") or {}
-    review.require(request.get("mergeMethod") == MERGE_METHOD
-                   and after.get("headRefOid") == state["head"]
-                   and after.get("baseRefOid") == state["base"],
-                   "Auto-merge arming was not confirmed on the expected head")
+    try:
+        after = native(p)
+        request = after.get("autoMergeRequest") or {}
+        review.require(request.get("mergeMethod") == MERGE_METHOD
+                       and after.get("headRefOid") == state["head"]
+                       and after.get("baseRefOid") == state["base"],
+                       "Auto-merge arming was not confirmed on the expected head")
+    finally:
+        # A successful mutation is recorded even when the confirmation read
+        # fails; a failed mutation records nothing.
+        record_arm(state)
     print(f"Armed squash auto-merge for {state['head']} on base {state['base']}")
     return state["head"]
 
