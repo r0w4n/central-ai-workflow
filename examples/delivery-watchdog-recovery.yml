@@ -15,7 +15,10 @@ on:
         type: boolean
         default: false
       driver_routes:
-        description: Optional mechanism=workflow.yml route overrides for the driver
+        description: >-
+          Optional mechanism=workflow.yml route overrides for the driver;
+          defaults name Central's own caller files, so a consumer sets its
+          task-caller filenames (for example remediate=opencode-ai-task.yml)
         default: ''
 permissions: {}
 jobs:

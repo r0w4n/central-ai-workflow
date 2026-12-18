@@ -695,7 +695,7 @@ class TransitionDispatch(unittest.TestCase):
         _, fourth = record(3)
         self.assertEqual(fourth["action"], "no-op")
 
-    def test_lost_dispatch_response_consumes_the_attempt(self):
+    def test_failed_dispatch_is_recorded_and_retries_within_cap(self):
         pull, rows, seen = rudiment_446()
         classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
         decision = driver.episode_decision(classification, rows, pull)
@@ -705,7 +705,7 @@ class TransitionDispatch(unittest.TestCase):
             return list(store)
 
         def write(body):
-            row = comment(body, 1000, number=446)
+            row = comment(body, 1000 + len(store), number=446)
             store.append(row)
             return row
 
@@ -714,11 +714,14 @@ class TransitionDispatch(unittest.TestCase):
 
         with self.assertRaises(OSError):
             driver.execute_episode(pull, classification, decision, read, write, dispatch)
-        self.assertEqual(len(store), 1)
-        replay = driver.episode_decision(
+        # The reservation and the failure are both durable: the episode is not
+        # absorbed, and the bounded retry may spend its next attempt.
+        self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
+                         ["dispatched", "failed"])
+        retry = driver.episode_decision(
             driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
             rows + store, pull)
-        self.assertEqual(replay["action"], "no-op")
+        self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
 
     def test_failed_dispatch_retries_within_cap(self):
         pull, rows, seen = rudiment_446()
@@ -1087,15 +1090,31 @@ class SweepIntegration(unittest.TestCase):
         self.assertIn("inputs[task_mode]=revision", gh.call_args.args)
         self.assertIn("inputs[comment_id]=950", gh.call_args.args)
         self.assertIn("inputs[dry_run]=false", gh.call_args.args)
-        # Every dispatched input must be declared by the real caller.
+        with patch.object(watchdog.review, "gh") as gh:
+            watchdog.driver_dispatch(
+                {"mechanism": "remediate", "transition": "conflict",
+                 "workflow": "central-ai-task.yml",
+                 "inputs": {"pr_number": "352", "expected_head": HEAD,
+                            "expected_base": BASE}},
+                routes, REPO, "main")
+        self.assertIn("inputs[remediation_event]=checks-failed", gh.call_args.args)
+        self.assertIn("inputs[conflict_head]=" + HEAD, gh.call_args.args)
+        self.assertIn("inputs[conflict_base]=" + BASE, gh.call_args.args)
+        # Every dispatched input must be declared by the real caller, and the
+        # event value must be one of its declared choices.
         text = (ROOT / ".github/workflows/central-ai-task.yml").read_text()
         declared = set(re.findall(r"^      ([a-z_]+):\n", text, re.M))
+        options = re.search(r"remediation_event:.*?options: \[(.*?)\]", text, re.S)[1]
+        allowed = {value.strip() for value in options.split(",")}
         for mechanism in ("remediate", "revise"):
             request = {"mechanism": mechanism, "workflow": "central-ai-task.yml",
                        "inputs": {"pr_number": "42",
-                                  "remediation_event": "checks-failed",
+                                  "expected_head": HEAD, "expected_base": BASE,
                                   "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}}
-            self.assertLessEqual(set(watchdog.driver_inputs(request)), declared)
+            adapted = watchdog.driver_inputs(request)
+            self.assertLessEqual(set(adapted), declared)
+            if "remediation_event" in adapted:
+                self.assertIn(adapted["remediation_event"], allowed)
 
     def test_sweep_owned_classes_report_without_consuming_an_episode(self):
         accepted = assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
@@ -1124,6 +1143,27 @@ class SweepIntegration(unittest.TestCase):
         self.assertEqual(watchdog.driver_budget(recovery, 3), (2, {(REPO, 446)}))
         self.assertEqual(watchdog.driver_budget([], 3), (3, set()))
         self.assertEqual(watchdog.driver_budget(recovery * 3, 3)[0], 0)
+
+    def test_a_dispatch_episode_costs_the_comment_and_the_dispatch(self):
+        pull, rows, _ = rudiment_352(clarification=True)
+        observation = self.observation({**pull, "comments": rows})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            self.assertEqual(watchdog.driver_plan(observation, NOW, POLICY, max_writes=1), [])
+            plan = watchdog.driver_plan(observation, NOW, POLICY, max_writes=2)
+        self.assertEqual([item["action"] for item in plan], ["dispatch"])
+
+    def test_an_armed_held_or_escalated_pull_request_is_reported_for_disarm(self):
+        clarification = [review_claim(600),
+                         assessment(claim=600, cid=901, statuses=(
+                             ("owner_clarification_required",
+                              "Choose whether offline mode is in scope"),))]
+        for pull, rows in ((pr(labels=("ai-no-merge",), auto_merge={"enabled_by": "armer"}), []),
+                           (pr(auto_merge={"enabled_by": "armer"}), clarification)):
+            with self.subTest(pull=pull.get("labels")), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+                plan = watchdog.driver_plan(
+                    self.observation({**pull, "comments": rows}), NOW, POLICY)
+                self.assertEqual([item["action"] for item in plan], ["disarm"])
 
     def test_driver_skips_a_pull_request_the_liveness_recovery_acted_on(self):
         pull, rows, _ = rudiment_352(clarification=True)

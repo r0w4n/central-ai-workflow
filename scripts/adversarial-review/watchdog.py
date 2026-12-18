@@ -751,9 +751,13 @@ def driver_inputs(request):
     raw = request.get("inputs") or {}
     mechanism = request.get("mechanism")
     if mechanism == "remediate":
+        # The caller declares remediation_event as checks-failed/checks-passed
+        # only; a conflict is bound by its exact head/base inputs.
         values = {"task_mode": "remediation", "pr_number": raw.get("pr_number"),
-                  "remediation_event": raw.get("remediation_event") or "checks-failed",
-                  "dry_run": "false"}
+                  "remediation_event": "checks-failed", "dry_run": "false"}
+        if request.get("transition") == "conflict":
+            values["conflict_head"] = raw.get("expected_head")
+            values["conflict_base"] = raw.get("expected_base")
     elif mechanism == "revise":
         values = {"task_mode": "revision", "pr_number": raw.get("pr_number"),
                   "dry_run": "false"}
@@ -774,42 +778,62 @@ def driver_inputs(request):
 SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
 
 
-def driver_plan(observation, now=None, policy_revision="", max_actions=DRIVER_MAX_ACTIONS):
+def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
+                exclude=frozenset()):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
-    a repeated plan contains nothing already handled. Sweep-owned classes are
-    reported with ``action="sweep"`` and never consume an episode.
+    a repeated plan contains nothing already handled. ``exclude`` targets were
+    already acted on in this pass, and the cap applies after that exclusion.
+    Budget is counted in GitHub writes: a dispatch episode is one durable
+    comment plus one dispatch (two), an escalation is one comment.
+    Sweep-owned classes are reported with ``action="sweep"`` and never consume
+    an episode; an armed held or escalated PR is reported for disarm.
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
         review_mode=assessments.review_policy())
-    plan, actions = [], 0
+    repository = observation.get("repository")
+    excluded = set(exclude)
+    plan, spent = [], 0
     for row in classifications:
+        number = row.get("number")
         pull = next((p for p in observation.get("pull_requests") or []
-                     if p.get("number") == row.get("number")), None)
-        if pull is None or row["class"] not in recovery_driver.EPISODE_CLASSES:
+                     if p.get("number") == number), None)
+        if pull is None or (repository, number) in excluded:
+            continue
+        comments = pull.get("comments") or []
+        terminal = recovery_driver.terminal_decision(row, comments, pull)
+        if pull.get("auto_merge") is not None and (
+                row["class"] in ("held", "escalated") or terminal.get("disarm_required")):
+            plan.append({"number": number, "class": row["class"],
+                         "reason": row["reason"], "pull": pull,
+                         "owner_decision": row.get("owner_decision") or "",
+                         "action": "disarm", "classification": row,
+                         "decision": None, "request": terminal.get("request")})
+            continue
+        if row["class"] not in recovery_driver.EPISODE_CLASSES:
             continue
         request = recovery_driver.dispatch_request(row)
         if row["class"] in SWEEP_OWNED:
-            plan.append({"number": row["number"], "class": row["class"],
+            plan.append({"number": number, "class": row["class"],
                          "reason": row["reason"], "pull": pull,
                          "owner_decision": "", "action": "sweep",
                          "classification": row, "decision": None, "request": request})
             continue
-        comments = pull.get("comments") or []
         decision = recovery_driver.episode_decision(row, comments, pull, now)
         if decision.get("action") != "create":
             continue
-        plan.append({"number": row["number"], "class": row["class"],
+        cost = 1 if request is None else 2
+        if spent + cost > max_writes:
+            continue
+        plan.append({"number": number, "class": row["class"],
                      "reason": row["reason"], "pull": pull,
                      "owner_decision": row.get("owner_decision") or "",
                      "action": "dispatch" if request else "escalate",
                      "classification": row, "decision": decision,
                      "request": request})
-        actions += 1
-        if actions >= max_actions:
-            break
+        spent += cost
     return plan
 
 
@@ -852,9 +876,8 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
-    plan = [item for item in
-            driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "", max_actions)
-            if (repository, item["number"]) not in set(exclude)]
+    plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
+                       max_actions, exclude)
     results = []
     cache = {}
 
@@ -869,6 +892,12 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
         if item.get("action") == "sweep":
             results.append({"number": number, "class": item["class"],
                             "reason": item["reason"], "sweep_owned": True})
+            continue
+        if item.get("action") == "disarm":
+            # The sweep's armer owns the actual disarm: it invalidates a hold,
+            # manual acceptance or a trusted escalation before arming.
+            results.append({"number": number, "class": item["class"],
+                            "reason": item["reason"], "disarm_required": True})
             continue
 
         def write(body, number=number):
@@ -895,7 +924,8 @@ def render_driver_markdown(results):
              "| PR | Class | Result |", "| --- | --- | --- |"]
     for row in results:
         result = row.get("result") or {}
-        detail = ("reconcile handlers own the transition" if row.get("sweep_owned")
+        detail = ("armer disarms before delivery" if row.get("disarm_required")
+                  else "reconcile handlers own the transition" if row.get("sweep_owned")
                   else f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
                   else row.get("reason") or "no transition")
         lines.append(f"| #{row['number']} | `{row['class']}` | {detail} |")
