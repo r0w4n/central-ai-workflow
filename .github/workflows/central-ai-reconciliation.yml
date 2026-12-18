@@ -195,7 +195,6 @@ jobs:
       publish_native_statuses: true
       completion_policy: merge
       publish_ai_policy_shadow: true
-      native_auto_merge: true
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

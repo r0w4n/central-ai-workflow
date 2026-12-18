@@ -34,10 +34,6 @@ on:
         description: Publish the advisory AI-policy shadow status on every open PR
         type: boolean
         default: false
-      native_auto_merge:
-        description: Reconcile native auto-merge arming for open AI pull requests
-        type: boolean
-        default: false
       reconcile_reviews:
         description: Run review and stale-status reconciliation in addition to policy publication
         type: boolean
@@ -405,7 +401,8 @@ jobs:
           python3 automation/scripts/adversarial-review/policy_status.py fallback "AI-policy evaluation failed after retries; the next event retries" || true
           exit 1
   discover_auto_merge:
-    if: inputs.native_auto_merge
+    # Arming is not opt-in (#495): installing the caller is the opt-in and the
+    # trusted gate governs every request by claim, policy, review and holds.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

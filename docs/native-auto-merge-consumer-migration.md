@@ -207,12 +207,12 @@ publisher to publish with an App token; that is not part of this migration.
 
 ### 8. Cutover variables and one merge mechanism
 
-- [ ] Record both cutover variables before the window.
-- [ ] The consumer reconciliation caller passes `native_auto_merge: true`
-      (Central's own caller does). Without it there is no reconciliation
-      arming pass; the bounded-review caller already passes `auto_merge: true`.
-- [ ] With the direct executor enabled, `NATIVE_AUTO_MERGE_ENABLED=true` alone
-      is inert: the armer declines with `executor-enabled`.
+- [ ] No workflow switch is required: installing the reconciliation caller is
+      the opt-in (#495). Arming and disarm are governed by the frozen claim,
+      exact-head `central-ai/ai-policy`, bounded review, holds/manual
+      acceptance/escalation and the exact head.
+- [ ] With the direct executor enabled, arming is inert: the armer declines
+      with `executor-enabled`.
 - [ ] Only in the agreed window, set `DIRECT_MERGE_EXECUTOR_DISABLED=true`.
 - [ ] Never set both mechanisms active. Rollback disarms requests before
       restoring the executor.
@@ -255,9 +255,8 @@ Owner-executed, canary repository first, one window:
 
 1. Set `NATIVE_AUTO_MERGE_ENABLED=true` while the executor is still enabled and
    confirm the armer refuses (`executor-enabled`), not silently arms.
-2. Set `DIRECT_MERGE_EXECUTOR_DISABLED=true`, with `native_auto_merge: true`
-   in the consumer reconciliation caller. Reconciliation now performs the
-   arming pass for eligible reviewed AI pull requests.
+2. Set `DIRECT_MERGE_EXECUTOR_DISABLED=true`. Reconciliation performs the
+   arming pass for eligible reviewed AI pull requests with no further switch.
 3. Confirm the durable `central-ai-auto-merge-armed` record comment binds the
    exact head, base, policy, review decision and claim, and that
    `autoMergeRequest` on the PR matches that head.
