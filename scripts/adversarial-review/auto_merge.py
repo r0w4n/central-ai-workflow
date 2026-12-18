@@ -283,9 +283,15 @@ def snapshot(p, expected_head=None, expected_base=None):
 def app_api(endpoint, *args):
     token = os.environ.get("AUTO_MERGE_TOKEN", "")
     review.require(bool(token), "Auto-merge App token unavailable")
-    raw = subprocess.check_output(["gh", "api", endpoint, *args],
-                                  env={**os.environ, "GH_TOKEN": token}, timeout=60)
-    return json.loads(raw)
+    result = subprocess.run(["gh", "api", endpoint, *args],
+                            env={**os.environ, "GH_TOKEN": token},
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        # Surface GitHub's own static diagnostic; never print the token.
+        detail = " ".join((result.stderr or "").split())[:300]
+        raise review.ReviewPolicyError(
+            f"Auto-merge API request failed: {detail or 'no diagnostic'}")
+    return json.loads(result.stdout or "null")
 
 
 NATIVE_QUERY = """
