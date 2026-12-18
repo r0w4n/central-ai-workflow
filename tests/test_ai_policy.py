@@ -25,7 +25,7 @@ AI_PR = {**PR, "head": {**PR["head"], "ref": "ai/issue-3"},
 ENV = {"GITHUB_REPOSITORY": "example/repo", "AUTOMATION_PR_AUTHOR": APP,
        "APPROVED_BASE": "main", "PR_NUMBER": "42", "CENTRAL_SHA": POLICY,
        "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "123",
-       "GITHUB_WORKFLOW_SHA": POLICY, "AI_POLICY_SHADOW": "true"}
+       "AI_POLICY_SHADOW": "true"}
 
 
 class Base(unittest.TestCase):
@@ -229,10 +229,13 @@ class PublicationTests(Base):
             self.assertTrue(policy_status.publish(HEAD, "success", "Passed"))
             self.assertIn("context=" + policy_status.CONTEXT, post.call_args.args)
 
-    def test_source_pin_rejects_a_candidate_revision(self):
+    def test_source_pin_binds_only_the_central_revision(self):
         self.assertEqual(policy_status.verify_source(ENV), POLICY)
-        with self.assertRaisesRegex(ValueError, "trusted Central revision"):
-            policy_status.verify_source({**ENV, "GITHUB_WORKFLOW_SHA": "e" * 40})
+        # GitHub always sets GITHUB_WORKFLOW_SHA to the caller's workflow
+        # revision, which downstream is the consumer's own SHA. It is not
+        # evidence about the trusted Central revision and must be ignored.
+        self.assertEqual(
+            policy_status.verify_source({**ENV, "GITHUB_WORKFLOW_SHA": "e" * 40}), POLICY)
         with self.assertRaisesRegex(ValueError, "trusted Central revision"):
             policy_status.verify_source({**ENV, "CENTRAL_SHA": "main"})
 
