@@ -3,6 +3,16 @@
 Per-consumer migration runbook and settings verification checklist for the
 native auto-merge pivot (#356, Stage 10/#368). The human gates are on #357.
 
+## Stage 10 status (2026-12-18 21:10 UTC)
+
+| Step | Status |
+| --- | --- |
+| Rudiment policy publisher caller and hosted proof | **Done.** Caller #471 merged; hosted proof run 50384229662 published the trusted context on the exact heads; ruleset 28836605 now requires source-pinned `central-ai/ai-policy` (owner change, 2026-12-18). |
+| drum-converter settings/publisher/proof | Publisher caller #135 merged and the context is published (run 50386397568). Settings verified. The `Protect main` ruleset does not require `central-ai/ai-policy` yet: **owner-only step pending**. |
+| Issue close/re-scope batch | #324/#245 closed with #356 rationale; #237/#246/#371 re-scoped; #243/#369/#421 closed; #419 remains open for native controls. |
+| Three-concurrent armed drill | Not started. No consumer cutover variable is created (#484). |
+| Final verification table | This document, updated with the current live evidence. Drill rows remain pending. |
+
 This document is documentation and verification only: it changes no
 repository setting, ruleset, variable, secret or workflow. Only the repository
 owner (an administrator) makes those changes; an agent may read the live state
@@ -24,12 +34,14 @@ authored by `r0w4n` on 2026-12-18:
 - **Admission cap:** verified `CENTRAL_MAX_CONCURRENT_ADMISSIONS=2` in
   `r0w4n/central-ai-workflow`. ACK-E keeps it at 2; no lift is part of this
   document.
-- **Current merge mechanism:** Central already runs the native path
-  (`NATIVE_AUTO_MERGE_ENABLED=true`, `DIRECT_MERGE_EXECUTOR_DISABLED=true`).
-  Neither downstream repository has either variable set, so both still run the
-  direct trusted merge executor while the native armer stays dormant. The
-  `auto_merge: true` input in their bounded-review callers does not change that:
-  the native hook returns early without `NATIVE_AUTO_MERGE_ENABLED=true`.
+- **Merge mechanism:** native auto-merge is the only delivery mechanism. Per
+  the owner decision of 2026-12-18 (#484), consumers create **no cutover
+  variables**: do not set `NATIVE_AUTO_MERGE_ENABLED` or
+  `DIRECT_MERGE_EXECUTOR_DISABLED`, and never gate work or a proof on them. The
+  direct merge executor is retired and both variables are being removed from
+  code, workflows, examples and docs. A downstream proof run must have neither
+  variable present. Central's own repository still carries transitional values
+  until #484 lands; that is not a consumer template.
 
 ## Non-negotiable sequencing
 
@@ -47,17 +59,17 @@ authored by `r0w4n` on 2026-12-18:
 
 Read live with `gh api` as the repository owner. No setting was changed.
 
-| Repository | Visibility | `allow_auto_merge` | `allow_squash_merge` | `delete_branch_on_merge` | Native cutover variables |
+| Repository | Visibility | `allow_auto_merge` | `allow_squash_merge` | `delete_branch_on_merge` | Cutover variables present |
 | --- | --- | --- | --- | --- | --- |
-| `r0w4n/central-ai-workflow` | public | true | true | true | `NATIVE_AUTO_MERGE_ENABLED=true`, `DIRECT_MERGE_EXECUTOR_DISABLED=true` |
-| `r0w4n/Rudiment` | public | true | true | true | none set |
-| `r0w4n/drum-converter` | public | true | true | true | none set |
+| `r0w4n/central-ai-workflow` | public | true | true | true | transitional values until #484 lands |
+| `r0w4n/Rudiment` | public | true | true | true | none (correct: consumers create none) |
+| `r0w4n/drum-converter` | public | true | true | true | none (correct: consumers create none) |
 
 | Repository | Active main ruleset | Strict required checks | Bypass actors | Required contexts | `central-ai/ai-policy` required |
 | --- | --- | --- | --- | --- | --- |
 | `r0w4n/central-ai-workflow` | `28865777` Protect main - central workflow | false | none | `review-policy` (integration 15368), `OpenCode AI task security regression tests`, `central-ai/ai-policy` (integration 15368) | **yes** |
-| `r0w4n/Rudiment` | `28836605` Protect main - automated delivery | false | none | `Code quality, unit tests, and build`, `Browser correctness and accessibility`, `fast`, `CodeQL (javascript-typescript)`, `CodeQL (rust)` | **no** |
-| `r0w4n/drum-converter` | `29421973` Protect main | false | none | `CI` (integration 15368), `Benchmark QA` (integration 15368) | **no** |
+| `r0w4n/Rudiment` | `28836605` Protect main - automated delivery | false | none | `Code quality, unit tests, and build`, `Browser correctness and accessibility`, `fast`, `CodeQL (javascript-typescript)`, `CodeQL (rust)`, `central-ai/ai-policy` (integration 15368) | **yes** (owner, 2026-12-18) |
+| `r0w4n/drum-converter` | `29421973` Protect main | false | none | `CI` (integration 15368), `Benchmark QA` (integration 15368), `central-ai/engineering-review` (integration 15368) | **no: owner-only step pending** |
 
 All three rulesets are `active`, target branch rules for `refs/heads/main`, and
 have an empty `bypass_actors` list. `GET /repos/{repo}/branches/main/protection`
@@ -78,10 +90,15 @@ Notes:
 - The non-policy contexts above are recorded as GitHub returns them. This
   document does not re-pin them.
 - Central's required `central-ai/ai-policy` context is pinned to GitHub Actions
-  integration `15368`. Neither downstream ruleset requires it, and neither
-  downstream repository has an AI-policy publisher workflow installed
-  (verified: no caller sets `publish_ai_policy_shadow`, and no
-  `ai-policy.yml` exists in either `.github/workflows`).
+  integration `15368`. `r0w4n/Rudiment` now requires the same source-pinned
+  context (owner change, 2026-12-18) and has the event-driven `ai-policy.yml`
+  caller installed (#471). `r0w4n/drum-converter` has the same caller (#135,
+  merged 2026-12-18) and publishes the context, but its `Protect main` ruleset
+  does not require it yet. Adding it there is the remaining owner-only step.
+- In both consumers the non-policy contexts are recorded as GitHub returns
+  them; Rudiment's are currently unpinned (`integration_id` absent), unlike
+  drum-converter's. Pinning them is an owner ruleset decision, not an agent
+  change.
 
 Read the same state again with:
 
@@ -205,17 +222,19 @@ could publish the same context name. The publisher's own creator check
 depth, not a substitute for the pin. A stricter per-App pin requires the
 publisher to publish with an App token; that is not part of this migration.
 
-### 8. Cutover variables and one merge mechanism
+### 8. No cutover variables; one merge mechanism
 
-- [ ] Record both cutover variables before the window.
-- [ ] The consumer reconciliation caller passes `native_auto_merge: true`
-      (Central's own caller does). Without it there is no reconciliation
-      arming pass; the bounded-review caller already passes `auto_merge: true`.
-- [ ] With the direct executor enabled, `NATIVE_AUTO_MERGE_ENABLED=true` alone
-      is inert: the armer declines with `executor-enabled`.
-- [ ] Only in the agreed window, set `DIRECT_MERGE_EXECUTOR_DISABLED=true`.
-- [ ] Never set both mechanisms active. Rollback disarms requests before
-      restoring the executor.
+- [ ] Confirm neither `NATIVE_AUTO_MERGE_ENABLED` nor
+      `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the consumer
+      (`gh variable list`). Consumers create no cutover variables (#484).
+- [ ] Do not create either variable to make a proof run. A proof with either
+      variable present is invalid and must be rerun with neither.
+- [ ] The consumer reconciliation caller declares `native_auto_merge: true`
+      only where the transitional Central interface still declares that input,
+      so reconciliation owns the arming pass.
+- [ ] Native auto-merge is the only automatic merge mechanism. A hold, manual
+      acceptance or draft conversion disarms any armed request before handover;
+      never enable a second mechanism.
 
 ## Proving the native auto-merge arming path before enabling it
 
@@ -251,13 +270,13 @@ scratch PR and delete its branch. Record the exact head, base and timestamps.
 
 ### Phase 2: Central armer on an eligible AI pull request
 
-Owner-executed, canary repository first, one window:
+Owner-executed, canary repository first. No cutover variable is created
+(#484):
 
-1. Set `NATIVE_AUTO_MERGE_ENABLED=true` while the executor is still enabled and
-   confirm the armer refuses (`executor-enabled`), not silently arms.
-2. Set `DIRECT_MERGE_EXECUTOR_DISABLED=true`, with `native_auto_merge: true`
-   in the consumer reconciliation caller. Reconciliation now performs the
-   arming pass for eligible reviewed AI pull requests.
+1. Confirm the Phase 0 inventory and that neither `NATIVE_AUTO_MERGE_ENABLED`
+   nor `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the repository.
+2. Let reconciliation perform the arming pass for an eligible reviewed AI pull
+   request (current claim, policy not failed, no hold, exact head and base).
 3. Confirm the durable `central-ai-auto-merge-armed` record comment binds the
    exact head, base, policy, review decision and claim, and that
    `autoMergeRequest` on the PR matches that head.
@@ -266,6 +285,10 @@ Owner-executed, canary repository first, one window:
 5. Release the hold and allow one real merge. Verify on GitHub's timeline:
    one merged event, one squash merge commit, head branch deleted, linked issue
    closed once.
+
+If the running Central revision still reads the transitional flags (#484 not
+yet landed), record that as a dependency and do not manufacture the proof by
+creating them.
 
 A pending `central-ai/ai-policy` check must keep the native path waiting; an
 already-clean reviewed PR goes through bounded clean completion instead
@@ -281,9 +304,9 @@ row passed without hosted evidence.
 
 | Repository | Settings verified | Publisher verified | Scratch arm/disarm | Armer armed record | Hold disarmed | First native merge | Rollback drill |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `r0w4n/Rudiment` | 2026-12-18 (read-only) | not-run (no publisher) | not-run | not-run | not-run | not-run | not-run |
-| `r0w4n/drum-converter` | 2026-12-18 (read-only) | not-run (no publisher) | not-run | not-run | not-run | not-run | not-run |
-| `r0w4n/central-ai-workflow` | 2026-12-18 (read-only) | publisher installed; pin 15368 (hosted source proof pending per [ai-policy-check.md](ai-policy-check.md)) | not-recorded here | not-recorded here | not-recorded here | not-recorded here | not-recorded here |
+| `r0w4n/Rudiment` | 2026-12-18 (read-only); required context pinned 15368 | 2026-12-18: sweep run 50384229662; exact heads #352 `e93b79f`, #446 `c2f51d4`, #466 `de9d972`; creator `github-actions[bot]`, integration 15368 | not-run | not-run | not-run | not-run | not-run |
+| `r0w4n/drum-converter` | 2026-12-18 (read-only); required context owner step pending | 2026-12-18: run 50386397568; exact head #133 `46c395e`; creator `github-actions[bot]`, integration 15368 | not-run | not-run | not-run | not-run | not-run |
+| `r0w4n/central-ai-workflow` | 2026-12-18 (read-only); `central-ai/ai-policy` pinned 15368 | publisher installed; pin 15368 (hosted source proof recorded in [ai-policy-check.md](ai-policy-check.md)) | not-recorded here | not-recorded here | not-recorded here | not-recorded here | not-recorded here |
 
 ## Rollback
 
@@ -305,11 +328,16 @@ the publisher rather than deleting the context first.
 
 ## Open items
 
+- **Owner-only step:** add `central-ai/ai-policy` as a required status check,
+  source-pinned to integration `15368`, in drum-converter's `Protect main`
+  ruleset: https://github.com/r0w4n/drum-converter/settings/rules. Rudiment's
+  equivalent change is done.
 - No downstream repository has proven the native arming path; no hosted native
-  merge is recorded there.
-- No downstream AI-policy publisher is installed, so the context must not be
-  required there yet.
+  merge is recorded there. The three-concurrent armed drill is not started.
+- Consumers create no cutover variables (#484). The transitional flag reads in
+  the running Central revision are a dependency to record, never a reason to
+  create a variable.
 - App installation permissions are owner-verified only; the API refuses user
   tokens.
-- The admission cap remains 2; lifting it is a later owner decision after
-  watchdog precision is maintained.
+- The admission cap remains 2 (`CENTRAL_MAX_CONCURRENT_ADMISSIONS=2`); lifting
+  it is a later owner decision after watchdog precision is maintained.
