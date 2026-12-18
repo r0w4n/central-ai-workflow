@@ -53,6 +53,7 @@ consumer in [onboarding.md](onboarding.md), with Central-specific filenames:
 | `central-ai-task.yml` | `opencode-ai-task.yml` | Issue implementation, PR revision and CI remediation |
 | `central-ai-review.yml` | `bounded-review.yml` (+ advisory `adversarial-review.yml`) | Bounded independent review and revision chain |
 | `central-ai-reconciliation.yml` | `reconcile-review.yml` | Missed-event recovery and native statuses |
+| `central-ai-policy.yml` | `reconcile-review.yml` | Event-driven exact-head `central-ai/ai-policy` publication |
 | `central-ai-branch-sync.yml` | `sync-ready-prs.yml` | Base synchronisation and conflict handoff |
 | `central-ai-ci-remediation.yml` | `ci-remediation.yml`, `opencode-ai-task.yml`, `reconcile-review.yml` | CI-failure routing and green-episode closure |
 | `central-ai-scheduler.yml` | `scripts/central-maintenance/{schedule,admission,scheduler}.py` | Backlog selection, admission claim and one bounded dispatch |

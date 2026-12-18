@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Universal AI-policy shadow check.
+"""Universal AI-policy check.
 
-Advisory only: this module never authorises a merge and never reads GitHub's
-aggregate merge state. The trusted direct executor remains authoritative. It
-publishes one applicability result for every pull request class so a future
-required context can be evaluated without leaving ordinary PRs waiting.
+This module never authorises a merge and never reads GitHub's aggregate merge
+state: the trusted merge gate remains authoritative. It publishes one
+definitive exact-head result for every pull request class so a required context
+is never left absent for ordinary PRs.
 
-Positive AI provenance comes only from the trusted App actor, the same
-repository and an ``ai/issue-<n>`` branch. Pull-request text can never establish
-provenance; a marker on an untrusted actor only makes the result fail closed.
+Publication is event-driven with a reconciliation sweep as missed-event
+recovery, and is keyed by pull request and head. Positive AI provenance comes
+only from the trusted App actor, the same repository and an ``ai/issue-<n>``
+branch. Pull-request text can never establish provenance; a marker on an
+untrusted actor only makes the result fail closed.
 """
 import json
 import os
@@ -385,6 +387,8 @@ def one(p):
     current = review.pr()
     if (current.get("state") != "open" or current.get("merged")
             or (current.get("head") or {}).get("sha") != p["head"]["sha"]):
+        print(f"PR #{p['number']}: head moved before publication; the newer head "
+              "publishes its own decision")
         return None
     publish(p["head"]["sha"], decision.state, decision.description)
     if prov["trusted_app"] and prov["ai_branch"]:
@@ -397,15 +401,19 @@ def one(p):
     return decision
 
 
-def discover():
-    """Every open pull request, annotated when its head is shared with an AI PR.
+def open_pulls():
+    return [row for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
+            for row in page]
+
+
+def target_rows(rows, numbers=None):
+    """Open pull requests to publish for, each keyed by its live exact head.
 
     Commit statuses are per SHA. When an ordinary PR shares a head with an AI
     PR, only the AI PR's assessment may publish so the required context keeps
-    one authoritative decision.
+    one authoritative decision. ``numbers`` limits the rows to the pull
+    requests an event named; ``None`` is the full recovery sweep.
     """
-    rows = [row for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
-            for row in page]
     ai_heads = {(row.get("head") or {}).get("sha") for row in rows
                 if ((row.get("head") or {}).get("ref") or "").startswith("ai/issue-")}
     items = {}
@@ -413,11 +421,59 @@ def discover():
         number = row.get("number")
         if type(number) is not int or number <= 0:
             continue
+        if numbers is not None and number not in numbers:
+            continue
         head = row.get("head") or {}
         is_ai = (head.get("ref") or "").startswith("ai/issue-")
-        items[number] = {"pr": number,
+        items[number] = {"pr": number, "head": head.get("sha") or "",
                          "shared_ai": bool(head.get("sha") in ai_heads and not is_ai)}
-    value = json.dumps([items[n] for n in sorted(items)], separators=(",", ":"))
+    return [items[n] for n in sorted(items)]
+
+
+def event_numbers(event_name, event, rows):
+    """Pull request numbers an event wakes, or ``None`` for the full sweep.
+
+    The event is only a wake-up hint: the publisher always re-reads live state
+    for the exact head. Unknown or non-PR events sweep every open pull request,
+    which is also the missed-event recovery path.
+    """
+    pull = event.get("pull_request") or {}
+    issue = event.get("issue") or {}
+    if event_name == "workflow_run":
+        # The run's head SHA identifies its open pull request; the associated
+        # pull request list is not populated for every workflow.
+        head = (event.get("workflow_run") or {}).get("head_sha")
+        return {row["number"] for row in rows
+                if head and ((row.get("head") or {}).get("sha")) == head}
+    if event_name in ("pull_request_target", "pull_request_review",
+                      "pull_request_review_comment"):
+        number = pull.get("number")
+        return {number} if type(number) is int and number > 0 else set()
+    if event_name == "issue_comment":
+        number = issue.get("number")
+        return {number} if "pull_request" in issue and type(number) is int else set()
+    if event_name == "issues":
+        number = issue.get("number")
+        if type(number) is not int or number <= 0:
+            return set()
+        # An AI issue's delivery PR lives on ai/issue-<n>. Ordinary PRs do not
+        # depend on issue state, and claim validity is re-read live.
+        return {row["number"] for row in rows
+                if ((row.get("head") or {}).get("ref") or "") == f"ai/issue-{number}"}
+    return None
+
+
+def targets():
+    """Publish targets for this event, for the matrix of exact-head jobs."""
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    event = {}
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if path and os.path.exists(path):
+        with open(path) as handle:
+            event = json.load(handle) or {}
+    rows = open_pulls()
+    items = target_rows(rows, event_numbers(event_name, event, rows))
+    value = json.dumps(items, separators=(",", ":"))
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a") as out:
@@ -426,15 +482,37 @@ def discover():
         print(value)
 
 
+def fallback(message):
+    """Publish an explicit pending diagnostic instead of silent absence.
+
+    Called only after publication failed every retry. A required context that
+    is missing blocks a merge just like a pending one, but a missing context
+    gives the owner no evidence; this makes the failure explicit and the next
+    event can still publish a definitive result.
+    """
+    p = review.pr()
+    if p.get("state") != "open" or p.get("merged"):
+        print("AI-policy fallback skipped: the pull request is no longer open")
+        return False
+    head = (p.get("head") or {}).get("sha") or ""
+    publish(head, "pending", message[:140])
+    print(f"::error::AI-policy publication failed; published a pending diagnostic "
+          f"for {head}: {message}")
+    return True
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "publish"
     try:
-        if command == "discover":
-            discover()
+        if command == "targets":
+            targets()
         elif command == "report":
             print(json.dumps(assess(review.pr()).__dict__, sort_keys=True))
         elif command == "publish":
             one(review.pr())
+        elif command == "fallback":
+            fallback(sys.argv[2] if len(sys.argv) > 2
+                     else "AI-policy evaluation failed; see the workflow run")
         else:
             raise SystemExit(f"unknown command: {command}")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:

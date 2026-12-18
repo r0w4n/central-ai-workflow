@@ -1,0 +1,45 @@
+# Event-driven publication of central-ai/ai-policy. Install only when the
+# consumer's ruleset requires that context; the reconciliation caller
+# (reconcile-review.yml) remains the missed-event recovery sweep.
+#
+# Follow protected central main, or pin the same reviewed full central release
+# SHA as every other caller and update them together.
+name: AI policy publication
+on:
+  workflow_run:
+    # Consumer-owned workflow display names whose activity changes policy
+    # evidence, plus Central's own callers. The publisher resolves the pull
+    # request from the run head SHA; an unrelated completion does nothing.
+    # Replace these with the consumer's names and keep them in sync.
+    workflows: [CI, OpenCode AI task, Adversarial AI review routing]
+    types: [requested, completed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  issue_comment:
+    types: [created]
+  issues:
+    types: [labeled, unlabeled, closed, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  policy:
+    # Review events from fork pull requests run read-only and cannot publish;
+    # an ordinary fork PR is already not-applicable.
+    if: >-
+      github.event_name != 'pull_request_review' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: ${{ github.event.repository.default_branch }}
+      required_checks: '["CI"]'
+      publish_ai_policy_shadow: true

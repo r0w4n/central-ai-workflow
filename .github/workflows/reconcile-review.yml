@@ -50,9 +50,12 @@ permissions:
   actions: write
   checks: read
 concurrency:
-  group: review-reconcile-${{ github.repository }}
+  # Scope coalescing to the event's exact target: a burst of events for
+  # different pull requests or heads must not cancel each other's pending run.
+  group: review-reconcile-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
   cancel-in-progress: false
-  # Every run rescans live PR state; older pending wake-ups add no information.
+  # Every run rescans live PR state; older pending wake-ups for the same
+  # target add no information.
   queue: single
 jobs:
   discover_handover:
@@ -320,10 +323,11 @@ jobs:
           path: automation
           persist-credentials: false
       - id: discover
-        name: Discover every open pull request for shadow coverage
+        name: Discover the event's pull request or sweep every open one
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 automation/scripts/adversarial-review/policy_status.py discover
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: python3 automation/scripts/adversarial-review/policy_status.py targets
   ai_policy_shadow:
     needs: discover_policy_shadow
     if: needs.discover_policy_shadow.outputs.prs != '' && needs.discover_policy_shadow.outputs.prs != '[]'
@@ -333,11 +337,15 @@ jobs:
       matrix:
         item: ${{ fromJSON(needs.discover_policy_shadow.outputs.prs) }}
     concurrency:
-      group: central-ai-branch-${{ github.repository }}-${{ matrix.item.pr }}
+      # Exact-head key, separate from the implementation/review writer queue:
+      # superseding runs for other purposes can never cancel this publisher.
+      # Runs for the same head serialise, so a stale event cannot overwrite a
+      # newer decision; a new head is a different group and publishes itself.
+      group: ai-policy-${{ github.repository }}-${{ matrix.item.pr }}-${{ matrix.item.head }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -351,7 +359,7 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - name: Publish the advisory AI-policy shadow status
+      - name: Publish the exact-head AI-policy status
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ matrix.item.pr }}
@@ -364,15 +372,18 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          # The publisher is advisory but its context is required by policy, so
-          # a transient API-exhaustion window must not leave a head unpublished.
+          # The context is required by policy, so a transient API-exhaustion
+          # window must not leave a head silently unpublished.
           for attempt in 1 2 3; do
             if python3 automation/scripts/adversarial-review/policy_status.py publish; then
               exit 0
             fi
-            echo "::warning::AI-policy shadow attempt ${attempt}/3 failed; retrying after backoff."
+            echo "::warning::AI-policy publication attempt ${attempt}/3 failed; retrying after backoff."
             sleep $((attempt * 30))
           done
+          # Never leave absence behind: an explicit pending diagnostic is
+          # fail-closed and the next event or sweep can still publish.
+          python3 automation/scripts/adversarial-review/policy_status.py fallback "AI-policy evaluation failed after retries; the next event retries" || true
           exit 1
   discover_auto_merge:
     if: inputs.native_auto_merge

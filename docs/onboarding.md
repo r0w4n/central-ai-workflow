@@ -112,9 +112,11 @@ filenames; the names in `workflow_run.workflows`, `caller_workflow` and
 `examples/adversarial-review.yml` is the advisory-only alternative to the
 composite review caller. Install **one** of them, not both, and keep the same
 display name if you switch. Optional extras: `examples/custom-environment-opencode-ai-task.yml`
-shows a caller with `setup: true` and a local setup action, and
+shows a caller with `setup: true` and a local setup action,
 `examples/generic-graphify.yml` installs the standalone Graphify indexing
-workflow. Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
+workflow, and `examples/ai-policy.yml` adds prompt event-driven publication of
+the `central-ai/ai-policy` context when the consumer's ruleset requires it (the
+reconciliation caller remains the missed-event sweep). Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
 is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is
 the separately scheduled heartbeat observer (it opens one alert issue), and
 `examples/delivery-watchdog-recovery.yml` is the owner-dispatched bounded

@@ -6,14 +6,15 @@ statuses into one applicability decision that can publish on **every** pull
 request:
 
 - context: `central-ai/ai-policy`
-- mode: shadow/advisory only
-- authoritative merge decision: still the trusted direct executor
-- required check: **no** (an owner ruleset change is a later, gated stage)
+- mode: shadow decision, published event-driven on the exact head
+- authoritative merge decision: the trusted merge gate remains authoritative
+- required check: Central's main ruleset requires it (source-restricted to
+  GitHub Actions); consumers opt in until their own ruleset requires it
 - aggregate GitHub merge state: **never read**
 
 The implementation is `scripts/adversarial-review/policy_status.py`, covered by
-`tests/test_ai_policy.py`. Workflow wiring is deliberately not part of this
-change (see [Opt-in and protected wiring](#opt-in-and-protected-wiring)).
+`tests/test_ai_policy.py`. Workflow wiring is described under
+[Opt-in and protected wiring](#opt-in-and-protected-wiring).
 
 ## Trusted publisher
 
@@ -32,6 +33,37 @@ Positive AI provenance comes only from GitHub-provided identities:
 
 Pull-request text can never establish provenance. A claim or generated marker
 on an untrusted actor only makes the decision ambiguous and fail closed.
+
+## Event-driven exact-head publication
+
+Publication is woken by pull request activity instead of waiting for the
+hourly sweep. `central-ai-policy.yml` forwards `workflow_run` activity from
+Central's own workflows (the run head SHA identifies its open pull request),
+pull request reviews and comments, linked issue label/state changes,
+default-branch pushes and manual dispatch. Every trigger runs default-branch
+workflow code; no pull request head is checked out or executed.
+
+Each publication job is keyed by repository, pull request and live head SHA
+(`ai-policy-<repo>-<pr>-<head>`), separate from the implementation/review
+writer queue. Superseding runs for other purposes cannot cancel it; runs for
+one head serialise so a stale event cannot overwrite a newer decision; a new
+head is a different key that must earn its own result. Duplicate events are
+idempotent: an identical latest trusted status is not republished.
+
+Results are definitive:
+
+- ordinary, fork and bot pull requests publish `success` with an explicit
+  not-applicable reason, independent of an AI issue reference elsewhere;
+- AI pull requests publish `pending` while evidence is incomplete, then
+  `success`/`failure` from the exact-head decision;
+- unreadable evidence is `pending`/`failure`, never an absent context;
+- after every retry fails, an explicit `pending` diagnostic is published
+  instead of leaving the head silently unpublished.
+
+Reconciliation (`central-ai-reconciliation.yml` calling `reconcile-review.yml`)
+remains the missed-event recovery sweep: it publishes for every open pull
+request on schedule, workflow completion and default-branch push. The
+publisher's event triggers never replace that sweep.
 
 ## Classification matrix
 
@@ -131,17 +163,20 @@ parity adapter calls only the existing AI-policy functions; it does not query
 ## Opt-in and protected wiring
 
 Merging this policy to Central `main` must not silently change every consumer
-surface. The reusable reconciliation job is therefore gated by the opt-in input
+surface. The reusable publication job is therefore gated by the opt-in input
 `publish_ai_policy_shadow` (default `false`), and its caller grants only the
-`statuses: write` permission it needs. `AI_POLICY_SHADOW=true` is a second
-guard: without it the publisher is a no-op. Central's own reconciliation caller
-enables the opt-in; other consumers keep the default off.
+permissions it needs. `AI_POLICY_SHADOW=true` is a second guard: without it the
+publisher is a no-op. Central enables the opt-in from both its event caller
+(`central-ai-policy.yml`) and its reconciliation caller
+(`central-ai-reconciliation.yml`); other consumers keep the default off.
 
 The wiring followed the protected-change route: the exact workflow change was
-made by the authorised maintenance agent on protected `main`. The
-`central-ai/ai-policy` context is advisory and is not required by any
-repository. Before it can become required (ACK-B), hosted proof of source
-restriction to the trusted publisher is still mandatory.
+made by the authorised maintenance agent on protected `main`. Central's main
+ruleset now requires the `central-ai/ai-policy` context (source-restricted to
+GitHub Actions integration 15368), so publication promptness is a delivery
+blocker, and only the trusted publisher may write a passing result. Hosted
+proof of source restriction to the trusted publisher remains mandatory before
+consumers make the context required.
 
 ### Source restriction
 
@@ -160,25 +195,28 @@ before the check becomes required.
 
 ## Rollback
 
-The check is advisory, so rollback has no merge impact: disable the opt-in
-shadow job (or set `AI_POLICY_SHADOW=false`) and, if needed, delete the
-`central-ai/ai-policy` context from any trial ruleset. Do not remove a required
-context while pending auto-merge requests still depend on it; that broader
-rollback rule belongs to the later auto-merge stage.
+Disable the opt-in publication (or set `AI_POLICY_SHADOW=false`) and restore
+the previous caller if event delivery misbehaves. The context is required on
+Central's main ruleset: do not remove a required context while pending
+auto-merge requests still depend on it, and never delete it as a first
+response. A rollback that leaves the context unpublished blocks every armed
+pull request exactly like the defect this publication path fixes.
 
 ## Validation state
 
 Local: `python3 -m unittest discover -s tests -p 'test_ai_policy.py' -v`
 (class matrix, claim trust, head-bound/base-drift review validity, supersession by
 a newer review or handover, owner-context invalidation, hold handling including a
-human change request, spoofed same-name context, source pin, opt-in, universal
-discovery and parity explanations), plus the existing native-status and
-reconciliation tests.
+human change request, spoofed same-name context, source pin, opt-in, event-scoped
+and sweep discovery, moved-head suppression, fallback diagnostics, exact-head
+concurrency wiring, universal classification and parity explanations), plus the
+existing native-status and reconciliation tests.
 
 Not yet run: the hosted classification matrix with run IDs and exact SHAs,
-hosted spoofing proof, and hosted parity. They require the protected workflow
-wiring above and a real repository event stream; local mocks do not prove event
-delivery or status source restriction.
+hosted spoofing proof, hosted parity, and the event-driven delivery path
+(trigger delivery, exact-head concurrency and prompt armed merge). They require
+the protected workflow wiring above and a real repository event stream; local
+mocks do not prove event delivery or status source restriction.
 
 The hosted evidence ledger is the embedded record in
 [native-auto-merge-stage-5.md](native-auto-merge-stage-5.md#operational-validation-record-406),
