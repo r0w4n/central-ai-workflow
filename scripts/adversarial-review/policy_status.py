@@ -371,6 +371,9 @@ def one(p):
     if not shadow_enabled():
         return None
     verify_source()
+    if p.get("state") != "open" or p.get("merged"):
+        # Discovery listed it while open; it closed before this matrix job.
+        return None
     if os.environ.get("SHARED_AI_HEAD") == "true":
         print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
               "the AI assessment is the authoritative publisher")
