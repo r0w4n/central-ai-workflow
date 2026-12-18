@@ -121,6 +121,27 @@ def collect(limit=50, api=None, pages=None):
         raise ValueError("Pull request discovery failed: " + review.diagnostic(exc))
     if len(prs) >= limit:
         unknowns.append(f"pull request discovery truncated at {limit}")
+    settings = {}
+    try:
+        repository_row = api(endpoint)
+        settings["allow_auto_merge"] = repository_row.get("allow_auto_merge")
+    except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("repository settings unavailable")
+    try:
+        listed = api(f"{endpoint}/rulesets?per_page=100") or []
+        bypass = []
+        for rule in [row for row in listed if isinstance(row, dict)
+                     and row.get("target") == "branch"][:RULESET_LIMIT]:
+            detail = api(f"{endpoint}/rulesets/{rule.get('id')}")
+            include = (((detail.get("conditions") or {}).get("ref_name") or {})
+                       .get("include") or [])
+            if not any(pattern == "~DEFAULT_BRANCH" or pattern == base
+                       or str(pattern).endswith("/" + base) for pattern in include):
+                continue
+            bypass += list(detail.get("bypass_actors") or [])
+        settings["bypass_actors"] = bypass
+    except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError):
+        unknowns.append("ruleset settings unavailable")
     recent_runs = []
     try:
         run_page = api(f"{endpoint}/actions/runs?per_page={RUN_PAGE_SIZE}")
@@ -236,7 +257,8 @@ def collect(limit=50, api=None, pages=None):
             "approved_base": base, "base_tip": base_tip, "required_checks": required,
             "policy_context": os.environ.get("AI_POLICY_CHECK_CONTEXT", liveness.POLICY_CONTEXT),
             "now": liveness.iso(now), "pull_requests": observed, "issues": issues,
-            "recent_runs": recent_runs, "heartbeat": heartbeat, "unknowns": unknowns}
+            "recent_runs": recent_runs, "settings": settings,
+            "heartbeat": heartbeat, "unknowns": unknowns}
 
 
 WRITE_CAP = 3
@@ -244,6 +266,7 @@ WRITE_CAP = 3
 # capped by obligation identity, and job detail is read only for the newest
 # runs. Anything beyond these bounds is recorded as unknown, never as healthy.
 HEARTBEAT_PAGE_SIZE = 1
+RULESET_LIMIT = 5
 RUN_PAGE_SIZE = 100
 LINKED_RUN_LIMIT = 20
 JOB_DETAIL_LIMIT = 10
