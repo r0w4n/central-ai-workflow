@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""Read-only recovery classification for open Central AI pull requests.
+
+Slice 1 of the non-absorbing recovery driver (#478). Every open AI pull
+request is classified into exactly one recovery class from live GitHub state,
+and a recovery episode is keyed by the material inputs that distinguish it
+from an already-recorded episode. The same key is a no-op.
+
+This module is pure policy: it never dispatches work, writes a comment, pushes,
+merges or re-runs a workflow. Later slices consume the classification to
+dispatch exactly one bounded transition per fresh episode.
+
+An ambiguous state is classified as an explicit escalation, never as a
+dispatchable transition. A recorded escalation is absorbing only while the
+current episode key is the one already recorded; any material change yields a
+different key and a fresh bounded episode.
+"""
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+
+import assessments
+import liveness
+from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
+                             CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
+                             failure, first, pending_handover,
+                             remediation_active, review_claim_active, trusted)
+
+# Exactly one of these describes an open AI pull request.
+CLASSES = (
+    "completed",          # merged or closed; no obligation
+    "held",               # deliberate owner/consumer hold
+    "in-flight",          # an active worker or run owns the branch
+    "conflict-remediation",
+    "ci-remediation",
+    "review",             # exact-head independent review (missing/failed/stale)
+    "revision",           # assessment-driven revision or clarification
+    "handover",           # ready the PR and arm native auto-merge
+    "clean-completion",   # already clean: bounded trusted-gate completion
+    "waiting",            # time-based wait with no dispatch yet
+    "escalated",          # explicit, evidence-backed owner decision
+)
+DISPATCHABLE = frozenset((
+    "conflict-remediation", "ci-remediation", "review", "revision",
+    "handover", "clean-completion",
+))
+MECHANISMS = {
+    "conflict-remediation": "remediate",
+    "ci-remediation": "remediate",
+    "review": "review",
+    "revision": "revise",
+    "handover": "handover",
+    "clean-completion": "complete",
+    "escalated": "escalate",
+}
+TRANSITIONS = {
+    "conflict-remediation": "conflict",
+    "ci-remediation": "ci",
+    "review": "review",
+    "revision": "revision",
+    "handover": "handover",
+    "clean-completion": "completion",
+}
+# Bounds shared with the liveness projection so the driver and the watchdog
+# agree on what "idle" and "stalled" mean.
+IDLE_SECONDS = liveness.THRESHOLDS["work_idle_seconds"]
+STALL_SECONDS = liveness.THRESHOLDS["surface_stall_seconds"]
+
+REVISION_STATUS = re.compile(
+    r"<!-- central-ai-revision comment=([1-9][0-9]*) status=([a-z-]+) run=([1-9][0-9]*) -->")
+REMEDIATION_PAUSED = re.compile(
+    r"<!-- central-ai-remediation-paused pr=([1-9][0-9]*) kind=([a-z]+) "
+    r"identity=([^ ]+) head=([0-9a-f]{40}) reason=([0-9a-f]+) -->")
+ARMED = re.compile(
+    r"<!-- central-ai-auto-merge-armed head=([0-9a-f]{40}) base=([0-9a-f]{40}) ")
+ACTIVE_RUN = liveness.ACTIVE_RUN
+REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
+                            "published-pending-reconciliation"))
+# Owner commands are material input, but they are requests, not clarifications.
+OWNER_COMMAND = re.compile(r"^/ai(?:\s+[a-z][a-z-]*)?(?:\s|$)")
+
+
+def clean(text, limit=200):
+    """Keep bounded static policy text; never model prose."""
+    return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:limit].strip()
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def issue_url(p):
+    return f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
+
+
+def trusted_rows(comments, p):
+    return [c for c in comments or []
+            if trusted(c, p) and type(c.get("id")) is int and c["id"] > 0]
+
+
+def open_pr(pr):
+    return pr.get("state") == "open" and not pr.get("merged")
+
+
+def valid_snapshot(pr):
+    return bool(re.fullmatch(r"[0-9a-f]{40}", (pr.get("head") or {}).get("sha") or "")
+                and re.fullmatch(r"[0-9a-f]{40}", (pr.get("base") or {}).get("sha") or ""))
+
+
+def claim_identity(pr):
+    """Identity of the frozen issue claim carried by the PR, if any."""
+    matches = re.findall(
+        r"<!-- central-ai-issue-claim id=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->",
+        pr.get("body") or "")
+    return f"{matches[0][0]}:{matches[0][1]}" if len(matches) == 1 else "none"
+
+
+def owner_inputs(comments, p, observation):
+    """Owner-authored comments and trusted clarification markers, by id.
+
+    Only identity is keyed, never prose. A command is owner input too, but
+    only non-command rows are called a clarification.
+    """
+    owner = (observation.get("owner") or "").lower()
+    rows = []
+    for c in comments or []:
+        if type(c.get("id")) is not int or c["id"] <= 0:
+            continue
+        user = c.get("user") or {}
+        body = (c.get("body") or "").strip()
+        if owner and (user.get("login") or "").lower() == owner and user.get("type") == "User":
+            rows.append({"id": c["id"],
+                         "kind": "command" if OWNER_COMMAND.match(body) else "clarification",
+                         "at": c.get("updated_at") or c.get("created_at") or ""})
+        elif trusted(c, p) and CLARIFICATION.fullmatch(first(c)):
+            rows.append({"id": c["id"], "kind": "clarification",
+                         "at": c.get("updated_at") or c.get("created_at") or ""})
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def input_identity(rows, after=0):
+    """Stable identity string for the newest relevant input, or ``none``."""
+    relevant = [row for row in rows if row["id"] > after]
+    if not relevant:
+        return "none"
+    row = max(relevant, key=lambda item: item["id"])
+    return f"{row['kind']}:{row['id']}:{row['at']}"
+
+
+def latest_revision(comments, p):
+    rows = [(c["id"], m, c) for c in trusted_rows(comments, p)
+            if (m := REVISION_STATUS.fullmatch(first(c)))]
+    return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def remediation_records(comments, p):
+    return [(c["id"], m, c) for c in trusted_rows(comments, p)
+            if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
+
+
+def latest_remediation(comments, p):
+    rows = remediation_records(comments, p)
+    return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def paused_records(comments, p):
+    return [(c["id"], m, c) for c in trusted_rows(comments, p)
+            if (m := REMEDIATION_PAUSED.fullmatch(first(c))) and int(m[1]) == p["number"]]
+
+
+def active_worker(pr, comments, now):
+    """A branch-writing or read-only worker currently owns this PR."""
+    rows = trusted_rows(comments, pr)
+    if remediation_active(rows, pr, now):
+        return "remediation"
+    if review_claim_active(rows, pr, now):
+        return "review"
+    head = pr["head"]["sha"]
+    for run in pr.get("runs") or []:
+        if run.get("status") not in ACTIVE_RUN:
+            continue
+        associated = {row.get("number") for row in run.get("pull_requests") or []
+                      if isinstance(row, dict)}
+        if run.get("head_sha") == head or pr["number"] in associated:
+            return "run"
+    revision = latest_revision(comments, pr)
+    if revision and revision[1][2] in REVISION_ACTIVE:
+        return "revision"
+    return ""
+
+
+def check_state(pr, observation):
+    """Exact-head required-check state: green, failed, pending or unknown."""
+    if pr.get("checks_unavailable"):
+        return {"state": "unknown", "failed": [], "pending": [], "missing": []}
+    head = pr["head"]["sha"]
+    rows = pr.get("checks") or []
+    failed, pending, missing = [], [], []
+    for name in observation.get("required_checks") or []:
+        matching = [row for row in rows
+                    if row.get("name") == name and row.get("head_sha") in (None, head)]
+        if not matching:
+            missing.append(name)
+            continue
+        latest = max(matching, key=lambda row: row.get("updated_at") or row.get("started_at") or "")
+        status = (latest.get("status") or "").lower()
+        conclusion = (latest.get("conclusion") or "").lower()
+        if status != "completed":
+            pending.append({"name": name, "status": status or "unknown",
+                            "url": latest.get("html_url") or ""})
+        elif conclusion != "success":
+            failed.append({"name": name, "conclusion": conclusion or "unknown",
+                           "url": latest.get("html_url") or ""})
+    state = "failed" if failed else "pending" if pending else "missing" if missing else "green"
+    return {"state": state, "failed": failed, "pending": pending, "missing": missing}
+
+
+def policy_state(pr, observation):
+    """Exact-head AI-policy context: success, pending, failure, missing or unknown."""
+    if "statuses" not in pr and not pr.get("checks"):
+        return "unknown"
+    rows = liveness.policy_evidence(pr, observation.get("policy_context") or liveness.POLICY_CONTEXT)
+    if not rows:
+        return "missing"
+    return max(rows, key=lambda row: row["at"] or "")["state"]
+
+
+def review_state(pr, comments, review_mode, current_policy=None):
+    """Latest trusted review evidence for this snapshot.
+
+    A passing handover record is only ``passed`` when the matching assessment
+    still validates under the current policy (context, digest, verdict,
+    findings). A record whose assessment is stale or invalid is never
+    dispatched as a passing handover; it becomes a fresh exact-head review.
+    """
+    rows = trusted_rows(comments, pr)
+    latest = assessments.latest(comments, issue_url(pr))
+    record = pending_handover(pr, rows)
+    exact = (latest is not None and latest.get("head") == pr["head"]["sha"]
+             and latest.get("base") == pr["base"]["sha"])
+    criteria = (latest or {}).get("criteria") or []
+    statuses = {row.get("status") for row in criteria}
+    blocking = [row for row in criteria
+                if row.get("status") == "unmet"
+                or (row.get("status") == "unverified"
+                    and (row.get("correction") or "").strip())]
+    findings = assessments.blocking_findings((latest or {}).get("findings") or [],
+                                             review_mode)
+    blocks = bool(exact and (blocking or findings
+                             or (latest or {}).get("verdict") != "pass"
+                             or "owner_clarification_required" in statuses
+                             or "manual_required" in statuses))
+    if record is not None:
+        verdict = assessments.passing_state(latest, record, current_policy or "",
+                                            review_mode)
+        if verdict == "current":
+            return {"state": "passed", "record": record, "assessment": latest}
+        if not blocks:
+            return {"state": "stale-policy" if verdict == "stale-policy"
+                    else "invalid-handover", "record": record, "assessment": latest}
+    if exact:
+        return {"state": "assessed", "record": record, "assessment": latest,
+                "verdict": latest.get("verdict"), "blocking": blocking,
+                "findings": findings,
+                "owner_clarification": "owner_clarification_required" in statuses,
+                "manual": "manual_required" in statuses,
+                "pass": (latest.get("verdict") == "pass" and not blocking
+                         and not findings and "owner_clarification_required" not in statuses
+                         and "manual_required" not in statuses)}
+    claims = [c for c in rows if CLAIM.fullmatch(first(c))]
+    for c in sorted(claims, key=lambda row: row["id"], reverse=True):
+        body = c.get("body") or ""
+        reviewed = CLAIM_HEAD.search(body)
+        if not reviewed or reviewed[1] != pr["head"]["sha"]:
+            continue
+        if COMPLETED_REVIEW.search(body):
+            return {"state": ("passed-claim" if PASSED_REVIEW.search(body)
+                              else "changes-required"),
+                    "record": None, "assessment": latest, "claim": c["id"]}
+    info = failure(rows, pr)
+    if info:
+        return {"state": "failed", "record": None, "assessment": latest,
+                "failure": info}
+    return {"state": "missing", "record": None, "assessment": latest}
+
+
+def hold_state(pr, comments, observation):
+    """Explicit holds only; a draft is a delivery state, not an owner hold."""
+    reason = liveness.hold_reason(pr, observation, comments, draft_is_hold=False)
+    if reason == "Owner clarification required":
+        return "owner-clarification", reason
+    return ("held", reason) if reason else ("", "")
+
+
+def snapshot_health(pr, now):
+    """Age of the current head and whether a wait has become a stall."""
+    head_at = liveness.parse_time(pr.get("head_committed_at")) \
+        or liveness.parse_time(pr.get("updated_at")) or now
+    age = liveness.seconds_between(now, head_at)
+    return {"head_at": head_at, "age_seconds": age,
+            "idle": age > IDLE_SECONDS, "stalled": age > STALL_SECONDS}
+
+
+def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
+          evidence=(), blocker_class="unknown", owner_decision="", hold="",
+          snapshot=None):
+    return {"class": kind, "dispatchable": dispatchable,
+            "mechanism": MECHANISMS.get(kind, "none"),
+            "transition": TRANSITIONS.get(kind, "none"),
+            "repository": observation.get("repository") or "",
+            "number": pr.get("number"),
+            "reason": reason, "detail": detail, "owner_decision": owner_decision,
+            "hold": hold, "evidence": [e for e in evidence if e][:5],
+            "blocker": {"class": blocker_class, "reason": reason,
+                        "snapshot": snapshot or {}},
+            "class_is_ambiguous": False}
+
+
+def classify(pr, comments, observation, now=None, policy_revision="", work=None,
+             review_mode=assessments.CONSUMER_POLICY, recorded=None):
+    """Classify one open AI PR and key its recovery episode.
+
+    ``recorded`` is the set of episode keys already durably handled (slice 2's
+    ledger). A recorded escalation with the same key is a no-op; an unrecorded
+    key re-evaluates it. Without a ledger an applicable escalation stays
+    conservative. ``work`` is the durable review work identity when known.
+    """
+    comments = comments or []
+    observation = observation or {}
+    now = now or datetime.now(timezone.utc)
+    if type(pr.get("number")) is not int or pr["number"] <= 0:
+        raise ValueError("Recovery classification requires a positive PR number")
+    if not open_pr(pr):
+        row = _base(pr, observation, "completed", "merged-or-closed")
+        row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
+        return row
+    if not valid_snapshot(pr):
+        return _escalate(pr, comments, observation, policy_revision,
+                         "ambiguous-snapshot",
+                         "The pull request head or base is not a valid commit.",
+                         "Supply the exact head and base commit before recovery can proceed.")
+    rows = trusted_rows(comments, pr)
+    owners = owner_inputs(comments, pr, observation)
+    latest_assessment = assessments.latest(comments, issue_url(pr))
+    assessment_id = latest_assessment.get("id") if latest_assessment else 0
+    hold_kind, hold = hold_state(pr, comments, observation)
+
+    if hold_kind == "held":
+        row = _base(pr, observation, "held", "owner-hold", detail=hold, hold=hold)
+        row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
+        return row
+    worker = active_worker(pr, comments, now)
+    if worker:
+        row = _base(pr, observation, "in-flight", f"active-{worker}")
+        row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
+        return row
+
+    candidate = _classify_transition(
+        pr, comments, observation, now, rows, owners, latest_assessment,
+        review_mode, policy_revision)
+    candidate["episode"] = episode(pr, comments, observation, candidate,
+                                   policy_revision, work)
+    escalation = _applicable_escalation(comments, pr, rows, owners, work)
+    if escalation is not None and escalation["applies"]:
+        if recorded is None or candidate["episode"]["key"] in set(recorded):
+            return {**candidate, "class": "escalated", "dispatchable": False,
+                    "mechanism": "escalate", "transition": "none",
+                    "reason": "recorded-escalation",
+                    "underlying": candidate["class"],
+                    "owner_decision": _escalation_decision(escalation),
+                    "detail": "A trusted escalation already covers this episode.",
+                    "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
+                    "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
+                    "class_is_ambiguous": False}
+    if recorded is not None and candidate["episode"]["key"] in set(recorded):
+        # A dispatchable class whose exact episode is already recorded is not
+        # dispatchable again. The class stays truthful; the no-op is explicit.
+        candidate["episode_recorded"] = True
+        candidate["dispatchable"] = False
+    else:
+        candidate["episode_recorded"] = False
+    return candidate
+
+
+def _classify_transition(pr, comments, observation, now, rows, owners,
+                         latest_assessment, review_mode, policy_revision):
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    health = snapshot_health(pr, now)
+    checks = check_state(pr, observation)
+    remediation = latest_remediation(comments, pr)
+    revision = latest_revision(comments, pr)
+    paused = paused_records(comments, pr)
+    newest_pause = max(paused, key=lambda row: row[0]) if paused else None
+    newest_mechanism = max(
+        [row[0] for row in (remediation, revision) if row]
+        + ([newest_pause[0]] if newest_pause else []), default=0)
+    after_mechanism = max(newest_mechanism,
+                          latest_assessment.get("id") if latest_assessment else 0)
+    owner_after = input_identity(owners, after=after_mechanism)
+    clarification_after = input_identity(
+        [row for row in owners if row["kind"] == "clarification"], after=after_mechanism)
+
+    conflict = pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty"
+    if conflict:
+        identity, attempt, maximum, status = "none", 0, 0, ""
+        # Only a conflict remediation for this exact head describes this
+        # conflict; an exhausted attempt on an older head is not binding.
+        current = [row for row in remediation_records(comments, pr)
+                   if (row[1][8] or "ci") == "conflict" and row[1][7] == head]
+        conflict_remediation = max(current, key=lambda row: row[0]) if current else None
+        if conflict_remediation:
+            attempt, maximum = (int(conflict_remediation[1][3]),
+                                int(conflict_remediation[1][4]))
+            identity = conflict_remediation[1][9] or "none"
+            status = conflict_remediation[1][5]
+        exhausted = status == "escalated" and bool(maximum) and attempt >= maximum
+        if exhausted and owner_after == "none":
+            return _escalate(
+                pr, comments, observation, policy_revision,
+                "conflict-exhausted",
+                f"Conflict remediation exhausted {attempt} of {maximum} bounded attempts "
+                f"for conflict identity {identity[:12]}.",
+                "Decide how to resolve the remaining conflict with base "
+                f"{base[:12]}: accept a manual resolution, narrow the change, or "
+                "approve a different strategy.",
+                evidence=[conflict_remediation[2].get("html_url")]
+                        if conflict_remediation else [])
+        reason = ("conflict-owner-input" if exhausted and owner_after != "none"
+                  else "conflict-remediation")
+        row = _base(pr, observation, "conflict-remediation", reason,
+                    dispatchable=True,
+                    detail="The pull request does not merge cleanly with its base.",
+                    evidence=[conflict_remediation[2].get("html_url")]
+                             if conflict_remediation else [],
+                    blocker_class="deterministic")
+        row["conflict_identity"] = identity
+        return row
+
+    if checks["state"] == "unknown":
+        return _escalate(pr, comments, observation, policy_revision,
+                         "ambiguous-checks", "Required check evidence is unavailable.",
+                         "Restore check-run visibility for this head before recovery can decide.")
+    if checks["state"] == "failed":
+        attempt, maximum, status = 0, 0, ""
+        current_ci = [row for row in remediation_records(comments, pr)
+                      if (row[1][8] or "ci") == "ci" and row[1][7] == head]
+        ci_remediation = max(current_ci, key=lambda row: row[0]) if current_ci else None
+        if ci_remediation:
+            attempt, maximum, status = (int(ci_remediation[1][3]),
+                                        int(ci_remediation[1][4]),
+                                        ci_remediation[1][5])
+        if status == "escalated" and maximum and attempt >= maximum \
+                and owner_after == "none":
+            return _escalate(
+                pr, comments, observation, policy_revision,
+                "ci-remediation-exhausted",
+                f"CI remediation exhausted {attempt} of {maximum} bounded attempts on this head.",
+                "Decompose the failing CI scope, approve a narrower change, or correct "
+                "the consumer test/policy that cannot be satisfied in this pull request.",
+                evidence=[row["url"] for row in checks["failed"]]
+                         + ([ci_remediation[2].get("html_url")] if ci_remediation else []))
+        reason = ("ci-remediation-budget-remaining" if status == "escalated"
+                  else "ci-owner-input" if status and owner_after != "none"
+                  else "ci-remediation")
+        return _base(pr, observation, "ci-remediation", reason, dispatchable=True,
+                     detail="A required check is failing on the exact head.",
+                     evidence=[row["url"] for row in checks["failed"]]
+                              + ([ci_remediation[2].get("html_url")]
+                                 if ci_remediation else []),
+                     blocker_class="deterministic",
+                     snapshot={"failed": [(row["name"], row["conclusion"])
+                                          for row in checks["failed"]]})
+
+    policy = policy_state(pr, observation)
+    if policy == "failure":
+        return _escalate(pr, comments, observation, policy_revision,
+                         "ai-policy-failed",
+                         "The mandatory central-ai/ai-policy context failed on this head.",
+                         "Correct the policy inputs or re-publish the AI-policy context "
+                         "for this head.")
+    if checks["state"] == "pending":
+        if health["stalled"]:
+            return _escalate(pr, comments, observation, policy_revision,
+                             "ci-check-stalled",
+                             "A required check has remained pending beyond the surface stall bound.",
+                             "Investigate the stuck required check or cancel and re-run it.",
+                             evidence=[row["url"] for row in checks["pending"]])
+        return _base(pr, observation, "waiting", "required-checks-pending",
+                     detail="A required check is still running.")
+    if checks["state"] == "missing":
+        if health["idle"]:
+            return _base(pr, observation, "ci-remediation", "required-check-missing",
+                         dispatchable=True,
+                         detail="A required check has no exact-head result.",
+                         blocker_class="deterministic",
+                         snapshot={"missing": checks["missing"]})
+        return _base(pr, observation, "waiting", "required-check-queued",
+                     detail="A required check has not reported yet.")
+
+    review = review_state(pr, comments, review_mode, policy_revision)
+    state = review["state"]
+    assessment = review.get("assessment")
+    if state == "assessed" and review.get("pass") and review.get("record") is None:
+        return _base(pr, observation, "review", "review-pass-without-handover",
+                     dispatchable=True,
+                     detail="A passing assessment has no trusted handover record.",
+                     evidence=[_comment_url(assessment)], blocker_class="unknown")
+    if state in ("stale-policy", "invalid-handover"):
+        return _base(pr, observation, "review", f"review-{state}", dispatchable=True,
+                     detail="The recorded handover cannot authorise delivery under "
+                            "the current policy or evidence.",
+                     evidence=[_comment_url(review.get("record"))],
+                     blocker_class="deterministic")
+    if state == "assessed":
+        if review.get("manual"):
+            return _base(pr, observation, "held", "manual-acceptance-required",
+                         hold="Manual acceptance required")
+        blocking = review.get("blocking") or []
+        findings = review.get("findings") or []
+        if review.get("owner_clarification") and clarification_after == "none":
+            correction = ""
+            for criterion in (assessment or {}).get("criteria") or []:
+                if criterion.get("status") == "owner_clarification_required" \
+                        and criterion.get("correction"):
+                    correction = clean(criterion["correction"], 160)
+                    break
+            return _escalate(
+                pr, comments, observation, policy_revision,
+                "owner-clarification-required",
+                "The assessment requires an owner product decision before revision.",
+                "Answer the assessment's owner clarification"
+                + (f": {correction}" if correction else " and record it on the PR."),
+                evidence=[_comment_url(assessment)])
+        if blocking or findings or review.get("verdict") != "pass":
+            reason = ("revision-clarification" if clarification_after != "none"
+                      else "assessment-driven-revision")
+            return _base(
+                pr, observation, "revision", reason, dispatchable=True,
+                detail=(f"The latest assessment on this snapshot leaves "
+                        f"{len(blocking)} blocking criteria and {len(findings)} "
+                        f"blocking findings."),
+                evidence=[_comment_url(assessment)], blocker_class="deterministic",
+                snapshot={"assessment": assessment.get("id") if assessment else None,
+                          "criteria": sorted(row.get("id") or "" for row in blocking)[:20],
+                          "findings": sorted(row.get("id") or "" for row in findings)[:20]})
+    if state in ("passed", "passed-claim"):
+        record = review.get("record") or {}
+        if state == "passed-claim":
+            return _escalate(
+                pr, comments, observation, policy_revision,
+                "review-verdict-without-handover",
+                "A passing verdict exists without the exact-head handover record.",
+                "Repair the missing handover record or accept this pull request manually; "
+                "a passing verdict alone cannot arm delivery.",
+                evidence=[review.get("claim") and
+                          f"https://github.com/{observation.get('repository')}/pull/"
+                          f"{pr['number']}#issuecomment-{review['claim']}"])
+        if policy in ("pending", "missing"):
+            return _base(pr, observation, "handover", "handover-policy-pending",
+                         dispatchable=True,
+                         detail="The review passed; ready the PR and arm native "
+                                "auto-merge while the AI-policy context settles.",
+                         evidence=[_comment_url(record or assessment)])
+        if policy == "unknown":
+            return _escalate(pr, comments, observation, policy_revision,
+                             "ambiguous-policy",
+                             "The exact-head AI-policy context could not be read.",
+                             "Restore AI-policy status visibility for this head.")
+        armed = pr.get("auto_merge") is not None
+        armed_record = _armed_record(comments, pr)
+        if pr.get("draft") or not armed:
+            return _base(pr, observation, "handover", "handover-ready",
+                         dispatchable=True,
+                         detail="The review passed and mandatory checks are green.",
+                         evidence=[_comment_url(record or assessment)])
+        if (pr.get("mergeable_state") or "") in ("clean", "has_hooks") \
+                and armed_record and armed_record[1] == (head, base):
+            return _base(pr, observation, "clean-completion", "already-clean",
+                         dispatchable=True,
+                         detail="Review, policy and checks are all green on this exact snapshot.",
+                         evidence=[armed_record[2].get("html_url")])
+        return _base(pr, observation, "waiting", "armed-awaiting-checks",
+                     detail="Native auto-merge is armed and waiting for its checks.",
+                     evidence=[armed_record[2].get("html_url")] if armed_record else [])
+    if state == "changes-required":
+        return _base(pr, observation, "revision", "review-changes-required",
+                     dispatchable=True,
+                     detail="The independent review requested changes on this head.",
+                     evidence=[f"https://github.com/{observation.get('repository')}/pull/"
+                               f"{pr['number']}#issuecomment-{review['claim']}"])
+    if state == "failed":
+        info = review.get("failure") or {}
+        return _base(pr, observation, "review",
+                     f"review-failed-{info.get('class') or 'unknown'}",
+                     dispatchable=True,
+                     detail=f"The last exact-head review did not complete: "
+                            f"{info.get('detail') or 'unknown'}.",
+                     evidence=[info.get("evidence")],
+                     blocker_class=info.get("class") or "unknown")
+    if state == "missing":
+        return _base(pr, observation, "review", "review-missing", dispatchable=True,
+                     detail="No independent review exists for this exact head/base.",
+                     blocker_class="unknown")
+    return _escalate(pr, comments, observation, policy_revision,
+                     "ambiguous-review",
+                     "The review state could not be determined deterministically.",
+                     "Inspect the review chain for this head and decide whether to re-run it.")
+
+
+def _comment_url(comment):
+    return comment.get("html_url") if isinstance(comment, dict) else ""
+
+
+def _armed_record(comments, pr):
+    rows = []
+    for c in trusted_rows(comments, pr):
+        match = ARMED.match(first(c))
+        if match:
+            rows.append((c["id"], (match[1], match[2]), c))
+    return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def _applicable_escalation(comments, pr, rows, owners, work):
+    """Newest trusted chain escalation, and whether it still covers this state.
+
+    A newer owner input, a moved snapshot, a newer assessment or a different
+    work signature is a material change: the old record describes a closed
+    state and must not absorb the new one.
+    """
+    markers = [(c["id"], m, c) for c in rows
+               if (m := ESCALATION.fullmatch(first(c)))]
+    if not markers:
+        return None
+    cid, match, comment = max(markers, key=lambda row: row[0])
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    marker_head, marker_base = match[1], match[2]
+    signature, scope, reason = match[3], match[4], match[5]
+    if (head, base) != (marker_head, marker_base):
+        applies = False
+    elif reason == "handoff":
+        applies = bool(work and signature and signature == work["signature"]) \
+            or not work
+    elif reason == "scope":
+        applies = bool(work and scope and scope == work["scope"]) or not work
+    elif signature:
+        applies = (bool(work) and signature == work["signature"]) or not work
+    else:
+        applies = True
+    remediation = [row for row in trusted_rows(comments, pr)
+                   if (m := REMEDIATION.fullmatch(first(row)))
+                   and int(m[1]) == pr["number"]]
+    revision = latest_revision(comments, pr)
+    material = (any(row["id"] > cid for row in owners)
+                or any((assessment.get("id") or 0) > cid
+                       for assessment in [assessments.latest(comments, issue_url(pr))]
+                       if assessment)
+                or any(row["id"] > cid for row in remediation)
+                or bool(revision and revision[0] > cid))
+    return {"applies": applies and not material,
+            "reason": reason or "signature", "url": comment.get("html_url") or "",
+            "id": cid}
+
+
+def _escalation_decision(record):
+    reason = record.get("reason") or "signature"
+    if reason == "handoff":
+        return ("Decide whether to resume the revision handoff or accept the current head "
+                "as the reviewed state; replaying the coding handoff is unsafe.")
+    if reason == "scope":
+        return ("Decide whether to keep the current requirements scope (and raise its safety "
+                "cap) or split the work into a smaller issue scope.")
+    return ("Decide whether the remaining review work should be retried, decomposed, or "
+            "accepted manually; the bounded review budget for this work state is exhausted.")
+
+
+def _escalate(pr, comments, observation, policy_revision, reason, detail, decision,
+              evidence=()):
+    row = _base(pr, observation, "escalated", reason, detail=detail,
+                owner_decision=decision, evidence=evidence, blocker_class="policy")
+    row["class_is_ambiguous"] = reason.startswith("ambiguous")
+    row["episode"] = episode(pr, comments, observation, row, policy_revision)
+    return row
+
+
+def owner_anchor(comments, p):
+    """Owner input already consumed by the latest trusted review evidence.
+
+    A clarification is material only when it is newer than the assessment (or
+    review request) that could have seen it. Older owner prose is history, not
+    a fresh input, so unrelated chatter cannot mint episodes.
+    """
+    anchor = 0
+    latest = assessments.latest(comments or [], issue_url(p))
+    if latest:
+        anchor = latest["id"]
+    for c in trusted_rows(comments, p):
+        if REQUEST.fullmatch(first(c)):
+            anchor = max(anchor, c["id"])
+    return anchor
+
+
+def episode(pr, comments, observation, classification, policy_revision="", work=None):
+    """Material inputs that distinguish one bounded recovery episode.
+
+    The same key is a no-op. Head or base movement, a new frozen claim, a
+    Central policy revision, a new blocker signature or new owner evidence
+    each produce a different key. Attempt counters are deliberately excluded:
+    retrying the same episode does not mint a new one.
+    """
+    blocker = digest({"class": classification.get("class"),
+                      "reason": classification.get("reason"),
+                      "blocker": classification.get("blocker"),
+                      "conflict_identity": classification.get("conflict_identity")})
+    anchor = owner_anchor(comments, pr)
+    owners = [row for row in owner_inputs(comments or [], pr, observation)
+              if row["id"] > anchor]
+    payload = {
+        "schema": 1,
+        "repository": observation.get("repository") or "",
+        "pull_request": pr.get("number"),
+        "claim": claim_identity(pr),
+        "head": (pr.get("head") or {}).get("sha") or "",
+        "base": (pr.get("base") or {}).get("sha") or "",
+        "policy": policy_revision or "",
+        "work": (work or {}).get("signature") or "",
+        "blocker": blocker,
+        "owner": input_identity(owners),
+        "clarification": input_identity([row for row in owners
+                                         if row["kind"] == "clarification"]),
+    }
+    return {"schema": 1, "key": digest(payload), "material": payload}
+
+
+def no_op(episode_row, recorded):
+    """True when this exact episode key was already durably handled."""
+    return episode_row["key"] in set(recorded or ())
+
+
+def classify_observation(observation, now=None, policy_revision="", recorded=None,
+                         review_mode=assessments.CONSUMER_POLICY):
+    """Classify every open AI PR in one collected observation.
+
+    Pure adapter over ``watchdog.collect`` output. It performs no writes and is
+    not wired into delivery in this slice.
+    """
+    now = now or liveness.parse_time(observation.get("now")) \
+        or datetime.now(timezone.utc)
+    rows = []
+    for pr in observation.get("pull_requests") or []:
+        if not pr.get("number"):
+            continue
+        rows.append(classify(pr, pr.get("comments") or [], observation, now,
+                             policy_revision=policy_revision, recorded=recorded,
+                             review_mode=review_mode))
+    return rows
