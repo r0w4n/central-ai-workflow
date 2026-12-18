@@ -101,7 +101,7 @@ def arm_decision(state):
     # until the required context passes. Arming while it is pending avoids the
     # deadlock where an already-clean PR can never be armed (Option C, #363).
     # A missing or failed context still refuses.
-    if state.get("policy") not in ("success", "pending"):
+    if state.get("policy") in ("failure", "error", "unconfigured", "missing"):
         return False, "policy-check"
     if state.get("claim_current") is not True or not re.fullmatch(
             r"[1-9][0-9]*", str(state.get("claim", ""))):
@@ -236,10 +236,21 @@ def policy_state(sha):
     statuses = [r for page in review.pages(f"{review.repo()}/commits/{sha}/statuses?per_page=100")
                 for r in page if r.get("context") == context]
     if checks:
-        return "success" if all(r.get("status") == "completed" and r.get("conclusion") == "success"
-                                for r in checks) else "failure"
+        if all(r.get("status") == "completed" and r.get("conclusion") == "success"
+               for r in checks):
+            return "success"
+        if any(r.get("status") != "completed" for r in checks):
+            return "pending"
+        return "failure"
     if statuses:
-        return "success" if statuses[0].get("state") == "success" else "failure"
+        state = statuses[0].get("state")
+        if state == "success":
+            return "success"
+        if state == "pending":
+            return "pending"
+        return "failure"
+    # The context is configured but not yet published: GitHub still enforces it
+    # before merging, so this is a wait, not a permission.
     return "missing"
 
 
