@@ -492,6 +492,16 @@ class MergeGateTests(unittest.TestCase):
                                                  merge.ClosureCapabilityUnavailable), capability)
 
 
+    def test_handover_arming_token_can_enable_auto_merge(self):
+        # enablePullRequestAutoMerge is a repository write: a pull-requests-only
+        # token is refused with "Resource not accessible by integration".
+        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
+        block = re.search(r"(?ms)^  final:\n(.*?)(?=^  \w+:|\Z)", workflow).group(1)
+        step = re.search(r"(?ms)^        id: handover-token\n(.*?)(?=^      - |\Z)", block).group(1)
+        self.assertIn("repositories: ${{ github.event.repository.name }}", step)
+        self.assertEqual(re.findall(r"(?m)^          (permission-[\w-]+: .*?)$", step),
+                         ["permission-contents: write", "permission-pull-requests: write"])
+
     def test_workflow_closure_token_is_scoped_in_all_three_paths(self):
         for name, job in (("bounded-review", "merge"),
                           ("reconcile-review", "recover_merge"),

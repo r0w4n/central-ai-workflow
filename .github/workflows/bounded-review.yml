@@ -355,6 +355,9 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
+          # Arming native auto-merge is a repository write: a pull-requests-only
+          # token is refused with "Resource not accessible by integration".
+          permission-contents: write
           permission-pull-requests: write
       - name: Mark verified PR ready for human review
         if: steps.final.outputs.handover == 'true'
