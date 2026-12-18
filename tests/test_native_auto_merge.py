@@ -86,6 +86,20 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm()
             api.assert_not_called()
 
+    def test_clean_status_is_a_graceful_skip(self):
+        # GitHub cannot enable auto-merge on an already-mergeable PR; the
+        # owner merges it (the direct executor is retired). No record is left.
+        current = {"headRefOid": HEAD, "baseRefOid": BASE, "isDraft": False,
+                   "autoMergeRequest": None}
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge, "snapshot", return_value=eligible()), \
+                patch.object(auto_merge, "native", return_value=current), \
+                patch.object(auto_merge, "record_arm") as record, \
+                patch.object(auto_merge, "app_api", side_effect=review.ReviewPolicyError(
+                    "Auto-merge API request failed: gh: Pull request Pull request is in clean status")):
+            self.assertIsNone(auto_merge.arm(HEAD, BASE))
+            record.assert_not_called()
+
     def test_arm_skips_a_non_candidate_instead_of_failing(self):
         with patch.object(auto_merge.review, "pr", return_value=PR), \
                 patch.object(auto_merge, "snapshot",
