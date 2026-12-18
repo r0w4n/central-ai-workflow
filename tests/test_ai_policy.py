@@ -454,6 +454,16 @@ class ShadowWiringTests(unittest.TestCase):
         self.assertIn("if: inputs.publish_ai_policy_shadow", discover)
         self.assertIn("policy_status.py targets", discover)
 
+    def test_reusable_publishers_do_not_compare_the_caller_revision(self):
+        # github.workflow_sha is the caller's workflow revision. Downstream
+        # that is the consumer's own SHA, never Central's, so comparing it
+        # would fail every consumer publication. CENTRAL_SHA
+        # (job.workflow_sha) is the trusted revision and the checkout is
+        # asserted against it.
+        policy = (ROOT / ".github/workflows/ai-policy.yml").read_text()
+        for text in (self.reusable, policy):
+            self.assertNotIn("GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}", text)
+
     def test_central_enables_the_shadow_but_it_stays_advisory(self):
         self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
 
