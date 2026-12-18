@@ -97,7 +97,11 @@ def arm_decision(state):
         return False, "base-mismatch"
     if state.get("base_ref") != state.get("approved_base"):
         return False, "base-not-approved"
-    if state.get("policy") != "success":
+    # A pending AI-policy check is a legitimate wait: GitHub will not merge
+    # until the required context passes. Arming while it is pending avoids the
+    # deadlock where an already-clean PR can never be armed (Option C, #363).
+    # A missing or failed context still refuses.
+    if state.get("policy") not in ("success", "pending"):
         return False, "policy-check"
     if state.get("claim_current") is not True or not re.fullmatch(
             r"[1-9][0-9]*", str(state.get("claim", ""))):
