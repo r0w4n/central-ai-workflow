@@ -255,19 +255,106 @@ class PublicationTests(Base):
                 provenance.assert_not_called()
                 assess.assert_not_called()
 
-    def test_discovery_covers_every_open_pr_class(self):
+    def targets(self, rows, event_name="schedule", event=None):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "event.json"
+            path.write_text(json.dumps(event or {}))
+            output = Path(folder) / "output"
+            with patch.object(policy_status.review, "pages", return_value=[rows]), \
+                 patch.dict(os.environ, {"GITHUB_EVENT_NAME": event_name,
+                                         "GITHUB_EVENT_PATH": str(path),
+                                         "GITHUB_OUTPUT": str(output)}):
+                policy_status.targets()
+            return json.loads(output.read_text().split("=", 1)[1])
+
+    def test_sweep_covers_every_open_pr_class(self):
         rows = [PR,
                 {**PR, "number": 43, "user": {"login": "dependabot[bot]", "type": "Bot"}},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/repo"}}},
                 {**PR, "number": 45, "head": {**PR["head"], "ref": "ai/issue-9"}}]
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder) / "output"
-            with patch.object(policy_status.review, "pages", return_value=[rows]), \
-                 patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
-                policy_status.discover()
-            self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), [
-                {"pr": 42, "shared_ai": True}, {"pr": 43, "shared_ai": True},
-                {"pr": 44, "shared_ai": True}, {"pr": 45, "shared_ai": False}])
+        self.assertEqual(self.targets(rows), [
+            {"pr": 42, "head": HEAD, "shared_ai": True},
+            {"pr": 43, "head": HEAD, "shared_ai": True},
+            {"pr": 44, "head": HEAD, "shared_ai": True},
+            {"pr": 45, "head": HEAD, "shared_ai": False}])
+
+    def test_events_scope_publication_to_the_named_pull_request(self):
+        rows = [PR, {**PR, "number": 43}]
+        for name in ("pull_request_target", "pull_request_review"):
+            with self.subTest(name=name):
+                self.assertEqual([item["pr"] for item in
+                                  self.targets(rows, name, {"pull_request": {"number": 43}})], [43])
+        # An issue comment only wakes when it belongs to a pull request.
+        self.assertEqual(self.targets(rows, "issue_comment", {"issue": {"number": 43}}), [])
+        self.assertEqual([item["pr"] for item in self.targets(
+            rows, "issue_comment", {"issue": {"number": 43, "pull_request": {}}})], [43])
+        # A closed or unknown pull request is not a target.
+        self.assertEqual(self.targets(rows, "pull_request_target",
+                                      {"pull_request": {"number": 99}}), [])
+
+    def test_issue_events_resolve_only_the_linked_ai_pull_request(self):
+        rows = [PR, {**PR, "number": 45, "head": {**PR["head"], "ref": "ai/issue-9"}}]
+        self.assertEqual([item["pr"] for item in
+                          self.targets(rows, "issues", {"issue": {"number": 9}})], [45])
+        self.assertEqual(self.targets(rows, "issues", {"issue": {"number": 8}}), [])
+
+    def test_workflow_run_events_resolve_the_pull_request_by_head(self):
+        rows = [PR, {**PR, "number": 43, "head": {**PR["head"], "sha": "9" * 40}}]
+        self.assertEqual([item["pr"] for item in self.targets(
+            rows, "workflow_run", {"workflow_run": {"head_sha": HEAD}})], [42])
+        self.assertEqual(self.targets(
+            rows, "workflow_run", {"workflow_run": {"head_sha": "0" * 40}}), [])
+
+    def test_publication_is_bound_to_the_discovered_head(self):
+        # A head moved between discovery and job start must not publish its
+        # new decision under the old head's concurrency key.
+        with patch.object(policy_status, "verify_source"), \
+             patch.object(policy_status, "assess") as assess, \
+             patch.object(policy_status, "publish") as publish:
+            self.assertIsNone(policy_status.one(PR, expected_head="0" * 40))
+            assess.assert_not_called()
+            publish.assert_not_called()
+
+    def test_a_moved_head_is_not_overwritten_by_a_stale_event(self):
+        moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
+        with patch.object(policy_status, "verify_source"), \
+             patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertIsNone(policy_status.one(PR))
+            publish.assert_not_called()
+
+    def test_fallback_publishes_only_when_nothing_is_published(self):
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertTrue(policy_status.fallback("evaluation failed"))
+            publish.assert_called_once_with(HEAD, "pending", "evaluation failed")
+        # A retry failure never overwrites an earlier trusted result.
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status",
+                          return_value={"state": "success"}), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertFalse(policy_status.fallback("evaluation failed"))
+            publish.assert_not_called()
+        # Never write a head this run was not keyed for.
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status, "trusted_status") as trusted, \
+             patch.object(policy_status, "publish") as publish:
+            self.assertFalse(policy_status.fallback("evaluation failed",
+                                                    expected_head="0" * 40))
+            trusted.assert_not_called()
+            publish.assert_not_called()
+        with patch.object(policy_status.review, "pr",
+                          return_value={**PR, "state": "closed"}), \
+             patch.object(policy_status, "publish") as publish:
+            self.assertFalse(policy_status.fallback("evaluation failed"))
+            publish.assert_not_called()
+
+    def test_fallback_ignores_an_untrusted_same_name_status(self):
+        untrusted = {"context": policy_status.CONTEXT, "state": "success",
+                     "creator": {"login": "attacker"}}
+        with patch.object(policy_status.review, "pages", return_value=[[untrusted]]):
+            self.assertIsNone(policy_status.trusted_status(HEAD))
 
     def test_ordinary_pr_sharing_an_ai_head_does_not_publish(self):
         with patch.dict(os.environ, {"SHARED_AI_HEAD": "true"}), \
@@ -307,6 +394,7 @@ class ShadowWiringTests(unittest.TestCase):
     def setUp(self):
         self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
+        self.policy_caller = (ROOT / ".github/workflows/central-ai-policy.yml").read_text()
 
     def test_shadow_publisher_is_opt_in_and_advisory_only(self):
         self.assertIn("      publish_ai_policy_shadow:\n", self.reusable)
@@ -319,10 +407,45 @@ class ShadowWiringTests(unittest.TestCase):
         self.assertIn('test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"', shadow)
         discover = job(self.reusable, "discover_policy_shadow")
         self.assertIn("if: inputs.publish_ai_policy_shadow", discover)
-        self.assertIn("policy_status.py discover", discover)
+        self.assertIn("policy_status.py targets", discover)
 
     def test_central_enables_the_shadow_but_it_stays_advisory(self):
         self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
+
+    def test_publication_is_keyed_by_exact_head_and_never_cancelled(self):
+        shadow = job(self.reusable, "ai_policy_shadow")
+        self.assertIn("group: ai-policy-${{ github.repository }}-"
+                      "${{ matrix.item.pr }}-${{ matrix.item.head }}", shadow)
+        self.assertIn("cancel-in-progress: false", shadow)
+        # Not the shared implementation/review writer queue.
+        self.assertNotIn("central-ai-branch-", shadow)
+
+    def test_publication_failure_leaves_an_explicit_diagnostic(self):
+        shadow = job(self.reusable, "ai_policy_shadow")
+        self.assertIn("policy_status.py fallback", shadow)
+        self.assertIn("|| true", shadow)
+        self.assertIn("EXPECTED_HEAD: ${{ matrix.item.head }}", shadow)
+
+    def test_policy_caller_cannot_reach_review_reconciliation(self):
+        self.assertIn("      reconcile_reviews: false\n", self.policy_caller)
+        for name in ("discover_status", "reconcile"):
+            self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
+        # The reconciliation caller preserves the default behaviour.
+        self.assertNotIn("reconcile_reviews:", self.caller)
+
+    def test_event_caller_is_prompt_and_never_checks_out_the_head(self):
+        for trigger in ("workflow_run:", "pull_request_review:",
+                        "issue_comment:", "issues:", "push:", "workflow_dispatch:"):
+            self.assertIn(trigger, self.policy_caller)
+        # The banned candidate-context triggers must stay absent.
+        self.assertNotIn("  pull_request:\n", self.policy_caller)
+        self.assertNotIn("  pull_request_target:\n", self.policy_caller)
+        self.assertIn("uses: ./.github/workflows/reconcile-review.yml", self.policy_caller)
+        # Base-branch code only: no step and no checkout runs candidate content.
+        self.assertNotIn("actions/checkout", self.policy_caller)
+        self.assertNotIn("github.event.pull_request.head.sha", self.policy_caller)
+        self.assertIn("statuses: write", self.policy_caller)
+        self.assertNotIn("contents: write", self.policy_caller)
 
 
 if __name__ == "__main__":

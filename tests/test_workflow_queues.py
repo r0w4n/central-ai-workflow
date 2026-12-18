@@ -31,6 +31,9 @@ class QueueSchemaTests(unittest.TestCase):
     def test_reconciliation_coalesces_redundant_wakeups(self):
         text = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         queues.validate(text)
-        self.assertIn("group: review-reconcile-${{ github.repository }}\n  cancel-in-progress: false\n", text)
+        self.assertIn("group: review-reconcile-${{ github.repository }}-"
+                      "${{ github.event_name }}-${{ github.event.pull_request.number || "
+                      "github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}"
+                      "\n  cancel-in-progress: false\n", text)
         self.assertIn("  queue: single\n", text)
         self.assertIn("timeout-minutes: 7", text)

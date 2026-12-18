@@ -1,0 +1,54 @@
+name: Central AI policy
+
+# Event-driven publication of the required central-ai/ai-policy context.
+#
+# Every trigger runs default-branch workflow code only; no pull request head is
+# checked out or executed. The reusable workflow checks out this repository at
+# the trusted workflow revision and reads live pull request state through the
+# API. Pull-request activity wakes the publisher through workflow_run (the
+# head SHA of the completed run identifies its open pull request), review,
+# comment and issue events. central-ai-reconciliation.yml keeps the sweep as
+# missed-event recovery; this workflow is the normal prompt path.
+on:
+  workflow_run:
+    # Central-owned workflows whose activity changes policy evidence. The
+    # publisher resolves the pull request from the run's head SHA, so an
+    # unrelated completion resolves to no target. Never list this workflow.
+    workflows: [OpenCode AI task tests, Adversarial review regression tests,
+                Central AI task, Central AI review, Central AI CI remediation,
+                Synchronize Central AI PRs]
+    types: [requested, completed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  issue_comment:
+    types: [created]
+  issues:
+    types: [labeled, unlabeled, closed, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  policy:
+    # Review events from fork pull requests run with a read-only token, so they
+    # cannot publish; an ordinary fork PR is already not-applicable and its
+    # policy decision does not depend on reviews. Every other trigger runs in
+    # the base repository with a write token.
+    if: >-
+      github.event_name != 'pull_request_review' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: ./.github/workflows/reconcile-review.yml
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: main
+      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
+      # Only the AI-policy publisher: no review, arming or merge recovery.
+      publish_ai_policy_shadow: true
+      reconcile_reviews: false
