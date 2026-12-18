@@ -227,11 +227,13 @@ publisher to publish with an App token; that is not part of this migration.
 - [ ] Confirm neither `NATIVE_AUTO_MERGE_ENABLED` nor
       `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the consumer
       (`gh variable list`). Consumers create no cutover variables (#484).
-- [ ] Do not create either variable to make a proof run. A proof with either
-      variable present is invalid and must be rerun with neither.
-- [ ] The consumer reconciliation caller declares `native_auto_merge: true`
-      only where the transitional Central interface still declares that input,
-      so reconciliation owns the arming pass.
+- [ ] No workflow switch is required: installing the reconciliation caller is
+      the opt-in (#495). Do not create either variable to make a proof run; a
+      proof with either variable present is invalid and must be rerun with
+      neither.
+- [ ] Arming and disarm are governed by the frozen claim, exact-head
+      `central-ai/ai-policy`, bounded review, holds/manual acceptance/
+      escalation and the exact head.
 - [ ] Native auto-merge is the only automatic merge mechanism. A hold, manual
       acceptance or draft conversion disarms any armed request before handover;
       never enable a second mechanism.
@@ -274,7 +276,9 @@ Owner-executed, canary repository first. No cutover variable is created
 (#484):
 
 1. Confirm the Phase 0 inventory and that neither `NATIVE_AUTO_MERGE_ENABLED`
-   nor `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the repository.
+   nor `DIRECT_MERGE_EXECUTOR_DISABLED` exists in the repository. No workflow
+   switch is required: installing the reconciliation caller is the opt-in
+   (#495).
 2. Let reconciliation perform the arming pass for an eligible reviewed AI pull
    request (current claim, policy not failed, no hold, exact head and base).
 3. Confirm the durable `central-ai-auto-merge-armed` record comment binds the
@@ -315,10 +319,12 @@ Order is mandatory:
 1. Inventory and disarm every pending request
    (`gh pr merge <n> --disable-auto`, or the armer's disarm path). Verify a zero
    inventory.
-2. `NATIVE_AUTO_MERGE_ENABLED=false` (it gates both arming and bounded clean
-   completion).
-3. Only after step 1, restore a previous merge mechanism (for example
-   `DIRECT_MERGE_EXECUTOR_DISABLED=false`).
+2. Owner rollback in Central: disable the armer before restoring any previous
+   merge mechanism. The transitional `NATIVE_AUTO_MERGE_ENABLED` and
+   `DIRECT_MERGE_EXECUTOR_DISABLED` flags exist only in Central until #484
+   lands; consumers must not create them.
+3. Only after step 1, restore a previous merge mechanism if the owner decides
+   to roll back.
 4. Only then adjust the ruleset or required contexts.
 
 Never remove the AI-policy required context while requests depend on it: an

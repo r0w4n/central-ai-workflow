@@ -985,10 +985,9 @@ def main(argv=None):
     parser.add_argument("--registry", help="aggregate: consumer registry JSON file")
     parser.add_argument("--registry-root", default=".",
                         help="aggregate: root for relative report paths")
-    parser.add_argument("--drive", action="store_true",
-                        help="recover: also run the bounded recovery driver")
     parser.add_argument("--driver-routes", default="",
-                        help="recover: comma-separated mechanism=workflow.yml overrides")
+                        help="recover: comma-separated mechanism=workflow.yml overrides "
+                             "for the always-on recovery driver")
     args = parser.parse_args(argv)
     thresholds = json.loads(args.thresholds)
     if args.mode == "heartbeat":
@@ -1041,11 +1040,12 @@ def main(argv=None):
             raise ValueError("max-writes must be between 1 and 10")
         report["recovery_result"] = recover_live(
             report, args.dispatch_workflow, args.max_writes)
-        if args.drive:
-            budget, acted = driver_budget(report["recovery_result"], args.max_writes)
-            report["driver_result"] = drive_live(
-                observation, driver_routes(args.driver_routes),
-                min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
+        # Recovery is not opt-in (#496): a confirmed recovery pass always runs
+        # the bounded driver, sharing the one write budget.
+        budget, acted = driver_budget(report["recovery_result"], args.max_writes)
+        report["driver_result"] = drive_live(
+            observation, driver_routes(args.driver_routes),
+            min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:

@@ -1,7 +1,14 @@
-# Owner-initiated, bounded recovery. This is deliberately not on a schedule:
-# the audit report is the default, and a write pass is an explicit decision.
+# Bounded recovery for AI pull requests. Recovery is not opt-in (#496):
+# installing and scheduling this caller is the opt-in, and every pass - scheduled
+# or manually dispatched - runs the reusable recovery with --confirm: one
+# transition per fresh episode, holds never dispatch, shared write budget. Use
+# the read-only watchdog audit workflow when you want a report without writes.
 name: Delivery liveness recovery
 on:
+  schedule:
+    # Hourly unattended recovery; each pass rescans live state and duplicate
+    # wake-ups are coalesced by the reusable workflow's concurrency group.
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       max_writes:
@@ -10,15 +17,11 @@ on:
       dispatch_workflow:
         description: Existing recovery workflow to request (optional)
         default: ''
-      drive:
-        description: Also run the bounded recovery driver (one transition per fresh episode)
-        type: boolean
-        default: false
       driver_routes:
         description: >-
-          Optional mechanism=workflow.yml route overrides for the driver;
-          defaults name Central's own caller files, so a consumer sets its
-          task-caller filenames (for example remediate=opencode-ai-task.yml)
+          Optional mechanism=workflow.yml route overrides for the driver. The
+          scheduled default below is the documented consumer layout; override
+          it when your task caller is named differently.
         default: ''
 permissions: {}
 jobs:
@@ -35,7 +38,9 @@ jobs:
       owner: r0w4n
       automation_pr_author: central-ai-publisher[bot]
       required_checks: '["CI"]'
-      max_writes: ${{ fromJSON(inputs.max_writes) }}
+      max_writes: ${{ fromJSON(inputs.max_writes || '3') }}
       dispatch_workflow: ${{ inputs.dispatch_workflow }}
-      drive: ${{ inputs.drive }}
-      driver_routes: ${{ inputs.driver_routes }}
+      # Editable consumer literals: a schedule event has no inputs, so relying
+      # on inputs.driver_routes would dispatch Central's filenames into a
+      # consumer repository and fail on the first pass.
+      driver_routes: ${{ inputs.driver_routes || 'remediate=opencode-ai-task.yml,revise=opencode-ai-task.yml' }}
