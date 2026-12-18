@@ -424,20 +424,12 @@ def merge_candidate():
     if p["base"]["ref"] != default_branch:
         raise MergeDeclined("base-not-default", "Issue-closing merge must target the default branch")
     digest_body = issue_body_digest(issue.get("body"))
-    attempt = f"<!-- central-ai-merge-attempt head={sha} base={base} claim={claim} -->"
-    comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    if any(trusted(c, p) and (c.get("body") or "").splitlines()[0] == attempt
-           for c in comments if c.get("body")):
-        raise MergeDeclined("merge-attempted", "A native merge was already attempted for this review")
-    policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
-              "body=" + attempt + "\nTrusted merge gate reserved one native merge attempt.\n"
-              + f"<!-- central-ai-issue-close issue={linked} body={digest_body} -->")
-    answer = app_api(f"{policy.repo()}/pulls/{p['number']}/merge", "-X", "PUT",
-                     "-f", "sha=" + sha, "-f", "merge_method=squash",
-                     "-f", f"commit_message=Closes #{linked}")
-    require(answer.get("merged") is True and policy.SHA.fullmatch(answer.get("sha", "")),
-            "GitHub did not confirm the merge")
-    return answer["sha"], sha, base, p, linked, digest_body
+    # The direct merge executor is retired (#365). All eligibility above is
+    # still evaluated so the decision is observable, but this path never
+    # merges: trusted reconciliation arms GitHub's native auto-merge.
+    raise MergeDeclined(
+        "native-only",
+        "The direct merge executor is retired; native auto-merge owns delivery")
 
 
 def report(body):
