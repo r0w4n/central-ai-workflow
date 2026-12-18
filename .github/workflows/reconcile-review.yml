@@ -361,8 +361,18 @@ jobs:
           GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
           AI_POLICY_SHADOW: 'true'
         run: |
+          set -euo pipefail
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          python3 automation/scripts/adversarial-review/policy_status.py publish
+          # The publisher is advisory but its context is required by policy, so
+          # a transient API-exhaustion window must not leave a head unpublished.
+          for attempt in 1 2 3; do
+            if python3 automation/scripts/adversarial-review/policy_status.py publish; then
+              exit 0
+            fi
+            echo "::warning::AI-policy shadow attempt ${attempt}/3 failed; retrying after backoff."
+            sleep $((attempt * 30))
+          done
+          exit 1
   discover_auto_merge:
     if: inputs.native_auto_merge
     runs-on: ubuntu-latest
