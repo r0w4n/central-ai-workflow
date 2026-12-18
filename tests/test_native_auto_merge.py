@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -627,20 +628,38 @@ class ReconcilerWiringTests(unittest.TestCase):
         self.reusable = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
         self.caller = (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text()
 
-    def test_arming_reconciliation_is_opt_in_and_scoped(self):
-        self.assertIn("      native_auto_merge:\n", self.reusable)
+    def test_arming_reconciliation_runs_without_a_switch_and_is_scoped(self):
+        # #495: installing the caller is the opt-in; there is no workflow switch.
+        self.assertNotIn("native_auto_merge", self.reusable)
+        self.assertNotIn("native_auto_merge", self.caller)
         block = job_block(self.reusable, "reconcile_auto_merge")
         self.assertIn("actions/create-github-app-token", block)
         self.assertIn("auto_merge.py invalidate", block)
         self.assertIn("auto_merge.py arm", block)
-        # A hold or moved head must disarm before anything can arm.
+        # Unconditional disarm: a hold or moved head is removed before arming.
         self.assertLess(block.index("auto_merge.py invalidate"),
                         block.index("auto_merge.py arm"))
         self.assertIn("NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}", block)
         self.assertIn("DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}", block)
         # The reconciliation pass never runs the legacy direct executor.
         self.assertNotIn("adversarial-review/merge.py", block)
-        self.assertIn("      native_auto_merge: true\n", self.caller)
+        # The only guard is the caller's reconciliation mode (default true),
+        # never an arming opt-in: a policy-only caller must not mint the App
+        # token it was not given.
+        discover = job_block(self.reusable, "discover_auto_merge")
+        self.assertIn("if: inputs.reconcile_reviews", discover)
+        self.assertNotIn("native_auto_merge", discover)
+
+    def test_no_workflow_example_or_doc_declares_the_removed_switch(self):
+        for path in [*(ROOT / ".github/workflows").glob("*.yml"),
+                     *(ROOT / "examples").glob("*.yml")]:
+            text = path.read_text()
+            self.assertIsNone(re.search(r"\bnative_auto_merge\s*:", text), path.name)
+            self.assertIsNone(re.search(r"inputs\.native_auto_merge\b", text), path.name)
+        for path in [*(ROOT / "docs").glob("*.md"), ROOT / "README.md", ROOT / "TESTING.md"]:
+            text = path.read_text()
+            # Test-module names such as test_native_auto_merge are unrelated.
+            self.assertIsNone(re.search(r"native_auto_merge(?=[:\s`])", text), path.name)
 
 
 class AppApiDiagnosticsTests(unittest.TestCase):
