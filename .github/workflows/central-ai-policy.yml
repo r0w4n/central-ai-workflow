@@ -3,13 +3,16 @@ name: Central AI policy
 # Event-driven publication of the required central-ai/ai-policy context.
 #
 # Every trigger runs default-branch workflow code only; no pull request head is
-# checked out or executed. The reusable workflow checks out this repository at
-# the trusted workflow revision and reads live pull request state through the
-# API. Pull-request activity wakes the publisher through workflow_run (the
-# head SHA of the completed run identifies its open pull request), review,
-# comment and issue events. central-ai-reconciliation.yml keeps the sweep as
+# checked out or executed. ai-policy.yml checks out this repository at the
+# trusted workflow revision and reads live pull request state through the API.
+# pull_request_target is used instead of pull_request precisely because it runs
+# the base branch's workflow file with a write token; pull_request would run a
+# candidate's workflow file. central-ai-reconciliation.yml keeps the sweep as
 # missed-event recovery; this workflow is the normal prompt path.
 on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft,
+            labeled, unlabeled, edited]
   workflow_run:
     # Central-owned workflows whose activity changes policy evidence. The
     # publisher resolves the pull request from the run's head SHA, so an
@@ -27,6 +30,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request to republish (empty sweeps every open pull request)
+        required: false
+        type: string
+      requeue_depth:
+        description: Internal requeue depth; owners never set this
+        required: false
+        default: '0'
+        type: string
 permissions: {}
 jobs:
   policy:
@@ -39,16 +52,12 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
       issues: read
       actions: write
-      checks: read
       statuses: write
-    uses: ./.github/workflows/reconcile-review.yml
+    uses: ./.github/workflows/ai-policy.yml
     with:
       automation_pr_author: central-ai-publisher[bot]
       approved_base: main
-      required_checks: '["review-policy", "OpenCode AI task security regression tests"]'
-      # Only the AI-policy publisher: no review, arming or merge recovery.
-      publish_ai_policy_shadow: true
-      reconcile_reviews: false
+      caller_workflow: central-ai-policy.yml
