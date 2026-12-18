@@ -340,15 +340,35 @@ class ClosureTests(unittest.TestCase):
         self.assertIn("central-ai-auto-merge-closure", gh.call_args.args[-1])
 
 
+def step_block(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == f"- name: {name}")
+    end = next((j for j in range(start + 1, len(lines))
+                if lines[j].startswith("      - ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
 class HandoverIntegrationTests(unittest.TestCase):
-    def test_handover_step_receives_everything_the_hook_reads(self):
+    def test_every_handover_invocation_receives_everything_the_hook_reads(self):
         # The hook silently returned for months because its step lacked these.
-        workflow = (ROOT / ".github/workflows/bounded-review.yml").read_text()
-        step = workflow[workflow.index("Mark verified PR ready for human review"):]
-        step = step[:step.index("run: python3 automation/scripts/adversarial-review/handover.py")]
-        for name in ("AUTO_MERGE_TOKEN", "AI_POLICY_CHECK_CONTEXT",
-                     "NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
-            self.assertIn(f"{name}:", step)
+        # Both invocation paths carry them: the bounded review and the
+        # reconcile-review exact-snapshot retry.
+        for path, job_name, step_name in (
+                ("bounded-review.yml", "final", "Mark verified PR ready for human review"),
+                ("reconcile-review.yml", "recover_handover",
+                 "Retry trusted exact-snapshot handover")):
+            with self.subTest(workflow=path):
+                workflow = (ROOT / ".github/workflows" / path).read_text()
+                step = step_block(workflow, step_name)
+                for name in ("AUTO_MERGE_TOKEN", "AI_POLICY_CHECK_CONTEXT",
+                             "NATIVE_AUTO_MERGE_ENABLED", "DIRECT_MERGE_EXECUTOR_DISABLED"):
+                    self.assertIn(f"{name}:", step)
+                self.assertIn("AUTO_MERGE_TOKEN: ${{ steps.handover-token.outputs.token }}", step)
+                # enable/disablePullRequestAutoMerge need both scopes: a
+                # pull-requests-only token is refused by GitHub.
+                job = job_block(workflow, job_name)
+                self.assertIn("permission-contents: write", job)
+                self.assertIn("permission-pull-requests: write", job)
 
     def test_hook_is_dormant_by_default(self):
         with patch.dict(os.environ, {}, clear=True), \

@@ -128,6 +128,10 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
+          # Arming/disarming native auto-merge is a repository write:
+          # pull-request write alone is refused by GitHub
+          # ("Resource not accessible by integration").
+          permission-contents: write
           permission-pull-requests: write
       - name: Retry trusted exact-snapshot handover
         env:
@@ -138,6 +142,12 @@ jobs:
           APPROVED_BASE: ${{ inputs.approved_base }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
+          # The armer hook needs all four; without them it silently returned
+          # and a manual-acceptance handover was never disarmed.
+          AUTO_MERGE_TOKEN: ${{ steps.handover-token.outputs.token }}
+          AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
+          NATIVE_AUTO_MERGE_ENABLED: ${{ vars.NATIVE_AUTO_MERGE_ENABLED }}
+          DIRECT_MERGE_EXECUTOR_DISABLED: ${{ vars.DIRECT_MERGE_EXECUTOR_DISABLED }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/handover.py recover
