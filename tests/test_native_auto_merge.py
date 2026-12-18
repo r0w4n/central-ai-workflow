@@ -130,7 +130,7 @@ class ArmerTests(unittest.TestCase):
         # pending; GitHub still refuses to merge until it passes.
         self.assertEqual(auto_merge.arm_decision(eligible(policy="pending")),
                          (True, "eligible"))
-        for value in ("failure", "error", "unconfigured"):
+        for value in ("failure", "error", "unconfigured", "missing"):
             self.assertEqual(auto_merge.arm_decision(eligible(policy=value)),
                              (False, "policy-check"))
 
