@@ -77,14 +77,26 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
         self.assertTrue(EXPECTED_CALLERS <= {path.name for path in CALLERS})
 
     def test_callers_never_trigger_on_candidate_pull_request_events(self):
-        # A pull_request/pull_request_target trigger would resolve the reusable
-        # workflow from the candidate ref instead of trusted main.
+        # A pull_request trigger resolves the reusable workflow and its code
+        # from the candidate ref instead of trusted main.
         for caller in CALLERS:
             with self.subTest(caller=caller.name):
-                found = triggers(read(caller))
+                text = read(caller)
+                found = triggers(text)
                 self.assertTrue(found)
                 self.assertNotIn("pull_request", found)
-                self.assertNotIn("pull_request_target", found)
+                if caller.name == "central-ai-policy.yml":
+                    # Owner decision in #471: the policy publisher wakes on
+                    # pull_request_target. That event runs the default branch's
+                    # workflow file with a write token, and this caller has no
+                    # step, no checkout and no contents write, so it can never
+                    # execute or inspect candidate content.
+                    self.assertIn("pull_request_target", found)
+                    self.assertNotIn("actions/checkout", text)
+                    self.assertNotIn("contents: write", text)
+                    self.assertNotIn("\n    steps:", text)
+                else:
+                    self.assertNotIn("pull_request_target", found)
 
     def test_reusable_workflows_are_local_and_exist(self):
         for name in sorted(REUSABLE_CALLERS):

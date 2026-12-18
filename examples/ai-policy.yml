@@ -6,6 +6,12 @@
 # SHA as every other caller and update them together.
 name: AI policy publication
 on:
+  # pull_request_target runs this default-branch workflow with a write token;
+  # pull_request would run the candidate's workflow file instead. The reusable
+  # workflow never checks out or executes the pull request head.
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft,
+            labeled, unlabeled, edited]
   workflow_run:
     # Consumer-owned workflow display names whose activity changes policy
     # evidence, plus Central's own callers. The publisher resolves the pull
@@ -22,6 +28,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request to republish (empty sweeps every open pull request)
+        required: false
+        type: string
+      requeue_depth:
+        description: Internal requeue depth; owners never set this
+        required: false
+        default: '0'
+        type: string
 permissions: {}
 jobs:
   policy:
@@ -32,16 +48,13 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
       issues: read
       actions: write
-      checks: read
       statuses: write
-    uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-review.yml@main
+    uses: r0w4n/central-ai-workflow/.github/workflows/ai-policy.yml@main
     with:
       automation_pr_author: central-ai-publisher[bot]
       approved_base: ${{ github.event.repository.default_branch }}
-      required_checks: '["CI"]'
-      publish_ai_policy_shadow: true
-      # Policy publication only; the reconciliation caller owns review recovery.
-      reconcile_reviews: false
+      # The consumer's caller filename, used only for a targeted requeue.
+      caller_workflow: ai-policy.yml
