@@ -377,5 +377,159 @@ class Episodes(unittest.TestCase):
         self.assertNotIn("central-ai", first[0]["detail"])
 
 
+class EpisodeLedger(unittest.TestCase):
+    """Durable, auditable re-evaluation of already-escalated PRs (#479)."""
+
+    def classify(self, pull, rows, policy_revision=POLICY):
+        return driver.classify(pull, rows, observation(), NOW,
+                               policy_revision=policy_revision)
+
+    def recorded(self, classification, cid=990, number=42):
+        return comment(driver.episode_body(classification, ["initial"]), cid,
+                       number=number)
+
+    def test_escalated_pr_reevaluates_on_policy_revision_without_owner_comment(self):
+        pull, rows, _ = rudiment_352(clarification=False)
+        old = self.classify(pull, rows)
+        self.assertEqual(old["class"], "escalated")
+        rows = rows + [self.recorded(old, number=352)]
+        unchanged = driver.episode_decision(self.classify(pull, rows), rows, pull)
+        self.assertEqual(unchanged["action"], "no-op")
+        fresh = self.classify(pull, rows, policy_revision=OTHER_POLICY)
+        decision = driver.episode_decision(fresh, rows, pull)
+        self.assertEqual(decision["action"], "create")
+        self.assertIn("policy", decision["changed"])
+        self.assertEqual(decision["previous"]["key"], old["episode"]["key"])
+
+    def test_head_base_and_clarification_are_material_without_looping(self):
+        pull, rows, _ = rudiment_352(clarification=False)
+        old = self.classify(pull, rows)
+        rows = rows + [self.recorded(old, number=352)]
+        moved = self.classify({**pull, "head": {**pull["head"], "sha": "a" * 40}}, rows)
+        self.assertIn("head", driver.episode_decision(moved, rows, pull)["changed"])
+        clarified_rows = rows + [owner_comment("Please continue as written.", 950, number=352)]
+        clarified = self.classify(pull, clarified_rows)
+        decision = driver.episode_decision(clarified, clarified_rows, pull)
+        self.assertEqual(decision["action"], "create")
+        self.assertIn("clarification", decision["changed"])
+        # Recording the fresh episode closes it: the same inputs no longer loop.
+        closed = clarified_rows + [self.recorded(clarified, cid=991, number=352)]
+        self.assertEqual(driver.episode_decision(
+            self.classify(pull, closed), closed, pull)["action"], "no-op")
+
+    def test_duplicate_triggers_are_idempotent(self):
+        pull = pr()
+        classification = self.classify(pull, [])
+        self.assertEqual(classification["class"], "review")
+        decision = driver.episode_decision(classification, [], pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store))
+            store.append(row)
+            return row
+
+        first = driver.ensure_episode(pull, decision, read, write)
+        second = driver.ensure_episode(pull, decision, read, write)
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(store), 1)
+        self.assertEqual(driver.episode_decision(
+            self.classify(pull, store), store, pull)["action"], "no-op")
+        # A duplicate record with the same key collapses in the ledger.
+        store.append({**store[0], "id": 2000})
+        self.assertEqual(len(driver.episode_ledger(store, pull)), 1)
+
+    def test_concurrent_duplicates_converge_on_the_earliest_record(self):
+        pull = pr()
+        decision = driver.episode_decision(self.classify(pull, []), [], pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            # A concurrent trigger lands first while this writer is in POST.
+            store.append(comment(body, 999))
+            mine = comment(body, 1000)
+            store.append(mine)
+            return mine
+
+        result = driver.ensure_episode(pull, decision, read, write)
+        self.assertFalse(result["created"])
+        self.assertTrue(result["lost_race"])
+        self.assertEqual(result["winner"], 999)
+        self.assertEqual(len(driver.episode_ledger(store, pull)), 1)
+
+    def test_claim_work_and_repository_are_reported_material_inputs(self):
+        pull, rows, _ = rudiment_352(clarification=False)
+        old = self.classify(pull, rows)
+        rows = rows + [self.recorded(old, number=352)]
+        claimed = {**pull, "body": pull["body"] +
+                   f"\n<!-- central-ai-issue-claim id=12 sha256={'a' * 64} -->"}
+        decision = driver.episode_decision(self.classify(claimed, rows), rows, pull)
+        self.assertIn("claim", decision["changed"])
+        worked = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY,
+                                 work={"signature": "f" * 64, "scope": "0" * 64})
+        self.assertIn("work", driver.episode_decision(worked, rows, pull)["changed"])
+        other_repo = driver.classify(pull, rows, observation(repository="r0w4n/other"),
+                                     NOW, policy_revision=POLICY)
+        self.assertIn("repo", driver.episode_decision(other_repo, rows, pull)["changed"])
+
+    def test_malformed_trusted_record_cannot_no_op_an_episode(self):
+        pull = pr()
+        classification = self.classify(pull, [])
+        valid = self.recorded(classification)
+        malformed = {**valid, "body": valid["body"].replace(
+            "class=review", "class=bogus", 1)}
+        self.assertEqual(driver.episode_records([malformed], pull), [])
+        self.assertEqual(driver.episode_decision(classification, [malformed], pull)["action"],
+                         "create")
+        unknown_outcome = {**valid, "body": valid["body"].replace(
+            "outcome=planned", "outcome=guessed", 1)}
+        self.assertEqual(driver.episode_records([unknown_outcome], pull), [])
+
+    def test_ledger_adapter_reevaluates_without_owner_comment(self):
+        rows = [comment(f"<!-- central-ai-chain-recovery-escalated head={HEAD} "
+                        f"base={BASE} signature={'7' * 64} scope={'8' * 64} "
+                        f"reason=signature -->", 400)]
+        first = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(first["class"], "escalated")
+        stored = rows + [self.recorded(first)]
+        self.assertEqual(driver.classify_with_ledger(
+            pr(), stored, observation(), NOW, policy_revision=POLICY)["class"], "escalated")
+        fresh = driver.classify_with_ledger(
+            pr(), stored, observation(), NOW, policy_revision=OTHER_POLICY)
+        self.assertEqual(fresh["class"], "review")
+        self.assertTrue(fresh["dispatchable"])
+
+    def test_holds_never_create_an_episode(self):
+        for pull in (pr(labels=("ai-no-merge",)),
+                     pr(assignees=[{"login": OWNER}])):
+            row = self.classify(pull, [])
+            self.assertEqual(row["class"], "held")
+            self.assertEqual(driver.episode_decision(row, [], pull)["action"], "skip")
+
+    def test_episode_record_is_auditable_and_parses_back(self):
+        pull = pr()
+        classification = self.classify(pull, [])
+        marker = self.recorded(classification)
+        records = driver.episode_records([marker], pull)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["key"], classification["episode"]["key"])
+        self.assertEqual(records[0]["class"], "review")
+        self.assertEqual(records[0]["outcome"], "planned")
+        self.assertEqual(records[0]["policy"], POLICY)
+        self.assertEqual(records[0]["head"], HEAD)
+        self.assertEqual(records[0]["base"], BASE)
+        self.assertEqual(records[0]["repo"], REPO)
+        self.assertEqual(records[0]["claim"], driver.short("none"))
+        self.assertIn("Episode key", marker["body"])
+
+
 if __name__ == "__main__":
     unittest.main()
