@@ -355,7 +355,43 @@ def base_only_ancestry(previous_head, sha, base):
 
 
 def same_snapshot(p, sha, base):
+    """Exact in-flight pin: the live head and base are the observed snapshot.
+
+    Use this while a step must not proceed if anything moved. Evidence already
+    published for a head uses ``snapshot_valid`` instead: an additive base
+    advance does not invalidate a head-bound review.
+    """
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
+
+
+def base_contains(reviewed_base, current_base):
+    """True when the current base is the reviewed base or an additive advance.
+
+    One ancestry contract for review, handover, policy publication, arming and
+    recovery. ``ahead``/``identical`` prove the reviewed base is an ancestor of
+    the current base. A force-push, divergence, backward move or unknown
+    comparison fails closed: evidence from an incompatible base is never
+    accepted.
+    """
+    if not (SHA.fullmatch(reviewed_base or "") and SHA.fullmatch(current_base or "")):
+        return False
+    if reviewed_base == current_base:
+        return True
+    row = api(f"{repo()}/compare/{reviewed_base}...{current_base}")
+    return isinstance(row, dict) and row.get("status") in ("ahead", "identical")
+
+
+def snapshot_valid(p, sha, base):
+    """Head-bound evidence validity under the loose-base contract.
+
+    The head is exact. The reviewed base must still be contained in the live
+    base, so a safe additive advance to main keeps the evidence valid while a
+    diverged, force-pushed or switched base does not. Native mergeability and
+    conflict remediation remain separate concerns.
+    """
+    return same_snapshot(p, sha, base) or (
+        p.get("state") == "open" and head(p) == sha
+        and base_contains(base, p["base"]["sha"]))
 
 
 def advisory_status_comment(c):
@@ -723,8 +759,9 @@ def prepare_round():
     if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-            require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA")):
+            require(base_contains(event["inputs"]["expected_base"], base),
+                    "Recovery base diverged")
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), base_contains):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -741,7 +778,7 @@ def prepare_round():
     # mandatory checks, not merely for the currently visible set to be green.
     deadline = time.monotonic() + 900
     while True:
-        require(same_snapshot(pr(), sha, base), "PR changed while waiting for checks")
+        require(snapshot_valid(pr(), sha, base), "PR changed while waiting for checks")
         if required_checks_green(sha, required):
             break
         require(time.monotonic() < deadline, "Required checks did not all pass; review chain stopped")
@@ -749,7 +786,7 @@ def prepare_round():
     p = pr()
     check_pr(p)
     assert_chain_origin(p)
-    require(same_snapshot(p, sha, base), "PR changed before review request")
+    require(snapshot_valid(p, sha, base), "PR changed before review request")
     if number == 1:
         latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if not checkpoint_recovered(p, latest_comments):
@@ -777,13 +814,17 @@ def draft_for_review():
         # moved since the chain was pinned is revalidated by the later rounds.
         return
     sha, base = head(p), p["base"]["sha"]
-    require(sha == os.environ["EXPECTED_HEAD"] and base == os.environ["EXPECTED_BASE"],
+    require(sha == os.environ["EXPECTED_HEAD"]
+            and snapshot_valid(p, sha, os.environ["EXPECTED_BASE"]),
             "Review snapshot changed before draft transition")
     cid = os.environ["REVIEW_REQUEST_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid review request")
     request = api(f"{repo()}/issues/comments/{cid}")
+    # The request is immutable and was written against the base pinned when the
+    # chain started; the live base may only have advanced since then.
     require(bot_comment(request) and request.get("body") ==
-            chain_marker("review", 1, sha, base) + "\nIndependent review requested by the trusted workflow.",
+            chain_marker("review", 1, sha, os.environ["EXPECTED_BASE"])
+            + "\nIndependent review requested by the trusted workflow.",
             "Review request changed before draft transition")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     require(checkpoint_recovered(p, comments), "Checkpoint recovery changed before draft transition")
@@ -791,7 +832,7 @@ def draft_for_review():
                            "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
                           env={**os.environ, "GH_TOKEN": os.environ["DRAFT_TOKEN"]})
     updated = pr()
-    require(same_snapshot(updated, sha, base) and updated.get("draft") is True,
+    require(snapshot_valid(updated, sha, base) and updated.get("draft") is True,
             "Draft transition result is uncertain")
 
 
@@ -933,7 +974,7 @@ def final_chain():
     digest = os.environ.get("FINAL_CONTEXT_DIGEST", "")
     round_number = os.environ.get("FINAL_ROUND", "")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(p, sha, base))
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not snapshot_valid(p, sha, base))
             or review_superseded(p, comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
         print("Bounded review finalization suppressed: superseded by newer work or owner feedback")
         return
@@ -943,7 +984,7 @@ def final_chain():
              re.fullmatch(r"[1-9][0-9]*", request_id) and
              re.fullmatch(r"[1-9][0-9]*", claim_id) and
              re.fullmatch(r"[0-9a-f]{64}", digest) and round_number in ("1", "2", "3") and
-             same_snapshot(p, sha, base) and
+             snapshot_valid(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # Only the separate trusted merge job receives a merge credential.
     candidate = bool(ready and not manual and os.environ.get("AUTO_MERGE_ENABLED") == "true")
@@ -968,7 +1009,7 @@ def final_chain():
             f"### Bounded AI review: {status}\n\n" + summary)
     latest_pr = pr()
     latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(latest_pr, sha, base))
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not snapshot_valid(latest_pr, sha, base))
             or review_superseded(latest_pr, latest_comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
         print("Bounded review finalization suppressed after live revalidation")
         return
@@ -1021,7 +1062,7 @@ def authorise():
         # runner, instead of serialising old/new source files into JSON.
         require(len(json.dumps(context).encode()) <= MAX_CONTEXT,
                 "Review conversation is too large")
-        require(same_snapshot(pr(), sha, base), "PR changed while collecting review context")
+        require(snapshot_valid(pr(), sha, base), "PR changed while collecting review context")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
         # The isolated reviewer stages only .py files, so carry the trusted
@@ -1607,7 +1648,7 @@ def publish():
                "\n\nThe review job failed before producing a verdict. "
                "See the workflow log; submit a new /ai review after correcting the failure.")
         raise ValueError("Review execution failed")
-    if not same_snapshot(p, sha, base):
+    if not snapshot_valid(p, sha, base):
         finish(cid, claim_id, stale)
         return
     obj = None
@@ -1641,7 +1682,7 @@ def publish():
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
-    if not same_snapshot(pr(), sha, base):
+    if not snapshot_valid(pr(), sha, base):
         finish(cid, claim_id, stale)
         return
     if failure is not None:
@@ -1673,7 +1714,7 @@ def publish():
         work["prior_attempts"] = handoff_history(previous, work)
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
-    require(same_snapshot(pr(), sha, base), "Review changed before acceptance publication")
+    require(snapshot_valid(pr(), sha, base), "Review changed before acceptance publication")
     tree = commit_tree(sha)
     history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
                                  os.environ["CENTRAL_SHA"], tree, fingerprints,
@@ -1711,7 +1752,7 @@ def publish():
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
-                require(same_snapshot(pr(), sha, base), "Review became stale before handoff")
+                require(snapshot_valid(pr(), sha, base), "Review became stale before handoff")
                 payload = json.dumps(work, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
                 body = chain_marker("handoff", auto_round(), sha, base) + "\n" + payload
                 row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
@@ -1724,7 +1765,7 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     """Issue a fresh exact-head claim for unchanged reviewed work."""
     issue = check_pr(p)
     assert_comment(p)
-    require(same_snapshot(p, sha, base), "Revalidation snapshot changed")
+    require(snapshot_valid(p, sha, base), "Revalidation snapshot changed")
     context = review_context(p, issue, cid)
     digest = context_digest(context)
     require(context_matches(context, os.environ["REVIEW_CONTEXT_DIGEST"]),
@@ -1755,7 +1796,7 @@ def publish_revalidated(p, cid, claim_id, sha, base):
                                                    tree, fingerprints), "Full review required")
     require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
             "Mandatory exact-head CI did not pass")
-    require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
+    require(snapshot_valid(pr(), sha, base), "Revalidation head or base moved")
     obj = {"verdict": previous["verdict"], "coverage": previous["coverage"],
            "requirements": [{
                **{key: row[key] for key in REQUIREMENT_KEYS},

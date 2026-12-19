@@ -27,7 +27,7 @@ GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
 ARM_POLICY_ESCALATION = re.compile(rf"<!-- central-ai-auto-merge-policy-escalated head=({SHA}) base=({SHA}) claim=({NUM}) -->")
-HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
+HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 # The optional trailing fields scope an episode by lifecycle kind and, for a
@@ -118,21 +118,23 @@ def latest_claim(comments, p):
     return max(claims, key=lambda c: c["id"]) if claims else None
 
 
-def evidence_pending(comments, p, claim=None):
+def evidence_pending(comments, p, claim=None, base_contains=None):
     """A valid exact-snapshot assessment whose only gap is hosted evidence.
 
     This is a classification of a *published* assessment, not of a crashed
     worker. The assessment must be trusted, schema-valid and bound to this
-    claim, head and base. Findings, unmet or actionable unverified criteria,
-    manual acceptance and owner clarification have their own routes; an
-    incomplete coverage set means review execution is genuinely incomplete.
-    Anything missing, malformed, stale or untrusted returns None so the caller
-    keeps the fail-closed generic classification.
+    claim and head; the reviewed base must be contained in the live base
+    (``base_contains`` is the shared ancestry contract). Findings, unmet or
+    actionable unverified criteria, manual acceptance and owner clarification
+    have their own routes; an incomplete coverage set means review execution is
+    genuinely incomplete. Anything missing, malformed, stale or untrusted
+    returns None so the caller keeps the fail-closed generic classification.
     """
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
     endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
     latest = assessments.latest(comments, endpoint, claim=claim)
     if (latest is None or latest.get("head") != p["head"]["sha"]
-            or latest.get("base") != p["base"]["sha"]
+            or not compatible(latest.get("base"), p["base"]["sha"])
             or latest.get("verdict") != "incomplete" or latest.get("findings")
             or latest.get("chain_ready")):
         return None
@@ -156,7 +158,7 @@ def evidence_pending(comments, p, claim=None):
     # later assessment is the same outstanding obligation, so it can neither
     # mint another verification nor reset the receipt bound.
     identity = hashlib.sha256(json.dumps(
-        {"pr": p["number"], "head": latest["head"], "base": latest["base"],
+        {"pr": p["number"], "head": latest["head"], "base": p["base"]["sha"],
          "criteria": sorted(r["id"] for r in criteria)},
         sort_keys=True).encode()).hexdigest()
     comment = next((c for c in comments or [] if c.get("id") == latest["id"]), {})
@@ -174,7 +176,7 @@ def evidence_pending(comments, p, claim=None):
             "criteria": criteria, "limitations": limitations}
 
 
-def failure(comments, p):
+def failure(comments, p, base_contains=None):
     """Classify the latest trusted review outcome from its immutable claim.
 
     Only marker lines and static policy diagnostics are read; model prose is
@@ -209,7 +211,8 @@ def failure(comments, p):
             # A published, validated assessment that only lacks hosted evidence
             # is not an execution failure. Missing or untrusted evidence keeps
             # the original fail-closed classification.
-            pending = evidence_pending(comments, p, claim=str(c["id"]))
+            pending = evidence_pending(comments, p, claim=str(c["id"]),
+                                       base_contains=base_contains)
             if pending is not None:
                 return pending
             return {"class": "unknown", "stage": "review execution",
@@ -297,12 +300,13 @@ def verification_blocked(rows, p, info, now=None):
     return None
 
 
-def verification_state(comments, p):
+def verification_state(comments, p, base_contains=None):
     """Trusted evidence-pending state for the newest review claim, if any."""
     claim = latest_claim(comments, p)
     if claim is None:
         return None
-    return evidence_pending(comments, p, claim=str(claim["id"]))
+    return evidence_pending(comments, p, claim=str(claim["id"]),
+                            base_contains=base_contains)
 
 
 def obligation_recorded(comments, p, obligation):
@@ -447,46 +451,67 @@ def checkpoint_recovered(p, comments):
     return m[5] == "ready-for-review"
 
 
-def pending_handover(p, comments):
-    """Return a trusted final status or atomic passing claim for this snapshot."""
-    records = []
+def handover_records(p, comments):
+    """Trusted passing records for this exact head, newest first.
+
+    The reviewed base is recorded, not required to equal the live base: every
+    evidence consumer validates it with the shared ancestry contract. Selection
+    is head-bound so one source of truth serves the reviewer, handover, policy,
+    arming and recovery.
+    """
+    rows = []
     for c in comments:
         if (not trusted(c, p) or type(c.get("id")) is not int or c["id"] <= 0
                 or not c.get("created_at") or c.get("created_at") != c.get("updated_at")):
             continue
         lines = (c.get("body") or "").splitlines()
-        if len(lines) < 2 or not re.fullmatch(rf"<!-- central-ai-chain-status run={NUM} -->", lines[0]):
+        if len(lines) < 2:
             continue
-        m = HANDOVER_PENDING.fullmatch(lines[1])
-        if m and m[1] == p["head"]["sha"] and m[2] == p["base"]["sha"]:
-            records.append((c["id"], {"head": m[1], "base": m[2], "request": m[3], "claim": m[4],
-                                     "round": m[5], "digest": m[6], "merge": m[7] or "0"}))
-    for c in comments:
-        if not trusted(c, p):
+        if re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", lines[0]):
+            match = HANDOVER_PENDING.fullmatch(lines[1])
+            if match and match[1] == p["head"]["sha"]:
+                rows.append((c["id"], {"head": match[1], "base": match[2], "request": match[3],
+                                       "claim": match[4], "round": match[5], "digest": match[6],
+                                       "merge": match[7] or "0"}))
             continue
-        claim = CLAIM.fullmatch(first(c))
-        lines = (c.get("body") or "").splitlines()
-        if not claim or not lines or not lines[-1]:
-            continue
-        m = REVIEW_READY.fullmatch(lines[-1])
-        if (m and type(c.get("id")) is int and c["id"] > 0
-                and m[1] == p["head"]["sha"] and m[2] == p["base"]["sha"]
-                and (c.get("body") or "").startswith(first(c) + "\n### Independent AI review: pass\n")
+        claim = CLAIM.fullmatch(lines[0])
+        match = REVIEW_READY.fullmatch(lines[-1]) if claim else None
+        if (match and match[1] == p["head"]["sha"]
+                and (c.get("body") or "").startswith(lines[0] + "\n### Independent AI review: pass\n")
                 and "\n```text\nCoverage:" in (c.get("body") or "")):
-            records.append((c["id"], {"head": m[1], "base": m[2], "request": claim[1],
-                                     "claim": str(c["id"]), "round": m[3],
-                                     "digest": m[4], "merge": m[5]}))
-    return max(records, key=lambda row: row[0])[1] if records else None
+            rows.append((c["id"], {"head": match[1], "base": match[2], "request": claim[1],
+                                   "claim": str(c["id"]), "round": match[3],
+                                   "digest": match[4], "merge": match[5]}))
+    return [row for _, row in sorted(rows, key=lambda item: item[0], reverse=True)]
 
 
-def arm_policy_escalation(comments, p, record=None):
-    """Exact reviewed snapshot timeout receipt, not a fresh review failure."""
+def pending_handover(p, comments):
+    """Newest trusted final status or atomic passing claim for this head.
+
+    Only the head is compared here. The reviewed base is validated against the
+    live base by each consumer with the shared ancestry contract; an additive
+    base advance keeps the record valid, while a diverged base fails closed.
+    """
+    records = handover_records(p, comments)
+    return records[0] if records else None
+
+
+def arm_policy_escalation(comments, p, record=None, base_contains=None):
+    """Exact reviewed snapshot timeout receipt, not a fresh review failure.
+
+    The receipt is written against the live base at arm time, which may be an
+    additive advance of the reviewed base. It stays terminal for the same head
+    and claim while that base is contained; a diverged or unrelated base does
+    not revive the work.
+    """
     record = record or pending_handover(p, comments)
     if not record:
         return None
     for c in comments:
         m = ARM_POLICY_ESCALATION.fullmatch(first(c)) if trusted(c, p) else None
-        if m and m.groups() == (record["head"], record["base"], record["claim"]):
+        if (m and m[1] == record["head"] and m[3] == record["claim"]
+                and (m[2] == record["base"]
+                     or (base_contains and base_contains(record["base"], m[2])))):
             return c
     return None
 
@@ -551,9 +576,14 @@ def clarification_terminal(rows, head):
     return False
 
 
-def terminal_evidence(comments, p, current_policy=None):
+def terminal_evidence(comments, p, current_policy=None, base_contains=None):
     """Never automatically repeat a chain with a published verdict for this
-    snapshot, or any revision handoff (which may already have pushed)."""
+    snapshot, or any revision handoff (which may already have pushed).
+
+    ``base_contains`` is the shared ancestry contract for callers that can prove
+    an additive base advance; without it only an exact base matches.
+    """
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
     rows = [c for c in comments if trusted(c, p)]
     head, base = p["head"]["sha"], p["base"]["sha"]
     # A clarification question is terminal for this source, not for a moving
@@ -572,11 +602,13 @@ def terminal_evidence(comments, p, current_policy=None):
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
     if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
         return "revision-handoff"
-    if any(first(c).endswith(f"head={head} base={base} -->")
+    if any((m := HANDOFF.fullmatch(first(c))) and m[1] == head
+           and compatible(m[2], base)
            and (not stale_claim or c.get("id", stale_claim) >= stale_claim) for c in handoffs):
         return "revision-handoff"
     ids = {str(c["id"]) for c in rows
-           if (m := REQUEST.fullmatch(first(c))) and m[2] == head and m[3] == base}
+           if (m := REQUEST.fullmatch(first(c))) and m[2] == head
+           and compatible(m[3], base)}
     for c in rows:
         m = CLAIM.fullmatch(first(c))
         if not m or m[1] not in ids:
@@ -656,7 +688,7 @@ def handoff_run_ids(comments, p):
             if HANDOFF.fullmatch(first(c))} - finished
 
 
-def budget(comments, p, work):
+def budget(comments, p, work, base_contains=None):
     """Durable attempts for the current episode and the requirements/policy scope.
 
     ``used`` counts only reservations made after the latest accepted verdict,
@@ -690,7 +722,7 @@ def budget(comments, p, work):
             key = "snapshot"
         group = (episode(c["id"], accepted), key)
         attempts[group] = max(attempts.get(group, 0), int(m[2]))
-    info = failure(rows, p)
+    info = failure(rows, p, base_contains)
     current = (len(accepted), signature if scope else "snapshot")
     return {"used": attempts.get(current, 0), "total": sum(attempts.values()),
             "limit": attempt_limit(info), "failure": info}
@@ -771,7 +803,8 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
-def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None):
+def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
+           base_contains=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -794,9 +827,10 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         elif m[5] == "handoff":
             if work and signature and m[3] == signature:
                 return "escalated", 0
-        elif not m[3] and m.groups()[:2] == (head, base):
+        elif (not m[3] and m[1] == head
+              and (m[2] == base or (base_contains and base_contains(m[2], base)))):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p, current_policy)
+    terminal = terminal_evidence(rows, p, current_policy, base_contains)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":
@@ -840,7 +874,7 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         latest = max(datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) for c in current)
         if (now - latest).total_seconds() < GRACE_SECONDS:
             return "grace", 0
-    state = budget(rows, p, work)
+    state = budget(rows, p, work, base_contains)
     info = state["failure"] or {}
     if info.get("class") == "evidence-pending":
         # A published, valid assessment with only hosted-evidence gaps neither
