@@ -1460,6 +1460,36 @@ OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
 FINGERPRINT_TOKEN = "central-ai-out-of-scope-fingerprint-"
 
 
+def follow_up_matches(item, row):
+    """Whether one repository issue already records this out-of-scope obligation.
+
+    Fingerprints are the current identity. Legacy records used a prose hash, so
+    their rendered exact path set is also recognised; the two forms describe the
+    same obligation and must not file a second issue.
+    """
+    body = item.get("body") or ""
+    if item.get("pull_request") or not isinstance(item.get("html_url"), str):
+        return False
+    author = item.get("user") or {}
+    if author.get("login") != os.environ.get("AUTOMATION_PR_AUTHOR") or author.get("type") != "Bot":
+        return False
+    line = body.split("\n", 1)[0]
+    if not re.fullmatch(r"<!-- " + FINGERPRINT_TOKEN + r"[0-9a-f]{64} origin=[^ ]+ "
+                        r"head=[0-9a-f]{40} central=[0-9a-f]* -->", line):
+        return False
+    paths = re.search(r"^\*\*Paths:\*\* (.+)$", body, re.M)
+    if FINGERPRINT_TOKEN + out_of_scope_fingerprint(row) in line:
+        return True
+    if paths is None:
+        return False
+    rendered = tuple(sorted(re.findall(r"`([^`]+)`", paths[1])))
+    # The durable body is rendered through plain(), so compare both the exact
+    # paths and their rendered form; otherwise a sanitized path could never be
+    # recognised as the same obligation.
+    return rendered in (tuple(sorted(row["paths"])),
+                        tuple(sorted(plain(path, 200) for path in row["paths"])))
+
+
 def escalate_out_of_scope(p, claim_id, sha, base, rows):
     """Create or reuse one trusted follow-up issue per structured finding.
 
@@ -1472,38 +1502,41 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
     if not rows:
         return links
     token = os.environ.get("ESCALATION_TOKEN", "")
+    if not token:
+        return {out_of_scope_fingerprint(row): {
+            "url": "", "reason": "no trusted issue-creation credential for this caller"}
+            for row in rows}
+    # One direct paginated read of open and closed issues recognises every prior
+    # obligation. Search indexing lags, and a closed follow-up remains the
+    # durable record of the same obligation rather than a reason to file again.
+    items, inventory_error = [], ""
+    try:
+        inventory = pages(f"{repo()}/issues?state=all&per_page=100")
+        require(isinstance(inventory, list) and all(
+            isinstance(page, list) and all(isinstance(item, dict) for item in page)
+            for page in inventory), "Invalid follow-up issue inventory")
+        items = [item for page in inventory for item in page]
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        inventory_error = f"publication failed ({diagnostic(exc)})"
     for row in rows:
         ident = out_of_scope_fingerprint(row)
-        if not token:
-            links[ident] = {"url": "", "reason": "no trusted issue-creation credential for this caller"}
+        if inventory_error:
+            links[ident] = {"url": "", "reason": inventory_error}
+            continue
+        # Prefer a live issue over an older closed one with the same identity, so
+        # owner triage is not pointed at an already-closed record.
+        existing = next((item for item in sorted(
+            items, key=lambda item: (item.get("state", "open") != "open",
+                                     item.get("number", 0)))
+            if follow_up_matches(item, row)), None)
+        if existing:
+            links[ident] = {
+                "url": existing["html_url"],
+                "reason": ("existing follow-up issue"
+                           if existing.get("state", "open") == "open"
+                           else "existing closed follow-up issue")}
             continue
         try:
-            # Direct paginated reads avoid the eventual-consistency window of
-            # search/issues. The workflow serialises publication per repository.
-            # Recognise legacy prose-hash records by their rendered path set.
-            inventory = pages(f"{repo()}/issues?state=open&per_page=100")
-            require(isinstance(inventory, list) and all(isinstance(page, list) and
-                    all(isinstance(item, dict) for item in page) for page in inventory),
-                    "Invalid follow-up issue inventory")
-            items = [item for page in inventory for item in page]
-            def matches(item):
-                body = item.get("body") or ""
-                if item.get("pull_request") or not isinstance(item.get("html_url"), str):
-                    return False
-                author = item.get("user") or {}
-                if author.get("login") != os.environ.get("AUTOMATION_PR_AUTHOR") or author.get("type") != "Bot":
-                    return False
-                line = body.split("\n", 1)[0]
-                if not re.fullmatch(r"<!-- " + FINGERPRINT_TOKEN + r"[0-9a-f]{64} origin=[^ ]+ head=[0-9a-f]{40} central=[0-9a-f]* -->", line):
-                    return False
-                paths = re.search(r"^\*\*Paths:\*\* (.+)$", body, re.M)
-                return (FINGERPRINT_TOKEN + ident in line or
-                        (paths is not None and sorted(re.findall(r"`([^`]+)`", paths[1])) == sorted(row["paths"])))
-            existing = next((item for item in sorted(items, key=lambda item: item.get("number", 0))
-                             if matches(item)), None)
-            if existing:
-                links[ident] = {"url": existing["html_url"], "reason": "existing follow-up issue"}
-                continue
             title = f"[{ {'critical': 'P0', 'high': 'P1', 'medium': 'P2'}[row['severity']] }] {plain(row['title'], 100)}"
             body = "\n".join([
                 f"<!-- {FINGERPRINT_TOKEN}{ident} origin={os.environ['GITHUB_REPOSITORY']}#{p['number']} "
@@ -1539,6 +1572,45 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
     return links
 
 
+def out_of_scope_recorded(comments):
+    """Durable identities already recorded by trusted out-of-scope comments.
+
+    Fingerprints are the current identity. A record published under an older
+    fingerprint formula still describes the same obligation through the exact
+    path rows it rendered, so both forms are returned.
+    """
+    fingerprints, path_sets = set(), set()
+    for c in comments:
+        body = c.get("body") or ""
+        marker, _, rendered = body.partition("\n")
+        for value in re.findall(r"fingerprints=([0-9a-f,]*)", marker):
+            fingerprints.update(part for part in value.split(",") if part)
+        for line in re.findall(r"^\s*- Paths: (.+)$", rendered, re.M):
+            paths = re.findall(r"`([^`]+)`", line)
+            if paths:
+                path_sets.add(tuple(sorted(paths)))
+    return fingerprints, path_sets
+
+
+def fresh_out_of_scope(rows, comments):
+    """Rows whose durable obligation identity is not already recorded.
+
+    Shared by the reviewer and coding-agent publication paths so one path set
+    cannot become a second record merely because its fingerprint formula or
+    rendered form changed.
+    """
+    recorded, path_sets = out_of_scope_recorded(comments)
+    fresh = []
+    for row in rows:
+        exact = tuple(sorted(row["paths"]))
+        rendered = tuple(sorted(plain(path, 200) for path in row["paths"]))
+        if (out_of_scope_fingerprint(row) in recorded
+                or exact in path_sets or rendered in path_sets):
+            continue
+        fresh.append(row)
+    return fresh
+
+
 def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     """One deduplicated trusted record of structured out-of-scope findings."""
     if not rows:
@@ -1546,12 +1618,7 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     existing = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
                 for c in page
                 if bot_comment(c) and (c.get("body") or "").startswith(OUT_OF_SCOPE_MARKER)]
-    recorded = set()
-    for c in existing:
-        for value in re.findall(r"fingerprints=([0-9a-f,]+)",
-                                (c.get("body") or "").split("\n", 1)[0]):
-            recorded.update(part for part in value.split(",") if part)
-    fresh = [row for row in rows if out_of_scope_fingerprint(row) not in recorded]
+    fresh = fresh_out_of_scope(rows, existing)
     if not fresh:
         return
     links = links or {}
@@ -1578,6 +1645,28 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
 
 
+def completed_claim(comments, cid, claim_id, sha, base):
+    """Whether this immutable claim already carries a final verdict.
+
+    A duplicate delivery or a rerun of the publication job must not repeat
+    completed work: the assessment and finding records are durable and the
+    claim is the verdict of record. Only an in-progress or failed claim is
+    retried, and a genuinely new review always has a new claim. A partial
+    post-claim handoff is recovered from the durable assessment by the
+    bounded revision path, never by replaying an ambiguous publication.
+    """
+    row = next((c for c in comments if str(c.get("id")) == str(claim_id)), None)
+    if row is None or not isinstance(row.get("user"), dict) or not trusted_claim(row, cid):
+        return False
+    # Only the trusted prefix is authority. Model text inside the rendered review
+    # may contain lookalike headings, so never search the whole body.
+    lines = (row.get("body") or "").splitlines()
+    return (len(lines) >= 3 and lines[0] == marker(cid)
+            and lines[1] in ("### Independent AI review: pass",
+                             "### Independent AI review: changes_required")
+            and lines[2] == f"Reviewed commit: `{sha}` (base `{base}`).")
+
+
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
@@ -1587,6 +1676,10 @@ def publish():
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
+            and completed_claim(comments, cid, claim_id, sha, base)):
+        print("Independent review already published for this claim; duplicate event is a no-op")
+        return
     if review_superseded(p, comments, cid, claim_id, os.environ.get("GITHUB_RUN_ID")):
         finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                "\n\nSuperseded by newer review or owner feedback; no verdict or escalation published.")

@@ -63,6 +63,15 @@ class AgentOutOfScope(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(call.call_count, 1)
 
+    def test_legacy_fingerprint_record_is_recognised_by_its_path_rows(self):
+        existing = json.dumps([[{"user": {"login": "github-actions[bot]", "type": "Bot"},
+                                 "body": f"<!-- central-ai-agent-out-of-scope v=1 fingerprints={'f' * 64} -->\n"
+                                         "- **HIGH** Unrelated cache never expires\n"
+                                         "  - Paths: `src/cache.py`\n"}]])
+        code, _, call = self.run_main(block([ROW]), ["src/app.py"], gh=[existing])
+        self.assertEqual(code, 0)
+        self.assertEqual(call.call_count, 1)
+
     def test_invalid_reports_are_rejected_without_authorising_anything(self):
         cases = [
             (block([{**ROW, "severity": "low"}]), ["src/app.py"], "rejected"),

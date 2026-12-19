@@ -1145,6 +1145,22 @@ class SweepIntegration(unittest.TestCase):
                 self.observation({**pull, "comments": rows + [record]}), NOW, POLICY)
             self.assertEqual(second, [])
 
+    def test_repeated_sweep_on_an_armed_passing_pr_writes_no_episode(self):
+        armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
+                        f"base_ref=main policy=success review=APPROVED manual=0 claim=80 -->", 950)
+        accepted = assessment(claim=80, context="d" * 64, statuses=(("met", ""),),
+                              verdict="pass", chain_ready=True, cid=901)
+        pull = {**pr(auto_merge={"enabled_by": "armer"}),
+                "comments": [passing_claim(), accepted, armed]}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+            second = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+        self.assertEqual([row["action"] for row in first], ["sweep"])
+        self.assertEqual(first, second)
+        # The sweep-owned transition is reported without consuming an episode,
+        # so a repeated pass cannot dispatch the same transition again.
+        self.assertEqual(driver.episode_records(pull["comments"], pull), [])
+
     def test_terminal_and_held_pull_requests_plan_nothing(self):
         base = self.rudiment_446()
         for pull in ({**base, "state": "closed", "merged": True},
