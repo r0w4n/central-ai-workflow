@@ -145,8 +145,10 @@ labels, lifecycle) and authorised PR discussion remain live. The context digest
 covers stable comment identity and content (ID, text, author, author type, and a
 native review state), not API metadata such as edit or submission timestamps,
 author association or inline positions. A digest recorded before this canonical
-schema remains valid only while its exact legacy inputs are unchanged; any real
-requirements or discussion change still requires one bounded fresh review.
+schema remains valid only while its exact legacy inputs are unchanged; any
+consumer that carries the evidence forward records the canonical digest, so
+compatibility expires with that pre-existing evidence. Any real requirements or
+discussion change still requires one bounded fresh review.
 
 The direct executor keeps its stricter exact-base recheck until a later stage
 retires it. The shadow parity report therefore expects base-drift

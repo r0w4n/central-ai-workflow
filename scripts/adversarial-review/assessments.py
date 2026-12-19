@@ -260,7 +260,7 @@ def passing_state(latest, record, current_policy, mode=None):
             or latest.get("claim") != record.get("claim")
             or latest.get("head") != record.get("head")
             or latest.get("base") != record.get("base")
-            or latest.get("context") != record.get("digest")
+            or latest.get("context") not in {record.get("digest"), record.get("legacy_digest")}
             or latest.get("chain_ready") is not True
             or latest.get("verdict") != "pass"
             or blocking_findings(latest.get("findings") or [], mode)

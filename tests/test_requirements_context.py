@@ -22,6 +22,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments
+import handover
 import issue_contract
 import policy_status
 import review
@@ -296,6 +297,93 @@ class CompatibilityTests(Fixture):
             state, description, _ = policy_status.review_pass(
                 self.pr, self.evidence(legacy), self.frozen_issue())
         self.assertEqual(state, "pass", description)
+
+    def test_carried_forward_record_uses_the_canonical_digest(self):
+        with self.boundaries():
+            context = self.context()
+        legacy = review.legacy_context_digest(context)
+        canonical = review.context_digest(context)
+        record = review.rebind_context({"claim": str(VERDICT_ID), "head": HEAD,
+                                        "base": BASE, "digest": legacy}, context)
+        self.assertEqual(record["digest"], canonical)
+        self.assertEqual(record["legacy_digest"], legacy)
+        fresh = review.rebind_context({"claim": str(VERDICT_ID), "head": HEAD,
+                                       "base": BASE, "digest": canonical}, context)
+        self.assertIsNone(fresh["legacy_digest"])
+        rows = self.evidence(legacy)
+        latest = assessments.latest(rows, ISSUE_URL, claim=str(VERDICT_ID))
+        self.assertEqual(assessments.passing_state(latest, record, POLICY,
+                                                   assessments.review_policy()), "current")
+        # Only the pre-existing legacy assessment may use the legacy identity.
+        self.assertEqual(assessments.passing_state(
+            latest, {**record, "legacy_digest": None}, POLICY,
+            assessments.review_policy()), "invalid")
+
+    def test_handover_rebinds_legacy_evidence_before_writing_forward(self):
+        context = {"issue": "scope", "issue_number": ISSUE_NUMBER,
+                   "requirements_owner": "r0w4n", "issue_comments": [],
+                   "pr_comments": [{"id": 7, "body": "Owner feedback", "author": "r0w4n",
+                                    "author_type": "User", "updated_at": TS,
+                                    "author_association": "OWNER"}],
+                   "pr_reviews": [], "pr_review_comments": []}
+        legacy = review.legacy_context_digest(context)
+        canonical = review.context_digest(context)
+        pr = {"number": PR_NUMBER, "state": "open", "merged": False, "draft": True,
+              "head": {"sha": HEAD, "ref": f"ai/issue-{ISSUE_NUMBER}",
+                       "repo": {"full_name": REPO}},
+              "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
+              "user": {"login": APP, "type": "Bot"}, "body": ""}
+        request = {"id": REQUEST_ID, "user": dict(BOT), "issue_url": ISSUE_URL,
+                   "created_at": TS, "updated_at": TS,
+                   "body": (f"<!-- central-ai-chain-review run=11 attempt=1 round=1 "
+                            f"head={HEAD} base={BASE} -->\n"
+                            "Independent review requested by the trusted workflow.")}
+        claim = {"id": VERDICT_ID, "user": dict(BOT), "issue_url": ISSUE_URL,
+                 "created_at": TS, "updated_at": TS,
+                 "body": (f"<!-- central-ai-advisory-review comment={REQUEST_ID} -->\n"
+                          "### Independent AI review: pass\n"
+                          f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                          "```text\nCoverage: 1 file\n"
+                          f"<!-- central-ai-review-ready head={HEAD} base={BASE} "
+                          f"round=1 digest={legacy} merge=0 -->")}
+        status = {"id": 50, "user": dict(BOT), "issue_url": ISSUE_URL,
+                  "created_at": TS, "updated_at": TS,
+                  "body": ("<!-- central-ai-chain-status run=11 -->\n"
+                           f"<!-- central-ai-handover-pending head={HEAD} base={BASE} "
+                           f"request={REQUEST_ID} claim={VERDICT_ID} round=1 "
+                           f"digest={legacy} merge=0 -->")}
+        obj = {"requirements": [{"requirement": "Preserve behaviour", "source": "issue",
+                                  "status": "met", "evidence": "a.py", "correction": ""}],
+               "findings": [], "verdict": "pass", "coverage": ["a.py"], "limitations": []}
+        assessment = {**status, "id": 40, "body": assessments.record(
+            obj, str(VERDICT_ID), HEAD, BASE, legacy, POLICY, "1" * 40,
+            {"a.py": "2" * 40}, chain_ready=True)}
+        rows = [request, claim, assessment, status]
+        env = {**ENV, "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE,
+               "EXPECTED_REQUEST_ID": str(REQUEST_ID), "EXPECTED_CLAIM_ID": str(VERDICT_ID),
+               "EXPECTED_ROUND": "1", "EXPECTED_CONTEXT_DIGEST": legacy,
+               "EXPECTED_AUTO_MERGE": "0", "REQUIRED_CHECKS": '["CI"]',
+               "HANDOVER_TOKEN": "app-token"}
+        ready = {**pr, "draft": False}
+        with patch.dict(os.environ, env), \
+             patch.object(handover.review, "pr", side_effect=[pr, pr, pr, ready, ready, ready]), \
+             patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
+             patch.object(handover.review, "pages", return_value=[rows]), \
+             patch.object(handover.review, "api", side_effect=lambda endpoint: {
+                 f"repos/{REPO}/issues/comments/{REQUEST_ID}": request,
+                 f"repos/{REPO}/issues/comments/{VERDICT_ID}": claim}[endpoint]), \
+             patch.object(handover.review, "review_context", return_value=context), \
+             patch.object(handover.review, "required_checks_green", return_value=True), \
+             patch.object(handover.review, "owner_draft_hold", return_value=False), \
+             patch("auto_merge.native", return_value={"autoMergeRequest": None}), \
+             patch.object(handover, "assessment_state",
+                          wraps=handover.assessment_state) as state, \
+             patch.object(handover.subprocess, "check_call") as call:
+            handover.handover()
+            call.assert_called_once()
+        bound = state.call_args.args[2]
+        self.assertEqual(bound["digest"], canonical)
+        self.assertEqual(bound["legacy_digest"], legacy)
 
 
 class FailClosedTests(Fixture):

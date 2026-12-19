@@ -596,6 +596,22 @@ def context_matches(context, recorded):
     return context_digest(context) == recorded or legacy_context_digest(context) == recorded
 
 
+def rebind_context(record, context):
+    """Key an accepted record by the canonical digest, never the legacy form.
+
+    ``context_matches`` may accept pre-existing evidence recorded under the
+    legacy schema. Anything carried forward records the canonical digest;
+    ``legacy_digest`` only lets the assessment already published under the old
+    schema still be found. Compatibility therefore expires with that evidence
+    instead of propagating into new handover, policy or merge records.
+    """
+    recorded = record.get("digest")
+    require(context_matches(context, recorded), "Requirements changed")
+    canonical = context_digest(context)
+    return {**record, "digest": canonical,
+            "legacy_digest": recorded if recorded != canonical else None}
+
+
 def required_checks_green(sha, required):
     require(SHA.fullmatch(sha), "Invalid check head")
     require(isinstance(required, list) and 0 < len(required) <= 50 and

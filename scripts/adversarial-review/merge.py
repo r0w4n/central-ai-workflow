@@ -233,7 +233,8 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
         require(ready and ready.groups() == (sha, base, str(number), digest,
                     "1" if os.environ.get("REQUIRE_AUTO_MERGE", "true") == "true" else "0"),
                 "Passing claim lacks the expected handover authorisation")
-    if not policy.context_matches(policy.review_context(p, issue, request), digest):
+    context = policy.review_context(p, issue, request)
+    if not policy.context_matches(context, digest):
         raise MergeDeclined("stale", "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
     # A later command or published claim supersedes this verdict even when it
@@ -253,7 +254,10 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
                            "<!-- central-ai-advisory-review comment="))
         if owner_command or newer_claim:
             raise MergeDeclined("stale", "A newer independent review superseded this verdict")
-    record = {"claim": claim, "head": sha, "base": base, "digest": digest}
+    # Carry the canonical digest forward; the legacy identity only locates the
+    # assessment that was already published under the old schema.
+    record = policy.rebind_context({"claim": claim, "head": sha, "base": base,
+                                    "digest": digest}, context)
     state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"))
     if state == "stale-policy":
         raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")

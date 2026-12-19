@@ -239,8 +239,10 @@ def review_pass(p, comments, issue):
         return "pending", "A newer independent review or handover superseded this pass", record
     if arm_policy_escalation(comments, p, record):
         return "pending", "Policy publication wait exhausted; fresh review required", record
-    if not review.context_matches(review.review_context(p, issue, record["request"]), record["digest"]):
+    context = review.review_context(p, issue, record["request"])
+    if not review.context_matches(context, record["digest"]):
         return "pending", "Requirements or PR discussion changed since review", record
+    record = review.rebind_context(record, context)
     latest = assessments.latest(comments, endpoint, claim=record["claim"])
     state = assessments.passing_state(latest, record, os.environ.get("CENTRAL_SHA", ""),
                                       assessments.review_policy())
