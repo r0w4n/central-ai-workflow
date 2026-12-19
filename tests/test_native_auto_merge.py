@@ -214,6 +214,39 @@ class ArmerTests(unittest.TestCase):
             record.assert_called_once()
 
 
+class ArmReceiptTests(unittest.TestCase):
+    """A durable arm receipt is written once per authoritative arm state."""
+
+    def setUp(self):
+        self.env = patch.dict(os.environ, ENV)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_unchanged_state_writes_one_receipt_and_a_new_claim_writes_one_more(self):
+        comments = []
+
+        def post(endpoint, *args):
+            body = next(arg[5:] for arg in args if arg.startswith("body="))
+            comments.append({"id": len(comments) + 1, "body": body,
+                             "user": {"login": "github-actions[bot]", "type": "Bot"},
+                             "issue_url": f"https://api.github.com/repos/{REPO}/issues/42"})
+            return b"{}"
+
+        state = {**eligible(), "number": 42, "claim": "51"}
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge.review, "pages",
+                             side_effect=lambda endpoint: [list(comments)]), \
+                patch.object(auto_merge.review, "gh", side_effect=post) as gh:
+            for _ in range(3):
+                auto_merge.record_arm(state)
+            self.assertEqual(gh.call_count, 1)
+            # A genuinely new review claim is a new obligation, recorded once.
+            auto_merge.record_arm({**state, "claim": "52"})
+            auto_merge.record_arm({**state, "claim": "52"})
+            self.assertEqual(gh.call_count, 2)
+            self.assertEqual(comments[-1]["body"].splitlines()[0].count("claim=52"), 1)
+
+
 class CompletionTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, ENV)

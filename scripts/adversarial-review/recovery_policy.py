@@ -69,6 +69,15 @@ def first(c):
     return (c.get("body") or "").split("\n", 1)[0]
 
 
+def trusted_prefix(body):
+    """Claim text written by trusted publication, before the rendered review.
+
+    The rendered review is inside a fenced block and may contain model-authored
+    lookalike headings. Only the prefix is authority for verdict identity.
+    """
+    return (body or "").split("\n```text\n", 1)[0]
+
+
 def accepted_ids(rows):
     """Comment IDs of trusted accepted verdicts, in publication order.
 
@@ -78,7 +87,7 @@ def accepted_ids(rows):
     """
     return sorted(c["id"] for c in rows
                   if type(c.get("id")) is int and CLAIM.fullmatch(first(c))
-                  and PASSED_REVIEW.search(c.get("body") or ""))
+                  and PASSED_REVIEW.search(trusted_prefix(c.get("body"))))
 
 
 def episode(comment_id, accepted):
@@ -184,15 +193,16 @@ def failure(comments, p):
               and re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
+        prefix = trusted_prefix(body)
         evidence = c.get("html_url") if isinstance(c.get("html_url"), str) else ""
-        if COMPLETED_REVIEW.search(body):
+        if COMPLETED_REVIEW.search(prefix):
             # A completed verdict ends the failure episode it belongs to. An
             # older failed attempt must not describe a later accepted review.
             return None
-        if "\n### Independent AI review: timed out" in body:
+        if "\n### Independent AI review: timed out" in prefix:
             return {"class": "transient", "stage": "review execution",
                     "detail": "timeout", "evidence": evidence}
-        match = FAILURE_LINE.search(body)
+        match = FAILURE_LINE.search(prefix)
         if match:
             stage, _, detail = match.group(1).partition(": ")
             raw = match.group(1)
@@ -202,10 +212,10 @@ def failure(comments, p):
                     "stage": clean(stage) or "review validation",
                     "detail": clean(detail) or "invalid review evidence",
                     "evidence": evidence}
-        if "\n### Independent AI review: stale" in body:
+        if "\n### Independent AI review: stale" in prefix:
             return {"class": "stale", "stage": "snapshot",
                     "detail": "PR changed during review", "evidence": evidence}
-        if "\n### Independent AI review: incomplete" in body:
+        if "\n### Independent AI review: incomplete" in prefix:
             # A published, validated assessment that only lacks hosted evidence
             # is not an execution failure. Missing or untrusted evidence keeps
             # the original fail-closed classification.
@@ -586,7 +596,11 @@ def terminal_evidence(comments, p, current_policy=None):
         body = c.get("body") or ""
         # An incomplete worker result is not a code verdict. A fresh read-only
         # worker may safely retry it within the existing reservation budget.
-        if re.search(r"^### Independent AI review: (?:pass|changes_required)$", body, re.M) and "\n```text\nCoverage:" in body:
+        # Only the trusted prefix identifies the verdict; rendered model text
+        # cannot mint one.
+        if (re.search(r"^### Independent AI review: (?:pass|changes_required)$",
+                      trusted_prefix(body), re.M)
+                and "\n```text\nCoverage:" in body):
             lines = body.splitlines()
             ready = REVIEW_READY.fullmatch(lines[-1]) if lines else None
             if (ready and ready[1] == head and ready[2] == base and ready[5] == "0"

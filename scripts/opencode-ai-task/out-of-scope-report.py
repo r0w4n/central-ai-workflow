@@ -42,27 +42,22 @@ def api(endpoint, *args):
 
 def record(rows, repository, pr_number, changed_paths):
     review.validate_out_of_scope(rows, changed_paths, repository)
-    identities = [review.out_of_scope_fingerprint(row) for row in rows]
     raw = api(f"repos/{repository}/issues/{pr_number}/comments?per_page=100",
               "--paginate", "--slurp")
-    existing = set()
-    for page in json.loads(raw):
-        for comment in page:
-            user = comment.get("user") or {}
-            if user.get("login") != "github-actions[bot]" or user.get("type") != "Bot":
-                continue
-            match = RECORD.match((comment.get("body") or "").split("\n", 1)[0])
-            if match:
-                existing.update(part for part in match[1].split(",") if part)
-    fresh = [(row, ident) for row, ident in zip(rows, identities) if ident not in existing]
+    existing = [comment for page in json.loads(raw) for comment in page
+                if (comment.get("user") or {}).get("login") == "github-actions[bot]"
+                and (comment.get("user") or {}).get("type") == "Bot"
+                and RECORD.match((comment.get("body") or "").split("\n", 1)[0])]
+    fresh = review.fresh_out_of_scope(rows, existing)
     if not fresh:
         return 0
+    identities = [review.out_of_scope_fingerprint(row) for row in fresh]
     lines = [f"<!-- central-ai-agent-out-of-scope v=1 fingerprints="
-             f"{','.join(sorted(ident for _, ident in fresh))} -->",
+             f"{','.join(sorted(identities))} -->",
              "### Agent-reported out-of-scope findings recorded", "",
              "Validated by trusted orchestration. No code was changed and no agent "
              "created an issue or applied a label.", ""]
-    for row, _ in fresh:
+    for row in fresh:
         lines += [f"- **{row['severity'].upper()}** {review.plain(row['title'], 120)}",
                   f"  - Repository: `{review.plain(row['repository'], 120)}`",
                   "  - Paths: " + ", ".join(f"`{review.plain(path, 200)}`"

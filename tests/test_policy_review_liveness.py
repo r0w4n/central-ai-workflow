@@ -94,8 +94,10 @@ class GitHub:
             value = self.comments[int(endpoint.rsplit("/", 1)[1]) - 1]
         elif "/issues/42/comments?" in endpoint:
             value = [self.comments]
-        elif "/issues?state=open" in endpoint:
-            value = [self.issues]
+        elif "/issues?state=" in endpoint:
+            state = endpoint.split("state=")[1].split("&")[0]
+            value = [[item for item in self.issues
+                      if state == "all" or item.get("state", "open") == state]]
         elif "/commits/" in endpoint and "/check-runs?" in endpoint:
             value = [{"check_runs": []}]
         elif "/statuses?" in endpoint:

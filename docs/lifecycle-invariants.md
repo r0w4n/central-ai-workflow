@@ -158,6 +158,7 @@ report, never a silent success.
 | bounded recovery writes | `watchdog.recovery_plan`, `execute_recovery`, `recover_live` | `tests/test_delivery_liveness.py`, harness |
 | recovery driver classification, episodes and sweep wiring | `recovery_driver.classify`, `episode_decision`, `watchdog.driver_plan`, `drive_live` | `tests/test_recovery_driver.py` |
 | controller loop under fault injection | `reconcile`, `review` | `tests/test_review_event_recovery.py` |
+| review publication idempotency and finding identity | `review.publish`, `publish_out_of_scope`, `escalate_out_of_scope` | `tests/test_adversarial_review.py`, `tests/test_policy_review_liveness.py` |
 | #237 self-maintenance admission/scheduling | `scripts/central-maintenance/*.py` | `tests/test_central_maintenance*.py` |
 | conflict identity and branch sync | `scripts/branch-sync/sync.py` | `tests/test_branch_lifecycle.py` |
 | native status and terminal reporting | `scripts/adversarial-review/status.py` | `tests/test_native_status.py`, `tests/test_reconcile_status.py` |
