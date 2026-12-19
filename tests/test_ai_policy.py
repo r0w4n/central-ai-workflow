@@ -1,14 +1,19 @@
 """Universal AI-policy shadow check: classification, review validity, parity."""
+import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import assessments
+import issue_contract
 import policy_status
 
 HEAD, BASE, OLD_BASE, POLICY = "a" * 40, "b" * 40, "c" * 40, "d" * 40
@@ -427,6 +432,213 @@ class PublicationTests(Base):
             self.assertNotIn(forbidden, source)
 
 
+class WakeTests(Base):
+    """#538: a trusted review completion dispatches exact-PR policy publication."""
+
+    def wake(self, event_name, event, workflow="central-ai-policy.yml"):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "event.json"
+            path.write_text(json.dumps(event))
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event_name,
+                                         "GITHUB_EVENT_PATH": str(path),
+                                         "CALLER_WORKFLOW": workflow}), \
+                 patch.object(policy_status.review, "api",
+                              return_value={"default_branch": "main"}), \
+                 patch.object(policy_status.review, "gh") as gh:
+                policy_status.wake()
+                return gh
+
+    def test_an_issue_comment_wakes_its_own_pull_request(self):
+        gh = self.wake("issue_comment", {"issue": {"number": 42, "pull_request": {}}})
+        self.assertIn("repos/example/repo/actions/workflows/central-ai-policy.yml/dispatches",
+                      gh.call_args.args[0])
+        self.assertIn("ref=main", gh.call_args.args)
+        self.assertIn("inputs[pr_number]=42", gh.call_args.args)
+
+    def test_a_dispatch_input_wakes_the_named_pull_request(self):
+        gh = self.wake("workflow_dispatch", {"inputs": {"pr_number": "42"}})
+        self.assertIn("inputs[pr_number]=42", gh.call_args.args)
+
+    def test_no_dispatch_without_a_valid_pull_request_target(self):
+        cases = (("issue_comment", {"issue": {"number": 7}}),
+                 ("workflow_dispatch", {"inputs": {"pr_number": "nope"}}),
+                 ("workflow_dispatch", {"inputs": {"pr_number": "0"}}),
+                 ("workflow_dispatch", {}),
+                 ("push", {"ref": "refs/heads/main"}))
+        for event_name, event in cases:
+            with self.subTest(event_name=event_name, event=event), \
+                 tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "event.json"
+                path.write_text(json.dumps(event))
+                with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event_name,
+                                             "GITHUB_EVENT_PATH": str(path),
+                                             "CALLER_WORKFLOW": "central-ai-policy.yml"}), \
+                     patch.object(policy_status.review, "gh") as gh:
+                    with self.assertRaises(ValueError):
+                        policy_status.wake()
+                    gh.assert_not_called()
+
+    def test_a_wake_requires_a_caller_workflow_and_carries_no_authority(self):
+        event = {"issue": {"number": 42, "pull_request": {}}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "event.json"
+            path.write_text(json.dumps(event))
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "issue_comment",
+                                         "GITHUB_EVENT_PATH": str(path),
+                                         "CALLER_WORKFLOW": "../escape.yml"}), \
+                 patch.object(policy_status.review, "gh") as gh:
+                with self.assertRaises(ValueError):
+                    policy_status.wake()
+                gh.assert_not_called()
+        # Only a default-branch read and a dispatch: never a status write or a
+        # policy decision made from the event.
+        with patch.object(policy_status, "publish") as publish:
+            gh = self.wake("issue_comment", event)
+            self.assertEqual(gh.call_count, 1)
+            publish.assert_not_called()
+
+
+class GitHubBoundary:
+    """Fake GitHub API/CLI responses; all policy logic remains production."""
+
+    def __init__(self, pr, issue, comments, claim, reviews=None):
+        self.pr, self.issue, self.comments, self.claim = pr, issue, comments, claim
+        self.reviews = reviews or []
+        self.writes = []
+
+    @staticmethod
+    def value(row):
+        return json.dumps(row).encode()
+
+    def __call__(self, command, **kwargs):
+        self.assert_command(command)
+        endpoint = command[2]
+        method = command[command.index("-X") + 1] if "-X" in command else "GET"
+        if method == "POST":
+            self.writes.append((endpoint, list(command)))
+            return b"{}"
+        if endpoint == "repos/example/repo/pulls?state=open&per_page=100":
+            return self.value([self.pr])
+        if endpoint == "repos/example/repo/pulls/42":
+            return self.value(self.pr)
+        if endpoint == "repos/example/repo/issues/3":
+            return self.value(self.issue)
+        if endpoint == "repos/example/repo/issues/comments/11":
+            return self.value(self.claim)
+        if endpoint == "repos/example/repo/issues/42/comments?per_page=100":
+            return self.value([self.comments])
+        if endpoint in ("repos/example/repo/issues/3/comments?per_page=100",
+                        "repos/example/repo/pulls/42/comments?per_page=100",
+                        "repos/example/repo/issues/42/timeline?per_page=100",
+                        f"repos/example/repo/commits/{HEAD}/statuses?per_page=100"):
+            return self.value([])  # No pages: an empty resource.
+        if endpoint == "repos/example/repo/pulls/42/reviews?per_page=100":
+            return self.value([self.reviews])
+        raise AssertionError(endpoint)
+
+    @staticmethod
+    def assert_command(command):
+        assert command[:2] == ["gh", "api"], command
+
+
+class ReviewCompletionPublicationTests(Base):
+    """#538: a dispatched exact-PR run publishes the authoritative decision."""
+
+    def targets(self, rows, event):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "event.json"
+            path.write_text(json.dumps(event))
+            output = Path(folder) / "output"
+            with patch.object(policy_status.review, "pages", return_value=[rows]), \
+                 patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch",
+                                         "GITHUB_EVENT_PATH": str(path),
+                                         "GITHUB_OUTPUT": str(output)}):
+                policy_status.targets()
+            return json.loads(output.read_text().split("=", 1)[1])
+
+    def fixture(self):
+        issue = {"number": 3, "state": "open", "user": {"login": "r0w4n", "type": "User"},
+                 "labels": [], "body": "Implement it",
+                 "html_url": "https://github.com/example/repo/issues/3"}
+        # A frozen claim with no owner comments keeps the requirements digest
+        # identical between the claim and live state (the #537 boundary).
+        value = {"issue": 3, "repository": "example/repo", "title": "Requirement",
+                 "body": "Implement it", "author": "r0w4n", "comments": [], "labels": []}
+        checksum = issue_contract.digest(value)
+        payload = base64.b64encode(
+            zlib.compress(issue_contract.canonical(value), level=9)).decode()
+        claim = {"id": 11, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": "https://api.github.com/repos/example/repo/issues/3",
+                 "created_at": "2026-12-19T00:00:00Z",
+                 "updated_at": "2026-12-19T00:00:00Z",
+                 "body": f"<!-- central-ai-issue-claim v=1 issue=3 sha256={checksum} -->\n"
+                         f"<!-- payload={payload} -->\ncentral-ai claim"}
+        body = ("<!-- central-ai-generated-pr -->\n"
+                f"<!-- central-ai-issue-claim id=11 sha256={checksum} -->\n\nCloses #3")
+        pr = {"number": 42, "state": "open", "merged": False, "draft": False,
+              "head": {"sha": HEAD, "ref": "ai/issue-3",
+                       "repo": {"full_name": "example/repo"}},
+              "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "example/repo"}},
+              "user": {"login": APP, "type": "Bot"}, "body": body, "labels": []}
+        context = {"issue": "Implement it", "issue_number": 3,
+                   "requirements_owner": "r0w4n", "issue_comments": [],
+                   "pr_comments": [], "pr_reviews": [], "pr_review_comments": []}
+        digest = policy_status.review.context_digest(context)
+        handover = {"id": 2, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                    "created_at": "2026-12-19T00:00:00Z",
+                    "updated_at": "2026-12-19T00:00:00Z",
+                    "body": "<!-- central-ai-advisory-review comment=1 -->\n"
+                            "### Independent AI review: pass\n"
+                            f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                            "```text\nCoverage: 1 file\n```\n"
+                            f"<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 "
+                            f"digest={digest} merge=1 -->"}
+        result = {"requirements": [{"requirement": "Implement it", "source": "issue #3",
+                                    "status": "met", "evidence": "a.py verified",
+                                    "correction": ""}],
+                  "coverage": ["a.py"], "findings": [], "limitations": [], "verdict": "pass"}
+        assessment = {"id": 3, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                      "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                      "created_at": "2026-12-19T00:00:01Z",
+                      "updated_at": "2026-12-19T00:00:01Z",
+                      "body": assessments.record(result, "2", HEAD, BASE, digest, POLICY,
+                                                 "d" * 40, {"a.py": "e" * 40},
+                                                 chain_ready=True)}
+        return pr, issue, [handover, assessment], claim
+
+    def publication(self, reviews=None):
+        pr, issue, comments, claim = self.fixture()
+        hub = GitHubBoundary(pr, issue, comments, claim, reviews)
+        with patch.object(subprocess, "check_output", side_effect=hub), \
+             patch.object(policy_status, "direct_decision",
+                          return_value=("not-applicable", "parity adapter fixture")):
+            items = self.targets([pr], {"inputs": {"pr_number": "42"}})
+            self.assertEqual(items, [{"pr": 42, "head": HEAD, "shared_ai": False}])
+            decision = policy_status.one(pr, expected_head=items[0]["head"])
+        posts = [command for endpoint, command in hub.writes
+                 if endpoint == f"repos/example/repo/statuses/{HEAD}"]
+        return decision, posts
+
+    def test_a_review_completion_republishes_success_for_the_exact_head(self):
+        decision, posts = self.publication()
+        self.assertEqual((decision.kind, decision.state), ("ai-valid", "success"))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("context=" + policy_status.CONTEXT, posts[0])
+        self.assertIn("state=success", posts[0])
+
+    def test_an_owner_change_request_keeps_the_same_head_blocked(self):
+        veto = [{"id": 1, "user": {"login": "r0w4n", "type": "User"},
+                 "state": "CHANGES_REQUESTED"}]
+        decision, posts = self.publication(reviews=veto)
+        # The owner's change request invalidates the recorded review context
+        # (pending) or trips the explicit hold (failure); either way the exact
+        # head never publishes success.
+        self.assertNotEqual(decision.state, "success")
+        self.assertEqual(len(posts), 1)
+        self.assertNotIn("state=success", posts[0])
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -533,9 +745,25 @@ class ShadowWiringTests(unittest.TestCase):
         reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
         self.assertIn("group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-"
                       "${{ github.event.pull_request.number || github.event.issue.number || "
-                      "github.event.workflow_run.head_sha || 'sweep' }}", reusable)
+                      "github.event.inputs.pr_number || github.event.workflow_run.head_sha || 'sweep' }}",
+                      reusable)
         self.assertIn("queue: single", reusable)
         self.assertIn("cancel-in-progress: false", reusable)
+
+    def test_review_completion_wakes_exact_pull_request_policy_publication(self):
+        review_caller = (ROOT / ".github/workflows/central-ai-review.yml").read_text()
+        wake = job(review_caller, "wake_policy")
+        self.assertIn("needs: chain", wake)
+        self.assertIn("needs.chain.result != 'skipped'", wake)
+        self.assertIn("actions: write", wake)
+        self.assertIn("contents: read", wake)
+        self.assertNotIn("contents: write", wake)
+        self.assertIn("CALLER_WORKFLOW: central-ai-policy.yml", wake)
+        self.assertIn("policy_status.py wake", wake)
+        self.assertIn("github.event.issue.pull_request", wake)
+        # Trusted default-branch code only: never check out the review candidate.
+        self.assertIn("ref: ${{ github.sha }}", wake)
+        self.assertNotIn("github.event.pull_request.head.sha", wake)
 
 
 if __name__ == "__main__":
