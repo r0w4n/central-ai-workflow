@@ -758,7 +758,7 @@ observation window.
 GitHub's merge queue is the native mechanism for keeping a reviewed change
 current with a moving base. It is not enabled or assumed here: the repository's
 rulesets do not configure it, and enabling it would change merge mechanics that
-need hosted validation. The direct merge executor remains authoritative, with
+need hosted validation. The trusted merge gate remains authoritative, with
 base-only reuse reducing redundant reviews where the comparison is provably
 disjoint.
 

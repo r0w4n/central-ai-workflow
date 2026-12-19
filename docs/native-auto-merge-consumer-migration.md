@@ -38,7 +38,7 @@ authored by `r0w4n` on 2026-12-18:
   the owner decision of 2026-12-18 (#484), consumers create **no cutover
   variables** and never gate work or a proof on one. The direct merge executor
   is retired. A downstream proof run must have no cutover variable present.
-  Central's own transitional values are removed with #484; they are not a
+  Central's own transitional values were removed in #484; they are not a
   consumer template.
 
 ## Non-negotiable sequencing
@@ -59,7 +59,7 @@ Read live with `gh api` as the repository owner. No setting was changed.
 
 | Repository | Visibility | `allow_auto_merge` | `allow_squash_merge` | `delete_branch_on_merge` | Cutover variables present |
 | --- | --- | --- | --- | --- | --- |
-| `r0w4n/central-ai-workflow` | public | true | true | true | transitional values until #484 lands |
+| `r0w4n/central-ai-workflow` | public | true | true | true | none read after #484 |
 | `r0w4n/Rudiment` | public | true | true | true | none (correct: consumers create none) |
 | `r0w4n/drum-converter` | public | true | true | true | none (correct: consumers create none) |
 
@@ -285,9 +285,9 @@ Owner-executed, canary repository first. No cutover variable is created
    one merged event, one squash merge commit, head branch deleted, linked issue
    closed once.
 
-If the running Central revision still contains the transitional cutover code
-(#484 not yet deployed), record that as a dependency and do not manufacture the
-proof by creating a variable.
+The current Central revision reads no cutover variable (#484). If a proof run
+uses an older pinned revision that still reads one, record that as a dependency
+and do not manufacture the proof by creating a variable.
 
 A pending `central-ai/ai-policy` check must keep the native path waiting; an
 already-clean reviewed PR goes through bounded clean completion instead
