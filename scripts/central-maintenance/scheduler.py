@@ -3,10 +3,10 @@
 
 The scheduler runs from protected Central ``main``. It reads authoritative
 GitHub state, delegates ordering to the pure policy in ``schedule.py`` and, only
-with ``--apply``, posts one admission claim and dispatches the self-hosted task
-workflow for the selected issue. Admission is bounded to one issue per run;
-terminal grants are reconciled before selection, and the task workflow
-revalidates the live issue and exact claim.
+with ``--apply``, posts an admission claim and dispatches the self-hosted task
+workflow for each selected issue. One run fills every free admission slot from a
+single severity-ordered queue; terminal grants are reconciled before selection,
+and the task workflow revalidates the live issue and exact claim.
 
 No state is kept locally. Deduplication uses the existing AI branch/open pull
 request, the unreleased admission claim and a bounded attempt count for the
@@ -398,7 +398,10 @@ def collect(repository, now, runner=gh,
         entry["wip_active"] = schedule.wip_active(entry, now)
         issues.append(entry)
     return {"repository": repository, "now": admission.format_time(now),
-            "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
+            # A sweep fills every free admission slot: max_concurrent bounds the
+            # active set and schedule.decide subtracts what is already active.
+            "limits": {"max_dispatch": max_concurrent_admissions,
+                       "max_attempts": admission.MAX_ATTEMPTS,
                        "max_concurrent_admissions": max_concurrent_admissions,
                        "max_concurrent_source": max_concurrent_source},
             "issues": issues}

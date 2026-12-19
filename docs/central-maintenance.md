@@ -183,8 +183,9 @@ Both modules are pure and covered by
 
 The `scheduler` job of the reconciliation sweep collects authoritative state (open `ai-task` issues,
 native dependencies, assignees, AI branches, open AI pull requests and admission
-comments), selects at most one item and, unless it is a dry run, posts the claim
-and dispatches `central-ai-task.yml` with the claim id. The task workflow
+comments), selects from one severity-ordered queue up to the free admission
+slots and, unless it is a dry run, posts a claim and dispatches
+`central-ai-task.yml` with the claim id for each selected item. The task workflow
 verifies that exact claim before the authorisation gate accepts the bot
 dispatch. Scheduled and event-driven runs execute on the trusted default branch
 without a second enablement gate; a manual dispatch defaults to a dry run.
@@ -366,8 +367,9 @@ report open because unknown is not health.
 ### Normal operation
 
 - The scheduler wakes on backlog issue events, default-branch pushes and task or
-  review completion. Each run admits at most one item, within the concurrent WIP
-  limit and the per-snapshot attempt budget.
+  review completion. Each run fills the free admission slots from one
+  severity-ordered queue, within the concurrent WIP limit and the per-snapshot
+  attempt budget.
 - The concurrent admission limit is read from the
   `CENTRAL_MAX_CONCURRENT_ADMISSIONS` repository variable (default 1, maximum 5).
 - The task workflow implements, validates and publishes a draft pull request. The
