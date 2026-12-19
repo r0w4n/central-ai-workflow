@@ -82,7 +82,7 @@ write token must never be available to the model process.
   New PR descriptions have one canonical closing footer derived from trusted
   issue provenance, and the merge gate rejects manipulated closing references.
 - A separate bounded-review wake job may dispatch the configured policy caller
-  with `actions: write` after a successful final review. It runs pinned trusted
+  with `actions: write` after the final review job completes successfully. It runs pinned trusted
   automation only, has no status or merge write, and the dispatched run
   revalidates live PR state and the exact head before publishing
   `central-ai/ai-policy`; the PR number is a wake hint, never authority.

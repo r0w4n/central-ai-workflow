@@ -42,10 +42,10 @@ jobs:
       auto_merge: false
       # Advisory AI policy only; the consumer's CI remains separately required.
       publish_native_statuses: true
-      # Optional: after a successful final review, dispatch this repository's
-      # own policy caller for the exact PR. The policy run revalidates live
-      # state and remains the only publisher of the required context.
-      # policy_wakeup_workflow: ai-policy-caller.yml
+      # Optional: after the final review job completes successfully, dispatch
+      # this repository's own policy caller for the exact PR. The policy run
+      # revalidates live state and remains the only publisher of the context.
+      # policy_wakeup_workflow: ai-policy.yml
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

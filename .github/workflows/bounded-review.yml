@@ -30,7 +30,7 @@ on:
         type: boolean
         default: false
       policy_wakeup_workflow:
-        description: Optional policy caller workflow to wake for this PR after a successful final review
+        description: Optional policy caller workflow to wake for this PR after the final review job completes successfully
         type: string
         default: ''
     secrets:
