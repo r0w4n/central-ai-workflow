@@ -3,6 +3,12 @@
 The claim is a GitHub Actions bot issue comment. Its payload is compressed only
 to fit GitHub's comment limit; the digest covers the uncompressed canonical
 JSON. A missing, edited, or malformed claim fails closed.
+
+An admission-bound claim also records the trusted admission comment that
+authorised it. A claim is reused while that admission is current, and a new
+immutable claim may replace a retired one (released admission, no branch, open
+pull request or live worker) after a fresh admission. Historical claims are
+never edited or deleted: pull requests keep reading the claim they recorded.
 """
 import base64
 import binascii
@@ -12,6 +18,8 @@ import re
 import subprocess
 import sys
 import zlib
+from datetime import datetime, timezone
+from pathlib import Path
 
 MARKER = re.compile(r"<!-- central-ai-issue-claim v=1 issue=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 PR_MARKER = re.compile(r"<!-- central-ai-issue-claim id=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
@@ -20,11 +28,27 @@ MAX_COMMENT = 60_000
 NOTICE = ("Central AI claimed this issue. Later issue edits and comments are follow-up work; "
           "file a new issue for them. Once the resulting pull request is ready, "
           "convert it to draft to hold delivery.")
+BASE_FIELDS = frozenset({"issue", "repository", "title", "body", "author",
+                         "comments", "labels"})
+ADMISSION_FIELDS = frozenset({"id", "sha256"})
 
 
 def require(value, message):
     if not value:
         raise ValueError(message)
+
+
+def admission_module():
+    """Load the central admission contract without requiring it for plain reads.
+
+    The reviewer and the trusted implement-job snapshot package only this file,
+    so an unconditional import would break reads that never touch admission.
+    """
+    path = Path(__file__).resolve().parents[1] / "central-maintenance"
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+    import admission
+    return admission
 
 
 def api(path, *args):
@@ -78,14 +102,23 @@ def decode(comment, repo, number, expected_digest=None):
     except (ValueError, binascii.Error, zlib.error, json.JSONDecodeError) as exc:
         raise ValueError("Invalid issue claim payload") from exc
     require(digest(value) == match[2], "Issue claim content changed")
-    require(type(value) is dict and set(value) == {"issue", "repository", "title", "body", "author", "comments", "labels"}
-            and value["issue"] == number and value["repository"] == repo
+    require(type(value) is dict and frozenset(value) in (
+                BASE_FIELDS, BASE_FIELDS | {"admission"}),
+            "Invalid issue claim fields")
+    require(value["issue"] == number and value["repository"] == repo
             and isinstance(value["title"], str) and bool(value["title"].strip())
             and isinstance(value["body"], str) and bool(value["body"].strip())
             and isinstance(value["author"], str) and isinstance(value["comments"], list)
             and isinstance(value["labels"], list) and all(type(x) is dict and set(x) == {"name"}
                                                           and isinstance(x["name"], str) for x in value["labels"]),
             "Invalid issue claim fields")
+    if "admission" in value:
+        identity = value["admission"]
+        require(type(identity) is dict and set(identity) == ADMISSION_FIELDS
+                and type(identity["id"]) is int and identity["id"] > 0
+                and isinstance(identity["sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]),
+                "Invalid issue claim admission")
     require(all(type(c) is dict and set(c) == {"id", "body", "html_url", "created_at", "author", "author_type"}
                 and type(c["id"]) is int and isinstance(c["body"], str)
                 and isinstance(c["author"], str) for c in value["comments"]),
@@ -118,16 +151,154 @@ def owner_comments(author, comments):
     return sorted(rows, key=lambda row: row["id"])
 
 
-def claim(repo, number, expected_author, trigger):
+def comment_pages(path):
+    return [comment for page in pages(path) for comment in page]
+
+
+def claim_records(comments, repo, number):
+    records = []
+    for comment in comments:
+        if ((comment.get("user") or {}).get("login") != "github-actions[bot]"
+                or not MARKER.match((comment.get("body") or "").split("\n", 1)[0])):
+            continue
+        value, checksum = decode(comment, repo, number)
+        records.append({"id": comment["id"], "comment": comment,
+                        "checksum": checksum, "value": value})
+    require(len({record["id"] for record in records}) == len(records),
+            "Duplicate issue claim comment")
+    return records
+
+
+def claim_snapshot(value):
+    return admission_module().snapshot_sha256({
+        "number": value["issue"], "title": value["title"], "body": value["body"],
+        "labels": [label["name"] for label in value["labels"]]})
+
+
+def lifecycle_identity(record, admissions, comments, repo, number):
+    """Trusted admission for a claim, or None when a legacy claim has none.
+
+    A bound claim names its admission directly. A legacy claim is associated by
+    the issue snapshot it froze and the admission window it was created in; more
+    than one match is ambiguous and fails closed.
+    """
+    stored = record["value"].get("admission")
+    if stored is not None:
+        target = stored["id"]
+        matches = [comment for comment in comments if comment.get("id") == target]
+        require(len(matches) == 1,
+                f"Frozen contract references an unknown admission {target}")
+        module = admission_module()
+        payload = module.decode(matches[0], repo, number, expected_id=target)
+        require(module.digest(payload) == stored["sha256"],
+                "Frozen contract admission digest changed")
+        rows = [row for row in admissions if row["id"] == target]
+        require(len(rows) == 1, "Admission lifecycle record is missing")
+        return rows[0]
+    module = admission_module()
+    snapshot = claim_snapshot(record["value"])
+    created = module.parse_time(record["comment"]["created_at"])
+    rows = [row for row in admissions
+            if row["snapshot_sha256"] == snapshot
+            and module.parse_time(row["created_at"]) <= created
+            < module.parse_time(row["expires_at"])]
+    require(len(rows) <= 1, "Legacy issue claim admission is ambiguous")
+    return rows[0] if rows else None
+
+
+def endpoint_exists(path):
+    try:
+        api(path)
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr or b""
+        if isinstance(detail, str):
+            detail = detail.encode()
+        if re.search(rb"\bHTTP 404\b", detail):
+            return False
+        raise
+    return True
+
+
+def delivery_present(repo, number, cache):
+    """A branch or open AI pull request still owns the previous delivery."""
+    if "present" not in cache:
+        branch = f"ai/issue-{number}"
+        owner = repo.split("/", 1)[0]
+        if endpoint_exists(f"repos/{repo}/branches/{branch}"):
+            cache["present"] = True
+        else:
+            pulls = api(f"repos/{repo}/pulls?state=open&head={owner}:{branch}")
+            require(isinstance(pulls, list), "Invalid pull request list")
+            cache["present"] = bool(pulls)
+    return cache["present"]
+
+
+def current_admission(admission_id, comments, issue, repo, number, now):
+    """Revalidate one admission and return its immutable claim identity."""
+    matches = [comment for comment in comments if comment.get("id") == admission_id]
+    require(len(matches) == 1, "Admission comment was not found")
+    module = admission_module()
+    payload = module.decode(matches[0], repo, number, expected_id=admission_id)
+    require(admission_id not in module.released_ids(comments, repo, number),
+            "Admission was released")
+    created = module.parse_time(payload["created_at"])
+    expires = module.parse_time(payload["expires_at"])
+    require(created <= now < expires, "Admission is not current")
+    require(payload["snapshot_sha256"] == module.snapshot_sha256(issue),
+            "Issue changed after admission")
+    return {"id": admission_id, "sha256": module.digest(payload)}
+
+
+def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
+    require(admission_id is None or trigger == "admitted",
+            "Admission identity requires an admitted trigger")
+    require(trigger != "admitted"
+            or (type(admission_id) is int and admission_id > 0),
+            "Admitted trigger requires an admission comment ID")
+    now = now or datetime.now(timezone.utc)
     path = issue_path(repo, number)
-    comments = [c for page in pages(path + "/comments?per_page=100") for c in page]
-    existing = [c for c in comments if (c.get("user") or {}).get("login") == "github-actions[bot]"
-                and MARKER.match((c.get("body") or "").split("\n", 1)[0])]
-    if existing:
-        require(len(existing) == 1, "Multiple issue claims need owner attention")
-        value, checksum = decode(existing[0], repo, number)
-        require(value["author"].lower() == expected_author.lower(), "Existing claim belongs to another issue author")
-        return existing[0]["id"], checksum, value
+    comments = comment_pages(path + "/comments?per_page=100")
+    records = claim_records(comments, repo, number)
+    module = admission_module()
+    admissions = module.claim_list(comments, repo, number, now)
+    lifecycles, deliveries = {}, {}
+
+    def lifecycle(record):
+        if record["id"] not in lifecycles:
+            lifecycles[record["id"]] = lifecycle_identity(
+                record, admissions, comments, repo, number)
+        return lifecycles[record["id"]]
+
+    def retired(record):
+        row = lifecycle(record)
+        return (row is not None and row["released"]
+                and not delivery_present(repo, number, deliveries))
+
+    def reuse(record, admitted):
+        if not admitted:
+            require(record["value"]["author"].lower() == expected_author.lower(),
+                    "Existing claim belongs to another issue author")
+        return record["id"], record["checksum"], record["value"]
+
+    if admission_id is not None:
+        bound = [record for record in records
+                 if (record["value"].get("admission") or {}).get("id") == admission_id]
+        require(len(bound) <= 1, "Multiple issue claims are bound to one admission")
+        if not bound:
+            bound = [record for record in records
+                     if "admission" not in record["value"]
+                     and (lifecycle(record) or {}).get("id") == admission_id]
+            require(len(bound) <= 1,
+                    "Multiple legacy issue claims match one admission")
+        if bound:
+            record = bound[0]
+            row = lifecycle(record)
+            require(row is None or not row["released"], "Admission was released")
+            require(all(other["id"] == record["id"] or retired(other)
+                        for other in records),
+                    "Another active issue claim is bound to a different admission")
+            return reuse(record, admitted=True)
+
     issue = api(path)
     require(issue.get("state") == "open" and not issue.get("pull_request")
             and (trigger == "admitted"
@@ -141,11 +312,46 @@ def claim(repo, number, expected_author, trigger):
     require(trigger in ("labeled", "admitted") or (trigger == "status_changed" and status == "planned")
             or (trigger == "dispatch" and status in ("planned", "started")),
             "Issue status is no longer valid for this trigger at claim time")
-    snapshot_comments = [c for page in pages(path + "/comments?per_page=100") for c in page]
+
+    identity = None
+    if admission_id is not None:
+        identity = current_admission(admission_id, comments, issue, repo, number, now)
+        require(not any(not retired(record) for record in records),
+                "Another active issue claim is bound to a different admission")
+    elif records:
+        active = [record for record in records if not retired(record)]
+        require(len(active) <= 1, "Multiple issue claims need owner attention")
+        chosen = (active[0] if active else
+                  max(records, key=lambda record: (record["comment"]["created_at"],
+                                                  record["id"])))
+        return reuse(chosen, admitted=False)
+
+    snapshot_comments = comment_pages(path + "/comments?per_page=100")
+    latest = claim_records(snapshot_comments, repo, number)
+    known = {record["id"] for record in records}
+    if admission_id is not None:
+        # A peer may have written the same admission after our first read.
+        bound = [record for record in latest
+                 if (record["value"].get("admission") or {}).get("id") == admission_id]
+        if bound:
+            fresh = [record for record in latest if record["id"] not in known]
+            require(len(bound) == 1 and len(fresh) == 1
+                    and fresh[0]["id"] == bound[0]["id"],
+                    "Concurrent issue claim needs owner attention")
+            row = lifecycle(bound[0])
+            require(row is None or not row["released"], "Admission was released")
+            return reuse(bound[0], admitted=True)
+    require({record["id"] for record in latest} == known,
+            "Concurrent issue claim needs owner attention")
+    if admission_id is not None:
+        identity = current_admission(
+            admission_id, snapshot_comments, issue, repo, number, now)
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
              "comments": owner_comments(expected_author, snapshot_comments),
              "labels": [{"name": x} for x in labels]}
+    if identity is not None:
+        value["admission"] = identity
     require(value["title"].strip() and value["body"].strip(), "Issue requirements are empty")
     require(len(canonical(value)) <= MAX_PAYLOAD, "Issue contract exceeds the claim payload limit")
     checksum = digest(value)
@@ -167,14 +373,23 @@ def claim(repo, number, expected_author, trigger):
     result = api(path + "/comments", "-X", "POST", "-f", "body=" + body)
     decoded, recorded = decode(result, repo, number, checksum)
     require(decoded == value and recorded == checksum, "Claim write was not verified")
+    after = comment_pages(path + "/comments?per_page=100")
+    written = [record for record in claim_records(after, repo, number)
+               if record["id"] not in known]
+    require(len(written) == 1 and written[0]["id"] == result["id"],
+            "Concurrent issue claim needs owner attention")
+    if admission_id is not None:
+        require(admission_id not in module.released_ids(after, repo, number),
+                "Admission was released")
     return result["id"], checksum, value
 
 
 if __name__ == "__main__":
     mode, repository, raw_number, *rest = sys.argv[1:]
     number = int(raw_number)
-    if mode == "claim" and len(rest) == 2:
-        claim_id, checksum, _ = claim(repository, number, rest[0], rest[1])
+    if mode == "claim" and len(rest) in (2, 3):
+        admission_arg = int(rest[2]) if len(rest) == 3 else None
+        claim_id, checksum, _ = claim(repository, number, rest[0], rest[1], admission_arg)
         print(f"claim_id={claim_id}\nclaim_sha256={checksum}")
     elif mode == "read" and len(rest) == 2:
         value, _ = load(repository, number, int(rest[0]), rest[1])
@@ -187,4 +402,4 @@ if __name__ == "__main__":
         value, _ = load(repository, number, *marker)
         print(json.dumps(value))
     else:
-        raise SystemExit("usage: issue_contract.py claim REPO ISSUE AUTHOR TRIGGER | read REPO ISSUE CLAIM_ID SHA256 | read-pr REPO ISSUE PR")
+        raise SystemExit("usage: issue_contract.py claim REPO ISSUE AUTHOR TRIGGER [ADMISSION_ID] | read REPO ISSUE CLAIM_ID SHA256 | read-pr REPO ISSUE PR")

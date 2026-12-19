@@ -213,6 +213,17 @@ recovery handler reports fresh issue intake as scheduler-owned rather than
 independently minting claims that could bypass the cap and budget. Existing
 PR continuations and consumer recovery are unchanged.
 
+The frozen issue contract is bound to the admission that authorised it. Retries,
+duplicate deliveries, revisions and reviews of one delivery reuse that claim.
+A fresh admission writes a new immutable claim only after the previous
+admission has a trusted release receipt and no `ai/issue-<n>` branch or open AI
+pull request remains. Historical claims are never edited or deleted: a pull
+request keeps reading the claim id and digest recorded in its description.
+Issue edits, arbitrary labels and untrusted comments never replace an active
+contract. A legacy claim without an admission identity is associated with an
+admission by its frozen issue snapshot and that admission's time window; an
+ambiguous association fails closed.
+
 Admission without a per-item owner label:
 
 - An open issue authored by the authorised owner with an explicit P0-P3 marker

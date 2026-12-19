@@ -204,12 +204,13 @@ def load_contract(repo, issue, pr):
         raise ScopeViolation("Malformed or ambiguous PR claim marker") from exc
     claims = [c for c in comments(repo, issue) if bot_comment(c, repo, issue)
               and first_line(c).startswith("<!-- central-ai-issue-claim")]
-    if len(claims) != 1 or marker is None or claims[0]["id"] != marker[0]:
+    matching = [c for c in claims if marker is not None and c["id"] == marker[0]]
+    if marker is None or len(matching) != 1:
         # No mutable fallback. A missing marker must not revive live issue
         # text; genuinely pre-claim PRs need owner follow-up as well.
         raise ScopeViolation("A unique frozen issue claim and matching PR marker are required")
     try:
-        contract, _ = issue_contract.decode(claims[0], repo, issue, marker[1])
+        contract, _ = issue_contract.decode(matching[0], repo, issue, marker[1])
     except ValueError as exc:
         raise ScopeViolation("Frozen issue claim could not be verified") from exc
     return contract
