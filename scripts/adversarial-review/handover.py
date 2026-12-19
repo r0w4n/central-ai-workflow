@@ -158,15 +158,11 @@ def handover():
                    or (not ready and auto_merge == "0" and any(
                        "central-ai-handover-pending" in (c.get("body") or "") for c in rows if trusted(c, p))),
                    "Passing claim lacks the authorised handover decision")
-    review.require(not any((c.get("user") or {}).get("login") == review.OWNER
-                           and (c.get("user") or {}).get("type") == "User"
-                           and (c.get("body") or "").strip().startswith("/ai review")
-                           and type(c.get("id")) is int and c["id"] > int(request_id) for c in rows),
-                   "A newer owner review request superseded this handover")
-    review.require(not any(type(c.get("id")) is int and c["id"] > int(claim_id)
-                           and trusted(c, p) and (c.get("body") or "").startswith(
-                               "<!-- central-ai-advisory-review comment=") for c in rows),
-                   "A newer independent review superseded this handover")
+    # One shared supersession predicate with the armer, required policy and
+    # merge gate: newer owner feedback, claims or non-passing handovers revoke
+    # this handover even when the head and issue text are unchanged.
+    review.require(not review.review_superseded(p, rows, request_id, claim_id),
+                   "A newer owner request or independent review superseded this handover")
     context = review.review_context(p, issue, request_id)
     review.require(review.context_matches(context, digest),
                    "Owner requirements or PR discussion changed after independent review")

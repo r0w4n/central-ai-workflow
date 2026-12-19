@@ -77,6 +77,39 @@ An armed request without a durable trusted record is disarmed as `unrecorded`
 instead of being guessed from live state. A merged PR is terminal and is left
 for closure verification.
 
+## Veto representations and convergence limits
+
+Every gate (armer, required AI policy, final handover and merge eligibility)
+re-reads the same live hold and review state:
+
+- an `ai-no-merge` label on the pull request or its linked issue;
+- an owner draft conversion (owner draft hold); the bot never marks the pull
+  request ready over it;
+- a native GitHub `CHANGES_REQUESTED` review from a human user whose latest
+  review state is still a change request (a later approval or dismissal by the
+  same reviewer replaces it);
+- owner-declared manual acceptance, which disables automatic merge;
+- owner feedback or an authorised requirement amendment on the pull request or
+  linked issue, which invalidates the dependent review evidence (fail closed).
+  It is not an approval or a merge command;
+- a newer independent review claim, including a `changes_required` verdict, or
+  a newer non-passing handover status.
+
+Arbitrary comment prose is never treated as a trusted approval or merge
+command. A supported hold is a label, draft state or native review verdict;
+discussion feedback can only revoke evidence. Fresh independent review
+evidence restores eligibility only after the hold is genuinely resolved.
+
+Arming is not atomic with the reads that authorise it. The GraphQL
+`enablePullRequestAutoMerge` call pins the expected head, but GitHub offers no
+mutation that also compares review, label or discussion state. The armer
+therefore revalidates before the mutation and again immediately after it,
+disarms and declines when a veto appeared in between, and authoritative
+reconciliation repairs a missed event. A veto that lands after the final read
+can still race the native merge; GitHub's own branch protection remains the
+atomic enforcement for required checks and formal review decisions. No
+cross-API atomicity is claimed.
+
 ## Issue closure
 
 After a native auto-merge, the fallback verifies that the merge actor is the
