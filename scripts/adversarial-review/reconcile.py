@@ -101,10 +101,33 @@ def stale_status_run_ids(p, comments, now):
     return ids
 
 
+def open_pulls(endpoint, base="", state="open"):
+    """Open pull requests for the base, or only those the event names.
+
+    Event-driven runs must not rescan every open pull request: the event is a
+    wake-up for one target and each target revalidates its own live state. A
+    scheduled or owner sweep (``event_pr_numbers`` returns ``None``) remains
+    the only full scan.
+    """
+    numbers = review.event_pr_numbers()
+    if numbers is None:
+        suffix = f"&base={base}" if base else ""
+        return [p for page in review.pages(
+            f"{endpoint}/pulls?state={state}{suffix}&per_page=100") for p in page]
+    prs = []
+    for number in sorted(numbers):
+        try:
+            prs.append(review.api(f"{endpoint}/pulls/{number}"))
+        except (ValueError, OSError, KeyError, TypeError,
+                review.subprocess.SubprocessError) as exc:
+            print(f"PR #{number}: event target unavailable: {review.diagnostic(exc)}")
+    return prs
+
+
 def discover_status():
     endpoint = review.repo()
     base = os.environ["APPROVED_BASE"]
-    prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = open_pulls(endpoint, base)
     candidates = []
     for p in prs:
         if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, os.environ["AUTOMATION_PR_AUTHOR"]):
@@ -211,7 +234,7 @@ def scan(wait_for_checks=False, cache=None):
                 for r in page["workflow_runs"]]
     # Trigger payloads are wake-up signals only. Never trust a CI artifact,
     # branch checkout, PR number, or result supplied by the preceding workflow.
-    prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = open_pulls(endpoint, base)
     pending = False
     runs = active_runs() if any(eligible(p, repository, base, author) for p in prs) else []
     for candidate in prs:

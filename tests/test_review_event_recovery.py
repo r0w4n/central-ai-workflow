@@ -423,5 +423,46 @@ class EventRecovery(unittest.TestCase):
                 reconcile.scan()
 
 
+class EventScoping(unittest.TestCase):
+    """Event-driven work is bounded to the pull request the event named."""
+
+    def event(self, directory, name, payload):
+        path = Path(directory) / "event.json"
+        path.write_text(json.dumps(payload))
+        return patch.dict(os.environ, {"GITHUB_EVENT_NAME": name,
+                                       "GITHUB_EVENT_PATH": str(path)})
+
+    def test_workflow_run_event_names_its_pull_requests(self):
+        with tempfile.TemporaryDirectory() as tmp, self.event(tmp, "workflow_run", {
+                "workflow_run": {"head_sha": "a" * 40, "pull_requests": [{"number": 42}]}}):
+            self.assertEqual(review.event_pr_numbers(), {42})
+
+    def test_workflow_run_without_associated_pr_matches_head_sha(self):
+        rows = [{"number": 42, "head": {"sha": "a" * 40}},
+                {"number": 43, "head": {"sha": "b" * 40}}]
+        with tempfile.TemporaryDirectory() as tmp, self.event(tmp, "workflow_run", {
+                "workflow_run": {"head_sha": "b" * 40, "pull_requests": []}}):
+            self.assertEqual(review.event_pr_numbers(rows), {43})
+
+    def test_pull_request_event_names_one_target_and_schedule_sweeps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.event(tmp, "pull_request_target", {"pull_request": {"number": 7}}):
+                self.assertEqual(review.event_pr_numbers(), {7})
+            with self.event(tmp, "schedule", {}):
+                self.assertIsNone(review.event_pr_numbers())
+
+    def test_open_pulls_reads_only_the_event_target(self):
+        reads = []
+        with tempfile.TemporaryDirectory() as tmp, self.event(tmp, "workflow_run", {
+                "workflow_run": {"pull_requests": [{"number": 42}]}}), \
+                patch.object(reconcile.review, "api",
+                             side_effect=lambda endpoint: reads.append(endpoint) or {"number": 42}), \
+                patch.object(reconcile.review, "pages") as pages:
+            self.assertEqual(reconcile.open_pulls("repos/example/repo", "main"),
+                             [{"number": 42}])
+        self.assertEqual(reads, ["repos/example/repo/pulls/42"])
+        pages.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -123,6 +123,12 @@ def collect(limit=50, api=None, pages=None):
         raise ValueError("Pull request discovery failed: " + review.diagnostic(exc))
     if len(prs) >= limit:
         unknowns.append(f"pull request discovery truncated at {limit}")
+    # Event-driven audits observe only the pull request(s) the event named; the
+    # scheduled sweep remains the single full scan. Revalidation below is
+    # unchanged, so a stale event target is still skipped on live state.
+    event_numbers = review.event_pr_numbers(prs)
+    if event_numbers is not None:
+        prs = [pr for pr in prs if pr.get("number") in event_numbers]
     settings = {}
     try:
         repository_row = api(endpoint)

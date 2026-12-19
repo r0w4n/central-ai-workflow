@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Trusted, text-only adversarial review orchestration. Never execute PR code."""
 import copy
+import atexit
 import hashlib
 import json
 import os
@@ -94,6 +95,18 @@ MAX_CONTEXT = 1_000_000
 MAX_RESULT = 24_000
 ROOT = Path(__file__).resolve().parents[2]
 
+# Count logical GitHub API requests so each run reports its own load. The
+# counter is process-wide and printed once at exit; it never changes policy.
+API_CALLS = 0
+
+
+def _report_api_calls():
+    if API_CALLS:
+        print(f"GitHub API requests this run: {API_CALLS}", file=sys.stderr)
+
+
+atexit.register(_report_api_calls)
+
 class ReviewPolicyError(ValueError):
     """A diagnostic from a trusted, static policy check, not model text."""
 
@@ -117,6 +130,8 @@ def diagnostic(exc):
 
 def gh(endpoint, *args):
     # Only replay reads or an identical PATCH; never blindly replay a POST.
+    global API_CALLS
+    API_CALLS += 1
     method = args[args.index("-X") + 1] if "-X" in args else "GET"
     attempts = 3 if method in ("GET", "PATCH") else 1
     for attempt in range(attempts):
@@ -141,7 +156,9 @@ def gh(endpoint, *args):
         # Rate-limited reads need a much longer pause than ordinary transient
         # errors; jitter avoids a synchronised retry burst.
         delay = (20 * (attempt + 1)) if limited else (2 ** attempt)
-        print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
+        reason = "rate limit" if limited else "transient failure"
+        print(f"GitHub API {reason} on {method}; retrying in {delay}s "
+              f"(attempt {attempt + 2}/{attempts})", file=sys.stderr)
         time.sleep(delay + random.uniform(0, 3))
     raise AssertionError("Unreachable retry state")
 
@@ -155,6 +172,61 @@ def repo():
     value = os.environ["GITHUB_REPOSITORY"]
     require(re.fullmatch(r"[\w.-]+/[\w.-]+", value), "Invalid repository")
     return "repos/" + value
+
+
+def event_payload():
+    """The current GitHub event, or ``{}`` when none is available."""
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as source:
+            value = json.load(source)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def event_pr_numbers(rows=None):
+    """Pull request numbers the current event names.
+
+    ``None`` means the event carries no single target (schedule, push or an
+    owner sweep), so the caller may scan every open pull request. A set limits
+    work to exactly those pull requests. Rows, when supplied, let a
+    ``workflow_run`` event fall back to its head SHA because the run's
+    associated pull request list is not populated for every workflow.
+    """
+    event_name = os.environ.get("GITHUB_EVENT_NAME") or ""
+    event = event_payload()
+    pull = event.get("pull_request") or {}
+    issue = event.get("issue") or {}
+    if event_name in ("pull_request", "pull_request_target",
+                      "pull_request_review", "pull_request_review_comment"):
+        number = pull.get("number")
+        return {number} if type(number) is int and number > 0 else set()
+    if event_name == "issue_comment":
+        number = issue.get("number")
+        return {number} if "pull_request" in issue and type(number) is int else set()
+    if event_name == "workflow_run":
+        run = event.get("workflow_run")
+        if not isinstance(run, dict):
+            return None  # No payload: keep the conservative full sweep.
+        numbers = {row.get("number") for row in run.get("pull_requests") or []
+                   if isinstance(row, dict)}
+        numbers = {number for number in numbers if type(number) is int and number > 0}
+        if numbers:
+            return numbers
+        head = run.get("head_sha")
+        if rows is not None and head:
+            return {row.get("number") for row in rows
+                    if ((row.get("head") or {}).get("sha")) == head}
+        return set()
+    if event_name == "workflow_dispatch":
+        value = (event.get("inputs") or {}).get("pr_number")
+        if value in (None, ""):
+            return None
+        return {int(value)} if re.fullmatch(r"[1-9][0-9]*", str(value)) else set()
+    return None
 
 def pr():
     n = os.environ["PR_NUMBER"]

@@ -21,9 +21,12 @@ def candidates():
     author = os.environ["AUTOMATION_PR_AUTHOR"]
     from recovery_policy import eligible
     rows = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    numbers = review.event_pr_numbers(rows)
     found = []
     merge = []
     for p in rows:
+        if numbers is not None and p.get("number") not in numbers:
+            continue
         if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, author):
             continue
         comments = comments_for(p)
