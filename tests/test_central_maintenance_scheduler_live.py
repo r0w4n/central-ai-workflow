@@ -274,6 +274,60 @@ class Scheduler(unittest.TestCase):
         runner = FakeRunner([node(1), node(2)], comments={1: [claim]}, task_runs=[task])
         self.assertEqual(scheduler.run(REPO, NOW, runner=runner)["selected"], [])
 
+    def test_incident_legacy_dead_claim_and_unlabelled_p0_same_sweep(self):
+        # Model the 08:23 sweep: owner removed ai-task, stale branches
+        # remain, legacy workers are terminal, and no open PR exists.
+        old = [node(n, "[P1] old", labels=()) for n in (240, 371, 379)]
+        urgent = node(504, "[P0] urgent", labels=())
+        now = scheduler.admission.parse_time("2026-12-19T08:23:42Z")
+        created = {240: "2026-12-19T01:19:05Z",
+                   371: "2026-12-19T07:56:02Z",
+                   379: "2026-12-18T22:53:56Z"}
+        comments = {
+            row["number"]: [claim_comment({**row, "labels": {"nodes": [{"name": "ai-task"}]}},
+                                           scheduler.admission.parse_time(created[row["number"]]))]
+            for row in old}
+        runs = [
+            {"id": run, "display_title": "Central AI task",
+             "status": "completed", "conclusion": "failure",
+             "created_at": started, "updated_at": ended}
+            for run, started, ended in (
+                (50424382384, "2026-12-19T01:19:07Z", "2026-12-19T01:19:23Z"),
+                (50462386833, "2026-12-19T07:56:04Z", "2026-12-19T07:56:22Z"),
+                (50405586814, "2026-12-18T22:53:58Z", "2026-12-18T22:54:38Z"))]
+        branches = [{"name": f"ai/issue-{row['number']}"} for row in old]
+        runner = FakeRunner(old + [urgent], branches=branches, comments=comments, task_runs=runs)
+        decision = scheduler.run(REPO, now, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_concurrent_admissions=2)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [504])
+        receipts = []
+        for args, body in runner.calls:
+            if args[:3] != ["api", "--method", "POST"] or not args[3].endswith("/comments"):
+                continue
+            number = int(args[3].split("/")[-2])
+            result = json.loads(body)["body"]
+            if number == 504:
+                new_claim = {**claim_comment(node(504), now, claim_id=555), "body": result}
+            else:
+                self.assertIn("central-ai-admission-released claim=", result)
+                receipts.append(number)
+                comments[number].append({**comments[number][0], "id": 10000 + number,
+                                         "body": result})
+        self.assertEqual(set(receipts), {240, 371, 379})
+        self.assertEqual(sum(args[0] == "workflow" for args, _ in runner.calls), 1)
+        comments[504] = [new_claim]
+        urgent["labels"] = {"nodes": [{"name": "ai-task"}]}
+        second = FakeRunner(old + [urgent], branches=branches, comments=comments,
+                            task_runs=runs + [{"id": 5555, "display_title": "AI task issue #504 claim 555",
+                                               "status": "in_progress",
+                                               "created_at": "2026-12-19T08:23:43Z"}])
+        decision = scheduler.run(REPO, now + timedelta(minutes=1), apply=True, run_id=100,
+                                 run_url=RUN_URL, runner=second, max_concurrent_admissions=2)
+        self.assertEqual(decision["selected"], [])
+        self.assertFalse(any(args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
+                             for args, _ in second.calls))
+
     def test_terminal_run_with_open_pr_stays_in_progress(self):
         claim = claim_comment(node(1))
         task = {"id": 4321, "display_title": "AI task issue #1 claim 901",

@@ -89,8 +89,7 @@ jobs:
       (github.event_name != 'workflow_run' ||
        contains(fromJSON('["Central AI task", "Central AI review"]'), github.event.workflow_run.name)) &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/known-good/'))) &&
-      (github.event_name == 'workflow_dispatch' || vars.CENTRAL_MAINTENANCE_ENABLED == 'true')
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/known-good/')))
     concurrency:
       group: central-ai-scheduler
       cancel-in-progress: false

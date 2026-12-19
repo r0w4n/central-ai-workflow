@@ -90,8 +90,8 @@ single missed sweep is reported once instead of two loops accusing each other.
 What did **not** change: the reusable workflows (`reconcile-review.yml`,
 `sync-ready-prs.yml`, `delivery-watchdog*.yml`), their authorisation and
 bounded-write rules, the trusted `job.workflow_sha` checkout, and the trusted
-merge gate. The scheduler keeps its known-good tag pin verification and its
-`CENTRAL_MAINTENANCE_ENABLED` gate inside the sweep.
+merge gate. The scheduler keeps its known-good tag pin verification; the sole
+admission owner runs on trusted eligible events without an enablement variable.
 
 ## Exception register
 
