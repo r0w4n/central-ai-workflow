@@ -172,6 +172,23 @@ check "a rate-limited check requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko "a rate-limited check dispatches no remediation"
 
+# After the budget resets, a later event for the same run re-drives it again,
+# still bounded by the attempt limit and still without a code revision.
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":2}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" \
+  TRIGGER_RUN_ID=46150276705 \
+  REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a later event after the first re-drive re-runs the failed jobs again" \
+  "grep -q 'actions/runs/777/rerun-failed-jobs' '$RERUN_LOG'"
+check "the second bounded re-drive still requests no code revision" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RUN_FIXTURE='{"run_attempt":3}'
 OUT="$(run_router \
