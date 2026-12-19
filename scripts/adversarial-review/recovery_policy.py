@@ -27,6 +27,12 @@ GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
 ARM_POLICY_ESCALATION = re.compile(rf"<!-- central-ai-auto-merge-policy-escalated head=({SHA}) base=({SHA}) claim=({NUM}) -->")
+# One bounded same-head AI-policy recovery attempt. The durable comment is the
+# ledger entry, so a restart or a duplicate event can neither reset nor multiply
+# the bound. Recovery only republishes already-valid evidence; it never reviews.
+POLICY_RECOVERY = re.compile(
+    rf"<!-- central-ai-auto-merge-policy-recovery head=({SHA}) base=({SHA}) "
+    rf"claim=({NUM}) attempt=({NUM}) outcome=([a-z-]+) -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -506,14 +512,21 @@ def pending_handover(p, comments):
     return records[0] if records else None
 
 
-def arm_policy_escalation(comments, p, record=None, base_contains=None):
+def arm_policy_escalation(comments, p, record=None, base_contains=None, policy_success=False):
     """Exact reviewed snapshot timeout receipt, not a fresh review failure.
+
+    A publication timeout is operational, not evidence that the review is
+    invalid. Once the required context reports success on this exact head the
+    receipt is moot and must not keep otherwise valid work blocked; a genuine
+    hold or supersession is checked separately by every caller.
 
     The receipt is written against the live base at arm time, which may be an
     additive advance of the reviewed base. It stays terminal for the same head
     and claim while that base is contained; a diverged or unrelated base does
     not revive the work.
     """
+    if policy_success:
+        return None
     record = record or pending_handover(p, comments)
     if not record:
         return None

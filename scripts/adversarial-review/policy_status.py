@@ -178,7 +178,8 @@ def review_pass(p, comments, issue):
     if (review.review_superseded(p, comments, record["request"], record["claim"])
             or remediation_active(comments, p)):
         return "pending", "A newer independent review or handover superseded this pass", record
-    if arm_policy_escalation(comments, p, record, review.base_contains):
+    timeout = arm_policy_escalation(comments, p, record, review.base_contains)
+    if timeout and not policy_success(p):
         return "pending", "Policy publication wait exhausted; fresh review required", record
     context = review.review_context(p, issue, record["request"])
     if not review.context_matches(context, record["digest"]):
@@ -197,6 +198,17 @@ def review_pass(p, comments, issue):
 def human_veto(p):
     """Outstanding human change request, matching the direct merge gate."""
     return review.human_review_decision(p) == "CHANGES_REQUESTED"
+
+
+def policy_success(p):
+    """The exact-head required context is already successful.
+
+    Read only when a timeout receipt exists, so an ordinary review pass does
+    not add a status read. A timeout receipt must not outlive the condition it
+    reported.
+    """
+    row = trusted_status(p["head"]["sha"])
+    return bool(row and row.get("state") == "success")
 
 
 def holds(p, issue):
@@ -219,6 +231,12 @@ def direct_decision(p, comments):
     """The existing direct executor's AI-policy decision, for parity only."""
     if not status.candidate(p):
         return "not-applicable", "Direct executor is scoped to approved AI App pull requests"
+    if os.environ.get("AUTO_MERGE_ENABLED") != "true":
+        # The direct executor is retired and this caller has no auto-merge
+        # input. Re-running its delivery gate here would invent an opt-in
+        # requirement that the native auto-merge path does not have.
+        return "not-applicable", ("The legacy direct executor is not configured on this "
+                                  "caller; native auto-merge owns delivery")
     saved = {key: os.environ.get(key) for key in ("MERGE_RECOVERY", "REQUIRE_AUTO_MERGE")}
     try:
         engineering_state, _, record = status.engineering(p, comments)
@@ -239,7 +257,8 @@ def parity(kind, shadow_state, direct_state):
     if shadow_state == direct_state:
         return True, "Both checks report the same state."
     if direct_state == "not-applicable":
-        return True, "The direct executor only evaluates approved AI App pull requests."
+        return True, ("The legacy direct executor is not configured; native auto-merge "
+                      "owns delivery and needs no opt-in.")
     if direct_state == "error":
         return True, "The direct gate could not revalidate its evidence and fails closed."
     if kind == "ai-valid" and shadow_state == "pending":
@@ -293,6 +312,9 @@ def shadow_enabled(environ=None):
 def publish(sha, state, description, creator=None):
     """Publish idempotently; an untrusted same-name context never satisfies it."""
     creator = creator or os.environ.get("AI_POLICY_STATUS_CREATOR", DEFAULT_STATUS_CREATOR)
+    # GitHub stores the truncated description. Compare the same value, or a
+    # long description republishes an identical status on every wake-up.
+    description = description[:140]
     rows = [r for page in review.pages(f"{review.repo()}/commits/{sha}/statuses?per_page=100")
             for r in page]
     same = [r for r in rows if r.get("context") == CONTEXT]
@@ -309,15 +331,42 @@ def publish(sha, state, description, creator=None):
             and latest.get("description") == description):
         return False
     review.gh(f"{review.repo()}/statuses/{sha}", "-X", "POST", "-f", "context=" + CONTEXT,
-              "-f", "state=" + state, "-f", "description=" + description[:140],
+              "-f", "state=" + state, "-f", "description=" + description,
               "-f", "target_url=" + os.environ["GITHUB_SERVER_URL"] + "/"
               + os.environ["GITHUB_REPOSITORY"] + "/actions/runs/" + os.environ["GITHUB_RUN_ID"])
     return True
 
 
-def one(p, expected_head=None):
-    if not shadow_enabled():
-        return None
+def contained_decision(p, decision, current):
+    """A success is only truthful while the reviewed base stays contained.
+
+    A racing force-push or base switch downgrades to pending; the next event or
+    sweep re-evaluates instead of leaving an optimistic status.
+    """
+    if decision.state != "success":
+        return decision
+    record = decision.details.get("record") or {}
+    live = current.get("base") or {}
+    contained = False
+    if record.get("base") and live.get("ref") == (p.get("base") or {}).get("ref"):
+        try:
+            contained = review.base_contains(record["base"], live.get("sha") or "")
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            contained = False
+    if record.get("base") and not contained:
+        return Decision(decision.kind, "pending",
+                        "Reviewed base is not contained in the current base",
+                        decision.details)
+    return decision
+
+
+def evaluate(p, expected_head=None):
+    """Assess one live exact head without writing.
+
+    Returns ``(decision, provenance, comments)`` or ``None`` when the live
+    snapshot is no longer the one this run was keyed for. The event is only a
+    wake-up: nothing here is decided from the event payload.
+    """
     verify_source()
     if p.get("state") != "open" or p.get("merged"):
         # Discovery listed it while open; it closed before this matrix job.
@@ -327,10 +376,6 @@ def one(p, expected_head=None):
     if expected_head and (p.get("head") or {}).get("sha") != expected_head:
         print(f"PR #{p['number']}: live head is not the discovered head; "
               "the newer head publishes its own decision")
-        return None
-    if os.environ.get("SHARED_AI_HEAD") == "true":
-        print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
-              "the AI assessment is the authoritative publisher")
         return None
     prov = provenance(p, os.environ["GITHUB_REPOSITORY"], os.environ["AUTOMATION_PR_AUTHOR"])
     comments = (comments_for(p) if prov["trusted_app"] and prov["ai_branch"] else [])
@@ -342,23 +387,59 @@ def one(p, expected_head=None):
         print(f"PR #{p['number']}: head moved before publication; the newer head "
               "publishes its own decision")
         return None
-    # A success is only truthful while the reviewed base stays contained in the
-    # live base. A racing force-push or base switch downgrades to pending; the
-    # next event or sweep re-evaluates instead of leaving an optimistic status.
-    if decision.state == "success":
-        record = decision.details.get("record") or {}
-        live = current.get("base") or {}
-        contained = False
-        if record.get("base") and live.get("ref") == (p.get("base") or {}).get("ref"):
-            try:
-                contained = review.base_contains(record["base"], live.get("sha") or "")
-            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-                contained = False
-        if record.get("base") and not contained:
-            decision = Decision(decision.kind, "pending",
-                                "Reviewed base is not contained in the current base",
-                                decision.details)
+    return contained_decision(p, decision, current), prov, comments
+
+
+def report_decision(p, decision):
+    """Name the required context separately from this workflow's job result."""
+    print(f"PR #{p['number']}: required context {CONTEXT} on head {p['head']['sha']} is "
+          f"{decision.state} - {decision.description}; the workflow job result does not "
+          "replace that context")
+
+
+def recover(p, expected_head=None):
+    """Republish a passing exact-head decision without repeating review.
+
+    Same-head recovery reuses the one publisher and the already durable review
+    evidence. It writes only ``success``: pending/failure publication stays with
+    the normal policy flow, so recovery can never race it by downgrading a newer
+    authoritative result. A changed head, genuine invalidation or owner hold is
+    therefore never turned into success.
+    """
+    if not shadow_enabled():
+        print("AI-policy recovery skipped: shadow publication is not enabled")
+        return None
+    if os.environ.get("SHARED_AI_HEAD") == "true":
+        print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
+              "the AI assessment is the authoritative publisher")
+        return None
+    result = evaluate(p, expected_head)
+    if result is None:
+        return None
+    decision, _, _ = result
+    if decision.state != "success":
+        print(f"PR #{p['number']}: AI-policy recovery cannot publish "
+              f"{decision.state}: {decision.description}")
+        return decision
     publish(p["head"]["sha"], decision.state, decision.description)
+    print(f"PR #{p['number']}: republished required context {CONTEXT} for "
+          f"{p['head']['sha']} from existing valid evidence")
+    return decision
+
+
+def one(p, expected_head=None):
+    if not shadow_enabled():
+        return None
+    if os.environ.get("SHARED_AI_HEAD") == "true":
+        print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
+              "the AI assessment is the authoritative publisher")
+        return None
+    result = evaluate(p, expected_head)
+    if result is None:
+        return None
+    decision, prov, comments = result
+    publish(p["head"]["sha"], decision.state, decision.description)
+    report_decision(p, decision)
     if prov["trusted_app"] and prov["ai_branch"]:
         direct_state, direct_detail = direct_decision(p, comments)
     else:
@@ -490,6 +571,23 @@ def trusted_status(sha, creator=None):
                  and (r.get("creator") or {}).get("login") == creator), None)
 
 
+def context_state(sha, creator=None):
+    """Latest trusted required-context result, for truthful diagnostics.
+
+    A workflow job can succeed while this context is pending, missing or
+    failed; callers must report this state instead of the job conclusion or
+    GitHub's aggregate mergeability.
+    """
+    row = trusted_status(sha, creator)
+    if row is None:
+        return {"state": "missing", "description": "not published",
+                "url": "", "created_at": ""}
+    return {"state": row.get("state") or "unknown",
+            "description": row.get("description") or "",
+            "url": row.get("target_url") or "",
+            "created_at": row.get("created_at") or ""}
+
+
 def requeue(depth, expected_head):
     """Dispatch one targeted republish when the live head moved past this run.
 
@@ -581,6 +679,10 @@ if __name__ == "__main__":
             print(json.dumps(assess(review.pr()).__dict__, sort_keys=True))
         elif command == "publish":
             one(review.pr(), os.environ.get("EXPECTED_HEAD") or None)
+        elif command == "recover":
+            # Same-head republication from already valid evidence; bounded by
+            # the caller's durable recovery ledger.
+            recover(review.pr(), os.environ.get("EXPECTED_HEAD") or None)
         elif command == "fallback":
             fallback(sys.argv[2] if len(sys.argv) > 2
                      else "AI-policy evaluation failed; see the workflow run",

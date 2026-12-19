@@ -153,6 +153,28 @@ def native_strict_checks(native, required):
                 "Native strict up-to-date protection does not cover all configured checks")
 
 
+def policy_context_detail(sha, current_base=None):
+    """Name the exact required-context state instead of aggregate mergeability."""
+    prefix = "GitHub mergeability is not clean"
+    where = f"head {sha}" + (f" (current base {current_base})" if current_base else "")
+    try:
+        context = policy_status.context_state(sha)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        return (prefix + "; the required AI-policy context could not be read ("
+                + policy.diagnostic(exc) + ")")
+    name = policy_status.CONTEXT
+    evidence = f"; evidence: {context['url']}" if context.get("url") else ""
+    if context["state"] == "missing":
+        return (prefix + f": the required {name} context has not been published on "
+                f"{where}; trusted policy publication recovery owns this exact head")
+    if context["state"] != "success":
+        detail = f": {context['description']}" if context["description"] else ""
+        return (prefix + f": the required {name} context is {context['state']} on "
+                f"{where}{detail}{evidence}; the review and its evidence are not the blocker")
+    return (prefix + f": the required {name} context passed on {where}; another "
+            "branch-protection requirement is blocking")
+
+
 def check_native(native, sha, base):
     if native.get("merged") is True:
         raise MergeNoop("PR is already merged")
@@ -165,7 +187,9 @@ def check_native(native, sha, base):
     if native["isDraft"]:
         raise MergeDeclined("draft", "Draft PR")
     if native.get("mergeStateStatus") != "CLEAN":
-        raise MergeDeferred("mergeability", "GitHub merge state is not clean")
+        raise MergeDeferred("mergeability", "GitHub merge state is "
+                            + str(native.get("mergeStateStatus") or "unknown") + ": "
+                            + policy_context_detail(sha, base))
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
     if native.get("reviewDecision") == "CHANGES_REQUESTED":
@@ -211,7 +235,15 @@ def assert_delivery_policy(p, sha, base):
 def assert_live_candidate(p, sha, base):
     issue = assert_delivery_policy(p, sha, base)
     if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
-        raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
+        if p.get("mergeable") is False or p.get("mergeable_state") == "dirty":
+            detail = ("GitHub mergeability is not clean: the branch has merge "
+                      "conflicts with its base")
+        elif p.get("mergeable_state") == "behind":
+            detail = ("GitHub mergeability is not clean: the branch is behind its "
+                      "base and needs an update")
+        else:
+            detail = policy_context_detail(sha, p["base"]["sha"])
+        raise MergeDeferred("mergeability", detail)
     return issue
 
 
@@ -432,13 +464,22 @@ def report_deferred(reason, detail):
               f"base={p['base']['sha']} reason={reason} -->")
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
                 for c in page]
-    if any(trusted(c, p) and first_line(c) == marker for c in comments):
-        return
     next_step = {"checks": "Wait for the consumer's required checks on this exact head; reconciliation will retry.",
                  "base": "The reviewed base is no longer contained in the current base; use the existing bounded branch update, rerun CI, and obtain a fresh independent review.",
-                 "mergeability": "Check branch protection, CI, and conflicts. The next consumer event or scheduled scan will recheck the PR."}[reason]
+                 "mergeability": "If the AI-policy context is pending or missing, trusted publication recovery retries this exact head automatically; no owner opt-in or rerun is required. Otherwise check branch protection, CI, and conflicts."}[reason]
+    body = marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step
+    existing = next((c for c in comments
+                     if trusted(c, p) and first_line(c) == marker), None)
+    if existing is not None:
+        # A generic legacy mergeability message must not outlive a precise
+        # blocker. Refresh only that reason; other records stay append-once.
+        if reason != "mergeability" or detail in (existing.get("body") or ""):
+            return
+        policy.gh(f"{policy.repo()}/issues/comments/{existing['id']}", "-X", "PATCH",
+                  "-f", "body=" + body)
+        return
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
-              "body=" + marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step)
+              "body=" + body)
 
 
 DECLINE_NEXT = {

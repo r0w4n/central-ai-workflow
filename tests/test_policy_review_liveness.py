@@ -22,6 +22,7 @@ URL = f"https://api.github.com/repos/{REPO}/issues/42"
 ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main", "PR_NUMBER": "42",
        "AUTOMATION_PR_AUTHOR": APP, "CENTRAL_SHA": POLICY, "AUTO_MERGE_TOKEN": "token",
        "AI_POLICY_CHECK_CONTEXT": "central-ai/ai-policy", "ESCALATION_TOKEN": "token",
+       "AI_POLICY_SHADOW": "true",
        "GITHUB_RUN_ID": "10", "GITHUB_EVENT_NAME": "issue_comment"}
 ROW = {"title": "Policy publisher fails startup", "severity": "high", "repository": REPO,
        "paths": ["policy.yml", "publisher.yml"], "evidence": "Run 123 startup_failure",
@@ -162,7 +163,7 @@ class Liveness(unittest.TestCase):
         self.assertEqual(next(iter(result.values()))["url"], self.hub.issues[0]["html_url"])
         self.assertEqual(self.hub.writes, [])
 
-    def test_second_arm_is_noop_and_pending_timeout_escalates_once(self):
+    def test_second_arm_is_noop_and_pending_recovery_precedes_escalation(self):
         auto_merge.arm(HEAD, BASE)
         self.assertTrue(self.hub.native_armed)
         self.assertEqual([x[0] for x in self.hub.writes], ["POST", "arm", "POST"])
@@ -177,13 +178,36 @@ class Liveness(unittest.TestCase):
         self.hub.native_armed = True
         stamp = (self.hub.now - timedelta(seconds=auto_merge.PENDING_POLICY_SECONDS + 1)).isoformat()
         self.hub.comments[-1]["created_at"] = self.hub.comments[-1]["updated_at"] = stamp
+        # The first timeout re-evaluates the same head instead of disarming.
+        self.assertEqual(auto_merge.arm(HEAD, BASE), HEAD)
+        self.assertTrue(self.hub.native_armed)
+        recovery = self.hub.comments[-1]
+        self.assertIn("central-ai-auto-merge-policy-recovery", recovery["body"])
+        self.assertIn("attempt=1", recovery["body"])
+        self.assertFalse(any("central-ai-auto-merge-policy-escalated" in c["body"]
+                             for c in self.hub.comments))
+        # A duplicate event inside the interval writes nothing new.
+        writes = len(self.hub.writes)
+        self.assertEqual(auto_merge.arm(HEAD, BASE), HEAD)
+        self.assertEqual(len(self.hub.writes), writes)
+        # The durable attempt survives a restart: after the interval the second
+        # attempt is spent, then the bounded escalation is recorded exactly once.
+        recovery["created_at"] = recovery["updated_at"] = stamp
         with self.assertRaises(auto_merge.AutoMergeDeclined):
             auto_merge.arm(HEAD, BASE)
         self.assertFalse(self.hub.native_armed)
-        self.assertEqual([x[0] for x in self.hub.writes], ["POST", "arm", "POST", "disarm", "POST"])
+        self.assertIn("attempt=2", self.hub.comments[-2]["body"])
+        escalations = [c for c in self.hub.comments
+                       if "central-ai-auto-merge-policy-escalated" in c["body"]]
+        self.assertEqual(len(escalations), 1)
         with self.assertRaises(auto_merge.AutoMergeDeclined):
             auto_merge.arm(HEAD, BASE)
-        self.assertEqual(len(self.hub.writes), 5)
+        self.assertEqual(sum("central-ai-auto-merge-policy-escalated" in c["body"]
+                             for c in self.hub.comments), 1)
+        # A later successful publication makes the timeout receipt moot.
+        self.hub.policy = "success"
+        self.assertEqual(auto_merge.arm(HEAD, BASE), HEAD)
+        self.assertTrue(self.hub.native_armed)
 
     def test_owner_feedback_and_active_revision_block_arming(self):
         for body, owner in (("/ai revise Fix the race", True),

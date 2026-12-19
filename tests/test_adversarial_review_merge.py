@@ -118,7 +118,9 @@ class MergeGateTests(unittest.TestCase):
                       "requiredStatusCheckContexts": ["CI"]}
             merge.native_strict_checks({**NATIVE, "baseRef": {"branchProtectionRule": legacy}}, ["CI"])
 
-    def test_ai_delivery_policy_does_not_consult_github_mergeability(self):
+    @patch.object(merge, "policy_context_detail",
+                  return_value="GitHub mergeability is not clean: required AI-policy context pending")
+    def test_ai_delivery_policy_does_not_consult_github_mergeability(self, _detail):
         unstable = {**NATIVE, "mergeStateStatus": "UNSTABLE"}
         with self.assertRaisesRegex(merge.MergeDeferred, "merge state"):
             merge.check_native(unstable, HEAD, BASE)
@@ -140,7 +142,9 @@ class MergeGateTests(unittest.TestCase):
                 with patch.object(review, "check_pr", return_value={"labels": [{"name": "ai-no-merge"}]}):
                     merge.assert_delivery_policy({**PR, "mergeable_state": "unstable"}, HEAD, BASE)
 
-    def test_live_candidate(self):
+    @patch.object(merge, "policy_context_detail",
+                  return_value="GitHub mergeability is not clean: required AI-policy context pending")
+    def test_live_candidate(self, _detail):
         with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
             merge.assert_live_candidate(PR, HEAD, BASE)
@@ -595,7 +599,9 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaisesRegex(merge.MergeDeferred, "base"):
                 merge.assert_delivery_policy(advanced, HEAD, BASE)
 
-    def test_transient_merge_state_is_deferred_once_per_snapshot(self):
+    @patch.object(merge, "policy_context_detail",
+                  return_value="GitHub mergeability is not clean: required AI-policy context pending")
+    def test_transient_merge_state_is_deferred_once_per_snapshot(self, _detail):
         with patch.object(review, "check_pr", return_value={"labels": []}), \
              patch.object(review, "assert_chain_origin"), \
              patch.object(review, "api", return_value={"object": {"sha": BASE}}):
