@@ -878,11 +878,13 @@ def episode_outcome(classification, outcome=None):
     return "escalated" if classification["class"] == "escalated" else "planned"
 
 
-def episode_body(classification, changed, outcome=None, attempt=1):
+def episode_body(classification, changed, outcome=None, attempt=1,
+                 failure_reason=None):
     """Auditable episode record: trusted marker plus bounded static text.
 
     It contains no model prose and no untrusted text. The marker is the
     machine-readable state; the lines below it explain the decision to the owner.
+    A failure reason is reduced to bounded static text before it is rendered.
     """
     material = classification["episode"]["material"]
     key = classification["episode"]["key"]
@@ -906,6 +908,8 @@ def episode_body(classification, changed, outcome=None, attempt=1):
              f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
              f"Central revision `{material['policy'][:12] or 'unknown'}`",
              f"- Episode key: `{key[:16]}`"]
+    if failure_reason:
+        lines.append(f"- Failure: {clean(failure_reason, 160)}")
     if resolved == "failed":
         cap = attempt_cap(classification)
         lines.append(f"- Next attempt: {attempt + 1} of {cap}"
@@ -1183,11 +1187,11 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
                 "exhausted: decide whether to retry manually, decompose the "
                 "work, or accept this pull request.")
             failed = write(episode_body(escalated, changed, outcome="escalated",
-                                        attempt=attempt))
+                                        attempt=attempt, failure_reason=detail))
             return {"dispatched": False, "reason": "dispatch-exhausted",
                     "error": detail, "record": record, "failed_record": failed}
         failed = write(episode_body(classification, changed, outcome="failed",
-                                    attempt=attempt))
+                                    attempt=attempt, failure_reason=detail))
         return {"dispatched": False,
                 "reason": "dispatch-rejected" if isinstance(exc, ValueError)
                           else "dispatch-failed",

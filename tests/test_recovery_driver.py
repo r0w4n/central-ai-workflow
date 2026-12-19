@@ -715,6 +715,9 @@ class TransitionDispatch(unittest.TestCase):
         result = driver.execute_episode(pull, classification, decision,
                                         read, write, dispatch)
         self.assertEqual(result["reason"], "dispatch-rejected")
+        # The owner-visible failure record names why the dispatch failed, not
+        # just the recovery classification reason.
+        self.assertIn("- Failure: caller rejected the inputs", store[-1]["body"])
         # The reservation and the definite rejection are both durable: the
         # episode is not absorbed and the bounded retry may spend its next
         # attempt.
@@ -748,6 +751,7 @@ class TransitionDispatch(unittest.TestCase):
         # absorbed by the reservation record.
         self.assertFalse(result["dispatched"])
         self.assertEqual(result["reason"], "dispatch-failed")
+        self.assertIn("- Failure: OSError", store[-1]["body"])
         self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
                          ["dispatched", "failed"])
         retry = driver.episode_decision(
@@ -760,6 +764,30 @@ class TransitionDispatch(unittest.TestCase):
             retry, read, write, dispatch)
         self.assertEqual(execute["reason"], "dispatch-failed")
         self.assertEqual(len(calls), 2)
+
+    def test_failed_dispatch_reason_is_bounded_and_sanitized(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise ValueError("bad <script>alert(1)</script>\n" + "x" * 500)
+
+        driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        line = next(row for row in store[-1]["body"].splitlines()
+                    if row.startswith("- Failure:"))
+        self.assertNotIn("<", line)
+        self.assertNotIn("\n", line)
+        self.assertLessEqual(len(line), len("- Failure: ") + 160)
 
     def test_exhausted_failed_attempts_escalate_once(self):
         pull, rows, seen = rudiment_446()
