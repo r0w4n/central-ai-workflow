@@ -99,5 +99,7 @@ here.
 | `r0w4n/Rudiment` | #466, #352, #446 | not-run |
 | `r0w4n/drum-converter` | #133 | not-run |
 
-#466 closes only when this hosted proof exists; merging the driver code is not
-evidence that it passed.
+#466, the consumer-wiring issue #497 and its slice issues close only when this
+hosted proof exists per repository; merging the driver code or updating these
+readiness records is not evidence that it passed. A documentation-only change
+must not carry a closing reference for #497.
