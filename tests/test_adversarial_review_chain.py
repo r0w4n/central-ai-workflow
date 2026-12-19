@@ -112,15 +112,15 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(accepted, obj)
             for round_number in (1, 2, 3):
                 self.assertEqual(review.chain_decision(accepted, ["a.py"], round_number), ("ready", {}))
-            for change in ({"coverage": []},):
+            for change in ({"coverage": []},
+                           {"limitations": ["essential evidence unavailable"]}):
                 rejected = review.result(json.dumps({**obj, **change}), ["a.py"])
                 self.assertEqual(review.chain_decision(rejected, ["a.py"], 1), ("escalate", {}))
-            # A complete read with only non-actionable evidence gaps is routed
-            # to hosted verification, never to the owner or another revision.
-            for change in ({"limitations": ["essential evidence unavailable"]},
-                           {"requirements": [{**CRITERION, "status": "unverified"}]}):
-                rejected = review.result(json.dumps({**obj, **change}), ["a.py"])
-                self.assertEqual(review.chain_decision(rejected, ["a.py"], 1)[0], "verify")
+            # A complete read with only non-actionable criterion evidence is
+            # routed to hosted verification, never to the owner or a revision.
+            rejected = review.result(json.dumps({**obj, "requirements": [
+                {**CRITERION, "status": "unverified"}]}), ["a.py"])
+            self.assertEqual(review.chain_decision(rejected, ["a.py"], 1)[0], "verify")
             unmet = {**CRITERION, "status": "unmet", "correction": "implement functional behavior"}
             blocked = review.result(json.dumps({**obj, "requirements": [unmet]}), ["a.py"])
             self.assertEqual(review.chain_decision(blocked, ["a.py"], 1),
@@ -133,13 +133,13 @@ class ChainTests(unittest.TestCase):
         decision, work = review.chain_decision(obj, ["a.py"], 1)
         self.assertEqual(decision, "revise")
         self.assertEqual(work["requirements"][0]["priority"], "P1")
-        for change in ({"verdict": "incomplete"}, {"coverage": []}):
+        for change in ({"verdict": "incomplete"}, {"coverage": []},
+                       {"limitations": ["unknown"]}):
             self.assertEqual(review.chain_decision({**RESULT, **change}, ["a.py"], 1), ("escalate", {}))
-        for change in ({"limitations": ["unknown"]},
-                       {"requirements": [{**CRITERION, "status": "unverified"}]}):
-            decision, work = review.chain_decision({**RESULT, **change}, ["a.py"], 1)
-            self.assertEqual(decision, "verify")
-            self.assertNotIn("findings", work)
+        decision, work = review.chain_decision(
+            {**RESULT, "requirements": [{**CRITERION, "status": "unverified"}]}, ["a.py"], 1)
+        self.assertEqual(decision, "verify")
+        self.assertNotIn("findings", work)
 
     def test_explicit_manual_acceptance_is_not_missing_engineering_evidence(self):
         text = "Listen to the preview and approve the tom sound."

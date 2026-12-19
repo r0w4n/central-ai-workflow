@@ -20,6 +20,9 @@ MAX_SCOPE_ATTEMPTS = 6
 # Hosted acceptance evidence is bounded separately from the review episode: one
 # trusted receipt may wake exactly one re-evaluation of the exact snapshot.
 MAX_VERIFICATION_ATTEMPTS = 3
+# A published obligation that receives no trusted receipt inside this window
+# becomes one accurate capability escalation instead of waiting forever.
+VERIFICATION_WAIT_SECONDS = 24 * 60 * 60
 GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
@@ -46,6 +49,9 @@ VERIFICATION_OBLIGATION = re.compile(
     rf"<!-- central-ai-verification-obligation pr=({NUM}) obligation=({DIGEST}) "
     rf"head=({SHA}) base=({SHA}) signature=({DIGEST}|none) "
     rf"criteria=((?:AC-[0-9a-f]{{12}})(?:,AC-[0-9a-f]{{12}})*|none) -->")
+VERIFICATION_BLOCKED = re.compile(
+    rf"<!-- central-ai-verification-blocked pr=({NUM}) obligation=({DIGEST}) "
+    rf"head=({SHA}) base=({SHA}) signature=({DIGEST}|none) reason=([a-z-]+) -->")
 CLAIM_HEAD = re.compile(rf"^Reviewed commit: `({SHA})`", re.M)
 COMPLETED_REVIEW = re.compile(r"^### Independent AI review: (?:pass|changes_required)$", re.M)
 PASSED_REVIEW = re.compile(r"^### Independent AI review: pass$", re.M)
@@ -137,17 +143,21 @@ def evidence_pending(comments, p, claim=None):
         return None
     awaiting = [r for r in rows if r.get("status") == "unverified"]
     limitations = [x for x in latest.get("limitations") or [] if isinstance(x, str) and x]
-    if not awaiting and not limitations:
+    # A limitation with no named criterion has no verifiable target: waiting
+    # cannot establish what the reviewer could not even identify. Keep the
+    # existing failure escalation for that case.
+    if not awaiting:
         return None
     criteria = [{"id": r["id"], "source": r["source"], "requirement": r["requirement"],
                  "evidence": r["evidence"]} for r in awaiting]
-    # Material identity for deduplication: criterion identity and the trusted
-    # evidence text, never the assessment that happens to restate them. A new
-    # assessment over unchanged evidence cannot mint a second verification.
+    # Material identity for deduplication: criterion identities and the exact
+    # snapshot, never the assessment or its evidence prose. A reworded gap in a
+    # later assessment is the same outstanding obligation, so it can neither
+    # mint another verification nor reset the receipt bound.
     identity = hashlib.sha256(json.dumps(
         {"pr": p["number"], "head": latest["head"], "base": latest["base"],
-         "criteria": [[r["id"], r["evidence"]] for r in criteria],
-         "limitations": limitations}, sort_keys=True).encode()).hexdigest()
+         "criteria": sorted(r["id"] for r in criteria)},
+        sort_keys=True).encode()).hexdigest()
     comment = next((c for c in comments or [] if c.get("id") == latest["id"]), {})
     url = comment.get("html_url") if isinstance(comment.get("html_url"), str) else ""
     gaps = "; ".join(f"{r['id']} ({clean(r['source'])}) - {clean(r['evidence'])}"
@@ -211,36 +221,79 @@ def attempt_limit(info):
 
 
 def evidence_receipts(rows, p, obligation):
-    """Trusted passing receipts for one obligation and exact snapshot."""
-    found = []
+    """Trusted passing receipts for one obligation and exact snapshot.
+
+    Trust is enforced here, not left to the caller. Receipts are deduplicated by
+    scenario and run identity, so re-posting one run cannot spend an attempt.
+    """
+    found, seen = [], set()
     for c in rows:
+        if not trusted(c, p) or type(c.get("id")) is not int:
+            continue
         m = EVIDENCE_RECEIPT.fullmatch(first(c))
-        if (m and m[1] == obligation and m[3] == "passed"
+        if not (m and m[1] == obligation and m[3] == "passed"
                 and m[4] == p["head"]["sha"] and m[5] == p["base"]["sha"]):
-            found.append((c["id"], m, c))
+            continue
+        identity = (m[2], m[6])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        found.append((c["id"], m, c))
     return sorted(found, key=lambda row: row[0])
+
+
+def obligation_record(comments, p, obligation):
+    """Newest trusted obligation record for this identity, if any."""
+    rows = [c for c in comments or []
+            if (m := VERIFICATION_OBLIGATION.fullmatch(first(c)))
+            and m[2] == obligation and trusted(c, p) and type(c.get("id")) is int]
+    return max(rows, key=lambda c: c["id"]) if rows else None
 
 
 def fresh_evidence(rows, p, info, work=None):
     """The newest receipt that has not yet been followed by a re-evaluation.
 
-    One receipt wakes at most one review of the exact snapshot. A receipt with
-    a later reservation was already consumed; partial, failed, stale, mismatched
+    A receipt is meaningful only after its obligation was published. One
+    receipt wakes at most one review of the exact snapshot; a receipt with a
+    later reservation was already consumed. Partial, failed, stale, mismatched
     or untrusted receipts never appear here at all.
     """
+    record = obligation_record(rows, p, info["obligation"])
     receipts = evidence_receipts(rows, p, info["obligation"])
-    if not receipts or len(receipts) > MAX_VERIFICATION_ATTEMPTS:
+    if record is None or not receipts or len(receipts) > MAX_VERIFICATION_ATTEMPTS:
         return None
     latest = receipts[-1]
+    if latest[0] <= record["id"]:
+        return None
     for c in rows:
         m = RESERVATION.fullmatch(first(c))
         if not m or c["id"] <= latest[0]:
             continue
         same = m[3] == p["head"]["sha"] and m[4] == p["base"]["sha"]
-        if (work and (m[5] == work["signature"] or (not m[5] and same))) or \
-                (not work and same):
+        if (work and (m[5] == work["signature"] or (not m[5] and same))) or (not work and same):
             return None
     return latest[2]
+
+
+def verification_blocked(rows, p, info, now=None):
+    """Why a published obligation can no longer wait, or None.
+
+    The review itself completed; this only reports that no trusted evidence
+    arrived inside the bound or that the receipt bound is spent. Elapsed time
+    never causes another review or revision.
+    """
+    receipts = evidence_receipts(rows, p, info["obligation"])
+    fresh = fresh_evidence(rows, p, info)
+    if receipts and fresh is not None:
+        return None
+    if len(receipts) > MAX_VERIFICATION_ATTEMPTS:
+        return "receipt-cap"
+    record = obligation_record(rows, p, info["obligation"])
+    if record is None or now is None:
+        return None
+    if age_seconds(record, now) > VERIFICATION_WAIT_SECONDS:
+        return "wait-exceeded"
+    return None
 
 
 def verification_state(comments, p):
@@ -288,6 +341,9 @@ def verification_obligation(info, p, work=None):
         f"- Automation next action: when a trusted hosted-verification receipt for "
         f"obligation `{info['obligation'][:16]}` is published, re-evaluate this exact "
         "snapshot once. Repeated sweeps are no-ops.",
+        f"- Bounded wait: if no trusted receipt arrives within "
+        f"{VERIFICATION_WAIT_SECONDS // 3600} hours, one accurate capability escalation "
+        "is recorded instead of waiting forever.",
         (f"- Assessment evidence: {info['evidence']}"
          if info["evidence"].startswith("https://github.com/")
          else "- Assessment evidence: the trusted acceptance record on this pull request."),
@@ -297,6 +353,45 @@ def verification_obligation(info, p, work=None):
         "for a decision it does not require.",
         "- Owner action: none while an authorised hosted scenario or explicit manual "
         "acceptance can establish the missing evidence.",
+    ]
+    return "\n".join(lines)
+
+
+def verification_blocked_recorded(comments, p, obligation, reason=None):
+    return any(trusted(c, p) and (m := VERIFICATION_BLOCKED.fullmatch(first(c)))
+               and m[2] == obligation and (reason is None or m[6] == reason)
+               for c in (comments or []))
+
+
+def verification_blocked_body(info, p, work, reason):
+    """One accurate missing-capability escalation for a spent obligation wait."""
+    signature = work["signature"] if work else "none"
+    wait = ("the bounded receipt allowance was spent" if reason == "receipt-cap"
+            else f"no trusted receipt arrived within {VERIFICATION_WAIT_SECONDS // 3600} hours")
+    lines = [
+        f"<!-- central-ai-verification-blocked pr={p['number']} "
+        f"obligation={info['obligation']} head={p['head']['sha']} base={p['base']['sha']} "
+        f"signature={signature} reason={reason} -->",
+        "### AI review verification: missing hosted capability",
+        "",
+        f"The independent review completed and published a valid assessment; {wait}. "
+        "No reviewer crash, timeout or retry is involved.",
+        "",
+    ]
+    for row in info["criteria"][:10]:
+        lines += [f"- **{row['id']}** ({clean(row['source'])}): {clean(row['requirement'])}",
+                  f"  - Evidence gap: {clean(row['evidence'])}"]
+    lines += [
+        "",
+        "- Delivery state: no revision, no ready marker and no merge.",
+        "- Missing capability: a trusted hosted scenario or permission that can "
+        "produce acceptance evidence for the criteria above.",
+        "- Owner decision: provide or authorise that scenario, declare explicit "
+        "manual acceptance, or waive the criterion. No further code review or "
+        "revision can settle it.",
+        (f"- Assessment evidence: {info['evidence']}"
+         if info["evidence"].startswith("https://github.com/")
+         else "- Assessment evidence: the trusted acceptance record on this pull request."),
     ]
     return "\n".join(lines)
 
@@ -741,6 +836,8 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         receipt = fresh_evidence(rows, p, info, work)
         if receipt is not None:
             return "dispatch", len(evidence_receipts(rows, p, info["obligation"]))
+        if verification_blocked(rows, p, info, now):
+            return "verification-blocked", 0
         return "awaiting-verification", 0
     exhausted = ((state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS)
                  if work else state["used"] >= MAX_ATTEMPTS)

@@ -62,8 +62,16 @@ outcome.
   with `result=passed` qualify; partial, failing, stale, mismatched, untrusted
   or fabricated receipts never wake a review and never authorise a pass or
   merge themselves. The independent reviewer still assesses the evidence.
-- Receipts are bounded separately (three per obligation) from the review
-  episode budget. Genuine execution/validation/transport failures keep their
+- Receipts are bounded separately (three distinct scenario/run receipts per
+  obligation) from the review episode budget, and a receipt is only meaningful
+  after its obligation was published. Obligation identity is the exact snapshot
+  plus criterion identities, not evidence prose: a reworded gap in a later
+  assessment never mints a second obligation or resets the bound. A published
+  obligation that receives no trusted receipt for 24 hours (or exhausts the
+  receipt allowance) becomes one accurate missing-capability escalation that
+  names the criteria and the owner decision - provide or authorise the hosted
+  scenario, declare manual acceptance, or waive the criterion - instead of
+  waiting forever or claiming a reviewer crash. Genuine execution/validation/transport failures keep their
   bounded recovery, actionable `unverified` criteria with a correction still
   route to revision, owner clarification and manual acceptance keep their
   terminal gates, and owner holds always win.

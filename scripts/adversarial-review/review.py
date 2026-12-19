@@ -757,7 +757,7 @@ def final_outcome_reason(comments, p, round_number, claim_id):
                      "(open a new issue if the frozen contract must change), then post /ai review.")
     elif manual:
         parts.append("Smallest next step: complete the manual acceptance, or amend the issue contract.")
-    elif awaiting or limitations:
+    elif awaiting:
         parts.append("This is a valid published assessment, not a crashed or timed-out reviewer.")
         parts.append("Smallest next step: establish the missing evidence through the authorised "
                      "hosted verification or explicit manual acceptance. Repeating the review over "
@@ -1640,8 +1640,8 @@ def chain_decision(obj, expected_paths, round_number, mode=None):
                 if c["status"] == "unverified" and not c["correction"].strip()]
     manual = any(c["status"] == "manual_required" for c in obj["requirements"])
     clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
-    if (not manual and not clarification and set(obj["coverage"]) == set(expected_paths)
-            and (awaiting or obj["limitations"])):
+    if (not manual and not clarification and awaiting
+            and set(obj["coverage"]) == set(expected_paths)):
         return "verify", {"criteria": [{"criterion_id": criterion_id(c),
                                         "requirement": c["requirement"],
                                         "source": c["source"],

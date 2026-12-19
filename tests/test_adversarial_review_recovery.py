@@ -391,12 +391,14 @@ class Recovery(unittest.TestCase):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         _, conversation = evidence_conversation()
         info = policy.failure(conversation, PR)
+        obligation = comment(policy.verification_obligation(info, PR, work), id=72)
+        rows = conversation + [obligation]
         good = receipt(info["obligation"])
-        self.assertEqual(policy.decide(PR, conversation + [good], [], NOW, work=work),
+        self.assertEqual(policy.decide(PR, rows + [good], [], NOW, work=work),
                          ("dispatch", 1))
         # The one re-evaluation was dispatched: the same receipt is consumed.
         consumed = signed(1, work, id=74)
-        self.assertEqual(policy.decide(PR, conversation + [good, consumed], [], NOW, work=work),
+        self.assertEqual(policy.decide(PR, rows + [good, consumed], [], NOW, work=work),
                          ("awaiting-verification", 0))
         for bad in (receipt(info["obligation"], result="failed", id=75),
                     receipt(info["obligation"], result="partial", id=76),
@@ -405,12 +407,67 @@ class Recovery(unittest.TestCase):
                     receipt("0" * 64, id=79),
                     {**receipt(info["obligation"], id=80),
                      "user": {"login": "r0w4n", "type": "User"}}):
-            self.assertEqual(policy.decide(PR, conversation + [bad], [], NOW, work=work),
+            self.assertEqual(policy.decide(PR, rows + [bad], [], NOW, work=work),
                              ("awaiting-verification", 0))
-        # The bounded number of receipts caps re-evaluation of one obligation.
-        many = [receipt(info["obligation"], run=n, id=90 + n) for n in range(1, 5)]
-        self.assertEqual(policy.decide(PR, conversation + many, [], NOW, work=work),
+        # Trust is enforced by the receipt parser itself, not only by callers.
+        untrusted = {**receipt(info["obligation"], id=81),
+                     "user": {"login": "r0w4n", "type": "User"}}
+        self.assertEqual(policy.evidence_receipts([untrusted], PR, info["obligation"]), [])
+        # A receipt that precedes its published obligation is not evidence.
+        self.assertEqual(policy.decide(PR, conversation + [good], [], NOW, work=work),
                          ("awaiting-verification", 0))
+        # The bounded receipt allowance ends in an accurate capability record.
+        many = [receipt(info["obligation"], run=n, id=90 + n) for n in range(1, 5)]
+        self.assertEqual(policy.decide(PR, rows + many, [], NOW, work=work),
+                         ("verification-blocked", 0))
+
+    def test_verification_wait_is_bounded_and_reports_the_missing_capability(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        _, conversation = evidence_conversation()
+        info = policy.failure(conversation, PR)
+        old = comment(policy.verification_obligation(info, PR, work), id=72,
+                      age=policy.VERIFICATION_WAIT_SECONDS + 60)
+        self.assertEqual(policy.decide(PR, conversation + [old], [], NOW, work=work),
+                         ("verification-blocked", 0))
+        body = policy.verification_blocked_body(info, PR, work, "wait-exceeded")
+        for row in info["criteria"]:
+            self.assertIn(row["id"], body)
+        self.assertIn("missing hosted capability", body)
+        self.assertIn("No reviewer crash", body)
+        self.assertIn("Owner decision", body)
+        blocked = comment(body.split("\n", 1)[0], id=73)
+        self.assertTrue(policy.verification_blocked_recorded(
+            [blocked], PR, info["obligation"], "wait-exceeded"))
+        self.assertFalse(policy.verification_blocked_recorded(
+            [{**blocked, "user": {"login": "other", "type": "User"}}],
+            PR, info["obligation"]))
+        # A fresh receipt still wakes re-evaluation after the wait expired.
+        self.assertEqual(policy.decide(PR, conversation + [old, receipt(info["obligation"])],
+                                       [], NOW, work=work), ("dispatch", 1))
+
+    def test_obligation_identity_ignores_evidence_prose(self):
+        _, conversation = evidence_conversation()
+        reworded = copy.deepcopy(conversation)
+        reworded[1]["body"] = reworded[1]["body"].replace(
+            "Requires live GitHub event delivery and mutations",
+            "Needs a real hosted event and mutation run")
+        first = policy.failure(conversation, PR)
+        second = policy.failure(reworded, PR)
+        self.assertEqual(first["obligation"], second["obligation"])
+        self.assertNotEqual(first["criteria"][0]["evidence"],
+                            second["criteria"][0]["evidence"])
+
+    def test_limitations_alone_keep_the_original_failure_path(self):
+        obj = {"requirements": [{"requirement": "Feature", "source": "issue #3",
+                                 "status": "met", "evidence": "a.py", "correction": ""}],
+               "findings": [], "verdict": "incomplete", "coverage": ["a.py"],
+               "limitations": ["The reviewer could not load the mobile context."]}
+        record = comment(assessments.record(obj, "70", HEAD, BASE, "d" * 64, "c" * 40,
+                                            "f" * 40, {"a.py": "1" * 40}), id=71)
+        review = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD +
+                       "` (base `" + BASE + "`).", id=70)
+        self.assertIsNone(policy.evidence_pending([review, record], PR, claim="70"))
+        self.assertEqual(policy.failure([review, record], PR)["class"], "unknown")
 
     def test_evidence_pending_does_not_hide_genuine_failures(self):
         claim_row = claim("### Independent AI review: timed out\nReviewed commit.", id=70)

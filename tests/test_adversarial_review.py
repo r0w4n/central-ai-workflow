@@ -46,7 +46,7 @@ class ReviewTests(unittest.TestCase):
                    "evidence": "bug", "impact": "crash", "correction": "fix"}
         for change, expected, routed in (
             ({"coverage": []}, "incomplete", "escalate"),
-            ({"limitations": ["missing context"]}, "incomplete", "verify"),
+            ({"limitations": ["missing context"]}, "incomplete", "escalate"),
             ({"findings": [finding]}, "changes_required", "revise"),
             ({"findings": [finding], "coverage": []}, "changes_required", "revise"),
             ({"verdict": "incomplete"}, "incomplete", "escalate"),

@@ -325,8 +325,7 @@ def review_state(pr, comments, review_mode, current_policy=None):
                 # arrives.
                 "evidence_pending": bool(
                     latest.get("verdict") == "incomplete" and not blocking
-                    and not findings and covered
-                    and (awaiting or latest.get("limitations"))
+                    and not findings and covered and awaiting
                     and "owner_clarification_required" not in statuses
                     and "manual_required" not in statuses),
                 "awaiting_evidence": awaiting,

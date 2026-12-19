@@ -318,6 +318,25 @@ def scan(wait_for_checks=False, cache=None):
                                 "independent review awaits hosted verification evidence",
                                 "an authorised hosted scenario publishes one trusted receipt; the exact snapshot is then re-evaluated")
                 continue
+            if action == "verification-blocked":
+                # The bounded wait (or receipt allowance) is spent with no trusted
+                # evidence. Report the concrete missing capability once; never
+                # claim the reviewer crashed and never dispatch another review.
+                info = policy.verification_state(comments, p)
+                reason = (policy.verification_blocked(comments, p, info,
+                                                     datetime.now(timezone.utc))
+                          if info is not None else None)
+                if info is None or reason is None:
+                    print(f"PR #{n}: verification-blocked without trusted obligation state")
+                    continue
+                print(f"PR #{n}: verification-blocked {reason} obligation {info['obligation'][:16]}")
+                if not policy.verification_blocked_recorded(comments, p, info["obligation"], reason):
+                    review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f",
+                              "body=" + policy.verification_blocked_body(info, p, work, reason))
+                report_delivery(p, "blocked",
+                                "independent review cannot establish hosted evidence",
+                                "provide or authorise the hosted scenario, declare manual acceptance, or waive the criterion")
+                continue
             # CI completion wakes the controller. Missing/red checks never
             # spend review attempts; another completion will wake it again.
             if action != "dispatch":

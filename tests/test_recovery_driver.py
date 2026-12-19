@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments  # noqa: E402
 import recovery_driver as driver  # noqa: E402
+import recovery_policy as policy  # noqa: E402
 import watchdog  # noqa: E402
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -300,24 +301,27 @@ class Classification(unittest.TestCase):
         self.assertFalse(waiting["dispatchable"])
         info = driver.evidence_pending(rows, pull, claim="600")
         self.assertIsNotNone(info)
+        obligation = comment(policy.verification_obligation(info, pull), 910)
         good = evidence_receipt(info["obligation"])
         # A previously escalated PR wakes on the fresh evidence instead of
         # staying absorbed by the old unknown-failure escalation.
         prior = comment(f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} "
                         f"signature={'7' * 64} scope={'8' * 64} reason=signature -->", 400)
-        woken = driver.classify(pull, rows + [prior, good], observation(), NOW,
+        woken = driver.classify(pull, rows + [prior, obligation, good], observation(), NOW,
                                 policy_revision=POLICY)
         self.assertEqual(woken["class"], "review")
         self.assertEqual(woken["reason"], "review-evidence-received")
         self.assertTrue(woken["dispatchable"])
-        again = driver.classify(pull, rows + [good], observation(), NOW, policy_revision=POLICY)
+        again = driver.classify(pull, rows + [prior, obligation, good], observation(), NOW,
+                                policy_revision=POLICY)
         self.assertEqual(woken["episode"]["key"], again["episode"]["key"])
         for bad in (evidence_receipt(info["obligation"], result="failed", cid=961),
                     evidence_receipt(info["obligation"], head="c" * 40, cid=962),
                     evidence_receipt("0" * 64, cid=963),
                     {**evidence_receipt(info["obligation"], cid=964),
                      "user": {"login": OWNER, "type": "User"}}):
-            row = driver.classify(pull, rows + [bad], observation(), NOW, policy_revision=POLICY)
+            row = driver.classify(pull, rows + [obligation, bad], observation(), NOW,
+                                  policy_revision=POLICY)
             self.assertEqual(row["class"], "waiting")
             self.assertEqual(row["reason"], "review-awaiting-evidence")
 
