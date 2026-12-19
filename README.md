@@ -106,7 +106,8 @@ Central now maintains itself through hosted automation: a trusted scheduler admi
 prioritised owner-authored work and validated evidence-backed work, applies the
 authorisation marker, claims exactly once and dispatches the existing agent,
 review and merge stack. Automatic merge runs only behind the trusted merge gate,
-which revalidates the exact head and base, independent review, mandatory checks,
+which revalidates the exact head and a reviewed base still contained in the
+live base, independent review, mandatory checks,
 native protection and owner approval for any change to the maintenance trust
 boundary ([central-maintenance.md](docs/central-maintenance.md)).
 

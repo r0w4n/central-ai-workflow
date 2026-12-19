@@ -870,7 +870,7 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
-        review_mode=assessments.review_policy())
+        review_mode=assessments.review_policy(), base_contains=review.base_contains)
     repository = observation.get("repository")
     excluded = set(exclude)
     plan, spent = [], 0

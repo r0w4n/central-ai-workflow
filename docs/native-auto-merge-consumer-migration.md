@@ -140,8 +140,9 @@ base before merging. Once a request is armed, a base advance can block or churn
 it and force repeated branch updates and reviews. The owner approved loosening
 per repository in ACK-D after #365, and #366 removed strict base freshness from
 the merge gate. Required contexts still apply to the exact merged snapshot,
-the armer revalidates the exact head and base, and branch synchronisation keeps
-AI branches current. This is an owner-approved exception for native
+the armer revalidates the exact head and accepts the live base only while it
+still contains the reviewed base, and the existing bounded update path handles
+genuine divergence or conflicts. This is an owner-approved exception for native
 auto-merge consumers: the generic onboarding template
 (`examples/main-ruleset.template.json`) remains strict, so do not loosen a new
 consumer without the equivalent owner decision.
@@ -275,7 +276,8 @@ Owner-executed, canary repository first. No cutover variable is created
    repository. No workflow switch is required: installing the reconciliation
    caller is the opt-in (#495).
 2. Let reconciliation perform the arming pass for an eligible reviewed AI pull
-   request (current claim, policy not failed, no hold, exact head and base).
+   request (current claim, policy not failed, no hold, exact head, reviewed base
+   contained in the live base).
 3. Confirm the durable `central-ai-auto-merge-armed` record comment binds the
    exact head, base, policy, review decision and claim, and that
    `autoMergeRequest` on the PR matches that head.

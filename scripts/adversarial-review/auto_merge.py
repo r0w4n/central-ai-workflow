@@ -36,7 +36,7 @@ ARM_DETAIL = {
     "not-open": "The pull request is not open",
     "draft": "A draft pull request cannot be armed",
     "head-mismatch": "The expected head does not match the pull request",
-    "base-mismatch": "The expected base does not match the pull request",
+    "base-mismatch": "The reviewed base is not contained in the live base",
     "base-not-approved": "The pull request does not target the approved base",
     "policy-check": "The AI-policy check has not passed on this head",
     "claim": "No current trusted review claim covers this snapshot",
@@ -81,7 +81,9 @@ def arm_decision(state):
         return False, "draft"
     if state.get("head") != state.get("expected_head"):
         return False, "head-mismatch"
-    if state.get("base") != state.get("expected_base"):
+    # The reviewed base must still be contained in the live base. Equality is
+    # the common case; an additive advance to main is equally valid.
+    if state.get("base_current") is not True:
         return False, "base-mismatch"
     if state.get("base_ref") != state.get("approved_base"):
         return False, "base-not-approved"
@@ -109,24 +111,32 @@ def arm_decision(state):
     return True, "eligible"
 
 
-def invalidation(armed, current):
+def invalidation(armed, current, base_contains=None):
     """Reason an armed request must be disarmed, or ``None`` if still valid.
 
     This is the event policy for head pushes (trusted or not), base changes and
     switches, draft conversion, hold labels, manual-acceptance changes and
     review-verdict changes. It is also the bounded reconciliation policy for
     missed events: compare the durable armed snapshot with live state.
+
+    ``base_contains`` is the shared ancestry contract. Without it a changed
+    base fails closed; callers with GitHub access pass ``review.base_contains``
+    so an additive advance keeps the request while divergence disarms it.
     """
     if current.get("merged") is True:
         return "merged"  # Terminal; closure verification owns the next step.
     if current.get("state") != "open":
         return "closed"
-    for field, reason in (("head", "head-changed"), ("base", "base-changed"),
-                          ("base_ref", "base-switched")):
+    for field, reason in (("head", "head-changed"), ("base_ref", "base-switched")):
         if field not in armed or field not in current:
             return "unknown-state"
         if armed[field] != current[field]:
             return reason
+    if "base" not in armed or "base" not in current:
+        return "unknown-state"
+    if armed["base"] != current["base"] and not (
+            base_contains and base_contains(armed["base"], current["base"])):
+        return "base-changed"
     if current.get("draft") is True:
         return "draft"
     if current.get("owner_draft_hold") is True:
@@ -168,7 +178,7 @@ def disarm_required(reason):
     return reason not in (None, "merged")
 
 
-def reconcile(armed_rows, current_rows):
+def reconcile(armed_rows, current_rows, base_contains=None):
     """Apply invalidation to every armed PR, bounded by the input rows.
 
     Missed webhook events are repaired by this comparison. An unreadable PR is
@@ -182,7 +192,7 @@ def reconcile(armed_rows, current_rows):
         if row is None:
             actions.append((number, "unavailable"))
             continue
-        reason = invalidation(armed, row)
+        reason = invalidation(armed, row, base_contains)
         if disarm_required(reason):
             actions.append((number, reason))
     return actions
@@ -241,7 +251,7 @@ def arm_authority(state, fresh):
 def revalidate_arm(p, state):
     """Post-arm live revalidation; unreadable state revokes, never authorises."""
     try:
-        fresh = snapshot(review.pr(), state["head"], state["base"])
+        fresh = snapshot(review.pr(), state["head"], state.get("expected_base"))
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return "unavailable"
     return arm_authority(state, fresh)
@@ -279,7 +289,8 @@ def policy_state(sha):
 def claim_current(p, comments, record):
     if record is None:
         return False
-    if record["head"] != p["head"]["sha"] or record["base"] != p["base"]["sha"]:
+    if record["head"] != p["head"]["sha"] or not review.base_contains(
+            record["base"], p["base"]["sha"]):
         return False
     return assessment_state(
         p, comments,
@@ -289,17 +300,20 @@ def claim_current(p, comments, record):
 
 
 def escalated(comments, p, record=None):
-    """A trusted terminal escalation for this exact head and base.
+    """A trusted terminal escalation for this head and a compatible base.
 
     Escalations are terminal records: a later event cannot revive them
-    silently. A marker for another snapshot does not block a fresh review.
+    silently. A marker for another head does not block a fresh review, while an
+    additive base advance does not revive the same work state.
     """
     for c in comments:
         body = c.get("body") or ""
         match = ESCALATION.fullmatch(body.splitlines()[0]) if body and trusted(c, p) else None
-        if match and match[1] == p["head"]["sha"] and match[2] == p["base"]["sha"]:
+        if (match and match[1] == p["head"]["sha"]
+                and (match[2] == p["base"]["sha"]
+                     or review.base_contains(match[2], p["base"]["sha"]))):
             return True
-    return arm_policy_escalation(comments, p, record) is not None
+    return arm_policy_escalation(comments, p, record, review.base_contains) is not None
 
 
 def snapshot(p, expected_head=None, expected_base=None):
@@ -308,6 +322,10 @@ def snapshot(p, expected_head=None, expected_base=None):
     record = pending_handover(p, comments)
     issue = review.check_pr(p)
     head, base = p["head"]["sha"], p["base"]["sha"]
+    evidence_base = expected_base or (record or {}).get("base") or ""
+    # One ancestry decision shared with policy, handover, status and recovery.
+    # An empty or incompatible evidence base is never optimistically accepted.
+    base_current = bool(evidence_base) and review.base_contains(evidence_base, base)
     feedback = bool(record and (
         review.review_superseded(p, comments, record["request"], record["claim"])
         or remediation_active(comments, p)
@@ -317,7 +335,8 @@ def snapshot(p, expected_head=None, expected_base=None):
         "head": head, "base": base, "base_ref": p["base"]["ref"],
         "approved_base": os.environ["APPROVED_BASE"],
         "expected_head": expected_head or (record or {}).get("head") or "",
-        "expected_base": expected_base or (record or {}).get("base") or "",
+        "expected_base": evidence_base,
+        "base_current": base_current,
         "draft": p.get("draft"), "state": p.get("state"),
         "merged": p.get("merged") is True,
         "mergeable": p.get("mergeable") is True,
@@ -409,7 +428,7 @@ def completion_decision(state):
         return False, "draft"
     if state.get("head") != state.get("expected_head"):
         return False, "head-mismatch"
-    if state.get("base") != state.get("expected_base"):
+    if state.get("base_current") is not True:
         return False, "base-mismatch"
     if state.get("base_ref") != state.get("approved_base"):
         return False, "base-not-approved"
@@ -542,7 +561,9 @@ def arm_history(p, state):
             continue
         lines = (c.get("body") or "").splitlines()
         match = ARMED.fullmatch(lines[0]) if lines else None
-        if match and match[1] == state["head"] and match[2] == state["base"] and match[3] == state["base_ref"] and match[7] == state["claim"]:
+        if (match and match[1] == state["head"] and match[3] == state["base_ref"]
+                and match[7] == state["claim"]
+                and review.base_contains(match[2], state["base"])):
             yield c, match
 
 
@@ -563,7 +584,8 @@ def pending_waits(p, state):
     """Durable pending reservations survive lost/failed mutation responses."""
     for c in comments_for(p):
         match = PENDING_WAIT.fullmatch((c.get("body") or "").split("\n", 1)[0]) if trusted(c, p) else None
-        if match and match.groups() == (state["head"], state["base"], state["claim"]):
+        if (match and match[1] == state["head"] and match[3] == state["claim"]
+                and review.base_contains(match[2], state["base"])):
             yield c
 
 
@@ -577,7 +599,7 @@ def pending_timeout(p, state, current, now=None):
         return False
     # Caller holds the branch lock. Disarm before recording the terminal
     # obligation, and never escalate a newly superseded or passed snapshot.
-    fresh = snapshot(review.pr(), state["head"], state["base"])
+    fresh = snapshot(review.pr(), state["head"], state.get("expected_base"))
     if not arm_decision(fresh)[0] or fresh["policy"] != "pending" or fresh["claim"] != state["claim"]:
         return False
     disarm(p, current, "policy-pending-timeout")
@@ -607,7 +629,7 @@ def arm(expected_head=None, expected_base=None):
         # A live veto must remove any existing native request even when this
         # run's REST row predates another run's arming. A stale caller holding
         # an older expected head/base must not touch the live snapshot.
-        if reason not in ("head-mismatch", "base-mismatch", "not-open"):
+        if reason not in ("head-mismatch", "not-open"):
             current = native(p)
             if current.get("autoMergeRequest"):
                 disarm(p, current, reason)
@@ -626,7 +648,7 @@ def arm(expected_head=None, expected_base=None):
         raise AutoMergeDeclined("pending-timeout", ARM_DETAIL["pending-timeout"])
     # Re-read after the native query: owner feedback or a branch-writing
     # revision can arrive between our REST and GraphQL observations.
-    fresh = snapshot(review.pr(), state["head"], state["base"])
+    fresh = snapshot(review.pr(), state["head"], state.get("expected_base"))
     allowed, reason = arm_decision(fresh)
     if not allowed or fresh["claim"] != state["claim"]:
         disarm(p, current, reason if not allowed else "claim")
@@ -650,7 +672,7 @@ def arm(expected_head=None, expected_base=None):
         marker = (f"<!-- central-ai-auto-merge-policy-wait head={state['head']} "
                   f"base={state['base']} claim={state['claim']} -->")
         review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + marker)
-        fresh = snapshot(review.pr(), state["head"], state["base"])
+        fresh = snapshot(review.pr(), state["head"], state.get("expected_base"))
         allowed, reason = arm_decision(fresh)
         if not allowed or fresh["claim"] != state["claim"]:
             raise AutoMergeDeclined(reason if not allowed else "claim", ARM_DETAIL.get(reason, reason))
@@ -672,14 +694,21 @@ def arm(expected_head=None, expected_base=None):
     try:
         after = native(p)
         request = after.get("autoMergeRequest") or {}
-        review.require(request.get("mergeMethod") == MERGE_METHOD
-                       and after.get("headRefOid") == state["head"]
-                       and after.get("baseRefOid") == state["base"],
-                       "Auto-merge arming was not confirmed on the expected head")
-        # Converge after the non-atomic mutation: a veto, hold or newer claim
-        # that arrived during the arm must revoke it, never be reported as an
-        # armed success.
-        invalidated = revalidate_arm(p, state)
+        if (request.get("mergeMethod") != MERGE_METHOD
+                or after.get("headRefOid") != state["head"]):
+            raise review.ReviewPolicyError(
+                "Auto-merge arming was not confirmed on the expected head")
+        # The mutation is not atomic with the reads that authorised it. If the
+        # live base no longer contains the evidence base, revoke instead of
+        # reporting a successful arm.
+        if not review.base_contains(state.get("expected_base") or state["base"],
+                                    after.get("baseRefOid") or ""):
+            invalidated = "base-mismatch"
+        else:
+            # Converge after the non-atomic mutation: a veto, hold or newer
+            # claim that arrived during the arm must revoke it, never be
+            # reported as an armed success.
+            invalidated = revalidate_arm(p, state)
     finally:
         # A successful mutation is recorded even when the confirmation read
         # fails; a failed mutation records nothing, and an invalidated arm is
@@ -737,7 +766,13 @@ def invalidate():
         # No durable arming record: never guess what was authorised.
         disarm(p, current, "unrecorded")
         return
-    reason = invalidation(armed, state)
+    # Prove ancestry at the GitHub boundary; an API failure fails closed.
+    def contains(reviewed, live):
+        try:
+            return review.base_contains(reviewed, live)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            return False
+    reason = invalidation(armed, state, contains)
     if not disarm_required(reason):
         print(f"Native auto-merge for PR #{p['number']} remains valid")
         return

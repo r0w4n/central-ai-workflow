@@ -247,7 +247,8 @@ class PostArmRevalidationTests(unittest.TestCase):
               "body": "<!-- central-ai-generated-pr -->"}
         state = {"id": "PR_node", "state": "open", "merged": False, "draft": False,
                  "head": HEAD, "expected_head": HEAD, "base": BASE, "expected_base": BASE,
-                 "base_ref": "main", "approved_base": "main", "policy": "success",
+                 "base_current": True, "base_ref": "main", "approved_base": "main",
+                 "policy": "success",
                  "claim_current": True, "hold": False, "owner_draft_hold": False,
                  "manual_acceptance": False, "review_decision": "APPROVED",
                  "trusted_author": True, "claim": "51", "merge": "1", "feedback": False}

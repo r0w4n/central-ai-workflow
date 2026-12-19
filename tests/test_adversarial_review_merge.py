@@ -53,6 +53,7 @@ class MergeGateTests(unittest.TestCase):
         bot = {"user": {"login": "github-actions[bot]", "type": "Bot"},
                "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42"}
         claim = {**bot, "id": 51,
+                 "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
                  "body": f"<!-- central-ai-advisory-review comment=50 -->\n"
                          f"### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
                          f"```text\nCoverage: 1 file\n```\n"
@@ -95,12 +96,14 @@ class MergeGateTests(unittest.TestCase):
 
     def test_native_checks(self):
         merge.check_native(NATIVE, HEAD, BASE)
-        for change in ({"headRefOid": COMMIT}, {"baseRefOid": COMMIT}, {"isDraft": True},
-                       {"merged": True}, {"mergeStateStatus": "BLOCKED"},
-                       {"viewerCanMergeAsAdmin": True}, {"viewerCanMergeAsAdmin": None},
-                       {"reviewDecision": "CHANGES_REQUESTED"}):
-            with self.assertRaises(ValueError):
-                merge.check_native({**NATIVE, **change}, HEAD, BASE)
+        with patch.object(merge.policy_status, "base_contains",
+                          side_effect=lambda reviewed, live: reviewed == live):
+            for change in ({"headRefOid": COMMIT}, {"baseRefOid": COMMIT}, {"isDraft": True},
+                           {"merged": True}, {"mergeStateStatus": "BLOCKED"},
+                           {"viewerCanMergeAsAdmin": True}, {"viewerCanMergeAsAdmin": None},
+                           {"reviewDecision": "CHANGES_REQUESTED"}):
+                with self.assertRaises(ValueError):
+                    merge.check_native({**NATIVE, **change}, HEAD, BASE)
         rules = [{"type": "required_status_checks", "parameters": {
             "strict_required_status_checks_policy": True, "required_status_checks": [{"context": "CI"}]}}]
         with patch.object(review, "pages", return_value=[rules]):
@@ -147,7 +150,8 @@ class MergeGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     merge.assert_live_candidate({**PR, **change}, HEAD, BASE)
         with patch.object(review, "check_pr", return_value={"labels": []}), patch.object(review, "assert_chain_origin"), \
-             patch.object(review, "api", return_value={"object": {"sha": COMMIT}}):
+             patch.object(review, "api", return_value={"object": {"sha": COMMIT}}), \
+             patch.object(merge.policy_status, "base_contains", return_value=False):
             with self.assertRaises(ValueError):
                 merge.assert_live_candidate(PR, HEAD, BASE)
 
@@ -598,8 +602,9 @@ class MergeGateTests(unittest.TestCase):
             with self.assertRaisesRegex(merge.MergeDeferred, "mergeability") as raised:
                 merge.assert_live_candidate({**PR, "mergeable_state": "blocked"}, HEAD, BASE)
             self.assertEqual(raised.exception.reason, "mergeability")
-            with self.assertRaisesRegex(merge.MergeDeferred, "base moved") as raised:
-                merge.assert_live_candidate({**PR, "base": {**PR["base"], "sha": COMMIT}}, HEAD, BASE)
+            with patch.object(merge.policy_status, "base_contains", return_value=False):
+                with self.assertRaisesRegex(merge.MergeDeferred, "not contained") as raised:
+                    merge.assert_live_candidate({**PR, "base": {**PR["base"], "sha": COMMIT}}, HEAD, BASE)
             self.assertEqual(raised.exception.reason, "base")
         marker = (f"<!-- central-ai-merge-deferred head={HEAD} base={BASE} "
                   "reason=checks -->")

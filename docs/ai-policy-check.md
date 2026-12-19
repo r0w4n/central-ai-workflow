@@ -132,6 +132,11 @@ base equality would move churn from branch synchronization to a fresh review
 after every base update, which is more expensive and no safer once the head is
 unchanged.
 
+The same `review.base_contains` / `snapshot_valid` predicate governs handover,
+arming, engineering status and recovery classification. A diverged base is
+never accepted: it routes to the existing bounded fresh-review or
+conflict-remediation path instead of a continuous branch resync.
+
 Validity is still lost when:
 
 - the head changes (a new head needs its own review);
@@ -159,9 +164,11 @@ consumer that carries the evidence forward records the canonical digest, so
 compatibility expires with that pre-existing evidence. Any real requirements or
 discussion change still requires one bounded fresh review.
 
-The direct executor keeps its stricter exact-base recheck until a later stage
-retires it. The shadow parity report therefore expects base-drift
-disagreements and explains them rather than hiding them.
+The direct executor is retired. The merge-eligibility recheck now uses the same
+loose-base ancestry contract as the required policy: a reviewed base that is
+contained in the live base stays valid. The shadow parity report therefore
+explains any remaining disagreement by the direct gate's human-acceptance and
+auto-merge requirements, not by base drift.
 
 ## Holds
 
@@ -187,11 +194,11 @@ AI-policy parity: {"agree": false, "class": "ai-valid", "direct": "failure",
 
 Known disagreements are explained by the different contracts:
 
-- the direct gate additionally requires an exact base, human acceptance and an
-  explicit auto-merge opt-in;
+- the direct gate additionally requires human acceptance and an explicit
+  auto-merge opt-in;
 - the direct gate fails closed when its evidence cannot be revalidated;
 - a shadow failure against a pending direct gate means the shadow check found a
-  hold or invalid evidence while the direct gate is still waiting for its exact
+  hold or invalid evidence while the direct gate is still waiting for its
   snapshot, checks or acceptance;
 - ordinary/fork/bot pull requests have no direct-gate decision.
 
