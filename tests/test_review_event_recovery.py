@@ -451,6 +451,13 @@ class EventScoping(unittest.TestCase):
             with self.event(tmp, "schedule", {}):
                 self.assertIsNone(review.event_pr_numbers())
 
+    def test_event_from_another_repository_keeps_the_full_sweep(self):
+        with tempfile.TemporaryDirectory() as tmp, self.event(tmp, "workflow_run", {
+                "repository": {"full_name": "other/repo"},
+                "workflow_run": {"pull_requests": [{"number": 42}]}}), \
+                patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/example"}):
+            self.assertIsNone(review.event_pr_numbers())
+
     def test_open_pulls_reads_only_the_event_target(self):
         reads = []
         with tempfile.TemporaryDirectory() as tmp, self.event(tmp, "workflow_run", {

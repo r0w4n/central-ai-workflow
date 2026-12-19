@@ -198,6 +198,13 @@ def event_pr_numbers(rows=None):
     """
     event_name = os.environ.get("GITHUB_EVENT_NAME") or ""
     event = event_payload()
+    repository = event.get("repository")
+    event_repo = repository.get("full_name") if isinstance(repository, dict) else None
+    current_repo = os.environ.get("GITHUB_REPOSITORY")
+    if current_repo and event_repo and event_repo != current_repo:
+        # A payload that belongs to another repository cannot scope this one;
+        # keep the conservative full sweep instead of filtering everything out.
+        return None
     pull = event.get("pull_request") or {}
     issue = event.get("issue") or {}
     if event_name in ("pull_request", "pull_request_target",
