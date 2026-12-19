@@ -6,6 +6,7 @@ ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
 import copy
 import os
 import re
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -823,6 +824,44 @@ class TransitionDispatch(unittest.TestCase):
             rows + store, pull)
         self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
 
+    def test_api_dispatch_failure_is_visible_retried_and_escalated(self):
+        pull, rows, seen = rudiment_446()
+        store, calls = [], []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+        for attempt in (1, 2, 3):
+            classification = driver.classify(pull, rows + store, seen, NOW,
+                                             policy_revision=POLICY)
+            decision = driver.episode_decision(classification, rows + store, pull)
+            self.assertEqual((decision["action"], decision["attempt"]),
+                             ("create", attempt))
+            result = driver.execute_episode(pull, classification, decision,
+                                            read, write, dispatch)
+            # Every failed dispatch is durable and visible, never artifact-only.
+            self.assertFalse(result["dispatched"])
+            self.assertEqual(result["reason"], "dispatch-failed")
+            self.assertIsNotNone(result["failed_record"])
+        records = driver.episode_records(store, pull)
+        self.assertEqual(records[-1]["outcome"], "escalated")
+        self.assertIn("Owner decision needed", store[-1]["body"])
+        # The exhausted episode is a no-op: a duplicate sweep dispatches nothing.
+        classification = driver.classify(pull, rows + store, seen, NOW,
+                                         policy_revision=POLICY)
+        self.assertEqual(driver.episode_decision(
+            classification, rows + store, pull)["action"], "no-op")
+        self.assertEqual(len(calls), 3)
+
     def test_requests_pin_declared_workflow_inputs(self):
         root = Path(__file__).resolve().parents[1]
         declared_inputs = {
@@ -1100,6 +1139,23 @@ class SweepIntegration(unittest.TestCase):
             second = watchdog.driver_plan(
                 self.observation({**pull, "comments": rows + [record]}), NOW, POLICY)
             self.assertEqual(second, [])
+
+    def test_skipped_classes_and_reasons_are_reported(self):
+        held = {**pr(labels=("ai-no-merge",)), "comments": []}
+        waiting = {**pr(number=43, checks=[check("review-policy", status="in_progress",
+                                                 conclusion=None)]), "comments": []}
+        skips = []
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            plan = watchdog.driver_plan(
+                {**self.observation(held),
+                 "pull_requests": [held, waiting]}, NOW, POLICY,
+                max_writes=1, skips=skips)
+        self.assertEqual(plan, [])
+        by_class = {row["class"]: row for row in skips}
+        self.assertTrue(by_class["held"]["skipped"])
+        self.assertEqual(by_class["held"]["reason"], "held")
+        self.assertTrue(all(row["reason"] for row in skips))
+        self.assertIn("waiting", by_class)
 
     def test_terminal_and_held_pull_requests_plan_nothing(self):
         base = self.rudiment_446()

@@ -268,6 +268,16 @@ decision names the exact owner decision. Terminal and held PRs plan nothing.
 The driver is a handler inside the sweep, not another watchdog and not another
 scheduled loop.
 
+Every driver result is explicit. A class that is held, in flight, waiting,
+already recorded, excluded because the liveness recovery acted first, or over
+the per-pass write budget is reported with its reason, so a pass that changes
+nothing is still auditable instead of succeeding silently. A failed dispatch
+writes a durable failure episode naming the class, the reason and the next
+bounded attempt, and the next sweep retries exactly one transition. When the
+bounded attempts are exhausted, or the failure is ambiguous (for example a
+timeout after the request was sent), the driver writes one escalation naming
+the owner decision rather than absorbing the failure in the run artifact.
+
 ## Recovery latency and attribution
 
 The report keeps three stages separate instead of collapsing them into one

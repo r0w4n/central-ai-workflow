@@ -857,7 +857,7 @@ SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
-                exclude=frozenset()):
+                exclude=frozenset(), skips=None):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
@@ -867,6 +867,8 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     comment plus one dispatch (two), an escalation is one comment.
     Sweep-owned classes are reported with ``action="sweep"`` and never consume
     an episode; an armed held or escalated PR is reported for disarm.
+    ``skips`` (optional) collects every class that was deliberately not acted
+    on, with its reason, so a pass that changes nothing is still auditable.
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
@@ -874,11 +876,21 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     repository = observation.get("repository")
     excluded = set(exclude)
     plan, spent = [], 0
+
+    def skip(row, reason, detail=""):
+        if skips is not None:
+            skips.append({"number": row.get("number"), "class": row.get("class"),
+                          "reason": reason, "skipped": True, "detail": detail})
+
     for row in classifications:
         number = row.get("number")
         pull = next((p for p in observation.get("pull_requests") or []
                      if p.get("number") == number), None)
-        if pull is None or (repository, number) in excluded:
+        if pull is None:
+            skip(row, "unavailable", "pull request missing from observation")
+            continue
+        if (repository, number) in excluded:
+            skip(row, "excluded", "liveness recovery acted on this pull request")
             continue
         comments = pull.get("comments") or []
         terminal = recovery_driver.terminal_decision(row, comments, pull)
@@ -891,6 +903,8 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
                          "decision": None, "request": terminal.get("request")})
             continue
         if row["class"] not in recovery_driver.EPISODE_CLASSES:
+            if row["class"] in ("held", "in-flight", "waiting"):
+                skip(row, row["class"], row.get("reason") or "")
             continue
         request = recovery_driver.dispatch_request(row)
         if row["class"] in SWEEP_OWNED:
@@ -901,9 +915,12 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
             continue
         decision = recovery_driver.episode_decision(row, comments, pull, now)
         if decision.get("action") != "create":
+            skip(row, decision.get("action") or "skip",
+                 decision.get("reason") or "")
             continue
         cost = 1 if request is None else 2
         if spent + cost > max_writes:
+            skip(row, "budget", f"needs {cost}, {spent} of {max_writes} already spent")
             continue
         plan.append({"number": number, "class": row["class"],
                      "reason": row["reason"], "pull": pull,
@@ -936,7 +953,7 @@ def driver_budget(recovery_result, max_writes):
     liveness action must not also receive a driver transition.
     """
     rows = [row for row in recovery_result or ()
-            if row.get("result") != "scheduler-owned"]
+            if row.get("result") != "scheduler-owned" and not row.get("skipped")]
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None}
     return max(int(max_writes) - len(rows), 0), acted
@@ -955,9 +972,12 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
+    skips = []
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
-                       max_actions, exclude)
-    results = []
+                       max_actions, exclude, skips=skips)
+    # Deliberately skipped classes are part of the result: a pass that changes
+    # nothing must still say what it saw and why it did not act.
+    results = list(skips)
     cache = {}
 
     def read_comments(number):
@@ -992,7 +1012,24 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 lambda number=number: read_comments(number), write, dispatch)
         except (ValueError, KeyError, TypeError, OSError,
                 review.subprocess.SubprocessError) as exc:
-            result = {"dispatched": False, "reason": "failed: " + review.diagnostic(exc)}
+            reason = "failed: " + review.diagnostic(exc)
+            decision = item.get("decision") or {}
+            attempt = decision.get("attempt") or 1
+            cap = decision.get("cap") or recovery_driver.MAX_EPISODE_ATTEMPTS
+            # The failure escaped the episode (for example a local transport
+            # error after the request record). Make it visible exactly once as
+            # an escalation instead of leaving only an artifact.
+            try:
+                body = recovery_driver.failure_escalation(
+                    item["classification"], read_comments(number),
+                    item["pull"], attempt, cap, reason)
+                if body:
+                    write(body)
+                    reason += "; escalated"
+            except (ValueError, KeyError, TypeError, OSError,
+                    review.subprocess.SubprocessError) as write_exc:
+                reason += "; escalation failed: " + review.diagnostic(write_exc)
+            result = {"dispatched": False, "reason": reason}
         results.append({"number": number, "class": item["class"],
                         "reason": item["reason"], **result})
     return results
@@ -1003,10 +1040,22 @@ def render_driver_markdown(results):
              "| PR | Class | Result |", "| --- | --- | --- |"]
     for row in results:
         result = row.get("result") or {}
-        detail = ("armer disarms before delivery" if row.get("disarm_required")
-                  else "reconcile handlers own the transition" if row.get("sweep_owned")
-                  else f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
-                  else row.get("reason") or "no transition")
+        if row.get("skipped"):
+            detail = f"skipped: {row.get('reason')}"
+            if row.get("detail"):
+                detail += f" ({row['detail']})"
+        elif row.get("disarm_required"):
+            detail = "armer disarms before delivery"
+        elif row.get("sweep_owned"):
+            detail = "reconcile handlers own the transition"
+        elif row.get("dispatched"):
+            detail = f"dispatched `{result.get('workflow')}`"
+        else:
+            detail = row.get("reason") or "no transition"
+            if row.get("escalated"):
+                detail += " (escalated)"
+            elif row.get("attempt") and row.get("cap"):
+                detail += f" (attempt {row['attempt']} of {row['cap']})"
         lines.append(f"| #{row['number']} | `{row['class']}` | {detail} |")
     if not results:
         lines.append("| - | - | No fresh episode this pass |")
