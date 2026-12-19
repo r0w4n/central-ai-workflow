@@ -3,10 +3,10 @@
 
 The scheduler runs from protected Central ``main``. It reads authoritative
 GitHub state, delegates ordering to the pure policy in ``schedule.py`` and, only
-with ``--apply``, posts one admission claim and dispatches the self-hosted task
-workflow for the selected issue. Admission is bounded to one issue per run;
-terminal grants are reconciled before selection, and the task workflow
-revalidates the live issue and exact claim.
+with ``--apply``, posts an admission claim and dispatches the self-hosted task
+workflow for each selected issue. One run fills every free admission slot from a
+single severity-ordered queue; terminal grants are reconciled before selection,
+and the task workflow revalidates the live issue and exact claim.
 
 No state is kept locally. Deduplication uses the existing AI branch/open pull
 request, the unreleased admission claim and a bounded attempt count for the
@@ -398,7 +398,10 @@ def collect(repository, now, runner=gh,
         entry["wip_active"] = schedule.wip_active(entry, now)
         issues.append(entry)
     return {"repository": repository, "now": admission.format_time(now),
-            "limits": {"max_dispatch": 1, "max_attempts": admission.MAX_ATTEMPTS,
+            # A sweep fills every free admission slot: max_concurrent bounds the
+            # active set and schedule.decide subtracts what is already active.
+            "limits": {"max_dispatch": max_concurrent_admissions,
+                       "max_attempts": admission.MAX_ATTEMPTS,
                        "max_concurrent_admissions": max_concurrent_admissions,
                        "max_concurrent_source": max_concurrent_source},
             "issues": issues}
@@ -446,9 +449,34 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
-        for number in sorted(decision["selected"]):
-            admit(by_number[number], repository, now, run_id, run_url,
-                  ttl_minutes, runner, delivery_ref)
+        items_by_number = {item["number"]: item for item in decision["items"]}
+        # Admit in decision order (severity, then class and age), never in issue
+        # number order: the selected list is already the priority queue. One
+        # failed admission must not abandon the remaining free slots, so record
+        # it visibly and keep filling the queue.
+        failures, admitted = [], 0
+        for number in decision["selected"]:
+            try:
+                admit(by_number[number], repository, now, run_id, run_url,
+                      ttl_minutes, runner, delivery_ref)
+                admitted += 1
+            except (RuntimeError, ValueError, KeyError, OSError,
+                    subprocess.CalledProcessError) as exc:
+                detail = _error_detail(exc)[:300] or type(exc).__name__
+                print(f"::warning::Admission for #{number} failed: {detail}",
+                      file=sys.stderr)
+                decision.setdefault("admission_errors", []).append(
+                    {"number": number, "error": detail})
+                item = items_by_number.get(number)
+                if item is not None:
+                    item["state"] = "admission-failed"
+                    item["reason"] = f"admission failed: {detail}"
+                failures.append(exc)
+        # A sweep that admitted nothing has made no progress: keep the original
+        # failure semantics. A partial sweep returns its decision with the
+        # per-item failures recorded so the next sweep can retry the free slot.
+        if failures and not admitted:
+            raise failures[0]
     return decision
 
 

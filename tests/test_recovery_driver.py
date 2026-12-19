@@ -759,6 +759,9 @@ class TransitionDispatch(unittest.TestCase):
         result = driver.execute_episode(pull, classification, decision,
                                         read, write, dispatch)
         self.assertEqual(result["reason"], "dispatch-rejected")
+        # The owner-visible failure record names why the dispatch failed, not
+        # just the recovery classification reason.
+        self.assertIn("- Failure: caller rejected the inputs", store[-1]["body"])
         # The reservation and the definite rejection are both durable: the
         # episode is not absorbed and the bounded retry may spend its next
         # attempt.
@@ -769,11 +772,11 @@ class TransitionDispatch(unittest.TestCase):
             rows + store, pull)
         self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
 
-    def test_ambiguous_transport_failure_is_not_replayed(self):
+    def test_ambiguous_transport_failure_is_recorded_but_not_replayed(self):
         pull, rows, seen = rudiment_446()
         classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
         decision = driver.episode_decision(classification, rows, pull)
-        store = []
+        store, calls = [], []
 
         def read():
             return list(store)
@@ -784,20 +787,37 @@ class TransitionDispatch(unittest.TestCase):
             return row
 
         def dispatch(request):
+            calls.append(request)
             raise OSError("connection lost after POST")
 
-        with self.assertRaises(OSError):
-            driver.execute_episode(pull, classification, decision, read, write, dispatch)
-        # A transport error is ambiguous: the dispatched reservation stands, so
-        # the sweep never creates a second worker.
+        result = driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        # A transport error is ambiguous: it is visible and counted, but the
+        # sweep never blindly starts a second worker.
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["reason"], "dispatch-ambiguous")
+        self.assertIn("- Failure: connection lost after POST", store[-1]["body"])
+        self.assertIn("- Next attempt: none until the dispatch outcome is verified",
+                      store[-1]["body"])
         self.assertEqual([row["outcome"] for row in driver.episode_records(store, pull)],
-                         ["dispatched"])
-        replay = driver.episode_decision(
+                         ["dispatched", "ambiguous"])
+        next_decision = driver.episode_decision(
             driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
             rows + store, pull)
-        self.assertEqual(replay["action"], "no-op")
+        # The next sweep does not replay the ambiguous POST; it escalates once.
+        self.assertEqual(next_decision["action"], "escalate")
+        self.assertIn("Owner decision needed", next_decision["body"])
+        driver.execute_episode(
+            pull,
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            next_decision, read, write,
+            lambda request: self.fail("ambiguous dispatch must not be replayed"))
+        self.assertEqual(len(calls), 1)
+        after = driver.episode_decision(
+            driver.classify(pull, rows + store, seen, NOW, policy_revision=POLICY),
+            rows + store, pull)
+        self.assertEqual(after["action"], "no-op")
 
-    def test_failed_dispatch_retries_within_cap(self):
+    def test_exhausted_failed_attempts_escalate_once(self):
         pull, rows, seen = rudiment_446()
         classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
         failed = comment(driver.episode_body(classification, ["initial"],
@@ -806,8 +826,22 @@ class TransitionDispatch(unittest.TestCase):
         self.assertEqual((retry["action"], retry["attempt"]), ("create", 2))
         capped = comment(driver.episode_body(classification, ["initial"],
                                              outcome="failed", attempt=3), 1001, number=446)
+        escalated = driver.episode_decision(classification, rows + [failed, capped], pull)
+        self.assertEqual(escalated["action"], "escalate")
+        self.assertIn("Owner decision needed", escalated["body"])
+        # Writing the escalation ends the episode: it never dispatches again.
+        store = [capped]
+
+        def write(body):
+            store.append(comment(body, 1002, number=446))
+            return store[-1]
+
+        result = driver.execute_episode(
+            pull, classification, escalated, lambda: list(store), write,
+            lambda request: self.fail("exhausted episode must not dispatch"))
+        self.assertEqual(result["reason"], "escalated-retries-exhausted")
         self.assertEqual(driver.episode_decision(
-            classification, rows + [failed, capped], pull)["action"], "no-op")
+            classification, rows + store, pull)["action"], "no-op")
 
     def test_held_never_dispatches(self):
         pull = pr(labels=("ai-no-merge",))
@@ -840,6 +874,30 @@ class TransitionDispatch(unittest.TestCase):
         self.assertEqual(result["reason"], "lost-race")
         self.assertEqual(result["winner"], 999)
         self.assertEqual(calls, [])
+
+    def test_failed_dispatch_reason_is_bounded_and_sanitized(self):
+        pull, rows, seen = rudiment_446()
+        classification = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        decision = driver.episode_decision(classification, rows, pull)
+        store = []
+
+        def read():
+            return list(store)
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=446)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            raise ValueError("bad <script>alert(1)</script>\n" + "x" * 500)
+
+        driver.execute_episode(pull, classification, decision, read, write, dispatch)
+        line = next(row for row in store[-1]["body"].splitlines()
+                    if row.startswith("- Failure:"))
+        self.assertNotIn("<", line)
+        self.assertNotIn("\n", line)
+        self.assertLessEqual(len(line), len("- Failure: ") + 160)
 
     def test_definite_dispatch_rejection_is_recorded_and_retried(self):
         pull, rows, seen = rudiment_446()
@@ -1143,7 +1201,8 @@ class SweepIntegration(unittest.TestCase):
             record = comment(first[0]["decision"]["body"], 1000, number=352)
             second = watchdog.driver_plan(
                 self.observation({**pull, "comments": rows + [record]}), NOW, POLICY)
-            self.assertEqual(second, [])
+            self.assertEqual([item["action"] for item in second], ["skip"])
+            self.assertEqual(second[0]["skip"], "no-op")
 
     def test_repeated_sweep_on_an_armed_passing_pr_writes_no_episode(self):
         armed = comment(f"<!-- central-ai-auto-merge-armed head={HEAD} base={BASE} "
@@ -1161,13 +1220,81 @@ class SweepIntegration(unittest.TestCase):
         # so a repeated pass cannot dispatch the same transition again.
         self.assertEqual(driver.episode_records(pull["comments"], pull), [])
 
-    def test_terminal_and_held_pull_requests_plan_nothing(self):
+    def test_failed_dispatch_replay_is_visible_bounded_and_idempotent(self):
+        # Regression replay of drum-converter #133: a revision classification
+        # whose dispatch fails. The failure must be visible and bounded, an
+        # ambiguous POST must never be replayed blindly, and the following
+        # sweep must be a no-op once the escalation is recorded.
+        pull = {**pr(number=133), "comments": [
+            review_claim(600, number=133),
+            assessment(claim=600, cid=901, number=133,
+                       statuses=(("unmet", "Finish the criterion"),))]}
+        store, calls = [], []
+
+        def write(body):
+            row = comment(body, 1000 + len(store), number=133)
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            raise OSError("GitHub API request failed")
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+            self.assertEqual([item["action"] for item in first], ["dispatch"])
+            result = driver.execute_episode(
+                pull, first[0]["classification"], first[0]["decision"],
+                lambda: pull["comments"] + store, write, dispatch)
+            self.assertEqual(result["reason"], "dispatch-ambiguous")
+            self.assertEqual(
+                [row["outcome"] for row in driver.episode_records(store, pull)],
+                ["dispatched", "ambiguous"])
+            second = watchdog.driver_plan(
+                self.observation({**pull, "comments": pull["comments"] + store}),
+                NOW, POLICY)
+            self.assertEqual([item["action"] for item in second], ["escalate"])
+            driver.execute_episode(
+                pull, second[0]["classification"], second[0]["decision"],
+                lambda: pull["comments"] + store, write,
+                lambda request: self.fail("ambiguous dispatch must not be replayed"))
+            third = watchdog.driver_plan(
+                self.observation({**pull, "comments": pull["comments"] + store}),
+                NOW, POLICY)
+            self.assertEqual([(item["action"], item["skip"]) for item in third],
+                             [("skip", "no-op")])
+        self.assertEqual(len(calls), 1)
+
+    def test_terminal_and_held_pull_requests_plan_no_transition(self):
         base = self.rudiment_446()
-        for pull in ({**base, "state": "closed", "merged": True},
-                     {**base, "labels": [{"name": "ai-no-merge"}]}):
-            with self.subTest(pull=pull.get("state")), \
-                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-                self.assertEqual(watchdog.driver_plan(self.observation(pull), NOW, POLICY), [])
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            closed = watchdog.driver_plan(
+                self.observation({**base, "state": "closed", "merged": True}), NOW, POLICY)
+            self.assertEqual(closed, [])
+            held = watchdog.driver_plan(
+                self.observation({**base, "labels": [{"name": "ai-no-merge"}]}), NOW, POLICY)
+        self.assertEqual([(item["action"], item["skip"]) for item in held],
+                         [("skip", "held")])
+
+    def test_every_skipped_class_is_reported_with_its_reason(self):
+        cases = (
+            ({**pr(runs=[{"status": "in_progress", "head_sha": HEAD,
+                          "pull_requests": [{"number": 42}]}])}, "in-flight"),
+            ({**pr(checks=[check(name, status="in_progress", conclusion=None)
+                           for name in REQUIRED])}, "waiting"),
+        )
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            for pull, expected in cases:
+                with self.subTest(expected=expected):
+                    plan = watchdog.driver_plan(self.observation(pull), NOW, POLICY)
+                    self.assertEqual(
+                        [(item["action"], item["skip"], item["class"]) for item in plan],
+                        [("skip", expected, expected)])
+            excluded = watchdog.driver_plan(
+                self.observation(self.rudiment_446()), NOW, POLICY,
+                exclude={(REPO, 446)})
+        self.assertEqual([(item["action"], item["skip"]) for item in excluded],
+                         [("skip", "excluded")])
 
     def test_dispatch_adapts_to_the_declared_caller_interface(self):
         routes = watchdog.driver_routes()
@@ -1238,8 +1365,10 @@ class SweepIntegration(unittest.TestCase):
         pull, rows, _ = rudiment_352(clarification=True)
         observation = self.observation({**pull, "comments": rows})
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-            self.assertEqual(watchdog.driver_plan(observation, NOW, POLICY, max_writes=1), [])
+            budget = watchdog.driver_plan(observation, NOW, POLICY, max_writes=1)
             plan = watchdog.driver_plan(observation, NOW, POLICY, max_writes=2)
+        self.assertEqual([(item["action"], item["skip"]) for item in budget],
+                         [("skip", "budget")])
         self.assertEqual([item["action"] for item in plan], ["dispatch"])
 
     def test_an_armed_held_or_escalated_pull_request_is_reported_for_disarm(self):
