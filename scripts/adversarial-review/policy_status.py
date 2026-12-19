@@ -442,6 +442,39 @@ def target_rows(rows, numbers=None):
     return [items[n] for n in sorted(items)]
 
 
+def load_event():
+    """Read the workflow event payload, or an empty mapping when unavailable."""
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path) as handle:
+        return json.load(handle) or {}
+
+
+def event_pr_number(event_name, event):
+    """Pull request number a pull-request event names, or ``None``.
+
+    This is target discovery only: every caller re-reads the live pull request
+    and trusted evidence before publishing or dispatching, so an event never
+    authorises a decision by itself.
+    """
+    issue = event.get("issue") or {}
+    if event_name == "issue_comment":
+        value = issue.get("number") if "pull_request" in issue else None
+    elif event_name in ("pull_request_target", "pull_request_review",
+                        "pull_request_review_comment"):
+        value = (event.get("pull_request") or {}).get("number")
+    elif event_name == "workflow_dispatch":
+        value = (event.get("inputs") or {}).get("pr_number")
+    else:
+        value = None
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value):
+        return int(value)
+    return None
+
+
 def event_numbers(event_name, event, rows):
     """Pull request numbers an event wakes, or ``None`` for the full sweep.
 
@@ -449,8 +482,6 @@ def event_numbers(event_name, event, rows):
     for the exact head. Unknown or non-PR events sweep every open pull request,
     which is also the missed-event recovery path.
     """
-    pull = event.get("pull_request") or {}
-    issue = event.get("issue") or {}
     if event_name == "workflow_run":
         # The run's head SHA identifies its open pull request; the associated
         # pull request list is not populated for every workflow.
@@ -458,13 +489,11 @@ def event_numbers(event_name, event, rows):
         return {row["number"] for row in rows
                 if head and ((row.get("head") or {}).get("sha")) == head}
     if event_name in ("pull_request_target", "pull_request_review",
-                      "pull_request_review_comment"):
-        number = pull.get("number")
-        return {number} if type(number) is int and number > 0 else set()
-    if event_name == "issue_comment":
-        number = issue.get("number")
-        return {number} if "pull_request" in issue and type(number) is int else set()
+                      "pull_request_review_comment", "issue_comment"):
+        number = event_pr_number(event_name, event)
+        return {number} if number is not None else set()
     if event_name == "issues":
+        issue = event.get("issue") or {}
         number = issue.get("number")
         if type(number) is not int or number <= 0:
             return set()
@@ -476,18 +505,15 @@ def event_numbers(event_name, event, rows):
         value = (event.get("inputs") or {}).get("pr_number")
         if value in (None, ""):
             return None  # No target: sweep every open pull request.
-        return {int(value)} if re.fullmatch(r"[1-9][0-9]*", str(value)) else set()
+        number = event_pr_number(event_name, event)
+        return {number} if number is not None else set()
     return None
 
 
 def targets():
     """Publish targets for this event, for the matrix of exact-head jobs."""
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-    event = {}
-    path = os.environ.get("GITHUB_EVENT_PATH")
-    if path and os.path.exists(path):
-        with open(path) as handle:
-            event = json.load(handle) or {}
+    event = load_event()
     rows = open_pulls()
     items = target_rows(rows, event_numbers(event_name, event, rows))
     value = json.dumps(items, separators=(",", ":"))
@@ -541,6 +567,28 @@ def requeue(depth, expected_head):
     return True
 
 
+def wake():
+    """Dispatch one targeted publication for the pull request this event names.
+
+    The review chain executes on the default branch, so its run head is not the
+    candidate head and a ``workflow_run`` wake cannot target the pull request.
+    The dispatch is a wake-up, never an authorisation: the dispatched run
+    re-discovers live state and re-evaluates trusted evidence under the
+    publisher's exact-head concurrency key.
+    """
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    number = event_pr_number(event_name, load_event())
+    review.require(number is not None, "No pull request target for AI-policy wake-up")
+    workflow = (os.environ.get("CALLER_WORKFLOW") or "").strip()
+    review.require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow)),
+                   "Wake-up needs a caller workflow filename")
+    branch = review.api(review.repo()).get("default_branch") or ""
+    review.require(bool(branch), "Default branch unavailable for wake-up")
+    review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST",
+              "-f", "ref=" + branch, "-f", f"inputs[pr_number]={number}")
+    print(f"Dispatched AI-policy publication for PR #{number}")
+
+
 def fallback(message, expected_head=None):
     """Publish an explicit pending diagnostic only when nothing is published.
 
@@ -583,6 +631,8 @@ if __name__ == "__main__":
                      os.environ.get("EXPECTED_HEAD") or None)
         elif command == "requeue":
             requeue(os.environ.get("REQUEUE_DEPTH"), os.environ.get("EXPECTED_HEAD"))
+        elif command == "wake":
+            wake()
         else:
             raise SystemExit(f"unknown command: {command}")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:

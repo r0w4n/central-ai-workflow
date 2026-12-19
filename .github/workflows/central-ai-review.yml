@@ -72,3 +72,35 @@ jobs:
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  wake_policy:
+    # This review chain is the trusted producer of the final handover, but it
+    # executes on the default branch: the completion event's head SHA is not the
+    # candidate head, so workflow_run discovery cannot target the pull request.
+    # Dispatch the dedicated publisher for the exact pull request instead. The
+    # dispatch is a wake-up, never an authorisation: that run re-reads live
+    # state and re-evaluates trusted evidence under its exact-head concurrency.
+    name: Wake required AI-policy publication
+    needs: chain
+    if: >-
+      always() && !cancelled() && needs.chain.result != 'skipped' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Dispatch exact-pull-request policy publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CALLER_WORKFLOW: central-ai-policy.yml
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/adversarial-review/policy_status.py wake

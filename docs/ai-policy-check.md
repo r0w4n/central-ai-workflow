@@ -42,12 +42,20 @@ on an untrusted actor only makes the decision ambiguous and fail closed.
 Publication is woken by `workflow_run` activity from Central and consumer
 CI (the run head SHA identifies its open pull request), pull request reviews
 and comments, linked issue label/state changes, default-branch pushes and
-manual dispatch. Public repositories' default Actions event policy blocks
-`pull_request_target` (startup failure before any job). Neither the central
-caller nor consumer template uses it, and no event-policy opt-in is required.
-Do not replace it with candidate-controlled `pull_request`. PR lifecycle
-changes without a CI or comment wake are caught by the hourly reconciliation
-sweep. The policy context remains required and fail-closed until published.
+manual dispatch. A trusted review chain executes on the default branch, so its
+completion run head is not the candidate head and cannot identify the pull
+request. Its completion therefore dispatches one targeted publication for the
+exact pull request it reviewed (`policy_status.py wake`). The dispatch is only a
+wake-up: the dispatched run re-reads live pull request state and re-evaluates
+trusted review evidence, so it cannot authorise a decision by itself. Targeted
+dispatch wake-ups are keyed by their pull request, not the literal `sweep`, so
+wake-ups for different pull requests never coalesce. Public repositories' default
+Actions event policy blocks `pull_request_target` (startup failure before any
+job). Neither the central caller nor consumer template uses it, and no
+event-policy opt-in is required. Do not replace it with candidate-controlled
+`pull_request`. PR lifecycle changes without a CI or comment wake are caught by
+the hourly reconciliation sweep. The policy context remains required and
+fail-closed until published.
 
 The reusable publisher and sweep check out only the immutable trusted
 `job.workflow_sha` in `job.workflow_repository`, with persisted credentials
