@@ -58,6 +58,31 @@ The hourly schedule exists because GitHub can miss or delay an event, a run can
 be cancelled, and there is no native obligation-progress primitive. It is
 recovery, not the normal path.
 
+## Event scoping and API budget
+
+Event-driven discovery is scoped to what the event names. The shared
+`scripts/adversarial-review/event_scope.py` resolves a `workflow_run` to its
+head SHA (and associated pull requests), a `pull_request*`/`issue_comment`
+event to its pull request, an `issues` event to the matching
+`ai/issue-<n>` branch, and a manual dispatch to its optional `pr_number`.
+An unattributable completion targets nothing. Only the schedule, a
+default-branch push and an explicit manual sweep scan every open pull request,
+so a burst of completions costs one revalidation per event instead of one per
+open pull request per event. The payload is still only a wake-up hint: each
+target re-reads live state under its branch lock.
+
+Reads use the repository's own `GITHUB_TOKEN`; the shared installation token
+is retained for publication, arming and label paths that must trigger
+downstream workflows. The shared client sends `If-None-Match` for conditional
+single-resource GETs, treats `304 Not Modified` as a successful unchanged read,
+and counts requests, unchanged reads, rate-limit failures and the remaining
+budget observed in response headers. `budget_report()` prints one line per run
+(and appends it to the step summary), so an exhausted installation budget is
+visible rather than silent. A rate-limit response is retried with a longer
+jittered backoff and then surfaces as `RateLimitError` (infrastructure), never
+as a review or implementation result that requests a code revision.
+
+
 ## After consolidation
 
 `central-ai-reconciliation.yml` is the only scheduled workflow in

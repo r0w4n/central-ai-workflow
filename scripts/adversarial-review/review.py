@@ -8,6 +8,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,37 +113,210 @@ def diagnostic(exc):
         return "Invalid JSON data"
     if isinstance(exc, subprocess.TimeoutExpired):
         return "GitHub API request timed out"
+    if isinstance(exc, RateLimitError):
+        return "GitHub API rate limit exhausted"
     if isinstance(exc, subprocess.SubprocessError):
         return "GitHub API request failed"
     return type(exc).__name__
+
+
+class RateLimitError(subprocess.SubprocessError):
+    """The installation budget is exhausted; this is infrastructure, not work."""
+
+
+# Per-process API accounting. ``remaining`` comes from response headers we
+# already receive, so reporting never spends another request.
+_REQUEST_STATS = {"requests": 0, "not_modified": 0, "rate_limited": 0,
+                  "remaining": None, "limit": None, "reset": None}
+
+
+def reset_request_stats():
+    for key, value in (("requests", 0), ("not_modified", 0), ("rate_limited", 0),
+                       ("remaining", None), ("limit", None), ("reset", None)):
+        _REQUEST_STATS[key] = value
+
+
+def request_stats():
+    return dict(_REQUEST_STATS)
+
+
+def _record_budget(headers):
+    for header, key in (("x-ratelimit-remaining", "remaining"),
+                        ("x-ratelimit-limit", "limit"),
+                        ("x-ratelimit-reset", "reset")):
+        value = headers.get(header)
+        if value is not None and re.fullmatch(r"[0-9]+", value):
+            _REQUEST_STATS[key] = int(value)
+
+
+def budget_report(stream=sys.stderr, query=False):
+    """Report requests made and the last observed remaining installation budget.
+
+    ``query`` may read the free ``/rate_limit`` endpoint when no response header
+    has been seen yet; that endpoint does not consume the primary budget.
+    """
+    if query and _REQUEST_STATS["remaining"] is None:
+        try:
+            raw = subprocess.check_output(["gh", "api", "rate_limit"],
+                                          timeout=20, stderr=subprocess.DEVNULL)
+            core = (json.loads(raw).get("resources") or {}).get("core") or {}
+            for key in ("remaining", "limit", "reset"):
+                value = core.get(key)
+                if isinstance(value, int):
+                    _REQUEST_STATS[key] = value
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    stats = request_stats()
+    if stats["remaining"] is None:
+        budget = "remaining=unobserved"
+    else:
+        budget = f"remaining={stats['remaining']}"
+        if stats["limit"] is not None:
+            budget += f"/{stats['limit']}"
+        if stats["reset"] is not None:
+            budget += f" reset={stats['reset']}"
+    line = (f"GitHub API budget: requests={stats['requests']} "
+            f"not-modified={stats['not_modified']} rate-limited={stats['rate_limited']} "
+            f"core-{budget}")
+    print(line, file=stream)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as out:
+                out.write(line + "\n")
+        except OSError:
+            pass
+    return line
+
+
+def _http_cache_dir():
+    if os.environ.get("CENTRAL_HTTP_CACHE", "").lower() == "off":
+        return None
+    root = (os.environ.get("CENTRAL_HTTP_CACHE")
+            or os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    path = Path(root) / "central-ai-http-cache"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return path
+
+
+def _cache_path(endpoint, args):
+    folder = _http_cache_dir()
+    if folder is None:
+        return None
+    key = hashlib.sha256(
+        (endpoint + "\0" + "\0".join(args)).encode()).hexdigest()
+    return folder / (key + ".json")
+
+
+def _read_cache(path):
+    if path is None:
+        return None
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+        import base64
+        return {"etag": row["etag"], "body": base64.b64decode(row["body"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _write_cache(path, etag, body):
+    if path is None or not etag:
+        return
+    import base64
+    value = json.dumps({"etag": etag,
+                        "body": base64.b64encode(body).decode("ascii")})
+    try:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(value, encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        pass
+
+
+def _http_response(raw):
+    """Split a ``gh api --include`` response into status, headers and body."""
+    if not raw.startswith(b"HTTP/"):
+        return None, {}, raw
+    separator = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+    head, _, body = raw.partition(separator)
+    lines = head.replace(b"\r\n", b"\n").split(b"\n")
+    try:
+        code = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        return None, {}, raw
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower().decode("ascii", "ignore")] = \
+            value.strip().decode("utf-8", "replace")
+    return code, headers, body
+
 
 def gh(endpoint, *args):
     # Only replay reads or an identical PATCH; never blindly replay a POST.
     method = args[args.index("-X") + 1] if "-X" in args else "GET"
     attempts = 3 if method in ("GET", "PATCH") else 1
+    conditional = method == "GET" and "--paginate" not in args and "--slurp" not in args
+    cache_path = _cache_path(endpoint, args) if conditional else None
+    cached = _read_cache(cache_path)
+    request_args = list(args)
+    if cached:
+        request_args += ["-H", "If-None-Match: " + cached["etag"]]
+    if conditional:
+        request_args.append("--include")
     for attempt in range(attempts):
+        limited = False
         try:
-            return subprocess.check_output(["gh", "api", endpoint, *args], timeout=40, stderr=subprocess.PIPE)
+            raw = subprocess.check_output(["gh", "api", endpoint, *request_args],
+                                          timeout=40, stderr=subprocess.PIPE)
+            _REQUEST_STATS["requests"] += 1
+            if conditional:
+                code, headers, body = _http_response(raw)
+                _record_budget(headers)
+                if code == 304 and cached:
+                    _REQUEST_STATS["not_modified"] += 1
+                    return cached["body"]
+                if code is not None:
+                    _write_cache(cache_path, headers.get("etag"), body)
+                    return body
+            return raw
         except subprocess.TimeoutExpired:
+            _REQUEST_STATS["requests"] += 1
             if attempt + 1 == attempts:
                 raise
         except subprocess.CalledProcessError as exc:
+            _REQUEST_STATS["requests"] += 1
             detail = exc.stderr or b""
             if isinstance(detail, str):
                 detail = detail.encode()
+            # A conditional read that is unchanged is a successful 304, not a
+            # failure; GitHub may surface it as a non-zero gh exit.
+            if (conditional and cached
+                    and (b"304" in detail or re.search(rb"not modified", detail, re.I))):
+                _REQUEST_STATS["not_modified"] += 1
+                return cached["body"]
             # Rate-limited reads are infrastructure failures, not review or
             # implementation failures: retry them with backoff. A plain 403
             # (permission denied) does not match and still fails immediately.
-            limited = bool(re.search(rb"rate limit", detail, re.I))
+            limited = bool(re.search(rb"rate limit|secondary rate|abuse detection",
+                                     detail, re.I))
             transient = limited or bool(re.search(
                 rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
                 rb"temporary failure", detail, re.I))
             if not transient or attempt + 1 == attempts:
+                if limited:
+                    _REQUEST_STATS["rate_limited"] += 1
+                    raise RateLimitError(
+                        "GitHub API rate limit exhausted; re-drive after the budget resets") from exc
                 raise
         # Rate-limited reads need a much longer pause than ordinary transient
         # errors; jitter avoids a synchronised retry burst.
         delay = (20 * (attempt + 1)) if limited else (2 ** attempt)
-        print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})", file=sys.stderr)
+        print(f"Retrying transient GitHub {method} failure (attempt {attempt + 2}/{attempts})",
+              file=sys.stderr)
         time.sleep(delay + random.uniform(0, 3))
     raise AssertionError("Unreachable retry state")
 

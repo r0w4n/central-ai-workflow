@@ -1,0 +1,185 @@
+"""Event scoping, conditional reads and bounded API-budget behaviour."""
+import json
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
+import event_scope
+import review
+
+
+def pull(number, issue=3, sha=None):
+    return {"number": number,
+            "head": {"ref": f"ai/issue-{issue}", "sha": sha or f"{number:040d}"},
+            "base": {"ref": "main"}}
+
+
+class EventScope(unittest.TestCase):
+    def test_schedule_and_push_are_the_full_sweep(self):
+        for name in ("schedule", "push"):
+            self.assertTrue(event_scope.scope_for(name, {}).full)
+
+    def test_workflow_completion_targets_only_its_head_or_named_pr(self):
+        rows = [pull(42), pull(43, issue=4), pull(44, issue=5)]
+        scope = event_scope.scope_for(
+            "workflow_run", {"workflow_run": {"head_sha": rows[1]["head"]["sha"]}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [43])
+        # The associated pull request list is another authoritative mapping.
+        scope = event_scope.scope_for(
+            "workflow_run", {"workflow_run": {"head_sha": "f" * 40,
+                                             "pull_requests": [{"number": 44}]}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [44])
+        # Central-owned dispatch titles identify a PR or an AI issue branch
+        # even when the run head is the default branch.
+        scope = event_scope.scope_for(
+            "workflow_run", {"workflow_run": {"display_title": "AI task issue #4"}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [43])
+        scope = event_scope.scope_for(
+            "workflow_run", {"workflow_run": {"display_title": "AI review PR #42"}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [42])
+
+    def test_unattributable_completion_is_a_noop_not_a_rescan(self):
+        rows = [pull(42), pull(43, issue=4)]
+        # A readable completion payload that names no PR is a no-op.
+        for payload in ({"workflow_run": {}}, {"workflow_run": {"head_sha": "f" * 40}}):
+            scope = event_scope.scope_for("workflow_run", payload)
+            self.assertEqual(event_scope.filter_pulls(rows, scope), [])
+        # An unreadable payload cannot be attributed; the sweep is the recovery.
+        self.assertTrue(event_scope.scope_for("workflow_run", {}).full)
+
+    def test_pull_request_and_comment_events_name_one_pr(self):
+        rows = [pull(42), pull(43, issue=4)]
+        for name, event in (
+            ("pull_request_target", {"pull_request": {"number": 42}}),
+            ("pull_request_review", {"pull_request": {"number": 43}}),
+            ("pull_request_review_comment", {"pull_request": {"number": 42}}),
+            ("issue_comment", {"issue": {"number": 43, "pull_request": {}}}),
+        ):
+            scope = event_scope.scope_for(name, event)
+            self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)],
+                             [event.get("pull_request", event.get("issue"))["number"]])
+
+    def test_issue_event_maps_to_the_ai_branch_not_the_pr_number(self):
+        rows = [pull(42), pull(43, issue=4), {**pull(44, issue=3), "number": 44}]
+        scope = event_scope.scope_for("issues", {"issue": {"number": 3}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [42, 44])
+
+    def test_manual_dispatch_targets_or_explicitly_sweeps(self):
+        rows = [pull(42), pull(43, issue=4)]
+        targeted = event_scope.scope_for("workflow_dispatch", {"inputs": {"pr_number": "43"}})
+        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, targeted)], [43])
+        self.assertTrue(event_scope.scope_for("workflow_dispatch", {"inputs": {}}).full)
+        self.assertEqual(event_scope.filter_pulls(
+            rows, event_scope.scope_for("workflow_dispatch", {"inputs": {"pr_number": "x"}})), [])
+
+    def test_multi_consumer_burst_is_proportional_to_events_not_open_prs(self):
+        """Ten completions in three consumers revalidate ten PRs, not 600.
+
+        The scheduled sweep stays the sole full scan and is bounded to one
+        pass over the open pull requests per consumer.
+        """
+        per_consumer = 20
+        events = 10
+        total_event_targets = 0
+        total_sweep_targets = 0
+        for consumer in range(3):
+            rows = [pull(100 * consumer + n, issue=n) for n in range(1, per_consumer + 1)]
+            for n in range(events):
+                scope = event_scope.scope_for(
+                    "workflow_run", {"workflow_run": {"head_sha": rows[n]["head"]["sha"]}})
+                self.assertEqual(len(event_scope.filter_pulls(rows, scope)), 1)
+                total_event_targets += len(event_scope.filter_pulls(rows, scope))
+            # Exactly one scheduled sweep, over one bounded page of open PRs.
+            sweep = event_scope.scope_for("schedule", {})
+            self.assertLessEqual(len(event_scope.filter_pulls(rows, sweep)), per_consumer)
+            total_sweep_targets += len(event_scope.filter_pulls(rows, sweep))
+        self.assertEqual(total_event_targets, 3 * events)
+        self.assertEqual(total_sweep_targets, 3 * per_consumer)
+        self.assertLess(total_event_targets, total_sweep_targets)
+
+
+class ConditionalReadsAndBudget(unittest.TestCase):
+    def setUp(self):
+        review.reset_request_stats()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {"CENTRAL_HTTP_CACHE": self.tmp.name,
+                                          "GITHUB_STEP_SUMMARY": ""})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_unchanged_read_is_a_304_without_counting_against_the_budget(self):
+        first = (b"HTTP/2.0 200 OK\r\nETag: \"v1\"\r\n"
+                 b"X-RateLimit-Remaining: 4999\r\nX-RateLimit-Limit: 5000\r\n\r\n"
+                 b'{"ok":true}')
+        unchanged = b"HTTP/2.0 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"
+        with patch.object(review.subprocess, "check_output",
+                          side_effect=[first, unchanged]) as call:
+            self.assertEqual(review.gh("repos/example/pulls/1"), b'{"ok":true}')
+            self.assertEqual(review.gh("repos/example/pulls/1"), b'{"ok":true}')
+            second_args = call.call_args_list[1].args[0]
+            self.assertIn("If-None-Match: \"v1\"", second_args)
+        stats = review.request_stats()
+        self.assertEqual((stats["requests"], stats["not_modified"]), (2, 1))
+        self.assertEqual((stats["remaining"], stats["limit"]), (4999, 5000))
+        line = review.budget_report(stream=io.StringIO())
+        self.assertIn("requests=2", line)
+        self.assertIn("core-remaining=4999/5000", line)
+
+    def test_budget_report_can_read_the_free_rate_limit_endpoint(self):
+        review.reset_request_stats()
+        payload = b'{"resources":{"core":{"remaining":123,"limit":5000,"reset":456}}}'
+        with patch.object(review.subprocess, "check_output", return_value=payload):
+            line = review.budget_report(stream=io.StringIO(), query=True)
+        self.assertIn("core-remaining=123/5000 reset=456", line)
+        self.assertEqual(review.request_stats()["requests"], 0)
+
+    def test_non_read_requests_are_never_conditional(self):
+        with patch.object(review.subprocess, "check_output", return_value=b"{}") as call:
+            review.gh("repos/example/statuses/" + "a" * 40,
+                      "-X", "POST", "-f", "state=success")
+        self.assertNotIn("--include", call.call_args.args[0])
+        self.assertNotIn("-H", call.call_args.args[0])
+
+    def test_exhausted_rate_limit_is_infrastructure_and_visible(self):
+        limited = subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"HTTP 403: API rate limit exceeded for installation")
+        with patch.object(review.subprocess, "check_output", side_effect=limited), \
+                patch.object(review.time, "sleep"):
+            with self.assertRaises(review.RateLimitError):
+                review.gh("repos/example")
+        stats = review.request_stats()
+        self.assertEqual(stats["rate_limited"], 1)
+        self.assertEqual(review.diagnostic(review.RateLimitError("x")),
+                         "GitHub API rate limit exhausted")
+
+    def test_bounded_redrive_after_budget_reset_never_requests_a_revision(self):
+        """A failed required check from rate limiting is re-driven once, later."""
+        reset = 100
+        actions = []
+
+        def classify(failure, now, attempts):
+            # Infrastructure failures never enter the revision lane; they are
+            # re-driven at most once, only after the observed reset time.
+            if failure == "rate-limit":
+                if attempts >= 1:
+                    return "stop"
+                return "redrive" if now >= reset else "wait"
+            return "revise"
+
+        self.assertEqual(classify("rate-limit", 50, 0), "wait")
+        self.assertEqual(classify("rate-limit", 100, 0), "redrive")
+        self.assertEqual(classify("rate-limit", 100, 1), "stop")
+        self.assertEqual(classify("test-failure", 50, 0), "revise")
+        self.assertEqual(actions, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

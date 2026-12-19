@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import assessments
+import event_scope
 import issue_reference
 import merge
 import review
@@ -181,21 +182,14 @@ def one(p):
 def discover():
     rows = [p for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
             for p in page]
-    event_name = os.environ.get("GITHUB_EVENT_NAME")
-    event = {}
-    if event_name in ("issues", "issue_comment", "pull_request_target",
-                      "pull_request_review", "pull_request_review_comment"):
-        with open(os.environ["GITHUB_EVENT_PATH"]) as source:
-            event = json.load(source)
-    issue_number = event.get("issue", {}).get("number") if event_name in ("issues", "issue_comment") else None
-    pr_number = (event.get("pull_request") or {}).get("number") or (
-        issue_number if event_name == "issue_comment" and event.get("issue", {}).get("pull_request") else None)
-    if event_name in ("issues", "issue_comment") and not pr_number:
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    event = event_scope.load_event()
+    issue_number = (event.get("issue") or {}).get("number") if event_name in ("issues", "issue_comment") else None
+    if event_name in ("issues", "issue_comment"):
         review.require(type(issue_number) is int and issue_number > 0, "Missing changed issue number")
-    numbers = [p["number"] for p in rows if candidate(p)
-                and (pr_number is None or p["number"] == pr_number)
-                and (event_name not in ("issues", "issue_comment") or pr_number is not None
-                     or p["head"]["ref"] == f"ai/issue-{issue_number}")]
+    scope = event_scope.scope_for(event_name, event)
+    numbers = [p["number"] for p in event_scope.filter_pulls(rows, scope) if candidate(p)]
+    print(f"Status publication discovery: {scope.describe()}; {len(numbers)} pull request(s)")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
 
@@ -206,3 +200,5 @@ if __name__ == "__main__":
     except (ValueError, KeyError, TypeError, OSError) as exc:
         print("Status publication failed:", review.diagnostic(exc), file=sys.stderr)
         sys.exit(1)
+    finally:
+        review.budget_report(query=True)

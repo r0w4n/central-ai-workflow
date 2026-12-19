@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 
+import event_scope
 import review
 from recovery_policy import REVIEW_READY, assessment_state, pending_handover, trusted
 
@@ -20,7 +21,11 @@ def candidates():
     base = os.environ["APPROVED_BASE"]
     author = os.environ["AUTOMATION_PR_AUTHOR"]
     from recovery_policy import eligible
+    scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
+                                  event_scope.load_event())
     rows = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    rows = event_scope.filter_pulls(rows, scope)
+    print(f"Handover discovery: {scope.describe()}; {len(rows)} candidate pull request(s)")
     found = []
     merge = []
     for p in rows:
@@ -195,4 +200,7 @@ def handover():
 
 
 if __name__ == "__main__":
-    {"discover": candidates, "recover": recover, "handover": handover}[sys.argv[1] if len(sys.argv) > 1 else "handover"]()
+    try:
+        {"discover": candidates, "recover": recover, "handover": handover}[sys.argv[1] if len(sys.argv) > 1 else "handover"]()
+    finally:
+        review.budget_report(query=True)

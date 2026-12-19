@@ -588,3 +588,5 @@ if __name__ == "__main__":
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         print("AI-policy shadow check failed:", review.diagnostic(exc), file=sys.stderr)
         sys.exit(1)
+    finally:
+        review.budget_report(query=True)
