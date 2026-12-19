@@ -70,10 +70,9 @@ default-branch push and an explicit manual sweep scan every open pull request,
 so a burst of completions costs one revalidation per event instead of one per
 open pull request per event. The payload is still only a wake-up hint: each
 target re-reads live state under its branch lock. `auto_merge.py discover`
-exposes the same event-scoped arming targets; the inline auto-merge listing in
-`reconcile-review.yml` is a protected workflow path, so switching that call
-site is an owner-authorised maintenance proposal (#319/#237) rather than an
-ordinary task change.
+exposes the same event-scoped arming targets and is the only auto-merge
+discovery used by `reconcile-review.yml`; the schedule, a default-branch push
+and an explicit manual sweep remain the full scans.
 
 Reads use the repository's own `GITHUB_TOKEN`; the shared installation token
 is retained for publication, arming and label paths that must trigger

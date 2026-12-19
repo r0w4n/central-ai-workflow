@@ -638,6 +638,12 @@ class ReconcilerWiringTests(unittest.TestCase):
         discover = job_block(self.reusable, "discover_auto_merge")
         self.assertIn("if: inputs.reconcile_reviews", discover)
         self.assertNotIn("native_auto_merge", discover)
+        # Workflow-level discovery is event-scoped like the script paths: the
+        # trusted script resolves the trigger's pull requests, and no inline
+        # open-PR listing can fan out the arming matrix again.
+        self.assertIn("auto_merge.py discover", discover)
+        self.assertIn("job.workflow_sha", discover)
+        self.assertNotIn("gh pr list", discover)
 
     def test_no_workflow_example_or_doc_declares_the_removed_switch(self):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"),
@@ -682,6 +688,7 @@ class DiscoveryTests(unittest.TestCase):
         self.output = Path(self.tmp.name) / "output"
         self.event = Path(self.tmp.name) / "event.json"
         env = patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output),
+                                     "GITHUB_REPOSITORY": "owner/example",
                                      "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]"})
         env.start()
         self.addCleanup(env.stop)

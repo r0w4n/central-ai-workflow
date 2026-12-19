@@ -408,16 +408,22 @@ jobs:
     outputs:
       prs: ${{ steps.discover.outputs.prs }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
       - id: discover
-        name: Discover open AI pull requests
+        name: Discover event-scoped AI pull requests
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
-          value="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --limit 100 \
-            --json number,headRefName \
-            --jq '[.[] | select(.headRefName | test("^ai/issue-[0-9]+$")) | .number]')"
-          echo "prs=${value}" >>"${GITHUB_OUTPUT}"
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/auto_merge.py discover
   reconcile_auto_merge:
     needs: discover_auto_merge
     if: needs.discover_auto_merge.outputs.prs != '' && needs.discover_auto_merge.outputs.prs != '[]'
