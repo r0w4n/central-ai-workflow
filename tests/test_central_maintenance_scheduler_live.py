@@ -128,6 +128,21 @@ def claim_comment(issue, created=NOW - timedelta(hours=1), claim_id=None):
             "body": scheduler.admission.render(payload)}
 
 
+class FailFirstDispatchRunner(FakeRunner):
+    """Fail the first workflow dispatch, then behave normally."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failed = False
+
+    def __call__(self, args, input_text=None):
+        if args[0] == "workflow" and not self.failed:
+            self.failed = True
+            self.calls.append((list(args), input_text))
+            raise RuntimeError("HTTP 403: rate limit exceeded")
+        return super().__call__(args, input_text)
+
+
 class Scheduler(unittest.TestCase):
     def test_collect_maps_branches_prs_claims_and_attempts(self):
         runner = FakeRunner([node(1), node(2)], branches=[{"name": "ai/issue-1"}],
@@ -188,6 +203,26 @@ class Scheduler(unittest.TestCase):
         self.assertFalse(any(
             args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
             for args, _ in second.calls))
+
+    def test_failed_admission_does_not_abandon_the_remaining_free_slots(self):
+        urgent = node(7, "[P0] urgent")
+        urgent["createdAt"] = "2026-11-01T00:00:00Z"
+        later = node(3, "[P0] later")
+        runner = FailFirstDispatchRunner([urgent, later])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner, max_concurrent_admissions=2)
+        # Priority order, not issue-number order: #7 precedes #3.
+        self.assertEqual(decision["selected"], [7, 3])
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 2)
+        self.assertIn("issue_number=7", dispatches[0])
+        self.assertIn("issue_number=3", dispatches[1])
+        self.assertEqual([entry["number"] for entry in decision["admission_errors"]],
+                         [7])
+        states_by_number = {item["number"]: item["state"]
+                            for item in decision["items"]}
+        self.assertEqual(states_by_number[7], "admission-failed")
+        self.assertEqual(states_by_number[3], "selected")
 
     def test_dead_dispatch_releases_its_slot_and_refills_it_in_the_same_sweep(self):
         dead = node(1, "[P1] dead obligation")

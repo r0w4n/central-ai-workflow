@@ -449,9 +449,34 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
-        for number in sorted(decision["selected"]):
-            admit(by_number[number], repository, now, run_id, run_url,
-                  ttl_minutes, runner, delivery_ref)
+        items_by_number = {item["number"]: item for item in decision["items"]}
+        # Admit in decision order (severity, then class and age), never in issue
+        # number order: the selected list is already the priority queue. One
+        # failed admission must not abandon the remaining free slots, so record
+        # it visibly and keep filling the queue.
+        failures, admitted = [], 0
+        for number in decision["selected"]:
+            try:
+                admit(by_number[number], repository, now, run_id, run_url,
+                      ttl_minutes, runner, delivery_ref)
+                admitted += 1
+            except (RuntimeError, ValueError, KeyError, OSError,
+                    subprocess.CalledProcessError) as exc:
+                detail = _error_detail(exc)[:300] or type(exc).__name__
+                print(f"::warning::Admission for #{number} failed: {detail}",
+                      file=sys.stderr)
+                decision.setdefault("admission_errors", []).append(
+                    {"number": number, "error": detail})
+                item = items_by_number.get(number)
+                if item is not None:
+                    item["state"] = "admission-failed"
+                    item["reason"] = f"admission failed: {detail}"
+                failures.append(exc)
+        # A sweep that admitted nothing has made no progress: keep the original
+        # failure semantics. A partial sweep returns its decision with the
+        # per-item failures recorded so the next sweep can retry the free slot.
+        if failures and not admitted:
+            raise failures[0]
     return decision
 
 

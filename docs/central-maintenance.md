@@ -193,9 +193,11 @@ without a second enablement gate; a manual dispatch defaults to a dry run.
 An assignee is an explicit owner hold: the scheduler never starts work on an
 assigned issue. Attempts are counted per issue snapshot, so editing the issue
 resets the budget while reusing the same unchanged snapshot cannot retry
-forever. A failed dispatch retains its claim and fails the run visibly: a lost
-response could mean GitHub accepted the dispatch. The scheduler reconciles it
-rather than deleting the attempt or replaying the write.
+forever. A failed dispatch retains its claim and is reported visibly: a lost
+response could mean GitHub accepted the dispatch. A sweep that admitted nothing
+still fails; when another selected item was admitted, the scheduler records the
+per-item failure, continues filling the remaining slots and lets the next sweep
+reconcile the claim. It never deletes the attempt or replays the write.
 
 The task caller includes the exact issue and admission comment ID in the
 native workflow run title. On each sweep, the scheduler reads the bounded task
