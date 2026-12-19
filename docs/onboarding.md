@@ -119,8 +119,10 @@ the `central-ai/ai-policy` context when the consumer's ruleset requires it (the
 reconciliation caller remains the missed-event sweep). Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
 is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is
 the separately scheduled heartbeat observer (it opens one alert issue), and
-`examples/delivery-watchdog-recovery.yml` is the owner-dispatched bounded
-recovery pass. See [delivery-liveness.md](delivery-liveness.md).
+`examples/delivery-watchdog-recovery.yml` is the scheduled (hourly) bounded
+recovery pass, also available on owner dispatch. Installing and scheduling the
+caller is the opt-in; there is no `drive` switch. See
+[delivery-liveness.md](delivery-liveness.md).
 
 ```sh
 base=https://raw.githubusercontent.com/r0w4n/central-ai-workflow/main/examples
@@ -199,7 +201,7 @@ required checks before they have ever run, the bootstrap PR cannot merge.
 
 | Setting | Recommended | Effect |
 | --- | --- | --- |
-| Allow auto-merge | Enabled for the capability, **auto_merge input remains false** | Lets GitHub own native auto-merge; Central's gate still decides eligibility |
+| Allow auto-merge | Enabled for the capability; there is no workflow switch | Lets GitHub own native auto-merge; Central's gate still decides eligibility from the exact head, policy, review, holds and acceptance |
 | Automatically delete head branches | Enabled | Native cleanup after merge |
 | Allow squash merging | Enabled | The trusted merge gate uses a squash merge |
 | Allow merge commits | Consumer choice | Branch synchronisation creates normal merge commits on PR branches, not on main |

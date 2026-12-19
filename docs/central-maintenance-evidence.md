@@ -104,6 +104,8 @@ hosted operational criteria are tracked separately rather than being declared
 complete: #341 #371 #375 #377 #379 #404 #406. Stage 6 (#363) requires the owner's
 `ACK-B`/`ACK-C` cutover acknowledgements on #357.
 
-The advisory `central-ai/ai-policy` shadow context is now published hosted on
-pull-request heads (verified on #304's head) after its publisher was wired behind
-an opt-in; it is not a required check.
+The `central-ai/ai-policy` context is published hosted on pull-request heads
+(verified on #304's head). It is required in Central and in `r0w4n/Rudiment`,
+source-restricted to GitHub Actions (integration 15368); `r0w4n/drum-converter`
+publishes it but its ruleset still needs the owner step. There is no publisher
+opt-in switch: installing the caller is the opt-in.

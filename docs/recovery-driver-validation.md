@@ -4,10 +4,10 @@ Slice 5 of [#466](https://github.com/r0w4n/central-ai-workflow/issues/466)
 proves the recovery driver on the real stuck set across Central, Rudiment and
 drum-converter. This document is the evidence plan and readiness record.
 
-**No hosted result is claimed.** The driver runs in the sweep only after this
-change is deployed to Central `main`, and a consumer must first be able to reach
-an unattended terminal outcome. Every row below stays `not-run` until it has
-exact run ids, head/base SHAs and before/after state.
+**No hosted result is claimed.** The driver runs in Central's hourly sweep, and
+a consumer must first install its recovery caller and be able to reach an
+unattended terminal outcome. Every row below stays `not-run` until it has exact
+run ids, head/base SHAs and before/after state.
 
 ## Candidate binding
 
@@ -23,28 +23,33 @@ revision). Review, handover and completion are reported to the sweep's own
 reconcile handlers without consuming an episode; a genuine escalation is
 recorded once with the named owner decision.
 
-## Readiness survey (2026-12-18, read-only)
+## Readiness survey (2026-12-18, read-only; consumer wiring rechecked for #497)
 
 | Repository | Central pin | `central-ai/ai-policy` required | Policy publisher enabled | Native auto-merge enabled (repository) | Required checks defined | Armer / driver wiring |
 | --- | --- | --- | --- | --- | --- | --- |
-| `r0w4n/Rudiment` | all AI callers `@main` | no | no (publisher PR #471 opened after this survey) | yes | yes (5 native contexts) | `drive` not enabled |
-| `r0w4n/central-ai-workflow` | local callers, executes `job.workflow_sha` on `main` | yes (integration 15368) | yes (sweep + event caller) | yes | yes (3 native contexts) | armer and driver enabled by the sweep |
-| `r0w4n/drum-converter` | all AI callers `@main` | no | no | yes | yes (2 native contexts) | `drive` not enabled |
+| `r0w4n/Rudiment` | all AI callers `@main` | yes (integration 15368, owner 2026-12-18) | yes: event caller installed; recovery caller proposed in Rudiment #481 | yes | yes (5 native contexts) | no opt-in switch; scheduled recovery caller proposed in #481 |
+| `r0w4n/central-ai-workflow` | local callers, executes `job.workflow_sha` on `main` | yes (integration 15368) | yes (sweep + event caller) | yes | yes (3 native contexts) | armer and driver run in the hourly sweep |
+| `r0w4n/drum-converter` | all AI callers `@main` | no: owner ruleset step still pending | yes: event caller #135 merged; recovery caller proposed in drum-converter #137 | yes | yes (2 native contexts) | no opt-in switch; scheduled recovery caller proposed in #137 |
+
+Neither consumer passes a repository variable or an opt-in input: after #495
+and #496 the armer and recovery driver have no workflow switch, and installing
+the callers is the opt-in.
 
 Gaps that prevent an unattended terminal outcome in the two consumers:
 
-1. no `central-ai/ai-policy` publisher is enabled, so the armer refuses on a
-   missing policy context even though the arming pass runs with the caller
-   (#495 removed the workflow switch; no cutover variable is required, #484);
-2. neither ruleset requires the AI-policy context;
-3. the recovery driver is itself opt-in (`drive: true`): a consumer's recovery
-   caller that does not enable it runs no driver downstream, regardless of the
-   other rows.
+1. `r0w4n/drum-converter`'s ruleset does not yet require `central-ai/ai-policy`
+   (owner-only ruleset step) and still requires the Central review context;
+2. the recovery/reconciliation caller pull requests (Rudiment #481,
+   drum-converter #137) are not merged, so the scheduled recovery pass is not
+   installed in either consumer yet;
+3. no hosted proof exists for either consumer, so no terminal outcome is
+   claimed.
 
-These are recorded, not changed by this slice: consumer settings are owner
-decisions. Until they are resolved (or accepted as limitations), hosted
-recovery in Rudiment and drum-converter can reach a review, revision or
-remediation transition but not an unattended merge.
+These are recorded, not changed by this slice: consumer settings and pull
+requests are owner decisions and live outside this repository. Until they are
+resolved (or accepted as limitations), hosted recovery in Rudiment and
+drum-converter can reach a review, revision or remediation transition but not an
+unattended merge.
 
 ## Fixtures and current state
 
