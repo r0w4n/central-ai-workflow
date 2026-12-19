@@ -189,34 +189,6 @@ def base_contains(reviewed_base, current_base):
     return row.get("status") in ("ahead", "identical")
 
 
-def superseded(p, comments, record):
-    """True when a newer trusted review or handover invalidates this pass.
-
-    Mirrors the direct merge gate: a later owner review request, a later
-    independent review claim (including one that requested changes) or a later
-    chain-status handover that is not a pass for this head supersedes the
-    verdict. Comment IDs order publication durably.
-    """
-    anchor = record.get("comment") or int(record["claim"])
-    for c in comments:
-        if type(c.get("id")) is not int or c["id"] <= anchor:
-            continue
-        user = c.get("user") or {}
-        body = c.get("body") or ""
-        if (user.get("login") == review.OWNER and user.get("type") == "User"
-                and body.strip().startswith("/ai review")):
-            return True
-        if not trusted(c, p):
-            continue
-        if body.startswith("<!-- central-ai-advisory-review comment="):
-            return True
-        first_line = body.split("\n", 1)[0]
-        if re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", first_line):
-            # A newer passing handover for this head would already be records[0].
-            return True
-    return False
-
-
 def review_pass(p, comments, issue):
     """Head-bound review validity, tolerant of additive base advancement."""
     endpoint = f"https://api.github.com/{review.repo()}/issues/{p['number']}"
@@ -228,8 +200,10 @@ def review_pass(p, comments, issue):
     record = records[0]
     if not base_contains(record["base"], p["base"]["sha"]):
         return "pending", "Reviewed base is not contained in the current base", record
-    if (superseded(p, comments, record)
-            or review.review_superseded(p, comments, record["request"], record["claim"])
+    # One shared supersession predicate for the armer, the merge gate and this
+    # required policy: owner feedback, newer claims and newer non-passing
+    # handovers all revoke the pass.
+    if (review.review_superseded(p, comments, record["request"], record["claim"])
             or remediation_active(comments, p)):
         return "pending", "A newer independent review or handover superseded this pass", record
     if arm_policy_escalation(comments, p, record):
@@ -248,15 +222,7 @@ def review_pass(p, comments, issue):
 
 def human_veto(p):
     """Outstanding human change request, matching the direct merge gate."""
-    rows = [r for page in review.pages(f"{review.repo()}/pulls/{p['number']}/reviews?per_page=100")
-            for r in page]
-    latest = {}
-    for row in sorted(rows, key=lambda r: r.get("id") or 0):
-        user = row.get("user") or {}
-        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED",
-                                                              "DISMISSED"):
-            latest[user.get("login")] = row["state"]
-    return "CHANGES_REQUESTED" in latest.values()
+    return review.human_review_decision(p) == "CHANGES_REQUESTED"
 
 
 def holds(p, issue):

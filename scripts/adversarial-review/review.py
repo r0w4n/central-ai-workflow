@@ -14,7 +14,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
-                             checkpoint_recovered, remediation_active, trusted)
+                             checkpoint_recovered, remediation_active, trusted,
+                             HANDOVER_PENDING)
 import assessments
 import issue_contract
 
@@ -30,6 +31,29 @@ def trusted_issue_author(login):
     return (login or "").lower() in {
         OWNER, (os.environ.get("AUTOMATION_PR_AUTHOR") or "").lower(),
         "github-actions[bot]"}
+
+
+def human_review_decision(p):
+    """Latest native review state per human reviewer.
+
+    One predicate for every gate: a still-outstanding changes-requested review
+    is a veto, a later approval or dismissal by the same reviewer replaces it,
+    and bot reviews are context rather than owner authority. GitHub enforces
+    the same native review decision at merge time.
+    """
+    rows = [r for page in pages(f"{repo()}/pulls/{p['number']}/reviews?per_page=100")
+            for r in page]
+    latest = {}
+    for row in sorted(rows, key=lambda r: r.get("id") or 0):
+        user = row.get("user") or {}
+        if user.get("type") == "User" and row.get("state") in (
+                "APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[user.get("login")] = row["state"]
+    if "CHANGES_REQUESTED" in latest.values():
+        return "CHANGES_REQUESTED"
+    return "APPROVED" if latest else "none"
+
+
 SHA = re.compile(r"[0-9a-f]{40}")
 # A subjective or ambiguous criterion has a valid structured outcome that is
 # neither a pass nor a coding instruction: one exact owner question.
@@ -778,6 +802,23 @@ def review_superseded(p, comments, request_id, claim_id="", run_id=None):
     """
     request = int(request_id) if str(request_id).isdigit() else 0
     claim = int(claim_id) if str(claim_id).isdigit() else request
+
+    def own_status(c):
+        """The status that published this exact record, if it exists."""
+        body = c.get("body") or ""
+        lines = body.splitlines()
+        return (trusted(c, p) and lines
+                and re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", lines[0])
+                and any((match := HANDOVER_PENDING.fullmatch(line))
+                        and match[1] == p["head"]["sha"]
+                        and match[3] == str(request) and match[4] == str(claim)
+                        for line in lines[1:]))
+
+    # Statuses published before this record's own handover are history, not
+    # supersession: a failed attempt retried to a pass must not poison it.
+    status_anchor = max([claim] + [c["id"] for c in comments
+                                   if type(c.get("id")) is int and c["id"] > claim
+                                   and own_status(c)])
     for c in comments:
         cid = c.get("id")
         if type(cid) is not int:
@@ -793,6 +834,9 @@ def review_superseded(p, comments, request_id, claim_id="", run_id=None):
         if re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=(?:accepted|checkpoint-pending-ci|published-pending-reconciliation) run=[1-9][0-9]* -->", first):
             return True
         if claim and cid > claim and first.startswith("<!-- central-ai-advisory-review comment="):
+            return True
+        if cid > status_anchor and re.fullmatch(
+                r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", first):
             return True
         if request and cid > request:
             match = re.fullmatch(r"<!-- central-ai-chain-review run=([1-9][0-9]*) attempt=[1-9][0-9]* round=[1-3] head=[0-9a-f]{40} base=[0-9a-f]{40} -->", first)

@@ -242,17 +242,10 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
                 for c in page]
     require(any(c.get("id") == int(claim) and policy.trusted_claim(c, request)
                 for c in comments), "Final review claim is absent from PR discussion")
-    for comment in comments:
-        if type(comment.get("id")) is not int or comment["id"] <= int(claim):
-            continue
-        user = comment.get("user") or {}
-        owner_command = (user.get("login") == policy.OWNER and user.get("type") == "User"
-                         and (comment.get("body") or "").strip().startswith("/ai review"))
-        newer_claim = (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-                       and (comment.get("body") or "").startswith(
-                           "<!-- central-ai-advisory-review comment="))
-        if owner_command or newer_claim:
-            raise MergeDeclined("stale", "A newer independent review superseded this verdict")
+    # Same shared predicate as the armer and required policy: owner feedback,
+    # a newer claim or a newer non-passing handover supersedes this verdict.
+    if policy.review_superseded(p, comments, request, claim):
+        raise MergeDeclined("stale", "A newer independent review superseded this verdict")
     record = {"claim": claim, "head": sha, "base": base, "digest": digest}
     state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"))
     if state == "stale-policy":
@@ -263,14 +256,7 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
 def human_veto(p):
     if policy.owner_draft_hold(p):
         raise MergeDeclined("draft", "Owner draft hold remains in place")
-    rows = [r for page in policy.pages(f"{policy.repo()}/pulls/{p['number']}/reviews?per_page=100")
-            for r in page]
-    latest = {}
-    for row in sorted(rows, key=lambda r: r["id"]):
-        user = row.get("user") or {}
-        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            latest[user["login"]] = row["state"]
-    if "CHANGES_REQUESTED" in latest.values():
+    if policy.human_review_decision(p) == "CHANGES_REQUESTED":
         raise MergeDeclined("human-veto", "Outstanding human change request")
 
 
