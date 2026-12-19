@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 MARKER = re.compile(
     r"<!-- central-ai-admission v=1 issue=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
+RELEASE = re.compile(r"<!-- central-ai-admission-released claim=([1-9][0-9]*) -->")
 PAYLOAD = re.compile(r"<!-- payload=([A-Za-z0-9+/=]+) -->")
 TRUSTED_AUTHOR = "github-actions[bot]"
 MAX_PAYLOAD = 10_000
@@ -150,8 +151,24 @@ def decode(comment, repository, number, expected_id=None):
     return payload
 
 
-def verify(issue, comment, repository, now, expected_id=None):
+def released_ids(comments, repository, number):
+    """Trusted, immutable receipts revoke the corresponding claim, not its history."""
+    return {
+        int(match[1]) for comment in comments
+        if (comment.get("user") or {}).get("login") == TRUSTED_AUTHOR
+        and (comment.get("user") or {}).get("type") == "Bot"
+        and comment.get("issue_url") == f"https://api.github.com/{issue_path(repository, number)}"
+        and comment.get("created_at")
+        and comment["created_at"] == comment.get("updated_at")
+        and (match := RELEASE.fullmatch((comment.get("body") or "").split("\n", 1)[0]))
+    }
+
+
+def verify(issue, comment, repository, now, expected_id=None, comments=()):
+
     payload = decode(comment, repository, issue.get("number"), expected_id)
+    require(comment["id"] not in released_ids(comments, repository, issue["number"]),
+            "Admission was released")
     require(issue.get("state") == "open", "Issue is not open")
     require("ai-task" in issue_snapshot(issue)["labels"],
             "Issue no longer has the ai-task label")
@@ -165,6 +182,7 @@ def verify(issue, comment, repository, now, expected_id=None):
 
 def claim_list(comments, repository, number, now):
     claims = []
+    released = released_ids(comments, repository, number)
     for comment in comments:
         try:
             payload = decode(comment, repository, number)
@@ -176,7 +194,8 @@ def claim_list(comments, repository, number, now):
             "created_at": payload["created_at"],
             "expires_at": payload["expires_at"],
             "snapshot_sha256": payload["snapshot_sha256"],
-            "active": parse_time(payload["expires_at"]) > now,
+            "released": comment["id"] in released,
+            "active": comment["id"] not in released and parse_time(payload["expires_at"]) > now,
         })
     return sorted(claims, key=lambda item: (item["created_at"], item["id"]))
 
@@ -209,6 +228,7 @@ def main(argv=None):
     verify_command = commands.add_parser("verify")
     verify_command.add_argument("--issue", required=True)
     verify_command.add_argument("--comment", required=True)
+    verify_command.add_argument("--comments", help="Live issue comments, including release receipts")
     verify_command.add_argument("--repository", required=True)
     verify_command.add_argument("--now")
     verify_command.add_argument("--comment-id", type=int)
@@ -234,7 +254,8 @@ def main(argv=None):
             issue = load(args.issue)
             try:
                 payload = verify(issue, load(args.comment), args.repository,
-                                 now_or_default(args.now), args.comment_id)
+                                 now_or_default(args.now), args.comment_id,
+                                 load(args.comments) if args.comments else ())
             except ValueError as exc:
                 print(f"admitted=false reason={exc}")
                 return 1

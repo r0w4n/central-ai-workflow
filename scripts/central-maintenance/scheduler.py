@@ -4,11 +4,12 @@
 The scheduler runs from protected Central ``main``. It reads authoritative
 GitHub state, delegates ordering to the pure policy in ``schedule.py`` and, only
 with ``--apply``, posts one admission claim and dispatches the self-hosted task
-workflow for the selected issue. Every write is bounded to one issue per run;
-the task workflow revalidates the live issue and the exact claim.
+workflow for the selected issue. Admission is bounded to one issue per run;
+terminal grants are reconciled before selection, and the task workflow
+revalidates the live issue and exact claim.
 
 No state is kept locally. Deduplication uses the existing AI branch/open pull
-request, the unexpired admission claim and a bounded attempt count for the
+request, the unreleased admission claim and a bounded attempt count for the
 current issue snapshot.
 """
 import argparse
@@ -29,6 +30,7 @@ import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
 MAX_PAGES = 5
+RUN_VISIBILITY_GRACE = timedelta(minutes=10)
 MAX_CONCURRENT_VARIABLE = "CENTRAL_MAX_CONCURRENT_ADMISSIONS"
 OWNER = os.environ.get("AUTHORISED_USER", "r0w4n")
 TRUSTED_EVIDENCE_AUTHOR = "github-actions[bot]"
@@ -64,11 +66,9 @@ query($owner: String!, $name: String!, $cursor: String) {
 
 
 def gh(args, input_text=None, attempts=4):
-    """Read-only GitHub call with bounded retry.
-
-    Every call in this module is a read, so a transient API or rate-limit
-    failure is retried with backoff and never reported as a scheduling defect.
-    """
+    """Retry reads, never replay a write after an ambiguous response."""
+    if args[0] == "workflow" or "--method" in args:
+        attempts = 1
     for attempt in range(1, attempts + 1):
         result = subprocess.run(["gh", *args], text=True, input=input_text,
                                 capture_output=True)
@@ -245,10 +245,82 @@ def concurrent_limit(repository, runner=gh, environ=None):
     return limit, source
 
 
+def task_runs(repository, runner):
+    """One bounded Actions read; unknown coverage cannot prove a dead claim."""
+    try:
+        page = gh_json(["api", f"repos/{repository}/actions/workflows/"
+                        f"{TASK_WORKFLOW}/runs?event=workflow_dispatch&per_page=100"],
+                       runner=runner)
+        return page["workflow_runs"], page["total_count"]
+    except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError,
+            TypeError, KeyError) as exc:
+        print(f"::warning::Task run evidence unavailable: {_error_detail(exc)[:200]}",
+              file=sys.stderr)
+        return None
+
+
+def claim_outcome(claim, number, now, run_index):
+    """Return (active, release reason). Only terminal or covered absent work releases.
+
+    A claim ID in the trusted caller's display title identifies the exact
+    dispatch. Older generic titles cannot identify a claim, so require a
+    complete time window and no potentially matching live run, after a short
+    visibility grace. A live exact run holds its slot even past the grant TTL.
+    """
+    if claim["released"] or run_index is None:
+        return claim["active"], None
+    runs, total = run_index
+    created = admission.parse_time(claim["created_at"])
+    title = f"AI task issue #{number} claim {claim['id']}"
+    try:
+        candidates = [r for r in runs
+                      if admission.parse_time(r["created_at"]) >= created]
+        exact = [r for r in candidates if r.get("display_title") == title]
+        if exact:
+            if any(r.get("status") != "completed" for r in exact):
+                return True, None
+            # A rerun uses the same run ID; all observed matches must be terminal.
+            latest = max(exact, key=lambda r: admission.parse_time(r["updated_at"]))
+            return False, (f"task run {latest['id']} completed "
+                           f"({latest.get('conclusion') or 'no conclusion'}) without an open PR")
+        # Legacy dispatches had the generic title. Never attribute somebody
+        # else's run to this claim. Only prove quiescence over the whole window.
+        covered = total <= len(runs) or any(
+            admission.parse_time(r["created_at"]) <= created for r in runs)
+        if not covered or now - created < RUN_VISIBILITY_GRACE:
+            return claim["active"], None
+        generic = [r for r in candidates if r.get("display_title") == "Central AI task"]
+        if any(r.get("status") != "completed" for r in generic):
+            return True, None
+        if generic or not claim["active"]:
+            return False, "no live matching task dispatch or open PR in the observed claim window"
+    except (ValueError, TypeError, KeyError):
+        pass
+    return claim["active"], None
+
+
+def release_body(claim, reason, branch_exists, exhausted):
+    lines = [f"<!-- central-ai-admission-released claim={claim['id']} -->",
+             "### Central admission released",
+             f"Claim {claim['id']}: {reason}. This claim no longer occupies an admission slot."]
+    if branch_exists:
+        lines.append("Owner attention required: an AI branch remains without an open PR. "
+                     "Inspect and preserve any work, then resolve the stale branch "
+                     "before requesting a new attempt.")
+    elif exhausted:
+        lines.append("Owner attention required: the bounded admission budget is exhausted. "
+                     "Inspect the failed task runs, then amend the issue or explicitly "
+                     "retry after resolving the blocker.")
+    else:
+        lines.append("The scheduler may retry within the remaining admission budget.")
+    return "\n\n".join(lines)
+
+
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
-            max_concurrent_source="default", owner=OWNER):
+            max_concurrent_source="default", owner=OWNER, apply=False):
     nodes = issue_nodes(repository, runner)
+    run_index = task_runs(repository, runner)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
     pull_requests = {entry["headRefName"]: entry for entry in
@@ -275,11 +347,31 @@ def collect(repository, now, runner=gh,
             f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
             runner)
         claims = admission.claim_list(comments, repository, node["number"], now)
-        snapshot = admission.snapshot_sha256(node)
+        snapshot = admission.snapshot_sha256({**node, "labels": node_labels})
         branch = f"ai/issue-{node['number']}"
         pull = pull_requests.get(branch)
         pull_labels = [label["name"] if isinstance(label, dict) else label
                        for label in (pull or {}).get("labels") or []]
+        attempts = sum(1 for claim in claims if claim["snapshot_sha256"] == snapshot)
+        # Read the task run index before the PR list: a terminal worker cannot
+        # be misclassified merely because it published between those reads.
+        if not pull:
+            for claim in claims:
+                # Keep historical expired claims for budgeting; only the latest
+                # or still-live grants need release receipts.
+                if claim is not claims[-1] and not claim["active"]:
+                    continue
+                active, reason = claim_outcome(claim, node["number"], now, run_index)
+                if reason and not claim["released"]:
+                    if apply:
+                        gh_json(["api", "--method", "POST",
+                                 f"repos/{repository}/issues/{node['number']}/comments",
+                                 "--input", "-"],
+                                input_text=json.dumps({"body": release_body(
+                                    claim, reason, claim is claims[-1] and branch in branches,
+                                    claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS)}), runner=runner)
+                    claim["released"] = True
+                claim["active"] = active
         entry = {
             "number": node["number"],
             "title": node["title"],
@@ -300,8 +392,8 @@ def collect(repository, now, runner=gh,
             "held": "ai-no-merge" in node_labels or "ai-no-merge" in pull_labels,
             "last_claim_at": claims[-1]["created_at"] if claims else None,
             "active_claim": any(claim["active"] for claim in claims),
-            "attempts": sum(1 for claim in claims
-                            if claim["snapshot_sha256"] == snapshot),
+            "attempts": attempts,
+            "dead_claim": bool(claims and claims[-1]["released"]),
         }
         entry["wip_active"] = schedule.wip_active(entry, now)
         issues.append(entry)
@@ -333,15 +425,13 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
          f"repos/{repository}/issues/{issue['number']}/comments", "--input", "-"],
         input_text=json.dumps({"body": admission.render(payload)}), runner=runner)
     comment_id = response["id"]
-    try:
-        runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
-                "--ref", delivery_ref, "-f", "task_mode=implementation",
-                "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
-                "-f", f"admission_comment_id={comment_id}"], None)
-    except Exception:
-        runner(["api", "--method", "DELETE",
-                f"repos/{repository}/issues/comments/{comment_id}"], None)
-        raise
+    # A failed response may follow a successful dispatch. Keep the grant and
+    # attempt history; reconciliation releases it only with terminal evidence
+    # or after expiry. Never delete the attempt or blindly replay the write.
+    runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
+            "--ref", delivery_ref, "-f", "task_mode=implementation",
+            "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
+            "-f", f"admission_comment_id={comment_id}"], None)
     return comment_id
 
 
@@ -352,7 +442,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
     backlog = collect(repository, now, runner, max_concurrent_admissions,
-                      max_concurrent_source, owner)
+                      max_concurrent_source, owner, apply=apply)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -386,7 +476,7 @@ def main(argv=None):
                        delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
                        max_concurrent_admissions=limit,
                        max_concurrent_source=source)
-    except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
+    except (subprocess.CalledProcessError, RuntimeError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)
         return 2

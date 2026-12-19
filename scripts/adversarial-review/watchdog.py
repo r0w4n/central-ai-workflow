@@ -785,7 +785,19 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             # The POST succeeded but no run is visible yet. This is a dispatch,
             # not a verified recovery; the next audit decides.
             return "dispatched-unverified"
-    return execute_recovery(recovery_plan(report), read_comments, write, dispatch, max_actions)
+    plan = recovery_plan(report)
+    # Central's own reconciliation sweep has a serialized, severity-ordered
+    # admission scheduler. Its issue intake must not mint independent claims
+    # here (including retries of a released/exhausted claim). Consumer sweeps
+    # without that scheduler and existing-PR continuations keep their routes.
+    if os.environ.get("WATCHDOG_WORKFLOW") == "central-ai-reconciliation.yml":
+        deferred = [{"obligation": row["obligation"], "action": row["action"],
+                     "repository": row["repository"], "number": row["number"],
+                     "result": "scheduler-owned"} for row in plan if row["kind"] == "issue"]
+        plan = [row for row in plan if row["kind"] != "issue"]
+    else:
+        deferred = []
+    return execute_recovery(plan, read_comments, write, dispatch, max_actions) + deferred
 
 
 DRIVER_MAX_ACTIONS = 3
@@ -923,7 +935,8 @@ def driver_budget(recovery_result, max_writes):
     One pass has one write budget: a pull request that already received a
     liveness action must not also receive a driver transition.
     """
-    rows = list(recovery_result or ())
+    rows = [row for row in recovery_result or ()
+            if row.get("result") != "scheduler-owned"]
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None}
     return max(int(max_writes) - len(rows), 0), acted

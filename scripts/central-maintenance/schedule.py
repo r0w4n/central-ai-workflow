@@ -90,7 +90,7 @@ def wip_active(issue, now, idle=WIP_IDLE):
     or an open AI pull request. It stays *active* - and therefore counts against
     the WIP limit - until it leaves the automated lifecycle:
 
-    - an unexpired claim is always active: automation is authorised right now;
+    - an unreleased claim or observed live task is active;
     - an explicit owner hold parks it: ``ai-no-merge`` on the issue or its pull
       request, or an assignee on the issue;
     - a ready (non-draft) pull request stays active until it merges or closes;
@@ -100,7 +100,7 @@ def wip_active(issue, now, idle=WIP_IDLE):
       reflects real work (revision pushes, review comments) rather than sync
       noise. An idle draft is presumed parked awaiting owner disposition;
     - a branch without a pull request is active only while its latest
-      admission is within ``idle``.
+      admission is within ``idle`` and has not been released.
 
     The idle lease is deliberate: parked or escalated drafts must not block
     every later admission forever, and the owner can always park an item
@@ -123,7 +123,7 @@ def wip_active(issue, now, idle=WIP_IDLE):
     if issue.get("open_pr"):
         return not issue.get("open_pr_draft") or fresh
     if issue.get("branch_exists"):
-        return fresh
+        return fresh and not issue.get("dead_claim")
     return False
 
 
@@ -177,10 +177,12 @@ def assess(issue, max_attempts):
         return "assigned", "assigned to " + ", ".join(assignees)
     if issue["open_pr"]:
         return "in-progress", f"open AI pull request #{issue['open_pr']}"
-    if issue["branch_exists"]:
-        return "in-progress", "AI branch already exists"
     if issue["active_claim"]:
         return "in-progress", "active admission claim"
+    if issue["branch_exists"]:
+        if issue.get("dead_claim"):
+            return "exhausted", "dead admission left an AI branch without a PR; owner attention required"
+        return "in-progress", "AI branch already exists"
     if issue["attempts"] >= max_attempts:
         return "exhausted", f"{issue['attempts']} admission attempts without progress"
     if open_blockers:

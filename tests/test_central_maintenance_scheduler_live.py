@@ -56,9 +56,11 @@ def evidence_issue(created="2026-12-14T11:30:00Z"):
 class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
                  dispatch_error=False, always_more=False, runs=None,
-                 pulls_state="open"):
+                 pulls_state="open", task_runs=(), run_total=None):
         self.issues = issues
         self.runs = runs or {}
+        self.task_runs = list(task_runs)
+        self.run_total = len(self.task_runs) if run_total is None else run_total
         self.pulls_state = pulls_state
         self.branches = list(branches)
         self.prs = list(prs)
@@ -82,6 +84,8 @@ class FakeRunner:
             match = re.search(r"/issues/(\d+)/comments", path)
             assert match, path
             return json.dumps([self.comments.get(int(match[1]), [])])
+        if args[0] == "api" and "/actions/workflows/central-ai-task.yml/runs?" in args[-1]:
+            return json.dumps({"workflow_runs": self.task_runs, "total_count": self.run_total})
         if args[:2] == ["pr", "list"]:
             return json.dumps(self.prs)
         if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/labels"):
@@ -113,9 +117,10 @@ class FakeRunner:
         raise AssertionError(f"unexpected call {args}")
 
 
-def claim_comment(issue, created=NOW - timedelta(hours=1)):
+def claim_comment(issue, created=NOW - timedelta(hours=1), claim_id=None):
+    issue = {**issue, "labels": [label["name"] for label in issue["labels"]["nodes"]]}
     payload = scheduler.admission.make_payload(issue, REPO, 42, RUN_URL, created)
-    return {"id": 900 + issue["number"],
+    return {"id": claim_id or 900 + issue["number"],
             "user": {"login": "github-actions[bot]", "type": "Bot"},
             "issue_url": f"https://api.github.com/repos/{REPO}/issues/{issue['number']}",
             "created_at": "2026-12-14T11:00:00Z",
@@ -171,15 +176,115 @@ class Scheduler(unittest.TestCase):
         states = {item["number"]: item["state"] for item in decision["items"]}
         self.assertEqual(states, {1: "in-progress", 2: "blocked", 3: "exhausted"})
 
-    def test_dispatch_failure_removes_the_claim(self):
+    def test_ambiguous_dispatch_failure_preserves_claim_and_attempt(self):
         runner = FakeRunner([node(1)], dispatch_error=True)
         with self.assertRaises(RuntimeError):
             scheduler.run(REPO, NOW, apply=True, run_id=99,
                           run_url=RUN_URL, runner=runner)
         deletes = [args for args, _ in runner.calls
                    if args[:3] == ["api", "--method", "DELETE"]]
-        self.assertEqual(len(deletes), 1)
-        self.assertIn("comments/555", deletes[0][3])
+        self.assertEqual(deletes, [])
+
+    def test_completed_claim_releases_slot_even_with_stale_branch(self):
+        claimed = node(1, "[P1] stale obligation")
+        claim = claim_comment(claimed)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-14T11:01:00Z", "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([claimed, node(2, "[P0] urgent")],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(decision["active_admissions"], 0)
+        post = [json.loads(body)["body"] for args, body in runner.calls
+                if args[:3] == ["api", "--method", "POST"]]
+        self.assertIn("central-ai-admission-released claim=901", post[0])
+        self.assertIn("4321", post[0])
+        self.assertIn("Owner attention required", post[0])
+        receipt = {**claim, "id": 1111, "body": post[0]}
+        runner = FakeRunner([claimed],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim, receipt]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertFalse(any(args[:3] == ["api", "--method", "POST"] for args, _ in runner.calls))
+
+    def test_live_exact_claim_is_not_released_even_after_expiry(self):
+        claim = claim_comment(node(1), NOW - timedelta(hours=3))
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "in_progress", "created_at": "2026-12-14T09:01:00Z"}
+        runner = FakeRunner([node(1), node(2)], comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+
+    def test_legacy_claim_released_only_when_window_is_quiescent(self):
+        claim = claim_comment(node(1))
+        task = {"id": 4321, "display_title": "Central AI task",
+                "status": "completed", "created_at": "2026-12-14T11:01:00Z"}
+        for status, total, released in (("completed", 1, True), ("queued", 1, False),
+                                         ("completed", 101, False)):
+            with self.subTest(status=status, total=total):
+                runner = FakeRunner([node(1), node(2, "[P0] urgent")],
+                                    comments={1: [claim]},
+                                    task_runs=[{**task, "status": status}], run_total=total)
+                decision = scheduler.run(REPO, NOW, runner=runner)
+                self.assertEqual(decision["selected"], [2] if released else [])
+
+    def test_dead_claim_retry_budget_is_snapshot_bound_and_exhausted(self):
+        issue = node(1, "[P0] defect")
+        comments = [claim_comment(issue, NOW - timedelta(minutes=50 - i * 10),
+                                  claim_id=901+i) for i in range(3)]
+        task_runs = [{"id": 4321+i, "display_title": f"AI task issue #1 claim {901+i}",
+                      "status": "completed", "conclusion": "failure",
+                      "created_at": f"2026-12-14T11:{11+i*10}:00Z",
+                      "updated_at": f"2026-12-14T11:{12+i*10}:00Z"} for i in range(3)]
+        runner = FakeRunner([issue, node(2)], comments={1: comments}, task_runs=task_runs)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        self.assertEqual(decision["items"][0]["state"], "exhausted")
+        body = [json.loads(body)["body"] for args, body in runner.calls
+                if args[:3] == ["api", "--method", "POST"]]
+        self.assertEqual(sum("budget is exhausted" in comment for comment in body), 1)
+        self.assertIn("claim=903", body[2])
+
+    def test_dead_claim_without_branch_retries_with_next_attempt(self):
+        issue = node(1, "[P0] defect")
+        claim = claim_comment(issue)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "cancelled",
+                "created_at": "2026-12-14T11:01:00Z", "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([issue], comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        bodies = [json.loads(body)["body"] for args, body in runner.calls
+                  if args[:3] == ["api", "--method", "POST"]]
+        self.assertIn("may retry", bodies[0])
+        retry = {**claim, "id": 555, "body": bodies[1]}
+        decoded = scheduler.admission.decode(retry, REPO, 1)
+        self.assertEqual(decoded["attempt"], 2)
+
+    def test_unrelated_finished_run_does_not_release_active_claim(self):
+        claim = claim_comment(node(1))
+        task = {"id": 4321, "display_title": "AI task issue #2 claim 902",
+                "status": "completed", "created_at": "2026-12-14T11:01:00Z"}
+        runner = FakeRunner([node(1), node(2)], comments={1: [claim]}, task_runs=[task])
+        self.assertEqual(scheduler.run(REPO, NOW, runner=runner)["selected"], [])
+
+    def test_terminal_run_with_open_pr_stays_in_progress(self):
+        claim = claim_comment(node(1))
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([node(1), node(2)], comments={1: [claim]}, task_runs=[task],
+                            prs=[{"headRefName": "ai/issue-1", "number": 9}])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertFalse(any(args[:3] == ["api", "--method", "POST"] for args, _ in runner.calls))
 
     def test_apply_requires_run_identity(self):
         with self.assertRaisesRegex(ValueError, "run_id and run_url"):

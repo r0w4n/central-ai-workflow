@@ -92,7 +92,7 @@ def valid(p):
 
 WAKE_TITLE = re.compile(
     r"^(?:AI review PR #|AI task PR #|Close AI CI remediation for PR #)([1-9][0-9]*)$")
-WAKE_ISSUE = re.compile(r"^AI task issue #([1-9][0-9]*)$")
+WAKE_ISSUE = re.compile(r"^AI task issue #([1-9][0-9]*)(?: claim [1-9][0-9]*)?$")
 ISSUE_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)$")
 
 
@@ -212,15 +212,17 @@ def active_task_for(runs, p):
     issue = p["head"]["ref"].split("-")[-1]
     for row in runs:
         title = row.get("display_title") or ""
-        match = re.fullmatch(r"AI task (issue|PR) #([1-9][0-9]*)", title)
+        issue_match = WAKE_ISSUE.fullmatch(title)
+        if issue_match and issue_match[1] == issue:
+            return True
+        match = re.fullmatch(r"AI task (PR) #([1-9][0-9]*)", title)
         if not match:
             # Unattributable runs are not assumed to belong to this PR. The
             # per-PR branch concurrency group already serialises writers for
             # the same PR; treating every active task as this one starves sync
             # for unrelated PRs indefinitely.
             continue
-        if ((match[1] == "issue" and match[2] == issue)
-                or (match[1] == "PR" and match[2] == str(p["number"]))):
+        if match[2] == str(p["number"]):
             return True
     return False
 

@@ -348,9 +348,15 @@ jobs:
                 echo "::error::could not read admission comment ${INPUT_ADMISSION_COMMENT_ID}"
                 exit 1
               }
+              gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+                | jq 'add // []' >"${ADMISSION_DIR}/comments.json" || {
+                echo "::error::could not read admission release receipts"
+                exit 1
+              }
               if ADMISSION_OUT="$(python3 automation/scripts/central-maintenance/admission.py verify \
                    --issue "${ADMISSION_DIR}/issue.json" \
                    --comment "${ADMISSION_DIR}/comment.json" \
+                   --comments "${ADMISSION_DIR}/comments.json" \
                    --repository "${GITHUB_REPOSITORY}" \
                    --comment-id "${INPUT_ADMISSION_COMMENT_ID}")"; then
                 echo "${ADMISSION_OUT}"
