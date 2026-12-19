@@ -18,6 +18,7 @@ different key and a fresh bounded episode.
 import hashlib
 import json
 import re
+import subprocess
 from datetime import datetime, timezone
 
 import assessments
@@ -87,6 +88,14 @@ EPISODE = re.compile(
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
 MAX_EPISODE_ATTEMPTS = 3
+
+
+def attempt_cap(classification):
+    """The mechanism's own bound, never widened by the episode ledger."""
+    return min(int(classification.get("attempt_budget") or MAX_EPISODE_ATTEMPTS),
+               MAX_EPISODE_ATTEMPTS)
+
+
 # A mechanism that reported an exhausted candidate while its own durable budget
 # still allows another attempt must not silently absorb recovery. The episode
 # may spend the next bounded attempt; the mechanism's own gate stays
@@ -886,16 +895,21 @@ def episode_body(classification, changed, outcome=None, attempt=1):
               f"clarification={short(material['clarification'])} "
               f"claim={short(material['claim'])} work={short(material['work'])} "
               f"repo={material['repository']} attempt={attempt} -->")
+    resolved = episode_outcome(classification, outcome)
     lines = [marker,
              f"### AI recovery episode: {classification['class']}",
              "",
-             f"- Outcome: {episode_outcome(classification, outcome)}",
+             f"- Outcome: {resolved}",
              f"- Attempt: {attempt}",
              f"- Reason: {classification['reason']}",
              f"- Material change: {', '.join(changed) or 'none'}",
              f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
              f"Central revision `{material['policy'][:12] or 'unknown'}`",
              f"- Episode key: `{key[:16]}`"]
+    if resolved == "failed":
+        cap = attempt_cap(classification)
+        lines.append(f"- Next attempt: {attempt + 1} of {cap}"
+                     if attempt < cap else "- Next attempt: none; owner escalation required")
     if classification.get("detail"):
         lines.append(f"- Detail: {classification['detail']}")
     if classification.get("owner_decision"):
@@ -919,8 +933,7 @@ def _retry_attempt(classification, latest):
         return None
     if latest["outcome"] in ("completed", "escalated"):
         return None
-    cap = min(int(classification.get("attempt_budget") or MAX_EPISODE_ATTEMPTS),
-              MAX_EPISODE_ATTEMPTS)
+    cap = attempt_cap(classification)
     if latest["attempt"] >= cap:
         return None
     if latest["outcome"] == "failed":
@@ -929,6 +942,18 @@ def _retry_attempt(classification, latest):
             and int(classification.get("mechanism_attempt") or 0) > latest["attempt"]):
         return latest["attempt"] + 1
     return None
+
+
+def escalation_classification(classification, reason, owner_decision):
+    """Relabel the current episode as one explicit owner escalation.
+
+    The episode key and its material inputs are preserved, so the escalation
+    is deduplicated against the attempts it concludes instead of minting a new
+    episode that would retry the same exhausted transition.
+    """
+    return {**classification, "class": "escalated", "dispatchable": False,
+            "mechanism": "escalate", "transition": "none", "reason": reason,
+            "owner_decision": owner_decision}
 
 
 def episode_decision(classification, comments, p, now=None):
@@ -948,9 +973,24 @@ def episode_decision(classification, comments, p, now=None):
     if key in ledger:
         latest = ledger[key]
         attempt = _retry_attempt(classification, latest)
-        if attempt is None:
-            return {"action": "no-op", "key": key, "record": latest}
         changed = material_changes(latest, classification)
+        if attempt is None:
+            # A failed dispatch that has spent the whole bound must not stay a
+            # silent no-op: the same episode converts once into an explicit
+            # owner escalation naming the decision that is now required.
+            if (latest["outcome"] == "failed"
+                    and latest["attempt"] >= attempt_cap(classification)):
+                escalated = escalation_classification(
+                    classification, "dispatch-retries-exhausted",
+                    "Recovery dispatch failed and the bounded retry budget is "
+                    "exhausted: decide whether to retry manually, decompose the "
+                    "work, or accept this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            return {"action": "no-op", "key": key, "record": latest}
         return {"action": "create", "key": key, "previous": latest,
                 "changed": changed, "attempt": attempt,
                 "retry_reason": classification["reason"],
@@ -1092,10 +1132,20 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     The durable record is written before the dispatch, so a lost response
     consumes the attempt instead of replaying it. After writing, the earliest
     record for the key wins: an interleaved concurrent execution loses the race
-    and does not dispatch. A definite pre-dispatch rejection (``ValueError``) is
-    recorded as a failed attempt so it can be retried within the bound; a
-    transport error is ambiguous and leaves the dispatched record in place.
+    and does not dispatch. Every failed dispatch (a definite rejection or a
+    transport error) is recorded as a failed attempt so the next sweep retries
+    exactly one bounded transition; the final attempt records one explicit
+    owner escalation instead of leaving an absorbing record.
     """
+    if decision.get("action") == "escalate":
+        # The bounded attempts are spent: write the one escalation that names
+        # the owner decision, and never dispatch the exhausted transition.
+        latest = episode_ledger(read_comments(), pr).get(decision["key"])
+        if latest is not None and latest["outcome"] == "escalated":
+            return {"dispatched": False, "reason": "no-op", "record": latest}
+        record = write(decision["body"])
+        return {"dispatched": False, "reason": "escalated-retries-exhausted",
+                "record": record}
     if decision.get("action") != "create":
         return {"dispatched": False, "reason": decision.get("action") or "skip"}
     ledger = episode_ledger(read_comments(), pr)
@@ -1116,15 +1166,32 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
         return {"dispatched": False, "reason": "lost-race", "record": record,
                 "winner": winner["id"]}
     if request is None:
-        return {"dispatched": False, "reason": "no-transition", "record": record}
+        return {"dispatched": False,
+                "reason": "escalated" if classification["class"] == "escalated"
+                          else "no-transition",
+                "record": record}
     try:
         result = dispatch(request)
-    except ValueError as exc:
-        failed = write(episode_body(
-            classification, decision.get("changed") or [],
-            outcome="failed", attempt=decision.get("attempt") or 1))
-        return {"dispatched": False, "reason": "dispatch-rejected",
-                "error": str(exc), "record": record, "failed_record": failed}
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        attempt = decision.get("attempt") or 1
+        changed = decision.get("changed") or []
+        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        if attempt >= attempt_cap(classification):
+            escalated = escalation_classification(
+                classification, "dispatch-retries-exhausted",
+                "Recovery dispatch failed and the bounded retry budget is "
+                "exhausted: decide whether to retry manually, decompose the "
+                "work, or accept this pull request.")
+            failed = write(episode_body(escalated, changed, outcome="escalated",
+                                        attempt=attempt))
+            return {"dispatched": False, "reason": "dispatch-exhausted",
+                    "error": detail, "record": record, "failed_record": failed}
+        failed = write(episode_body(classification, changed, outcome="failed",
+                                    attempt=attempt))
+        return {"dispatched": False,
+                "reason": "dispatch-rejected" if isinstance(exc, ValueError)
+                          else "dispatch-failed",
+                "error": detail, "record": record, "failed_record": failed}
     return {"dispatched": True, "record": record, "result": result}
 
 
