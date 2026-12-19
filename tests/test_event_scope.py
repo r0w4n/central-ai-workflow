@@ -41,9 +41,13 @@ class EventScope(unittest.TestCase):
         scope = event_scope.scope_for(
             "workflow_run", {"workflow_run": {"display_title": "AI task issue #4"}})
         self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [43])
-        scope = event_scope.scope_for(
-            "workflow_run", {"workflow_run": {"display_title": "AI review PR #42"}})
-        self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)], [42])
+        # The real central-ai-review run-name is "Central AI review PR #n";
+        # "AI review PR #n" remains the consumer example title.
+        for title in ("Central AI review PR #42", "AI review PR #42"):
+            scope = event_scope.scope_for(
+                "workflow_run", {"workflow_run": {"display_title": title}})
+            self.assertEqual([p["number"] for p in event_scope.filter_pulls(rows, scope)],
+                             [42])
 
     def test_unattributable_completion_is_a_noop_not_a_rescan(self):
         rows = [pull(42), pull(43, issue=4)]

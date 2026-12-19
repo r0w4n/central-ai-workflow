@@ -19,7 +19,8 @@ AI_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)$")
 # Central-owned run titles carry the pull request or issue a completion
 # concerns, including dispatch runs whose head SHA is the default branch.
 WAKE_TITLE = re.compile(
-    r"^(?:AI review PR #|AI task PR #|Close AI CI remediation for PR #)([1-9][0-9]*)$")
+    r"^(?:Central AI review PR #|AI review PR #|AI task PR #|"
+    r"Close AI CI remediation for PR #)([1-9][0-9]*)$")
 WAKE_ISSUE = re.compile(r"^AI task issue #([1-9][0-9]*)(?: claim [1-9][0-9]*)?$")
 FULL_SWEEP_EVENTS = frozenset(("schedule", "push"))
 
