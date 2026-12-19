@@ -13,6 +13,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+import event_scope
 import review
 from recovery_policy import ESCALATION, assessment_state, pending_handover, trusted, remediation_active, arm_policy_escalation
 
@@ -737,12 +738,40 @@ def closure():
     return "closed"
 
 
+def candidate(p):
+    """An open AI delivery pull request this matrix may arm."""
+    head = p.get("head") or {}
+    return (p.get("state") == "open" and not p.get("merged")
+            and (p.get("user") or {}).get("login") == os.environ.get("AUTOMATION_PR_AUTHOR")
+            and isinstance(head.get("ref"), str)
+            and re.fullmatch(r"ai/issue-[1-9][0-9]*", head["ref"]) is not None)
+
+
+def discover():
+    """Event-scoped arming targets; the scheduled sweep is the only full scan.
+
+    The ``workflow_run``/``pull_request`` payload names the pull requests that
+    can have changed, so one completion does not fan out one arming job per
+    open AI pull request. An unattributable event targets nothing and waits
+    for the sweep. Each target is still revalidated live by ``arm``.
+    """
+    rows = [p for page in review.pages(f"{review.repo()}/pulls?state=open&per_page=100")
+            for p in page]
+    scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
+                                  event_scope.load_event())
+    numbers = [p["number"] for p in event_scope.filter_pulls(rows, scope) if candidate(p)]
+    print(f"Auto-merge discovery: {scope.describe()}; {len(numbers)} pull request(s)")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    entry = {"arm": arm, "invalidate": invalidate, "closure": closure,
-             "disarm": disarm_live}.get(command)
+    entry = {"discover": discover, "arm": arm, "invalidate": invalidate,
+             "closure": closure, "disarm": disarm_live}.get(command)
     if entry is None:
-        print("usage: auto_merge.py arm|invalidate|closure|disarm", file=sys.stderr)
+        print("usage: auto_merge.py discover|arm|invalidate|closure|disarm",
+              file=sys.stderr)
         return 2
     try:
         entry()
