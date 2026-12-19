@@ -122,7 +122,7 @@ class Assessments(unittest.TestCase):
         manual = criterion("Listen and approve", "manual_required")
         self.assertEqual(review.chain_decision(result(manual), [FILE], 1), ("ready", {}))
         infrastructure = criterion("CI metadata available", "unverified")
-        self.assertEqual(review.chain_decision(result(infrastructure), [FILE], 1), ("escalate", {}))
+        self.assertEqual(review.chain_decision(result(infrastructure), [FILE], 1)[0], "verify")
 
     def test_no_progress_and_relevant_source_change(self):
         gap = criterion("Early MIDI coverage", "unverified", "Add early MIDI case")

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import assessments
 import reconcile
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -65,6 +66,42 @@ class StatusReconciliation(unittest.TestCase):
                              [{**row, "user": {"login": "human", "type": "User"}}],
                              {"11": {"status": "completed"}}, NOW))
             write.assert_not_called()
+
+
+    def test_verification_obligation_is_recorded_once(self):
+        head, base = "a" * 40, "b" * 40
+        pull = {"number": 42, "head": {"sha": head},
+                "base": {"sha": base, "repo": {"full_name": "example/repo"}}}
+        stamp = (NOW - timedelta(seconds=1000)).isoformat()
+
+        def row(body, cid):
+            return {"id": cid, "body": body,
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": URL, "created_at": stamp, "updated_at": stamp,
+                    "html_url": f"https://github.com/example/repo/pull/42#issuecomment-{cid}"}
+
+        claim = row("<!-- central-ai-advisory-review comment=7 -->\n"
+                    f"### Independent AI review: incomplete\nReviewed commit: `{head}` "
+                    f"(base `{base}`).\n\n```text\nCoverage: 1 file\n```", 70)
+        obj = {"requirements": [{"requirement": "Live handover scenario",
+                                 "source": "issue #460", "status": "unverified",
+                                 "evidence": "hosted evidence unavailable", "correction": ""}],
+               "findings": [], "verdict": "incomplete", "coverage": ["a.py"], "limitations": []}
+        record = row(assessments.record(obj, "70", head, base, "d" * 64, "c" * 40,
+                                        "f" * 40, {"a.py": "1" * 40}), 71)
+        with patch.object(reconcile.review, "repo", return_value="repos/example/repo"), \
+             patch.object(reconcile.review, "gh") as write:
+            first = reconcile.record_verification_obligation(pull, [claim, record])
+            self.assertIsNotNone(first)
+            self.assertEqual(write.call_count, 1)
+            written = row(write.call_args.args[-1][len("body="):], 72)
+            second = reconcile.record_verification_obligation(pull, [claim, record, written])
+            self.assertEqual(second["obligation"], first["obligation"])
+            self.assertEqual(write.call_count, 1)
+            # An untrusted assessment never creates an obligation.
+            self.assertIsNone(reconcile.record_verification_obligation(
+                pull, [{**claim, "user": {"login": "other", "type": "User"}}, record]))
+            self.assertEqual(write.call_count, 1)
 
 
 if __name__ == "__main__":

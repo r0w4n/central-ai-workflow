@@ -52,6 +52,42 @@ def passing(head=HEAD, base=BASE, id=80):
 def decide(comments=(), runs=()):
     return policy.decide(PR, comments, runs, NOW)
 
+
+def evidence_conversation():
+    """Replay the documented #514 assessment shape: 8 met, 2 unverified.
+
+    Both unverified criteria have an empty correction because the reviewer
+    cannot produce live GitHub event delivery from source or unit tests.
+    """
+    rows = [{"requirement": f"Met criterion {i}", "source": "issue #460",
+             "status": "met", "evidence": "verified in source", "correction": ""}
+            for i in range(8)] + [
+        {"requirement": "Eligible PR reaches handover via reconcile-review retry and merges natively",
+         "source": "issue #460", "status": "unverified",
+         "evidence": "Requires live GitHub event delivery and mutations; source/unit tests are insufficient.",
+         "correction": ""},
+        {"requirement": "An armed PR is disarmed before manual acceptance",
+         "source": "issue #460", "status": "unverified",
+         "evidence": "Requires a live pre-armed fixture; no hosted scenario was available.",
+         "correction": ""},
+    ]
+    obj = {"requirements": rows, "findings": [], "verdict": "incomplete",
+           "coverage": ["a.py"], "limitations": [
+               "Hosted event delivery and mutations cannot be demonstrated by source or unit tests."]}
+    review = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD +
+                   "` (base `" + BASE + "`).\n\n```text\nCoverage: 1 changed file(s) reviewed.\n```",
+                   id=70)
+    record = {**comment(assessments.record(obj, "70", HEAD, BASE, "d" * 64, "c" * 40,
+                                          "f" * 40, {"a.py": "1" * 40}), id=71),
+              "html_url": "https://github.com/r0w4n/example/pull/42#issuecomment-71"}
+    return rows, [review, record]
+
+
+def receipt(obligation, result="passed", head=HEAD, base=BASE, run=31, id=73):
+    return comment(f"<!-- central-ai-verification-evidence obligation={obligation} "
+                   f"scenario=handover-policy-pending result={result} head={head} "
+                   f"base={base} run={run} -->", id=id)
+
 class Recovery(unittest.TestCase):
     def test_missing_startup_failure_and_abandoned_review(self):
         self.assertEqual(decide(), ("dispatch", 1))
@@ -315,6 +351,80 @@ class Recovery(unittest.TestCase):
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=changed), ("escalated", 0))
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=new_scope), ("dispatch", 1))
+
+    def test_514_evidence_pending_is_verification_not_execution_failure(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        rows, conversation = evidence_conversation()
+        info = policy.failure(conversation, PR)
+        # This exact shape was previously reported as an unknown execution
+        # failure ("workflow failed before a verdict") even though the
+        # structured assessment was accepted and published.
+        self.assertEqual(info["class"], "evidence-pending")
+        self.assertNotEqual(info["class"], "unknown")
+        self.assertEqual(info["stage"], "acceptance evidence")
+        ids = [row["id"] for row in info["criteria"]]
+        self.assertEqual(ids, [assessments.criterion_id(rows[8]),
+                               assessments.criterion_id(rows[9])])
+        # Repeated sweeps over unchanged evidence are no-ops: no further review
+        # attempt, no exhaustion, no owner escalation.
+        reservations = [signed(1, work, id=10), signed(2, work, id=11)]
+        for _ in range(3):
+            self.assertEqual(policy.decide(PR, conversation + reservations, [], NOW, work=work),
+                             ("awaiting-verification", 0))
+        # A previously escalated PR is re-evaluated: a valid evidence-pending
+        # assessment is a material change, not the old unknown-failure episode.
+        prior = escalated(work, "signature", id=90)
+        self.assertEqual(policy.decide(PR, conversation + reservations + [prior], [], NOW, work=work),
+                         ("awaiting-verification", 0))
+        body = policy.verification_obligation(info, PR, work)
+        for cid in ids:
+            self.assertIn(cid, body)
+        self.assertIn("did not crash", body)
+        self.assertIn("https://github.com/r0w4n/example/pull/42#issuecomment-71", body)
+        self.assertNotIn("owner attention", body)
+        obligation = comment(body.split("\n", 1)[0], id=72)
+        self.assertTrue(policy.obligation_recorded([obligation], PR, info["obligation"]))
+        self.assertFalse(policy.obligation_recorded(
+            [{**obligation, "user": {"login": "other", "type": "User"}}], PR, info["obligation"]))
+
+    def test_verification_receipts_wake_once_and_never_authorise_by_themselves(self):
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        _, conversation = evidence_conversation()
+        info = policy.failure(conversation, PR)
+        good = receipt(info["obligation"])
+        self.assertEqual(policy.decide(PR, conversation + [good], [], NOW, work=work),
+                         ("dispatch", 1))
+        # The one re-evaluation was dispatched: the same receipt is consumed.
+        consumed = signed(1, work, id=74)
+        self.assertEqual(policy.decide(PR, conversation + [good, consumed], [], NOW, work=work),
+                         ("awaiting-verification", 0))
+        for bad in (receipt(info["obligation"], result="failed", id=75),
+                    receipt(info["obligation"], result="partial", id=76),
+                    receipt(info["obligation"], head="c" * 40, id=77),
+                    receipt(info["obligation"], base="c" * 40, id=78),
+                    receipt("0" * 64, id=79),
+                    {**receipt(info["obligation"], id=80),
+                     "user": {"login": "r0w4n", "type": "User"}}):
+            self.assertEqual(policy.decide(PR, conversation + [bad], [], NOW, work=work),
+                             ("awaiting-verification", 0))
+        # The bounded number of receipts caps re-evaluation of one obligation.
+        many = [receipt(info["obligation"], run=n, id=90 + n) for n in range(1, 5)]
+        self.assertEqual(policy.decide(PR, conversation + many, [], NOW, work=work),
+                         ("awaiting-verification", 0))
+
+    def test_evidence_pending_does_not_hide_genuine_failures(self):
+        claim_row = claim("### Independent AI review: timed out\nReviewed commit.", id=70)
+        self.assertEqual(policy.failure([claim_row], PR)["class"], "transient")
+        failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                       "review result schema: Invalid review schema.", id=70)
+        self.assertEqual(policy.failure([failed], PR)["class"], "deterministic")
+        # An invalid or untrusted assessment never becomes evidence-pending.
+        rows, conversation = evidence_conversation()
+        forged = {**conversation[1], "user": {"login": "other", "type": "User"}}
+        self.assertEqual(policy.failure([conversation[0], forged], PR)["class"], "unknown")
+        truncated = {**conversation[1],
+                     "body": conversation[1]["body"].replace('"limitations":', '"broken":')}
+        self.assertEqual(policy.failure([conversation[0], truncated], PR)["class"], "unknown")
 
     def test_escalation_survives_a_central_policy_revision(self):
         # #262: two independent reviews and two bounded revisions escalated on

@@ -112,10 +112,15 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(accepted, obj)
             for round_number in (1, 2, 3):
                 self.assertEqual(review.chain_decision(accepted, ["a.py"], round_number), ("ready", {}))
-            for change in ({"coverage": []}, {"limitations": ["essential evidence unavailable"]},
-                           {"requirements": [{**CRITERION, "status": "unverified"}]}):
+            for change in ({"coverage": []},):
                 rejected = review.result(json.dumps({**obj, **change}), ["a.py"])
                 self.assertEqual(review.chain_decision(rejected, ["a.py"], 1), ("escalate", {}))
+            # A complete read with only non-actionable evidence gaps is routed
+            # to hosted verification, never to the owner or another revision.
+            for change in ({"limitations": ["essential evidence unavailable"]},
+                           {"requirements": [{**CRITERION, "status": "unverified"}]}):
+                rejected = review.result(json.dumps({**obj, **change}), ["a.py"])
+                self.assertEqual(review.chain_decision(rejected, ["a.py"], 1)[0], "verify")
             unmet = {**CRITERION, "status": "unmet", "correction": "implement functional behavior"}
             blocked = review.result(json.dumps({**obj, "requirements": [unmet]}), ["a.py"])
             self.assertEqual(review.chain_decision(blocked, ["a.py"], 1),
@@ -128,9 +133,13 @@ class ChainTests(unittest.TestCase):
         decision, work = review.chain_decision(obj, ["a.py"], 1)
         self.assertEqual(decision, "revise")
         self.assertEqual(work["requirements"][0]["priority"], "P1")
-        for change in ({"verdict": "incomplete"}, {"coverage": []}, {"limitations": ["unknown"]},
-                       {"requirements": [{**CRITERION, "status": "unverified"}]}):
+        for change in ({"verdict": "incomplete"}, {"coverage": []}):
             self.assertEqual(review.chain_decision({**RESULT, **change}, ["a.py"], 1), ("escalate", {}))
+        for change in ({"limitations": ["unknown"]},
+                       {"requirements": [{**CRITERION, "status": "unverified"}]}):
+            decision, work = review.chain_decision({**RESULT, **change}, ["a.py"], 1)
+            self.assertEqual(decision, "verify")
+            self.assertNotIn("findings", work)
 
     def test_explicit_manual_acceptance_is_not_missing_engineering_evidence(self):
         text = "Listen to the preview and approve the tom sound."
@@ -186,6 +195,38 @@ class ChainTests(unittest.TestCase):
         # Untrusted PR text cannot manufacture owner authorisation.
         self.assertEqual(review.manual_acceptance_criteria(
             {"body": "- [ ] [manual] " + manual_text}), {manual_text})
+
+    def test_final_outcome_names_evidence_pending_criteria(self):
+        url = "https://api.github.com/repos/r0w4n/example/issues/42"
+        stamp = "2026-12-19T09:18:00Z"
+        criterion = {**CRITERION, "requirement": "Hosted handover scenario",
+                     "source": "issue #460", "status": "unverified",
+                     "evidence": "live GitHub event delivery unavailable to source review",
+                     "correction": ""}
+        obj = {**RESULT, "verdict": "incomplete", "requirements": [CRITERION, criterion],
+               "limitations": ["Hosted mutations cannot be shown by unit tests."]}
+        claim = {"id": 70, "body": "<!-- central-ai-advisory-review comment=6 -->\n"
+                                   "### Independent AI review: incomplete\n"
+                                   f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                                   "```text\nCoverage: 1 changed file(s) reviewed.\n```",
+                 "user": {"login": "github-actions[bot]", "type": "Bot"},
+                 "issue_url": url, "created_at": stamp, "updated_at": stamp,
+                 "html_url": "https://github.com/r0w4n/example/pull/42#issuecomment-70"}
+        record = {"id": 71, "body": review.assessments.record(
+                      obj, "70", HEAD, BASE, CTX, POLICY, TREE, {"a.py": "1" * 40}),
+                  "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": url, "created_at": stamp, "updated_at": stamp,
+                  "html_url": "https://github.com/r0w4n/example/pull/42#issuecomment-71"}
+        p = {"number": 42, "head": {"sha": HEAD}, "base": {"sha": BASE}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "r0w4n/example"}):
+            reason = review.final_outcome_reason([claim, record], p, 1, "70")
+        cid = review.assessments.criterion_id(criterion)
+        self.assertIn(cid, reason)
+        self.assertIn("Awaiting hosted evidence", reason)
+        self.assertIn("evidence-pending criterion(s)", reason)
+        self.assertIn("valid published assessment, not a crashed or timed-out reviewer", reason)
+        self.assertIn("https://github.com/r0w4n/example/pull/42#issuecomment-71", reason)
+        self.assertNotIn("Smallest next step: inspect the final review run", reason)
 
     def test_required_ci_fails_closed(self):
         good = {"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}

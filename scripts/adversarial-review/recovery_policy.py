@@ -1,6 +1,7 @@
 """Pure policy for trusted bounded-review recovery; no PR code is executed."""
 import bisect
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 
@@ -16,6 +17,9 @@ MAX_ATTEMPTS = 3
 # cosmetic revisions cannot restart the budget indefinitely.
 ATTEMPT_LIMITS = {"deterministic": 2, "transient": 3, "stale": 3, "unknown": 2}
 MAX_SCOPE_ATTEMPTS = 6
+# Hosted acceptance evidence is bounded separately from the review episode: one
+# trusted receipt may wake exactly one re-evaluation of the exact snapshot.
+MAX_VERIFICATION_ATTEMPTS = 3
 GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
@@ -31,6 +35,17 @@ HANDOVER_PENDING = re.compile(rf"<!-- central-ai-handover-pending head=({SHA}) b
 REVIEW_READY = re.compile(rf"<!-- central-ai-review-ready head=({SHA}) base=({SHA}) round=([1-3]) digest=({DIGEST}) merge=([01]) -->")
 IMPLEMENTATION_STATUS = re.compile(rf"<!-- central-ai-implementation issue=({NUM}) phase=([a-z-]+) attempt=({NUM}) max=({NUM}) head=([^ ]+) checkpoint=([^ ]+) run=({NUM}) -->")
 CLARIFICATION = re.compile(rf"<!-- central-ai-owner-clarification head=({SHA}) base=({SHA}) -->")
+# A trusted hosted-verification receipt and the deduplicated obligation that
+# requests it. The receipt names only validated identities: it is evidence that
+# a scenario ran, never a merge or pass authorisation of its own.
+EVIDENCE_RECEIPT = re.compile(
+    rf"<!-- central-ai-verification-evidence obligation=({DIGEST}) "
+    rf"scenario=([a-z0-9][a-z0-9-]{{0,63}}) result=(passed|failed|partial) "
+    rf"head=({SHA}) base=({SHA}) run=({NUM}) -->")
+VERIFICATION_OBLIGATION = re.compile(
+    rf"<!-- central-ai-verification-obligation pr=({NUM}) obligation=({DIGEST}) "
+    rf"head=({SHA}) base=({SHA}) signature=({DIGEST}|none) "
+    rf"criteria=((?:AC-[0-9a-f]{{12}})(?:,AC-[0-9a-f]{{12}})*|none) -->")
 CLAIM_HEAD = re.compile(rf"^Reviewed commit: `({SHA})`", re.M)
 COMPLETED_REVIEW = re.compile(r"^### Independent AI review: (?:pass|changes_required)$", re.M)
 PASSED_REVIEW = re.compile(r"^### Independent AI review: pass$", re.M)
@@ -89,6 +104,65 @@ def work_identity(tree, context, policy):
 FAILURE_LINE = re.compile(r"^Review validation failed at ([^.\n]{1,300})", re.M)
 
 
+def latest_claim(comments, p):
+    """Newest trusted review claim comment, if any."""
+    claims = [c for c in comments or []
+              if trusted(c, p) and type(c.get("id")) is int and CLAIM.fullmatch(first(c))]
+    return max(claims, key=lambda c: c["id"]) if claims else None
+
+
+def evidence_pending(comments, p, claim=None):
+    """A valid exact-snapshot assessment whose only gap is hosted evidence.
+
+    This is a classification of a *published* assessment, not of a crashed
+    worker. The assessment must be trusted, schema-valid and bound to this
+    claim, head and base. Findings, unmet or actionable unverified criteria,
+    manual acceptance and owner clarification have their own routes; an
+    incomplete coverage set means review execution is genuinely incomplete.
+    Anything missing, malformed, stale or untrusted returns None so the caller
+    keeps the fail-closed generic classification.
+    """
+    endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
+    latest = assessments.latest(comments, endpoint, claim=claim)
+    if (latest is None or latest.get("head") != p["head"]["sha"]
+            or latest.get("base") != p["base"]["sha"]
+            or latest.get("verdict") != "incomplete" or latest.get("findings")
+            or latest.get("chain_ready")):
+        return None
+    rows = latest.get("criteria") or []
+    if (set(latest.get("coverage") or []) != set((latest.get("changed_files") or {}).keys())
+            or any(r.get("status") in ("unmet", "manual_required", "owner_clarification_required")
+                   or (r.get("status") == "unverified" and (r.get("correction") or "").strip())
+                   for r in rows)):
+        return None
+    awaiting = [r for r in rows if r.get("status") == "unverified"]
+    limitations = [x for x in latest.get("limitations") or [] if isinstance(x, str) and x]
+    if not awaiting and not limitations:
+        return None
+    criteria = [{"id": r["id"], "source": r["source"], "requirement": r["requirement"],
+                 "evidence": r["evidence"]} for r in awaiting]
+    # Material identity for deduplication: criterion identity and the trusted
+    # evidence text, never the assessment that happens to restate them. A new
+    # assessment over unchanged evidence cannot mint a second verification.
+    identity = hashlib.sha256(json.dumps(
+        {"pr": p["number"], "head": latest["head"], "base": latest["base"],
+         "criteria": [[r["id"], r["evidence"]] for r in criteria],
+         "limitations": limitations}, sort_keys=True).encode()).hexdigest()
+    comment = next((c for c in comments or [] if c.get("id") == latest["id"]), {})
+    url = comment.get("html_url") if isinstance(comment.get("html_url"), str) else ""
+    gaps = "; ".join(f"{r['id']} ({clean(r['source'])}) - {clean(r['evidence'])}"
+                    for r in criteria[:5])
+    detail = (f"A valid assessment was published; the review did not crash. "
+              f"Hosted evidence is outstanding for {len(criteria)} criterion(s)"
+              + (f": {gaps}" if gaps else "")
+              + (f"; {len(limitations)} limitation(s) also remain" if limitations else "")
+              + ".")
+    return {"class": "evidence-pending", "stage": "acceptance evidence",
+            "detail": detail[:600], "evidence": url, "assessment": latest["id"],
+            "claim": latest["claim"], "obligation": identity,
+            "criteria": criteria, "limitations": limitations}
+
+
 def failure(comments, p):
     """Classify the latest trusted review outcome from its immutable claim.
 
@@ -121,6 +195,12 @@ def failure(comments, p):
             return {"class": "stale", "stage": "snapshot",
                     "detail": "PR changed during review", "evidence": evidence}
         if "\n### Independent AI review: incomplete" in body:
+            # A published, validated assessment that only lacks hosted evidence
+            # is not an execution failure. Missing or untrusted evidence keeps
+            # the original fail-closed classification.
+            pending = evidence_pending(comments, p, claim=str(c["id"]))
+            if pending is not None:
+                return pending
             return {"class": "unknown", "stage": "review execution",
                     "detail": "workflow failed before a verdict", "evidence": evidence}
     return None
@@ -128,6 +208,97 @@ def failure(comments, p):
 
 def attempt_limit(info):
     return ATTEMPT_LIMITS.get((info or {}).get("class"), MAX_ATTEMPTS)
+
+
+def evidence_receipts(rows, p, obligation):
+    """Trusted passing receipts for one obligation and exact snapshot."""
+    found = []
+    for c in rows:
+        m = EVIDENCE_RECEIPT.fullmatch(first(c))
+        if (m and m[1] == obligation and m[3] == "passed"
+                and m[4] == p["head"]["sha"] and m[5] == p["base"]["sha"]):
+            found.append((c["id"], m, c))
+    return sorted(found, key=lambda row: row[0])
+
+
+def fresh_evidence(rows, p, info, work=None):
+    """The newest receipt that has not yet been followed by a re-evaluation.
+
+    One receipt wakes at most one review of the exact snapshot. A receipt with
+    a later reservation was already consumed; partial, failed, stale, mismatched
+    or untrusted receipts never appear here at all.
+    """
+    receipts = evidence_receipts(rows, p, info["obligation"])
+    if not receipts or len(receipts) > MAX_VERIFICATION_ATTEMPTS:
+        return None
+    latest = receipts[-1]
+    for c in rows:
+        m = RESERVATION.fullmatch(first(c))
+        if not m or c["id"] <= latest[0]:
+            continue
+        same = m[3] == p["head"]["sha"] and m[4] == p["base"]["sha"]
+        if (work and (m[5] == work["signature"] or (not m[5] and same))) or \
+                (not work and same):
+            return None
+    return latest[2]
+
+
+def verification_state(comments, p):
+    """Trusted evidence-pending state for the newest review claim, if any."""
+    claim = latest_claim(comments, p)
+    if claim is None:
+        return None
+    return evidence_pending(comments, p, claim=str(claim["id"]))
+
+
+def obligation_recorded(comments, p, obligation):
+    return any(trusted(c, p) and (m := VERIFICATION_OBLIGATION.fullmatch(first(c)))
+               and m[2] == obligation for c in (comments or []))
+
+
+def verification_obligation(info, p, work=None):
+    """One deduplicated, static obligation record: no model prose is added.
+
+    It names the outstanding criterion identities, their source and evidence
+    gap, the delivery state and the one automation-owned next action. It asks
+    the owner for nothing: a hosted scenario or explicit manual acceptance is
+    the existing authorised way to establish the missing evidence.
+    """
+    signature = work["signature"] if work else "none"
+    criteria = ",".join(row["id"] for row in info["criteria"]) or "none"
+    lines = [
+        f"<!-- central-ai-verification-obligation pr={p['number']} "
+        f"obligation={info['obligation']} head={p['head']['sha']} base={p['base']['sha']} "
+        f"signature={signature} criteria={criteria} -->",
+        "### Independent AI review: awaiting hosted verification evidence",
+        "",
+        "The independent review completed and published a valid assessment for this "
+        "exact snapshot. It did not crash, time out or fail to publish.",
+        "",
+    ]
+    for row in info["criteria"][:10]:
+        lines += [f"- **{row['id']}** ({clean(row['source'])}): {clean(row['requirement'])}",
+                  f"  - Why not yet verified: {clean(row['evidence'])}"]
+    for limitation in info["limitations"][:5]:
+        lines.append(f"- Review limitation: {clean(limitation)}")
+    lines += [
+        "",
+        "- Delivery state: no revision, no ready marker and no merge. Repeating the "
+        "same review over unchanged evidence cannot change the outcome.",
+        f"- Automation next action: when a trusted hosted-verification receipt for "
+        f"obligation `{info['obligation'][:16]}` is published, re-evaluate this exact "
+        "snapshot once. Repeated sweeps are no-ops.",
+        (f"- Assessment evidence: {info['evidence']}"
+         if info["evidence"].startswith("https://github.com/")
+         else "- Assessment evidence: the trusted acceptance record on this pull request."),
+        "- Verification source: the consumer's authorised hosted integration scenario, an "
+        "existing reconciliation or watchdog path, or explicit manual acceptance. If none "
+        "covers a criterion, that missing capability is the obligation; do not ask the owner "
+        "for a decision it does not require.",
+        "- Owner action: none while an authorised hosted scenario or explicit manual "
+        "acceptance can establish the missing evidence.",
+    ]
+    return "\n".join(lines)
 
 
 def eligible(p, repo, base, author):
@@ -431,6 +602,7 @@ NEXT_STEP = {
     "transient": "Retry after the provider or API recovers; post /ai review to retry now.",
     "stale": "The PR changed during review; push the next change or post /ai review.",
     "unknown": "Inspect the linked run for the failure; post /ai review after correcting it.",
+    "evidence-pending": "Establish the missing evidence through the authorised hosted verification or explicit manual acceptance. Repeating the review over unchanged evidence cannot change the outcome; no owner decision is required while that verification can run.",
 }
 
 
@@ -561,6 +733,15 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         if (now - latest).total_seconds() < GRACE_SECONDS:
             return "grace", 0
     state = budget(rows, p, work)
+    info = state["failure"] or {}
+    if info.get("class") == "evidence-pending":
+        # A published, valid assessment with only hosted-evidence gaps neither
+        # spends the review retry budget nor escalates to the owner. Only a
+        # fresh trusted receipt wakes one re-evaluation of this exact snapshot.
+        receipt = fresh_evidence(rows, p, info, work)
+        if receipt is not None:
+            return "dispatch", len(evidence_receipts(rows, p, info["obligation"]))
+        return "awaiting-verification", 0
     exhausted = ((state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS)
                  if work else state["used"] >= MAX_ATTEMPTS)
     if (exhausted and work and signature and exhaustion_reason(state) == "signature"
