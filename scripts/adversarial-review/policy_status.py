@@ -125,8 +125,12 @@ def assess(p, comments=None, repository=None, expected_app=None):
 
     if comments is None:
         comments = comments_for(p)
+    # The reviewer hashes the frozen requirements view. Evaluating the live
+    # issue here changes only comment metadata and falsely invalidates an
+    # identical requirement set. Holds below still read the live issue.
+    requirements = issue_contract.frozen_issue(issue, frozen, marker[0])
     try:
-        review_state, review_description, record = review_pass(p, comments, issue)
+        review_state, review_description, record = review_pass(p, comments, requirements)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return Decision("ai-valid", "pending", "Review evidence could not be verified",
                         {"claim": marker[0], "record": None})
@@ -508,6 +512,24 @@ def trusted_status(sha, creator=None):
                  and (r.get("creator") or {}).get("login") == creator), None)
 
 
+def dispatch_policy(workflow, number, requeue_depth=None):
+    """Wake the existing policy caller for one pull request.
+
+    The dispatch is only a hint: that run re-discovers live state and
+    revalidates the exact head before publishing. It never carries merge
+    authority.
+    """
+    workflow = (workflow or "").strip()
+    review.require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow)),
+                   "Targeted policy wake needs a caller workflow filename")
+    branch = review.api(review.repo()).get("default_branch") or ""
+    review.require(bool(branch), "Default branch unavailable for policy wake")
+    args = ["-f", "ref=" + branch, "-f", f"inputs[pr_number]={number}"]
+    if requeue_depth is not None:
+        args += ["-f", f"inputs[requeue_depth]={requeue_depth}"]
+    review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST", *args)
+
+
 def requeue(depth, expected_head):
     """Dispatch one targeted republish when the live head moved past this run.
 
@@ -528,16 +550,32 @@ def requeue(depth, expected_head):
     if trusted_status(head) is not None:
         print(f"No requeue: {head} already has a trusted AI-policy status")
         return False
-    workflow = (os.environ.get("CALLER_WORKFLOW") or "").strip()
-    review.require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow)),
-                   "Targeted requeue needs a caller workflow filename")
-    branch = review.api(review.repo()).get("default_branch") or ""
-    review.require(bool(branch), "Default branch unavailable for requeue")
-    review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST",
-              "-f", "ref=" + branch,
-              "-f", f"inputs[pr_number]={p['number']}",
-              "-f", "inputs[requeue_depth]=1")
+    dispatch_policy(os.environ.get("CALLER_WORKFLOW") or "", p["number"], requeue_depth=1)
     print(f"Requeued AI-policy publication for PR #{p['number']} at {head}")
+    return True
+
+
+def wake_policy(workflow=None, expected_head=None):
+    """Wake exact-head policy publication after trusted review completion.
+
+    The review chain knows its pull request, so it does not need the default
+    branch run's head SHA to be the candidate head. The live target and head are
+    re-read here; a moved head is left to its own event or the requeue path.
+    """
+    workflow = workflow if workflow is not None else os.environ.get("POLICY_WAKEUP_WORKFLOW", "")
+    expected_head = expected_head or os.environ.get("EXPECTED_HEAD") or ""
+    p = review.pr()
+    head = (p.get("head") or {}).get("sha") or ""
+    if p.get("state") != "open" or p.get("merged"):
+        print("AI-policy wake skipped: the pull request is no longer open")
+        return False
+    if expected_head and head != expected_head:
+        print(f"AI-policy wake skipped: live head {head} is not the reviewed head {expected_head}")
+        return False
+    if not (workflow or "").strip():
+        return False
+    dispatch_policy(workflow, p["number"])
+    print(f"Woke AI-policy publication for PR #{p['number']} at {head}")
     return True
 
 
@@ -583,6 +621,9 @@ if __name__ == "__main__":
                      os.environ.get("EXPECTED_HEAD") or None)
         elif command == "requeue":
             requeue(os.environ.get("REQUEUE_DEPTH"), os.environ.get("EXPECTED_HEAD"))
+        elif command == "wake-policy":
+            wake_policy(os.environ.get("POLICY_WAKEUP_WORKFLOW"),
+                        os.environ.get("EXPECTED_HEAD"))
         else:
             raise SystemExit(f"unknown command: {command}")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:

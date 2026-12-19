@@ -191,8 +191,7 @@ def check_pr(p, require_active=True):
     if claim:
         require(frozen["author"].lower() == OWNER or admit_author,
                 "Claimed issue author is not authorised")
-        issue = {**issue, "title": frozen["title"], "body": frozen["body"],
-                 "_claim_comments": frozen["comments"], "_claim_id": claim[0]}
+        issue = issue_contract.frozen_issue(issue, frozen, claim[0])
     else:
         require(bool((issue.get("body") or "").strip()), "Linked issue requirements are empty")
     return issue

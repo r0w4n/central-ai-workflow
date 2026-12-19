@@ -142,6 +142,17 @@ def marker_from_pr(pr_body):
     return (int(matches[0][0]), matches[0][1]) if matches else None
 
 
+def frozen_issue(issue, value, claim_id):
+    """The common requirements view: frozen scope with live administrative state.
+
+    Review, engineering, handover and required policy must derive their context
+    from the same frozen claim. Callers keep using the live issue for holds,
+    labels and lifecycle state; only the requirements snapshot is frozen.
+    """
+    return {**issue, "title": value["title"], "body": value["body"],
+            "_claim_comments": value["comments"], "_claim_id": claim_id}
+
+
 def owner_comments(author, comments):
     rows = []
     for comment in comments:

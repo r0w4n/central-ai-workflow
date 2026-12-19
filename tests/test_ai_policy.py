@@ -94,13 +94,15 @@ class ClassificationTests(Base):
     def test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold(self):
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=({"author": "r0w4n", "title": "Requirement",
+                                            "body": "Implement it", "comments": []}, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pending", "Awaiting review", None)):
             self.assertEqual(self.assess(AI_PR).state, "pending")
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=({"author": "r0w4n", "title": "Requirement",
+                                            "body": "Implement it", "comments": []}, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pass", "Review passed", {"claim": "11"})), \
              patch.object(policy_status, "holds", return_value=[]):
@@ -108,7 +110,8 @@ class ClassificationTests(Base):
             self.assertEqual((decision.kind, decision.state), ("ai-valid", "success"))
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=({"author": "r0w4n", "title": "Requirement",
+                                            "body": "Implement it", "comments": []}, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pass", "Review passed", {"claim": "11"})), \
              patch.object(policy_status, "holds", return_value=["ai-no-merge label on linked issue"]):

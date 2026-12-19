@@ -49,6 +49,9 @@ jobs:
       auto_merge: true
       # Advisory AI policy only; the repository ruleset remains authoritative.
       publish_native_statuses: true
+      # The review knows its exact PR/head, so wake the required policy there
+      # instead of relying on the default-branch run's head SHA.
+      policy_wakeup_workflow: central-ai-policy.yml
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

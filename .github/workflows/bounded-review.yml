@@ -29,6 +29,10 @@ on:
         description: Publish exact-head review and delivery commit statuses
         type: boolean
         default: false
+      policy_wakeup_workflow:
+        description: Optional policy caller workflow to wake for this PR after final review
+        type: string
+        default: ''
     secrets:
       OPENCODE_GO_API_KEY:
         required: true
@@ -522,6 +526,8 @@ jobs:
       pull-requests: read
       issues: read
       statuses: write
+      # A targeted wake dispatches the repository's policy caller.
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -541,3 +547,23 @@ jobs:
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/status.py
+      - name: Wake exact-head AI-policy publication
+        if: always() && needs.final.result == 'success' && inputs.policy_wakeup_workflow != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD: ${{ needs.final.outputs.head }}
+          POLICY_WAKEUP_WORKFLOW: ${{ inputs.policy_wakeup_workflow }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          for attempt in 1 2 3; do
+            if python3 automation/scripts/adversarial-review/policy_status.py wake-policy; then
+              exit 0
+            fi
+            echo "::warning::AI-policy wake attempt ${attempt}/3 failed; retrying after backoff."
+            sleep $((attempt * 15))
+          done
+          echo "::error::Targeted AI-policy wake failed; the next event or sweep must republish this head"
+          exit 1

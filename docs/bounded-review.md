@@ -251,7 +251,11 @@ scans repair missed events. Publication runs on pinned central code with a
 `statuses: write` Actions token; the read-only reviewer and consumer setup
 receive no status credential. Status publication does not mint a merge App
 token. These status writes do not dispatch another
-AI review. The status contexts are informational during this stage; do not
+AI review. After the final result the chain also wakes the configured policy
+caller (`policy_wakeup_workflow`) for its exact pull request, because a
+default-branch review run's head SHA is not the candidate head. That dispatch
+carries only the PR number: the policy run revalidates live state and remains
+the sole publisher of `central-ai/ai-policy`. The status contexts are informational during this stage; do not
 add `central-ai/merge-eligibility` as a required check or enable native
 auto-merge until hosted invalidation, source restriction, and check ordering
 have been validated. Event delivery is asynchronous, so the separate merge

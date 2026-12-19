@@ -82,6 +82,14 @@ Results are definitive:
   the expected head only when no trusted status exists yet; an earlier
   decision is never overwritten.
 
+Trusted review completion also wakes policy directly. The bounded review knows
+its exact pull request even though a default-branch review run's head SHA is not
+the candidate head, so after its final result it dispatches the configured
+policy caller with that PR number. The dispatch is an authenticated wake-up
+hint: the policy run re-discovers live state and revalidates the exact head and
+evidence before publishing, so it carries no merge authority and does not
+create a second policy implementation.
+
 Reconciliation (`central-ai-reconciliation.yml` calling `reconcile-review.yml`)
 remains the missed-event recovery sweep: it publishes for every open pull
 request on schedule, workflow completion and default-branch push. The
@@ -131,8 +139,9 @@ Validity is still lost when:
   advance);
 - a newer independent review claim, owner `/ai review` request or chain-status
   handover supersedes the pass (mirroring the direct merge gate);
-- the live issue requirements or owner PR discussion no longer match the
-  context digest recorded at review time;
+- the frozen claimed issue requirements or owner PR discussion no longer match
+  the context digest recorded at review time (later edits to the live issue are
+  follow-up work and do not change the frozen scope);
 - the assessment's claim, head, base, context digest or policy does not match
   the trusted handover record;
 - the review policy changed, or the assessment is not a passing current record;
