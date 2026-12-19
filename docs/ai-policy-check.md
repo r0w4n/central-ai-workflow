@@ -129,8 +129,9 @@ Validity is still lost when:
 - the head changes (a new head needs its own review);
 - the base diverged or was force-pushed (`diverged`/`behind` is not an additive
   advance);
-- a newer independent review claim, owner `/ai review` request or chain-status
-  handover supersedes the pass (mirroring the direct merge gate);
+- a newer independent review claim, owner feedback/review request or
+  non-passing chain-status handover supersedes the pass (one shared predicate
+  mirrors the armer, final handover and direct merge gate);
 - the live issue requirements or owner PR discussion no longer match the
   context digest recorded at review time;
 - the assessment's claim, head, base, context digest or policy does not match

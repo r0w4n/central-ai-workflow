@@ -49,6 +49,7 @@ ARM_DETAIL = {
     "escalated": "A trusted escalation is recorded for this snapshot",
     "feedback": "Owner feedback or an active revision superseded the review",
     "pending-timeout": "The AI-policy context remained pending beyond the recovery window",
+    "unavailable": "Live state could not be revalidated after arming",
 }
 
 
@@ -215,16 +216,35 @@ def comments_for(p):
 
 def review_decision(p):
     """Outstanding human verdict; only a human review can veto delivery."""
-    rows = [r for page in review.pages(f"{review.repo()}/pulls/{p['number']}/reviews?per_page=100")
-            for r in page]
-    latest = {}
-    for row in sorted(rows, key=lambda r: r.get("id", 0)):
-        user = row.get("user") or {}
-        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            latest[user.get("login")] = row["state"]
-    if "CHANGES_REQUESTED" in latest.values():
-        return "CHANGES_REQUESTED"
-    return "APPROVED" if latest else "none"
+    return review.human_review_decision(p)
+
+
+def arm_authority(state, fresh):
+    """Reason a just-armed snapshot is no longer authorised, or ``None``.
+
+    Enabling native auto-merge and the reads that authorise it are separate
+    GitHub API calls, so a veto, hold or newer claim can land in between. This
+    is the pure post-mutation convergence check: anything observed here must
+    revoke the request instead of being reported as a successful arm.
+    """
+    allowed, reason = arm_decision(fresh)
+    if not allowed:
+        return reason
+    for field, reason in (("claim", "claim"),
+                          ("review_decision", "review-verdict-changed"),
+                          ("manual_acceptance", "manual-acceptance-changed")):
+        if fresh.get(field) != state.get(field):
+            return reason
+    return None
+
+
+def revalidate_arm(p, state):
+    """Post-arm live revalidation; unreadable state revokes, never authorises."""
+    try:
+        fresh = snapshot(review.pr(), state["head"], state["base"])
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return "unavailable"
+    return arm_authority(state, fresh)
 
 
 def policy_state(sha):
@@ -584,8 +604,13 @@ def arm(expected_head=None, expected_base=None):
         return None
     ok, reason = arm_decision(state)
     if not ok:
-        if p.get("auto_merge") is not None:
-            disarm(p, native(p), reason)
+        # A live veto must remove any existing native request even when this
+        # run's REST row predates another run's arming. A stale caller holding
+        # an older expected head/base must not touch the live snapshot.
+        if reason not in ("head-mismatch", "base-mismatch", "not-open"):
+            current = native(p)
+            if current.get("autoMergeRequest"):
+                disarm(p, current, reason)
         raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
     current = native(p)
     review.require(isinstance(state.get("id"), str) and state["id"],
@@ -610,6 +635,10 @@ def arm(expected_head=None, expected_base=None):
     if current.get("autoMergeRequest"):
         review.require(current["autoMergeRequest"].get("mergeMethod") == MERGE_METHOD,
                        "A different auto-merge method is already armed")
+        reason = revalidate_arm(p, state)
+        if reason:
+            disarm(p, current, reason)
+            raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
         record_arm(state)
         return state["head"]
     if state["policy"] == "pending":
@@ -639,6 +668,7 @@ def arm(expected_head=None, expected_base=None):
             return state["head"]
         raise
     review.require(not result.get("errors"), "GitHub refused to arm auto-merge")
+    invalidated = None
     try:
         after = native(p)
         request = after.get("autoMergeRequest") or {}
@@ -646,10 +676,19 @@ def arm(expected_head=None, expected_base=None):
                        and after.get("headRefOid") == state["head"]
                        and after.get("baseRefOid") == state["base"],
                        "Auto-merge arming was not confirmed on the expected head")
+        # Converge after the non-atomic mutation: a veto, hold or newer claim
+        # that arrived during the arm must revoke it, never be reported as an
+        # armed success.
+        invalidated = revalidate_arm(p, state)
     finally:
         # A successful mutation is recorded even when the confirmation read
-        # fails; a failed mutation records nothing.
-        record_arm(state)
+        # fails; a failed mutation records nothing, and an invalidated arm is
+        # not recorded as armed.
+        if invalidated is None:
+            record_arm(state)
+    if invalidated:
+        disarm(p, after, invalidated)
+        raise AutoMergeDeclined(invalidated, ARM_DETAIL.get(invalidated, invalidated))
     print(f"Armed squash auto-merge for {state['head']} on base {state['base']}")
     return state["head"]
 
