@@ -870,47 +870,68 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
-        review_mode=assessments.review_policy())
+        review_mode=assessments.review_policy(), base_contains=review.base_contains)
     repository = observation.get("repository")
     excluded = set(exclude)
     plan, spent = [], 0
+
+    def report(row, pull, action, skip="", decision=None, request=None):
+        # Every considered pull request is reported, including the ones that
+        # are deliberately skipped: a recovery pass must never succeed silently.
+        return {"number": row["number"], "class": row["class"],
+                "reason": row["reason"], "pull": pull,
+                "owner_decision": row.get("owner_decision") or "",
+                "action": action, "skip": skip, "classification": row,
+                "decision": decision, "request": request}
+
     for row in classifications:
         number = row.get("number")
         pull = next((p for p in observation.get("pull_requests") or []
                      if p.get("number") == number), None)
-        if pull is None or (repository, number) in excluded:
+        if pull is None:
             continue
         comments = pull.get("comments") or []
+        if (repository, number) in excluded:
+            plan.append(report(row, pull, "skip", "excluded"))
+            continue
         terminal = recovery_driver.terminal_decision(row, comments, pull)
         if pull.get("auto_merge") is not None and (
                 row["class"] in ("held", "escalated") or terminal.get("disarm_required")):
-            plan.append({"number": number, "class": row["class"],
-                         "reason": row["reason"], "pull": pull,
-                         "owner_decision": row.get("owner_decision") or "",
-                         "action": "disarm", "classification": row,
-                         "decision": None, "request": terminal.get("request")})
+            plan.append(report(row, pull, "disarm", decision=None,
+                               request=terminal.get("request")))
             continue
         if row["class"] not in recovery_driver.EPISODE_CLASSES:
+            # Completed (merged/closed) work has no obligation and no owner
+            # action; every other class is an explicit, reasoned skip.
+            if row["class"] != "completed":
+                plan.append(report(row, pull, "skip", row["class"]))
             continue
         request = recovery_driver.dispatch_request(row)
         if row["class"] in SWEEP_OWNED:
-            plan.append({"number": number, "class": row["class"],
-                         "reason": row["reason"], "pull": pull,
-                         "owner_decision": "", "action": "sweep",
-                         "classification": row, "decision": None, "request": request})
+            plan.append(report(row, pull, "sweep", request=request))
             continue
         decision = recovery_driver.episode_decision(row, comments, pull, now)
-        if decision.get("action") != "create":
+        action = decision.get("action")
+        if action == "escalate":
+            cost = 1
+            if spent + cost > max_writes:
+                plan.append(report(row, pull, "skip", "budget", decision,
+                                   request=None))
+                continue
+            plan.append(report(row, pull, "escalate", decision=decision,
+                               request=None))
+            spent += cost
+            continue
+        if action != "create":
+            plan.append(report(row, pull, "skip", action or "none", decision,
+                               request))
             continue
         cost = 1 if request is None else 2
         if spent + cost > max_writes:
+            plan.append(report(row, pull, "skip", "budget", decision, request))
             continue
-        plan.append({"number": number, "class": row["class"],
-                     "reason": row["reason"], "pull": pull,
-                     "owner_decision": row.get("owner_decision") or "",
-                     "action": "dispatch" if request else "escalate",
-                     "classification": row, "decision": decision,
-                     "request": request})
+        plan.append(report(row, pull, "dispatch" if request else "escalate",
+                           decision=decision, request=request))
         spent += cost
     return plan
 
@@ -968,6 +989,11 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
 
     for item in plan:
         number = item["number"]
+        if item.get("action") == "skip":
+            results.append({"number": number, "class": item["class"],
+                            "reason": item["reason"],
+                            "skip": item.get("skip") or "none"})
+            continue
         if item.get("action") == "sweep":
             results.append({"number": number, "class": item["class"],
                             "reason": item["reason"], "sweep_owned": True})
@@ -1003,13 +1029,16 @@ def render_driver_markdown(results):
              "| PR | Class | Result |", "| --- | --- | --- |"]
     for row in results:
         result = row.get("result") or {}
+        reason = row.get("reason") or "none"
         detail = ("armer disarms before delivery" if row.get("disarm_required")
-                  else "reconcile handlers own the transition" if row.get("sweep_owned")
+                  else f"reconcile handlers own the transition ({reason})"
+                  if row.get("sweep_owned")
+                  else f"skipped ({row['skip']}): {reason}" if row.get("skip")
                   else f"dispatched `{result.get('workflow')}`" if row.get("dispatched")
-                  else row.get("reason") or "no transition")
+                  else reason)
         lines.append(f"| #{row['number']} | `{row['class']}` | {detail} |")
     if not results:
-        lines.append("| - | - | No fresh episode this pass |")
+        lines.append("| - | - | No open AI pull request this pass |")
     return "\n".join(lines) + "\n"
 
 

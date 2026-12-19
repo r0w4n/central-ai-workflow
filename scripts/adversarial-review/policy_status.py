@@ -25,7 +25,7 @@ import assessments
 import issue_contract
 import review
 import status
-from recovery_policy import CLAIM, HANDOVER_PENDING, REVIEW_READY, trusted, arm_policy_escalation, remediation_active
+from recovery_policy import arm_policy_escalation, handover_records, remediation_active
 
 CONTEXT = "central-ai/ai-policy"
 GENERATED_MARKER = "<!-- central-ai-generated-pr -->"
@@ -151,47 +151,14 @@ def assess(p, comments=None, repository=None, expected_app=None):
                     {"claim": marker[0], "record": record})
 
 
-def handover_records(p, comments):
-    """Trusted passing records for this exact head, newest first.
-
-    Unlike ``pending_handover`` the reviewed base is not required to equal the
-    live base: a later review validity check proves the reviewed base is an
-    ancestor of the current one.
-    """
-    rows = []
-    for c in comments:
-        if (not trusted(c, p) or type(c.get("id")) is not int or c["id"] <= 0
-                or not c.get("created_at") or c.get("created_at") != c.get("updated_at")):
-            continue
-        lines = (c.get("body") or "").splitlines()
-        if len(lines) < 2:
-            continue
-        if re.fullmatch(r"<!-- central-ai-chain-status run=[1-9][0-9]* -->", lines[0]):
-            match = HANDOVER_PENDING.fullmatch(lines[1])
-            if match and match[1] == p["head"]["sha"]:
-                rows.append((c["id"], {"head": match[1], "base": match[2], "request": match[3],
-                                       "claim": match[4], "round": match[5], "digest": match[6],
-                                       "merge": match[7] or "0", "comment": c["id"]}))
-            continue
-        claim = CLAIM.fullmatch(lines[0])
-        match = REVIEW_READY.fullmatch(lines[-1]) if claim else None
-        if (match and match[1] == p["head"]["sha"]
-                and (c.get("body") or "").startswith(lines[0] + "\n### Independent AI review: pass\n")
-                and "\n```text\nCoverage:" in (c.get("body") or "")):
-            rows.append((c["id"], {"head": match[1], "base": match[2], "request": claim[1],
-                                   "claim": str(c["id"]), "round": match[3],
-                                   "digest": match[4], "merge": match[5], "comment": c["id"]}))
-    return [row for _, row in sorted(rows, key=lambda item: item[0], reverse=True)]
-
-
 def base_contains(reviewed_base, current_base):
-    """True when the current base only advanced past the reviewed base."""
-    if not (SHA.fullmatch(reviewed_base or "") and SHA.fullmatch(current_base or "")):
-        return False
-    if reviewed_base == current_base:
-        return True
-    row = review.api(f"{review.repo()}/compare/{reviewed_base}...{current_base}")
-    return row.get("status") in ("ahead", "identical")
+    """True when the current base only advanced past the reviewed base.
+
+    Compatibility entry point: the one ancestry contract lives in
+    ``review.base_contains`` and is shared by review, handover, policy, arming
+    and recovery.
+    """
+    return review.base_contains(reviewed_base, current_base)
 
 
 def review_pass(p, comments, issue):
@@ -211,7 +178,7 @@ def review_pass(p, comments, issue):
     if (review.review_superseded(p, comments, record["request"], record["claim"])
             or remediation_active(comments, p)):
         return "pending", "A newer independent review or handover superseded this pass", record
-    timeout = arm_policy_escalation(comments, p, record)
+    timeout = arm_policy_escalation(comments, p, record, review.base_contains)
     if timeout and not policy_success(p):
         return "pending", "Policy publication wait exhausted; fresh review required", record
     context = review.review_context(p, issue, record["request"])
@@ -296,13 +263,13 @@ def parity(kind, shadow_state, direct_state):
         return True, "The direct gate could not revalidate its evidence and fails closed."
     if kind == "ai-valid" and shadow_state == "pending":
         return True, ("Shadow is waiting for head-bound review evidence; the direct gate also "
-                      "requires an exact base, human acceptance and explicit auto-merge.")
+                      "requires human acceptance and explicit auto-merge.")
     if kind == "ai-valid" and shadow_state == "failure" and direct_state == "pending":
         return True, ("Shadow found an AI-policy hold or invalid evidence while the direct gate is "
-                      "still waiting for its exact snapshot, checks or acceptance.")
+                      "still waiting for its snapshot, checks or acceptance.")
     if kind == "ai-valid" and shadow_state == "success":
         return True, ("Shadow applies only the AI-policy contract; the direct gate still "
-                      "enforces exact base, auto-merge opt-in and live holds before merging.")
+                      "enforces human acceptance, auto-merge opt-in and live holds before merging.")
     return False, "Disagreement is not explained by the shadow policy; inspect both checks."
 
 
@@ -370,6 +337,29 @@ def publish(sha, state, description, creator=None):
     return True
 
 
+def contained_decision(p, decision, current):
+    """A success is only truthful while the reviewed base stays contained.
+
+    A racing force-push or base switch downgrades to pending; the next event or
+    sweep re-evaluates instead of leaving an optimistic status.
+    """
+    if decision.state != "success":
+        return decision
+    record = decision.details.get("record") or {}
+    live = current.get("base") or {}
+    contained = False
+    if record.get("base") and live.get("ref") == (p.get("base") or {}).get("ref"):
+        try:
+            contained = review.base_contains(record["base"], live.get("sha") or "")
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            contained = False
+    if record.get("base") and not contained:
+        return Decision(decision.kind, "pending",
+                        "Reviewed base is not contained in the current base",
+                        decision.details)
+    return decision
+
+
 def evaluate(p, expected_head=None):
     """Assess one live exact head without writing.
 
@@ -397,7 +387,7 @@ def evaluate(p, expected_head=None):
         print(f"PR #{p['number']}: head moved before publication; the newer head "
               "publishes its own decision")
         return None
-    return decision, prov, comments
+    return contained_decision(p, decision, current), prov, comments
 
 
 def report_decision(p, decision):

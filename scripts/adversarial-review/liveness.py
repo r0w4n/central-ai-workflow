@@ -382,9 +382,11 @@ def hold_reason(pr, observation, comments, draft_is_hold=True):
     if draft_is_hold and pr.get("draft"):
         return "Draft PR hold"
     latest = assessments.latest(comments, f"https://api.github.com/repos/{repository}/issues/{pr['number']}")
-    if latest and (latest.get("head") != (pr.get("head") or {}).get("sha")
-                   or latest.get("base") != (pr.get("base") or {}).get("sha")):
-        latest = None  # A stale assessment cannot hold the current snapshot.
+    if latest and latest.get("head") != (pr.get("head") or {}).get("sha"):
+        # A stale assessment cannot hold the current snapshot. A base advance
+        # on the same head is not stale for an owner-facing hold: only a newer
+        # assessment (or explicit owner action) clears it.
+        latest = None
     statuses = {row.get("status") for row in (latest or {}).get("criteria", [])}
     if "owner_clarification_required" in statuses:
         return "Owner clarification required"

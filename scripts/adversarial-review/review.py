@@ -356,7 +356,43 @@ def base_only_ancestry(previous_head, sha, base):
 
 
 def same_snapshot(p, sha, base):
+    """Exact in-flight pin: the live head and base are the observed snapshot.
+
+    Use this while a step must not proceed if anything moved. Evidence already
+    published for a head uses ``snapshot_valid`` instead: an additive base
+    advance does not invalidate a head-bound review.
+    """
     return p["state"] == "open" and head(p) == sha and p["base"]["sha"] == base
+
+
+def base_contains(reviewed_base, current_base):
+    """True when the current base is the reviewed base or an additive advance.
+
+    One ancestry contract for review, handover, policy publication, arming and
+    recovery. ``ahead``/``identical`` prove the reviewed base is an ancestor of
+    the current base. A force-push, divergence, backward move or unknown
+    comparison fails closed: evidence from an incompatible base is never
+    accepted.
+    """
+    if not (SHA.fullmatch(reviewed_base or "") and SHA.fullmatch(current_base or "")):
+        return False
+    if reviewed_base == current_base:
+        return True
+    row = api(f"{repo()}/compare/{reviewed_base}...{current_base}")
+    return isinstance(row, dict) and row.get("status") in ("ahead", "identical")
+
+
+def snapshot_valid(p, sha, base):
+    """Head-bound evidence validity under the loose-base contract.
+
+    The head is exact. The reviewed base must still be contained in the live
+    base, so a safe additive advance to main keeps the evidence valid while a
+    diverged, force-pushed or switched base does not. Native mergeability and
+    conflict remediation remain separate concerns.
+    """
+    return same_snapshot(p, sha, base) or (
+        p.get("state") == "open" and head(p) == sha
+        and base_contains(base, p["base"]["sha"]))
 
 
 def advisory_status_comment(c):
@@ -724,8 +760,9 @@ def prepare_round():
     if number == 1 and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch"):
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-            require(event["inputs"]["expected_base"] == base, "Recovery base changed")
-        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA")):
+            require(base_contains(event["inputs"]["expected_base"], base),
+                    "Recovery base diverged")
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), base_contains):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -742,7 +779,7 @@ def prepare_round():
     # mandatory checks, not merely for the currently visible set to be green.
     deadline = time.monotonic() + 900
     while True:
-        require(same_snapshot(pr(), sha, base), "PR changed while waiting for checks")
+        require(snapshot_valid(pr(), sha, base), "PR changed while waiting for checks")
         if required_checks_green(sha, required):
             break
         require(time.monotonic() < deadline, "Required checks did not all pass; review chain stopped")
@@ -750,7 +787,7 @@ def prepare_round():
     p = pr()
     check_pr(p)
     assert_chain_origin(p)
-    require(same_snapshot(p, sha, base), "PR changed before review request")
+    require(snapshot_valid(p, sha, base), "PR changed before review request")
     if number == 1:
         latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if not checkpoint_recovered(p, latest_comments):
@@ -778,13 +815,17 @@ def draft_for_review():
         # moved since the chain was pinned is revalidated by the later rounds.
         return
     sha, base = head(p), p["base"]["sha"]
-    require(sha == os.environ["EXPECTED_HEAD"] and base == os.environ["EXPECTED_BASE"],
+    require(sha == os.environ["EXPECTED_HEAD"]
+            and snapshot_valid(p, sha, os.environ["EXPECTED_BASE"]),
             "Review snapshot changed before draft transition")
     cid = os.environ["REVIEW_REQUEST_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid review request")
     request = api(f"{repo()}/issues/comments/{cid}")
+    # The request is immutable and was written against the base pinned when the
+    # chain started; the live base may only have advanced since then.
     require(bot_comment(request) and request.get("body") ==
-            chain_marker("review", 1, sha, base) + "\nIndependent review requested by the trusted workflow.",
+            chain_marker("review", 1, sha, os.environ["EXPECTED_BASE"])
+            + "\nIndependent review requested by the trusted workflow.",
             "Review request changed before draft transition")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     require(checkpoint_recovered(p, comments), "Checkpoint recovery changed before draft transition")
@@ -792,7 +833,7 @@ def draft_for_review():
                            "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
                           env={**os.environ, "GH_TOKEN": os.environ["DRAFT_TOKEN"]})
     updated = pr()
-    require(same_snapshot(updated, sha, base) and updated.get("draft") is True,
+    require(snapshot_valid(updated, sha, base) and updated.get("draft") is True,
             "Draft transition result is uncertain")
 
 
@@ -934,7 +975,7 @@ def final_chain():
     digest = os.environ.get("FINAL_CONTEXT_DIGEST", "")
     round_number = os.environ.get("FINAL_ROUND", "")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(p, sha, base))
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not snapshot_valid(p, sha, base))
             or review_superseded(p, comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
         print("Bounded review finalization suppressed: superseded by newer work or owner feedback")
         return
@@ -944,7 +985,7 @@ def final_chain():
              re.fullmatch(r"[1-9][0-9]*", request_id) and
              re.fullmatch(r"[1-9][0-9]*", claim_id) and
              re.fullmatch(r"[0-9a-f]{64}", digest) and round_number in ("1", "2", "3") and
-             same_snapshot(p, sha, base) and
+             snapshot_valid(p, sha, base) and
              required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])))
     # Only the separate trusted merge job receives a merge credential.
     candidate = bool(ready and not manual and os.environ.get("AUTO_MERGE_ENABLED") == "true")
@@ -969,7 +1010,7 @@ def final_chain():
             f"### Bounded AI review: {status}\n\n" + summary)
     latest_pr = pr()
     latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
-    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(latest_pr, sha, base))
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not snapshot_valid(latest_pr, sha, base))
             or review_superseded(latest_pr, latest_comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
         print("Bounded review finalization suppressed after live revalidation")
         return
@@ -1022,7 +1063,7 @@ def authorise():
         # runner, instead of serialising old/new source files into JSON.
         require(len(json.dumps(context).encode()) <= MAX_CONTEXT,
                 "Review conversation is too large")
-        require(same_snapshot(pr(), sha, base), "PR changed while collecting review context")
+        require(snapshot_valid(pr(), sha, base), "PR changed while collecting review context")
         out = Path(os.environ["REVIEW_INPUT"])
         out.mkdir()
         # The isolated reviewer stages only .py files, so carry the trusted
@@ -1461,6 +1502,36 @@ OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "
 FINGERPRINT_TOKEN = "central-ai-out-of-scope-fingerprint-"
 
 
+def follow_up_matches(item, row):
+    """Whether one repository issue already records this out-of-scope obligation.
+
+    Fingerprints are the current identity. Legacy records used a prose hash, so
+    their rendered exact path set is also recognised; the two forms describe the
+    same obligation and must not file a second issue.
+    """
+    body = item.get("body") or ""
+    if item.get("pull_request") or not isinstance(item.get("html_url"), str):
+        return False
+    author = item.get("user") or {}
+    if author.get("login") != os.environ.get("AUTOMATION_PR_AUTHOR") or author.get("type") != "Bot":
+        return False
+    line = body.split("\n", 1)[0]
+    if not re.fullmatch(r"<!-- " + FINGERPRINT_TOKEN + r"[0-9a-f]{64} origin=[^ ]+ "
+                        r"head=[0-9a-f]{40} central=[0-9a-f]* -->", line):
+        return False
+    paths = re.search(r"^\*\*Paths:\*\* (.+)$", body, re.M)
+    if FINGERPRINT_TOKEN + out_of_scope_fingerprint(row) in line:
+        return True
+    if paths is None:
+        return False
+    rendered = tuple(sorted(re.findall(r"`([^`]+)`", paths[1])))
+    # The durable body is rendered through plain(), so compare both the exact
+    # paths and their rendered form; otherwise a sanitized path could never be
+    # recognised as the same obligation.
+    return rendered in (tuple(sorted(row["paths"])),
+                        tuple(sorted(plain(path, 200) for path in row["paths"])))
+
+
 def escalate_out_of_scope(p, claim_id, sha, base, rows):
     """Create or reuse one trusted follow-up issue per structured finding.
 
@@ -1473,38 +1544,41 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
     if not rows:
         return links
     token = os.environ.get("ESCALATION_TOKEN", "")
+    if not token:
+        return {out_of_scope_fingerprint(row): {
+            "url": "", "reason": "no trusted issue-creation credential for this caller"}
+            for row in rows}
+    # One direct paginated read of open and closed issues recognises every prior
+    # obligation. Search indexing lags, and a closed follow-up remains the
+    # durable record of the same obligation rather than a reason to file again.
+    items, inventory_error = [], ""
+    try:
+        inventory = pages(f"{repo()}/issues?state=all&per_page=100")
+        require(isinstance(inventory, list) and all(
+            isinstance(page, list) and all(isinstance(item, dict) for item in page)
+            for page in inventory), "Invalid follow-up issue inventory")
+        items = [item for page in inventory for item in page]
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        inventory_error = f"publication failed ({diagnostic(exc)})"
     for row in rows:
         ident = out_of_scope_fingerprint(row)
-        if not token:
-            links[ident] = {"url": "", "reason": "no trusted issue-creation credential for this caller"}
+        if inventory_error:
+            links[ident] = {"url": "", "reason": inventory_error}
+            continue
+        # Prefer a live issue over an older closed one with the same identity, so
+        # owner triage is not pointed at an already-closed record.
+        existing = next((item for item in sorted(
+            items, key=lambda item: (item.get("state", "open") != "open",
+                                     item.get("number", 0)))
+            if follow_up_matches(item, row)), None)
+        if existing:
+            links[ident] = {
+                "url": existing["html_url"],
+                "reason": ("existing follow-up issue"
+                           if existing.get("state", "open") == "open"
+                           else "existing closed follow-up issue")}
             continue
         try:
-            # Direct paginated reads avoid the eventual-consistency window of
-            # search/issues. The workflow serialises publication per repository.
-            # Recognise legacy prose-hash records by their rendered path set.
-            inventory = pages(f"{repo()}/issues?state=open&per_page=100")
-            require(isinstance(inventory, list) and all(isinstance(page, list) and
-                    all(isinstance(item, dict) for item in page) for page in inventory),
-                    "Invalid follow-up issue inventory")
-            items = [item for page in inventory for item in page]
-            def matches(item):
-                body = item.get("body") or ""
-                if item.get("pull_request") or not isinstance(item.get("html_url"), str):
-                    return False
-                author = item.get("user") or {}
-                if author.get("login") != os.environ.get("AUTOMATION_PR_AUTHOR") or author.get("type") != "Bot":
-                    return False
-                line = body.split("\n", 1)[0]
-                if not re.fullmatch(r"<!-- " + FINGERPRINT_TOKEN + r"[0-9a-f]{64} origin=[^ ]+ head=[0-9a-f]{40} central=[0-9a-f]* -->", line):
-                    return False
-                paths = re.search(r"^\*\*Paths:\*\* (.+)$", body, re.M)
-                return (FINGERPRINT_TOKEN + ident in line or
-                        (paths is not None and sorted(re.findall(r"`([^`]+)`", paths[1])) == sorted(row["paths"])))
-            existing = next((item for item in sorted(items, key=lambda item: item.get("number", 0))
-                             if matches(item)), None)
-            if existing:
-                links[ident] = {"url": existing["html_url"], "reason": "existing follow-up issue"}
-                continue
             title = f"[{ {'critical': 'P0', 'high': 'P1', 'medium': 'P2'}[row['severity']] }] {plain(row['title'], 100)}"
             body = "\n".join([
                 f"<!-- {FINGERPRINT_TOKEN}{ident} origin={os.environ['GITHUB_REPOSITORY']}#{p['number']} "
@@ -1540,6 +1614,45 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
     return links
 
 
+def out_of_scope_recorded(comments):
+    """Durable identities already recorded by trusted out-of-scope comments.
+
+    Fingerprints are the current identity. A record published under an older
+    fingerprint formula still describes the same obligation through the exact
+    path rows it rendered, so both forms are returned.
+    """
+    fingerprints, path_sets = set(), set()
+    for c in comments:
+        body = c.get("body") or ""
+        marker, _, rendered = body.partition("\n")
+        for value in re.findall(r"fingerprints=([0-9a-f,]*)", marker):
+            fingerprints.update(part for part in value.split(",") if part)
+        for line in re.findall(r"^\s*- Paths: (.+)$", rendered, re.M):
+            paths = re.findall(r"`([^`]+)`", line)
+            if paths:
+                path_sets.add(tuple(sorted(paths)))
+    return fingerprints, path_sets
+
+
+def fresh_out_of_scope(rows, comments):
+    """Rows whose durable obligation identity is not already recorded.
+
+    Shared by the reviewer and coding-agent publication paths so one path set
+    cannot become a second record merely because its fingerprint formula or
+    rendered form changed.
+    """
+    recorded, path_sets = out_of_scope_recorded(comments)
+    fresh = []
+    for row in rows:
+        exact = tuple(sorted(row["paths"]))
+        rendered = tuple(sorted(plain(path, 200) for path in row["paths"]))
+        if (out_of_scope_fingerprint(row) in recorded
+                or exact in path_sets or rendered in path_sets):
+            continue
+        fresh.append(row)
+    return fresh
+
+
 def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     """One deduplicated trusted record of structured out-of-scope findings."""
     if not rows:
@@ -1547,12 +1660,7 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     existing = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
                 for c in page
                 if bot_comment(c) and (c.get("body") or "").startswith(OUT_OF_SCOPE_MARKER)]
-    recorded = set()
-    for c in existing:
-        for value in re.findall(r"fingerprints=([0-9a-f,]+)",
-                                (c.get("body") or "").split("\n", 1)[0]):
-            recorded.update(part for part in value.split(",") if part)
-    fresh = [row for row in rows if out_of_scope_fingerprint(row) not in recorded]
+    fresh = fresh_out_of_scope(rows, existing)
     if not fresh:
         return
     links = links or {}
@@ -1579,6 +1687,28 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
 
 
+def completed_claim(comments, cid, claim_id, sha, base):
+    """Whether this immutable claim already carries a final verdict.
+
+    A duplicate delivery or a rerun of the publication job must not repeat
+    completed work: the assessment and finding records are durable and the
+    claim is the verdict of record. Only an in-progress or failed claim is
+    retried, and a genuinely new review always has a new claim. A partial
+    post-claim handoff is recovered from the durable assessment by the
+    bounded revision path, never by replaying an ambiguous publication.
+    """
+    row = next((c for c in comments if str(c.get("id")) == str(claim_id)), None)
+    if row is None or not isinstance(row.get("user"), dict) or not trusted_claim(row, cid):
+        return False
+    # Only the trusted prefix is authority. Model text inside the rendered review
+    # may contain lookalike headings, so never search the whole body.
+    lines = (row.get("body") or "").splitlines()
+    return (len(lines) >= 3 and lines[0] == marker(cid)
+            and lines[1] in ("### Independent AI review: pass",
+                             "### Independent AI review: changes_required")
+            and lines[2] == f"Reviewed commit: `{sha}` (base `{base}`).")
+
+
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
@@ -1588,6 +1718,10 @@ def publish():
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
+            and completed_claim(comments, cid, claim_id, sha, base)):
+        print("Independent review already published for this claim; duplicate event is a no-op")
+        return
     if review_superseded(p, comments, cid, claim_id, os.environ.get("GITHUB_RUN_ID")):
         finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                "\n\nSuperseded by newer review or owner feedback; no verdict or escalation published.")
@@ -1608,7 +1742,7 @@ def publish():
                "\n\nThe review job failed before producing a verdict. "
                "See the workflow log; submit a new /ai review after correcting the failure.")
         raise ValueError("Review execution failed")
-    if not same_snapshot(p, sha, base):
+    if not snapshot_valid(p, sha, base):
         finish(cid, claim_id, stale)
         return
     obj = None
@@ -1642,7 +1776,7 @@ def publish():
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
-    if not same_snapshot(pr(), sha, base):
+    if not snapshot_valid(pr(), sha, base):
         finish(cid, claim_id, stale)
         return
     if failure is not None:
@@ -1674,7 +1808,7 @@ def publish():
         work["prior_attempts"] = handoff_history(previous, work)
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
-    require(same_snapshot(pr(), sha, base), "Review changed before acceptance publication")
+    require(snapshot_valid(pr(), sha, base), "Review changed before acceptance publication")
     tree = commit_tree(sha)
     history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
                                  os.environ["CENTRAL_SHA"], tree, fingerprints,
@@ -1712,7 +1846,7 @@ def publish():
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
-                require(same_snapshot(pr(), sha, base), "Review became stale before handoff")
+                require(snapshot_valid(pr(), sha, base), "Review became stale before handoff")
                 payload = json.dumps(work, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
                 body = chain_marker("handoff", auto_round(), sha, base) + "\n" + payload
                 row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
@@ -1725,7 +1859,7 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     """Issue a fresh exact-head claim for unchanged reviewed work."""
     issue = check_pr(p)
     assert_comment(p)
-    require(same_snapshot(p, sha, base), "Revalidation snapshot changed")
+    require(snapshot_valid(p, sha, base), "Revalidation snapshot changed")
     context = review_context(p, issue, cid)
     digest = context_digest(context)
     require(context_matches(context, os.environ["REVIEW_CONTEXT_DIGEST"]),
@@ -1756,7 +1890,7 @@ def publish_revalidated(p, cid, claim_id, sha, base):
                                                    tree, fingerprints), "Full review required")
     require(required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
             "Mandatory exact-head CI did not pass")
-    require(same_snapshot(pr(), sha, base), "Revalidation head or base moved")
+    require(snapshot_valid(pr(), sha, base), "Revalidation head or base moved")
     obj = {"verdict": previous["verdict"], "coverage": previous["coverage"],
            "requirements": [{
                **{key: row[key] for key in REQUIREMENT_KEYS},

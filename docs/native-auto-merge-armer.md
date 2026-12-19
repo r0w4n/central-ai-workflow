@@ -21,7 +21,8 @@ an authorised automatic handover.
 ## Arming
 
 Arming requires a ready (non-draft), open, same-repository AI App PR whose
-exact head and base match the reviewed snapshot, whose AI-policy check passed,
+exact head matches the reviewed snapshot and whose reviewed base is still
+contained in the live base, whose AI-policy check passed,
 whose trusted review claim is current, which has no owner hold on the PR or
 linked issue, no owner-declared manual acceptance, and which has no outstanding
 `CHANGES_REQUESTED` human review. The GraphQL mutation is:
@@ -33,7 +34,8 @@ enablePullRequestAutoMerge(input:{
 ```
 
 `expectedHeadOid` is the reviewed head. The result is re-read and must show a
-`SQUASH` request on the same head and base. An armed snapshot is recorded in a
+`SQUASH` request on the same head and a live base that still contains the
+reviewed base. An armed snapshot is recorded in a
 trusted PR comment so later reconciliation can compare against what was
 actually authorised.
 
@@ -46,8 +48,8 @@ because the pull request is clean, the trusted gate may perform one immediate
 squash merge. It reserves the attempt first, then re-reads and re-verifies
 every condition once more immediately before the single merge call:
 
-- the exact head and base still match the reviewed handover snapshot, and the
-  live head is unchanged;
+- the exact head still matches the reviewed handover snapshot, the reviewed
+  base is still contained in the live base, and the live head is unchanged;
 - GitHub reports the pull request mergeable and clean;
 - `central-ai/ai-policy` is `success` on that exact head (a pending policy
   never completes; it keeps the native-arming path);

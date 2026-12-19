@@ -103,6 +103,26 @@ class BacklogSelection(unittest.TestCase):
         self.assertEqual(decision["selected"], [1, 2])
         self.assertEqual(states(decision)[3], "eligible")
 
+    def test_owner_p0_precedes_an_older_ai_task_p1_obligation(self):
+        # One queue: an unheld owner P0 always outranks a pending old
+        # ai-task obligation, regardless of age or which path admitted it.
+        decision = schedule.decide(backlog([
+            item(10, "[P1] old obligation", created="2026-11-01T00:00:00Z"),
+            item(11, "[P0] owner urgent", labels=(), policy=True,
+                 created="2026-12-10T00:00:00Z"),
+        ], max_dispatch=1, max_concurrent=1))
+        self.assertEqual(decision["selected"], [11])
+        self.assertNotIn(10, decision["selected"])
+
+    def test_two_free_slots_select_two_eligible_p0s_and_repeat_is_stable(self):
+        document = backlog([
+            item(1, "[P0] first"), item(2, "[P0] second"), item(3, "[P0] third"),
+        ], max_dispatch=2, max_concurrent=2)
+        first = schedule.decide(document)
+        self.assertEqual(first["selected"], [1, 2])
+        self.assertEqual(states(first)[3], "wip")
+        self.assertEqual(schedule.decide(document), first)
+
     def test_priority_can_come_from_a_label(self):
         decision = schedule.decide(backlog([
             item(1, "plain", labels=("ai-task", "priority: p0")),

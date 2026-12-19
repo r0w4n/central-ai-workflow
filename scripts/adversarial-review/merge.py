@@ -178,8 +178,11 @@ def policy_context_detail(sha, current_base=None):
 def check_native(native, sha, base):
     if native.get("merged") is True:
         raise MergeNoop("PR is already merged")
-    require(native.get("headRefOid") == sha and native.get("baseRefOid") == base,
-            "Native PR snapshot changed")
+    require(native.get("headRefOid") == sha, "Native PR head changed")
+    # Native base is the live target of the merge. It may have advanced past
+    # the reviewed base, but it must still contain it.
+    require(policy_status.base_contains(base, native.get("baseRefOid")),
+            "Reviewed base is not contained in the native base")
     require(isinstance(native.get("isDraft"), bool), "Native draft state unavailable")
     if native["isDraft"]:
         raise MergeDeclined("draft", "Draft PR")
@@ -211,11 +214,10 @@ def assert_delivery_policy(p, sha, base):
     require(p.get("user", {}).get("type") == "Bot", "Only approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
-    if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
-        if not policy_status.base_contains(base, p["base"]["sha"]):
-            raise MergeDeferred("base", "Approved base moved since review")
-    if not policy.same_snapshot(p, sha, base):
+    if p["state"] != "open" or p["head"]["sha"] != sha:
         raise MergeDeclined("stale", "Reviewed PR snapshot changed")
+    if not policy_status.base_contains(base, p["base"]["sha"]):
+        raise MergeDeferred("base", "Reviewed base is not contained in the current base")
     for source, candidate in (("PR", p), ("linked issue", issue)):
         labels = candidate.get("labels")
         require(isinstance(labels, list)
@@ -463,7 +465,7 @@ def report_deferred(reason, detail):
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
                 for c in page]
     next_step = {"checks": "Wait for the consumer's required checks on this exact head; reconciliation will retry.",
-                 "base": "Synchronize the AI branch with the new base, rerun CI, and obtain a fresh independent review.",
+                 "base": "The reviewed base is no longer contained in the current base; use the existing bounded branch update, rerun CI, and obtain a fresh independent review.",
                  "mergeability": "If the AI-policy context is pending or missing, trusted publication recovery retries this exact head automatically; no owner opt-in or rerun is required. Otherwise check branch protection, CI, and conflicts."}[reason]
     body = marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step
     existing = next((c for c in comments

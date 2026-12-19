@@ -18,6 +18,7 @@ different key and a fresh bounded episode.
 import hashlib
 import json
 import re
+import subprocess
 from datetime import datetime, timezone
 
 import assessments
@@ -85,9 +86,17 @@ EPISODE = re.compile(
     r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16})"
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
     r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))? -->")
-OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed")
+OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
+            "ambiguous")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
 MAX_EPISODE_ATTEMPTS = 3
+
+
+def attempt_cap(classification):
+    """The mechanism's own bound, never widened by the episode ledger."""
+    return min(int(classification.get("attempt_budget") or MAX_EPISODE_ATTEMPTS),
+               MAX_EPISODE_ATTEMPTS)
+
 # A mechanism that reported an exhausted candidate while its own durable budget
 # still allows another attempt must not silently absorb recovery. The episode
 # may spend the next bounded attempt; the mechanism's own gate stays
@@ -275,19 +284,23 @@ def policy_state(pr, observation):
     return max(rows, key=lambda row: row["at"] or "")["state"]
 
 
-def review_state(pr, comments, review_mode, current_policy=None):
+def review_state(pr, comments, review_mode, current_policy=None, base_contains=None):
     """Latest trusted review evidence for this snapshot.
 
     A passing handover record is only ``passed`` when the matching assessment
     still validates under the current policy (context, digest, verdict,
     findings). A record whose assessment is stale or invalid is never
     dispatched as a passing handover; it becomes a fresh exact-head review.
+    The reviewed base may be an ancestor of the live base: ``base_contains`` is
+    the shared ancestry contract, so an additive advance keeps evidence while a
+    diverged base does not.
     """
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
     rows = trusted_rows(comments, pr)
     latest = assessments.latest(comments, issue_url(pr))
     record = pending_handover(pr, rows)
     exact = (latest is not None and latest.get("head") == pr["head"]["sha"]
-             and latest.get("base") == pr["base"]["sha"])
+             and compatible(latest.get("base"), pr["base"]["sha"]))
     criteria = (latest or {}).get("criteria") or []
     statuses = {row.get("status") for row in criteria}
     blocking = [row for row in criteria
@@ -303,7 +316,7 @@ def review_state(pr, comments, review_mode, current_policy=None):
     if record is not None:
         verdict = assessments.passing_state(latest, record, current_policy or "",
                                             review_mode)
-        if verdict == "current":
+        if verdict == "current" and compatible(record.get("base"), pr["base"]["sha"]):
             return {"state": "passed", "record": record, "assessment": latest}
         if not blocks:
             return {"state": "stale-policy" if verdict == "stale-policy"
@@ -342,7 +355,7 @@ def review_state(pr, comments, review_mode, current_policy=None):
             return {"state": ("passed-claim" if PASSED_REVIEW.search(body)
                               else "changes-required"),
                     "record": None, "assessment": latest, "claim": c["id"]}
-    info = failure(rows, pr)
+    info = failure(rows, pr, base_contains)
     if info:
         return {"state": "failed", "record": None, "assessment": latest,
                 "failure": info}
@@ -388,13 +401,15 @@ def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
 
 
 def classify(pr, comments, observation, now=None, policy_revision="", work=None,
-             review_mode=assessments.CONSUMER_POLICY, recorded=None):
+             review_mode=assessments.CONSUMER_POLICY, recorded=None, base_contains=None):
     """Classify one open AI PR and key its recovery episode.
 
     ``recorded`` is the set of episode keys already durably handled (slice 2's
     ledger). A recorded escalation with the same key is a no-op; an unrecorded
     key re-evaluates it. Without a ledger an applicable escalation stays
     conservative. ``work`` is the durable review work identity when known.
+    ``base_contains`` is the shared ancestry contract supplied by the GitHub
+    observation boundary; pure callers default to exact base matching.
     """
     comments = comments or []
     observation = observation or {}
@@ -429,7 +444,7 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     # A publication-timeout receipt is operational, not review invalidation:
     # once the exact-head context succeeds it must not keep the PR escalated.
     policy_now = policy_state(pr, observation)
-    timeout = arm_policy_escalation(comments, pr,
+    timeout = arm_policy_escalation(comments, pr, base_contains=base_contains,
                                     policy_success=(policy_now == "success"))
     if timeout:
         row = _base(pr, observation, "escalated", "policy-pending-timeout",
@@ -441,10 +456,10 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
     candidate = _classify_transition(
         pr, comments, observation, now, rows, owners, latest_assessment,
-        review_mode, policy_revision)
+        review_mode, policy_revision, base_contains)
     candidate["episode"] = episode(pr, comments, observation, candidate,
                                    policy_revision, work)
-    escalation = _applicable_escalation(comments, pr, rows, owners, work)
+    escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
     if escalation is not None and escalation["applies"]:
         if recorded is None or candidate["episode"]["key"] in set(recorded):
             return {**candidate, "class": "escalated", "dispatchable": False,
@@ -467,7 +482,8 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
 
 def _classify_transition(pr, comments, observation, now, rows, owners,
-                         latest_assessment, review_mode, policy_revision):
+                         latest_assessment, review_mode, policy_revision,
+                         base_contains=None):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     health = snapshot_health(pr, now)
     checks = check_state(pr, observation)
@@ -595,7 +611,7 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
         return _base(pr, observation, "waiting", "required-check-queued",
                      detail="A required check has not reported yet.")
 
-    review = review_state(pr, comments, review_mode, policy_revision)
+    review = review_state(pr, comments, review_mode, policy_revision, base_contains)
     state = review["state"]
     assessment = review.get("assessment")
     if state == "assessed" and review.get("pass") and review.get("record") is None:
@@ -612,7 +628,8 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
     if state == "assessed":
         if review.get("evidence_pending"):
             info = evidence_pending(comments, pr,
-                                    claim=str((assessment or {}).get("claim")))
+                                    claim=str((assessment or {}).get("claim")),
+                                    base_contains=base_contains)
             if info is None:
                 # An assessment that cannot be re-bound to the exact snapshot
                 # is not evidence: use the existing bounded review, never a
@@ -694,8 +711,13 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                          dispatchable=True,
                          detail="The review passed and mandatory checks are green.",
                          evidence=[_comment_url(record or assessment)])
+        armed_snapshot = armed_record[1] if armed_record else None
+        compatible_armed = bool(
+            armed_snapshot and armed_snapshot[0] == head
+            and (armed_snapshot[1] == base
+                 or (base_contains and base_contains(armed_snapshot[1], base))))
         if (pr.get("mergeable_state") or "") in ("clean", "has_hooks") \
-                and armed_record and armed_record[1] == (head, base):
+                and compatible_armed:
             return _base(pr, observation, "clean-completion", "already-clean",
                          dispatchable=True,
                          detail="Review, policy and checks are all green on this exact snapshot.",
@@ -741,7 +763,7 @@ def _armed_record(comments, pr):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
-def _applicable_escalation(comments, pr, rows, owners, work):
+def _applicable_escalation(comments, pr, rows, owners, work, base_contains=None):
     """Newest trusted chain escalation, and whether it still covers this state.
 
     A newer owner input, a moved snapshot, a newer assessment or a different
@@ -756,7 +778,8 @@ def _applicable_escalation(comments, pr, rows, owners, work):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     marker_head, marker_base = match[1], match[2]
     signature, scope, reason = match[3], match[4], match[5]
-    if (head, base) != (marker_head, marker_base):
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
+    if marker_head != head or not compatible(marker_base, base):
         applies = False
     elif reason == "handoff":
         applies = bool(work and signature and signature == work["signature"]) \
@@ -921,11 +944,13 @@ def episode_outcome(classification, outcome=None):
     return "escalated" if classification["class"] == "escalated" else "planned"
 
 
-def episode_body(classification, changed, outcome=None, attempt=1):
+def episode_body(classification, changed, outcome=None, attempt=1,
+                 failure_reason=None):
     """Auditable episode record: trusted marker plus bounded static text.
 
     It contains no model prose and no untrusted text. The marker is the
     machine-readable state; the lines below it explain the decision to the owner.
+    A failure reason is reduced to bounded static text before it is rendered.
     """
     material = classification["episode"]["material"]
     key = classification["episode"]["key"]
@@ -938,16 +963,28 @@ def episode_body(classification, changed, outcome=None, attempt=1):
               f"clarification={short(material['clarification'])} "
               f"claim={short(material['claim'])} work={short(material['work'])} "
               f"repo={material['repository']} attempt={attempt} -->")
+    resolved = episode_outcome(classification, outcome)
     lines = [marker,
              f"### AI recovery episode: {classification['class']}",
              "",
-             f"- Outcome: {episode_outcome(classification, outcome)}",
+             f"- Outcome: {resolved}",
              f"- Attempt: {attempt}",
              f"- Reason: {classification['reason']}",
              f"- Material change: {', '.join(changed) or 'none'}",
              f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
              f"Central revision `{material['policy'][:12] or 'unknown'}`",
              f"- Episode key: `{key[:16]}`"]
+    if failure_reason:
+        lines.append(f"- Failure: {clean(failure_reason, 160)}")
+    if resolved == "failed":
+        cap = attempt_cap(classification)
+        lines.append(f"- Next attempt: {attempt + 1} of {cap}"
+                     if attempt < cap else "- Next attempt: none; owner escalation required")
+    elif resolved == "ambiguous":
+        # The POST may have reached GitHub. A blind replay could start a second
+        # worker, so the attempt is recorded and the owner verifies it instead.
+        lines.append("- Next attempt: none until the dispatch outcome is verified; "
+                     "owner escalation follows")
     if classification.get("detail"):
         lines.append(f"- Detail: {classification['detail']}")
     if classification.get("owner_decision"):
@@ -964,15 +1001,15 @@ def _retry_attempt(classification, latest):
     A mechanism rejection with durable budget left, or a definite failed
     dispatch, may spend one more attempt. The mechanism must have moved past
     the recorded attempt: a lost dispatch response consumes the attempt instead
-    of replaying it. Attempts never exceed the mechanism's own documented bound
-    (capped at three) and are never widened here.
+    of replaying it. An ambiguous dispatch response is never replayed blindly.
+    Attempts never exceed the mechanism's own documented bound (capped at
+    three) and are never widened here.
     """
     if classification.get("class") not in DISPATCHABLE:
         return None
-    if latest["outcome"] in ("completed", "escalated"):
+    if latest["outcome"] in ("completed", "escalated", "ambiguous"):
         return None
-    cap = min(int(classification.get("attempt_budget") or MAX_EPISODE_ATTEMPTS),
-              MAX_EPISODE_ATTEMPTS)
+    cap = attempt_cap(classification)
     if latest["attempt"] >= cap:
         return None
     if latest["outcome"] == "failed":
@@ -983,14 +1020,28 @@ def _retry_attempt(classification, latest):
     return None
 
 
+def escalation_classification(classification, reason, owner_decision):
+    """Relabel the current episode as one explicit owner escalation.
+
+    The episode key and its material inputs are preserved, so the escalation
+    is deduplicated against the attempts it concludes instead of minting a new
+    episode that would retry the same exhausted transition.
+    """
+    return {**classification, "class": "escalated", "dispatchable": False,
+            "mechanism": "escalate", "transition": "none", "reason": reason,
+            "owner_decision": owner_decision}
+
+
 def episode_decision(classification, comments, p, now=None):
     """Create a fresh episode or prove the current key is a no-op.
 
     Terminal/held/in-flight/waiting states have no dispatch episode. A key that
     is already recorded is never re-dispatched unless the mechanism rejected a
     candidate while its bounded budget remains; that spends exactly one more
-    attempt. A different key is a fresh bounded episode and carries the audit
-    list of changed material inputs.
+    attempt. A failed dispatch that spent the whole bound, or an ambiguous
+    dispatch that must not be replayed, converts once into an explicit owner
+    escalation. A different key is a fresh bounded episode and carries the
+    audit list of changed material inputs.
     """
     kind = classification.get("class")
     key = (classification.get("episode") or {}).get("key")
@@ -1002,9 +1053,37 @@ def episode_decision(classification, comments, p, now=None):
     if key in ledger:
         latest = ledger[key]
         attempt = _retry_attempt(classification, latest)
-        if attempt is None:
-            return {"action": "no-op", "key": key, "record": latest}
         changed = material_changes(latest, classification)
+        if attempt is None:
+            # A failed or ambiguous dispatch must not stay a silent no-op: the
+            # same episode converts once into an explicit owner escalation
+            # naming the decision that is now required.
+            if latest["outcome"] == "ambiguous":
+                escalated = escalation_classification(
+                    classification, "dispatch-ambiguous-outcome",
+                    "A recovery dispatch response was lost: verify whether the "
+                    "worker started, then retry manually, decompose the work, or "
+                    "accept this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "escalation_reason": "escalated-ambiguous-dispatch",
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            if (latest["outcome"] == "failed"
+                    and latest["attempt"] >= attempt_cap(classification)):
+                escalated = escalation_classification(
+                    classification, "dispatch-retries-exhausted",
+                    "Recovery dispatch failed and the bounded retry budget is "
+                    "exhausted: decide whether to retry manually, decompose the "
+                    "work, or accept this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "escalation_reason": "escalated-retries-exhausted",
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            return {"action": "no-op", "key": key, "record": latest}
         return {"action": "create", "key": key, "previous": latest,
                 "changed": changed, "attempt": attempt,
                 "retry_reason": classification["reason"],
@@ -1117,7 +1196,7 @@ def terminal_decision(classification, comments, p):
 
 
 def terminal_observation(observation, now=None, policy_revision="",
-                         review_mode=assessments.CONSUMER_POLICY):
+                         review_mode=assessments.CONSUMER_POLICY, base_contains=None):
     """Terminal decision for every open AI PR in one observation.
 
     Pure adapter for the slice-5 recovery pass: it classifies with the durable
@@ -1134,7 +1213,7 @@ def terminal_observation(observation, now=None, policy_revision="",
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
             pr, comments, observation, now, policy_revision=policy_revision,
-            review_mode=review_mode)
+            review_mode=review_mode, base_contains=base_contains)
         rows.append({"number": pr["number"], "class": classification["class"],
                      **terminal_decision(classification, comments, pr)})
     return rows
@@ -1147,9 +1226,24 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     consumes the attempt instead of replaying it. After writing, the earliest
     record for the key wins: an interleaved concurrent execution loses the race
     and does not dispatch. A definite pre-dispatch rejection (``ValueError``) is
-    recorded as a failed attempt so it can be retried within the bound; a
-    transport error is ambiguous and leaves the dispatched record in place.
+    recorded as a failed attempt so it can be retried within the bound. A
+    transport error or timeout is ambiguous: it is recorded as an ambiguous
+    attempt (visible, bounded) but never replayed blindly, because the POST may
+    have started a worker. The final definite attempt records one explicit
+    owner escalation instead of leaving an absorbing record.
     """
+    if decision.get("action") == "escalate":
+        # The bounded attempts are spent (or the outcome is unverifiable):
+        # write the one escalation that names the owner decision, and never
+        # dispatch the exhausted transition.
+        latest = episode_ledger(read_comments(), pr).get(decision["key"])
+        if latest is not None and latest["outcome"] == "escalated":
+            return {"dispatched": False, "reason": "no-op", "record": latest}
+        record = write(decision["body"])
+        return {"dispatched": False,
+                "reason": decision.get("escalation_reason")
+                or "escalated-retries-exhausted",
+                "record": record}
     if decision.get("action") != "create":
         return {"dispatched": False, "reason": decision.get("action") or "skip"}
     ledger = episode_ledger(read_comments(), pr)
@@ -1170,20 +1264,45 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
         return {"dispatched": False, "reason": "lost-race", "record": record,
                 "winner": winner["id"]}
     if request is None:
-        return {"dispatched": False, "reason": "no-transition", "record": record}
+        return {"dispatched": False,
+                "reason": "escalated" if classification["class"] == "escalated"
+                          else "no-transition",
+                "record": record}
+    attempt = decision.get("attempt") or 1
+    changed = decision.get("changed") or []
     try:
         result = dispatch(request)
     except ValueError as exc:
-        failed = write(episode_body(
-            classification, decision.get("changed") or [],
-            outcome="failed", attempt=decision.get("attempt") or 1))
+        detail = str(exc)
+        if attempt >= attempt_cap(classification):
+            escalated = escalation_classification(
+                classification, "dispatch-retries-exhausted",
+                "Recovery dispatch failed and the bounded retry budget is "
+                "exhausted: decide whether to retry manually, decompose the "
+                "work, or accept this pull request.")
+            failed = write(episode_body(escalated, changed, outcome="escalated",
+                                        attempt=attempt, failure_reason=detail))
+            return {"dispatched": False, "reason": "dispatch-exhausted",
+                    "error": detail, "record": record, "failed_record": failed}
+        failed = write(episode_body(classification, changed, outcome="failed",
+                                    attempt=attempt, failure_reason=detail))
         return {"dispatched": False, "reason": "dispatch-rejected",
-                "error": str(exc), "record": record, "failed_record": failed}
+                "error": detail, "record": record, "failed_record": failed}
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The request may have reached GitHub. Record the attempt so it is
+        # visible and counted, but do not replay it: the next sweep escalates
+        # unless a material change proves this dispatch is no longer current.
+        detail = str(exc) if isinstance(exc, OSError) else type(exc).__name__
+        failed = write(episode_body(classification, changed, outcome="ambiguous",
+                                    attempt=attempt, failure_reason=detail))
+        return {"dispatched": False, "reason": "dispatch-ambiguous",
+                "error": detail, "record": record, "failed_record": failed}
     return {"dispatched": True, "record": record, "result": result}
 
 
 def dispatch_observation(observation, read_comments, write, dispatch, now=None,
-                         policy_revision="", review_mode=assessments.CONSUMER_POLICY):
+                         policy_revision="", review_mode=assessments.CONSUMER_POLICY,
+                         base_contains=None):
     """Classify and execute at most one bounded transition per fresh episode.
 
     The production-callable sweep entrypoint. ``read_comments(pr)`` and
@@ -1200,7 +1319,7 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
             pr, comments, observation, now, policy_revision=policy_revision,
-            review_mode=review_mode)
+            review_mode=review_mode, base_contains=base_contains)
         decision = episode_decision(classification, comments, pr, now)
         rows.append({"number": pr["number"], "class": classification["class"],
                      "action": decision["action"],
@@ -1238,7 +1357,8 @@ def ensure_episode(pr, decision, read_comments, write):
 
 
 def classify_with_ledger(pr, comments, observation, now=None, policy_revision="",
-                         work=None, review_mode=assessments.CONSUMER_POLICY):
+                         work=None, review_mode=assessments.CONSUMER_POLICY,
+                         base_contains=None):
     """Classify while feeding durable episode keys back as recorded state.
 
     An applicable escalation is absorbed only when its exact key is already
@@ -1249,11 +1369,12 @@ def classify_with_ledger(pr, comments, observation, now=None, policy_revision=""
     recorded = set(episode_ledger(comments or [], pr))
     return classify(pr, comments, observation, now,
                     policy_revision=policy_revision, work=work,
-                    review_mode=review_mode, recorded=recorded)
+                    review_mode=review_mode, recorded=recorded,
+                    base_contains=base_contains)
 
 
 def classify_observation(observation, now=None, policy_revision="", recorded=None,
-                         review_mode=assessments.CONSUMER_POLICY):
+                         review_mode=assessments.CONSUMER_POLICY, base_contains=None):
     """Classify every open AI PR in one collected observation.
 
     Pure adapter over ``watchdog.collect`` output. Without an explicit
@@ -1271,9 +1392,9 @@ def classify_observation(observation, now=None, policy_revision="", recorded=Non
         if recorded is None:
             rows.append(classify_with_ledger(
                 pr, comments, observation, now, policy_revision=policy_revision,
-                review_mode=review_mode))
+                review_mode=review_mode, base_contains=base_contains))
         else:
             rows.append(classify(pr, comments, observation, now,
                                  policy_revision=policy_revision, recorded=recorded,
-                                 review_mode=review_mode))
+                                 review_mode=review_mode, base_contains=base_contains))
     return rows
