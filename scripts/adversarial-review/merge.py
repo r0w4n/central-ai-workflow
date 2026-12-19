@@ -233,7 +233,7 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
         require(ready and ready.groups() == (sha, base, str(number), digest,
                     "1" if os.environ.get("REQUIRE_AUTO_MERGE", "true") == "true" else "0"),
                 "Passing claim lacks the expected handover authorisation")
-    if policy.context_digest(policy.review_context(p, issue, request)) != digest:
+    if not policy.context_matches(policy.review_context(p, issue, request), digest):
         raise MergeDeclined("stale", "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
     # A later command or published claim supersedes this verdict even when it

@@ -142,6 +142,18 @@ def marker_from_pr(pr_body):
     return (int(matches[0][0]), matches[0][1]) if matches else None
 
 
+def frozen_issue(issue, value, claim_id):
+    """The single requirements view: frozen contract over live administrative state.
+
+    Review, engineering, handover, arming and required policy all derive their
+    requirements context from this overlay of one verified claim. Callers keep
+    reading the live issue for holds, labels and lifecycle state; only the
+    owner-controlled requirements snapshot is frozen.
+    """
+    return {**issue, "title": value["title"], "body": value["body"],
+            "_claim_comments": value["comments"], "_claim_id": claim_id}
+
+
 def owner_comments(author, comments):
     rows = []
     for comment in comments:

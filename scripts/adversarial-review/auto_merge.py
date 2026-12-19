@@ -291,7 +291,7 @@ def snapshot(p, expected_head=None, expected_base=None):
     feedback = bool(record and (
         review.review_superseded(p, comments, record["request"], record["claim"])
         or remediation_active(comments, p)
-        or review.context_digest(review.review_context(p, issue, record["request"])) != record["digest"]))
+        or not review.context_matches(review.review_context(p, issue, record["request"]), record["digest"])))
     return {
         "number": p["number"], "id": p.get("node_id"),
         "head": head, "base": base, "base_ref": p["base"]["ref"],

@@ -167,7 +167,7 @@ def handover():
                            and trusted(c, p) and (c.get("body") or "").startswith(
                                "<!-- central-ai-advisory-review comment=") for c in rows),
                    "A newer independent review superseded this handover")
-    review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
+    review.require(review.context_matches(review.review_context(p, issue, request_id), digest),
                    "Owner requirements or PR discussion changed after independent review")
     record = {"claim": claim_id, "head": sha, "base": base, "digest": digest}
     review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA")) == "current",
