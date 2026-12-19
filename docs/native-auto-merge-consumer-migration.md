@@ -21,8 +21,8 @@ and report it.
 ## Authorisation and rollout order
 
 The authorisation is ACK-E on #357, [comment
-7847663124](https://github.com/r0w4n/central-ai-workflow/issues/357#issuecomment-7847663124),
-authored by `r0w4n` on 2026-12-18:
+7847663124](https://github.com/r0w4n/central-ai-workflow/issues/357#issuecomment-7847663124)
+(`IC_kwDOV7WM088AAAAB08HWFA`), authored by `r0w4n` on 2026-12-18:
 
 > ACK-E: downstream rollout and cap lift approved
 > Repositories: r0w4n/central-ai-workflow, r0w4n/Rudiment, r0w4n/drum-converter (Rudiment first for verification and hosted proof)
@@ -331,7 +331,9 @@ the publisher rather than deleting the context first.
 
 - **Owner-only step:** add `central-ai/ai-policy` as a required status check,
   source-pinned to integration `15368`, in drum-converter's `Protect main`
-  ruleset: https://github.com/r0w4n/drum-converter/settings/rules. Rudiment's
+  ruleset, and align its required-check source (`AI_REQUIRED_CHECKS` or the
+  caller fallback) in the same change:
+  https://github.com/r0w4n/drum-converter/settings/rules. Rudiment's
   equivalent change is done.
 - No downstream repository has proven the native arming path; no hosted native
   merge is recorded there. The three-concurrent armed drill is not started.
