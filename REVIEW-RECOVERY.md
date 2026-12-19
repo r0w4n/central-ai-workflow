@@ -104,7 +104,11 @@ obligation: losing a separate registration event cannot erase that work.
 - Reserve before POST. Never blindly repeat a POST after an ambiguous response.
   Observe active runs and comments every 30 seconds. A missing run waits the
   existing 15-minute grace, then uses a **new** reservation. A failed/incomplete
-  read-only worker follows the same budget.
+  read-only worker follows the same budget. A published, valid assessment that
+  is incomplete only for non-actionable hosted-evidence gaps is classified
+  `evidence-pending`: it is not a worker failure, spends no review attempt,
+  publishes one deduplicated verification obligation and waits for a trusted
+  verification receipt (docs/bounded-review.md).
 - The reservation records a base-independent work signature (PR source/diff +
   owner requirements) and its scope (requirements). A merged Central policy
   revision does not reset either, so an escalation stays terminal for the same

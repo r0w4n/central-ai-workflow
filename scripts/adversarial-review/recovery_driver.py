@@ -24,8 +24,9 @@ import assessments
 import liveness
 from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
-                             failure, first, pending_handover,
-                             remediation_active, review_claim_active, trusted)
+                             evidence_pending, failure, first, fresh_evidence,
+                             pending_handover, remediation_active,
+                             review_claim_active, trusted)
 
 # Exactly one of these describes an open AI pull request.
 CLASSES = (
@@ -308,11 +309,26 @@ def review_state(pr, comments, review_mode, current_policy=None):
             return {"state": "stale-policy" if verdict == "stale-policy"
                     else "invalid-handover", "record": record, "assessment": latest}
     if exact:
+        awaiting = [row for row in criteria
+                    if row.get("status") == "unverified"
+                    and not (row.get("correction") or "").strip()]
+        covered = set(latest.get("coverage") or []) == \
+            set((latest.get("changed_files") or {}).keys())
         return {"state": "assessed", "record": record, "assessment": latest,
                 "verdict": latest.get("verdict"), "blocking": blocking,
                 "findings": findings,
                 "owner_clarification": "owner_clarification_required" in statuses,
                 "manual": "manual_required" in statuses,
+                # A valid assessment whose only gap is hosted evidence is not a
+                # code verdict against the branch: it must never dispatch a
+                # revision. Repeated sweeps stay a no-op until trusted evidence
+                # arrives.
+                "evidence_pending": bool(
+                    latest.get("verdict") == "incomplete" and not blocking
+                    and not findings and covered and awaiting
+                    and "owner_clarification_required" not in statuses
+                    and "manual_required" not in statuses),
+                "awaiting_evidence": awaiting,
                 "pass": (latest.get("verdict") == "pass" and not blocking
                          and not findings and "owner_clarification_required" not in statuses
                          and "manual_required" not in statuses)}
@@ -581,6 +597,29 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      evidence=[_comment_url(review.get("record"))],
                      blocker_class="deterministic")
     if state == "assessed":
+        if review.get("evidence_pending"):
+            info = evidence_pending(comments, pr,
+                                    claim=str((assessment or {}).get("claim")))
+            if info is None:
+                # An assessment that cannot be re-bound to the exact snapshot
+                # is not evidence: use the existing bounded review, never a
+                # coding revision and never an owner escalation.
+                return _base(pr, observation, "review", "review-evidence-unbound",
+                             dispatchable=True,
+                             detail="The latest assessment is not bound to the current "
+                                    "review claim and exact snapshot; re-review it once.",
+                             evidence=[_comment_url(assessment)], blocker_class="unknown")
+            receipt = fresh_evidence(rows, pr, info)
+            if receipt is not None:
+                return _base(pr, observation, "review", "review-evidence-received",
+                             dispatchable=True,
+                             detail="Fresh hosted verification evidence arrived for this "
+                                    "exact snapshot; re-evaluate it once.",
+                             evidence=[receipt.get("html_url"), _comment_url(assessment)],
+                             blocker_class="unknown",
+                             snapshot={"evidence": receipt["id"]})
+            return _base(pr, observation, "waiting", "review-awaiting-evidence",
+                         detail=info["detail"], evidence=[_comment_url(assessment)])
         if review.get("manual"):
             return _base(pr, observation, "held", "manual-acceptance-required",
                          hold="Manual acceptance required")

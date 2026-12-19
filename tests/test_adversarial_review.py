@@ -44,19 +44,19 @@ class ReviewTests(unittest.TestCase):
     def test_incomplete_and_blocking_cannot_pass(self):
         finding = {"severity": "high", "path": "a.py", "line": 1,
                    "evidence": "bug", "impact": "crash", "correction": "fix"}
-        for change, expected in (
-            ({"coverage": []}, "incomplete"),
-            ({"limitations": ["missing context"]}, "incomplete"),
-            ({"findings": [finding]}, "changes_required"),
-            ({"findings": [finding], "coverage": []}, "changes_required"),
-            ({"verdict": "incomplete"}, "incomplete"),
-            ({"verdict": "changes_required"}, "incomplete"),
+        for change, expected, routed in (
+            ({"coverage": []}, "incomplete", "escalate"),
+            ({"limitations": ["missing context"]}, "incomplete", "escalate"),
+            ({"findings": [finding]}, "changes_required", "revise"),
+            ({"findings": [finding], "coverage": []}, "changes_required", "revise"),
+            ({"verdict": "incomplete"}, "incomplete", "escalate"),
+            ({"verdict": "changes_required"}, "incomplete", "escalate"),
         ):
             with self.subTest(change=change):
                 obj = review.result(json.dumps({**self.valid, **change}), ["a.py"])
                 self.assertEqual(obj["verdict"], expected)
                 decision, _ = review.chain_decision(obj, ["a.py"], 1)
-                self.assertEqual(decision, "revise" if expected == "changes_required" else "escalate")
+                self.assertEqual(decision, routed)
 
     def test_pr182_contradictory_pass_retains_evidence(self):
         obj = {**self.valid, "limitations": ["mandatory mobile criterion not verified"],
@@ -65,7 +65,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(validated["verdict"], "incomplete")
         self.assertEqual(validated["limitations"], obj["limitations"])
         self.assertEqual(validated["requirements"], obj["requirements"])
-        self.assertEqual(review.chain_decision(validated, ["a.py"], 1), ("escalate", {}))
+        self.assertEqual(review.chain_decision(validated, ["a.py"], 1)[0], "verify")
 
     def test_requirements_gate(self):
         with self.assertRaises(ValueError):
@@ -156,7 +156,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(actual, {**payload, "verdict": expected,
                                           "requirements": [{**criterion, "correction": ""}]})
                 self.assertEqual(review.chain_decision(actual, ["a.py"], 1)[0],
-                                 "ready" if status in ("met", "advisory") else "escalate")
+                                 "ready" if status in ("met", "advisory") else "verify")
                 # Trusted publication parses the same raw result again.
                 self.assertEqual(review.result(json.dumps(actual), ["a.py"]), actual)
 
@@ -170,7 +170,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(actual, {**payload, "verdict": expected,
                                           "requirements": [{**criterion, "correction": ""}]})
                 self.assertEqual(review.chain_decision(actual, ["a.py"], 1)[0],
-                                 "ready" if status in ("met", "advisory") else "escalate")
+                                 "ready" if status in ("met", "advisory") else "verify")
                 # Trusted publication parses the same raw result again.
                 self.assertEqual(review.result(json.dumps(actual), ["a.py"]), actual)
 
