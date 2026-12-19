@@ -39,17 +39,20 @@ on an untrusted actor only makes the decision ambiguous and fail closed.
 
 ## Event-driven exact-head publication
 
-Publication is woken by pull request activity instead of waiting for the
-hourly sweep. `central-ai-policy.yml` wakes on native `pull_request_target`
-events (opened, synchronise, reopened, ready for review, draft conversion,
-label and edit changes), `workflow_run` activity from Central's own workflows
-(the run head SHA identifies its open pull request), pull request reviews and
-comments, linked issue label/state changes, default-branch pushes and manual
-dispatch. `pull_request_target` is deliberate: it runs the default branch's
-workflow file with a write token, whereas `pull_request` would run a
-candidate's workflow file. The dedicated `ai-policy.yml` reusable workflow
-checks out this repository at the trusted workflow revision only; no pull
-request head is checked out or executed.
+Publication is woken by `workflow_run` activity from Central and consumer
+CI (the run head SHA identifies its open pull request), pull request reviews
+and comments, linked issue label/state changes, default-branch pushes and
+manual dispatch. Public repositories' default Actions event policy blocks
+`pull_request_target` (startup failure before any job). Neither the central
+caller nor consumer template uses it, and no event-policy opt-in is required.
+Do not replace it with candidate-controlled `pull_request`. PR lifecycle
+changes without a CI or comment wake are caught by the hourly reconciliation
+sweep. The policy context remains required and fail-closed until published.
+
+The reusable publisher and sweep check out only the immutable trusted
+`job.workflow_sha` in `job.workflow_repository`, with persisted credentials
+disabled. They read live PR state from the API; no PR code or preceding run
+artifacts are fetched or executed, and they cannot write a cache or source.
 
 Publication has its own concurrency domain: each job is keyed by repository,
 pull request and live head SHA (`ai-policy-<repo>-<pr>-<head>`) with
@@ -245,3 +248,24 @@ tracked by #406 (with #404's live scope folded in). It is checked by
 `scripts/check-ai-policy-validation.py`: a scenario cannot be marked passed, and
 #362's capability cannot be declared complete, without exact hosted run, head
 and base evidence.
+
+
+### Pending-policy arming recovery
+
+Native arming remains allowed while the required context is pending, but the
+same trusted head/base/review claim is recorded once. Repeated observations
+are no-ops, including when a pending native request has disappeared. After
+two hours (two scheduled recovery opportunities), an unchanged pending
+policy is escalated once and the native request is disarmed; an explicit
+fresh review is required to start another obligation. Owner feedback, active
+revision/remediation, newer claims, changed requirements and human review
+vetoes invalidate delivery even if the head has not changed. The branch queue
+serialises trusted arm/handovers; reconciliation serialises reservation scans
+across wake events and refreshes comments before reserving.
+
+Checkout audit (#529): both Central's caller and the shipped consumer template
+are migrated. The installed Rudiment and drum-converter `ai-policy.yml`
+callers were still using the blocked event at inspection; update them via
+their respective protected PRs using the template, retaining their CI names.
+The central-integration repository has no `ai-policy.yml` at that path.
+Hosted verification is tracked separately in #520.

@@ -428,10 +428,11 @@ class ReviewTests(unittest.TestCase):
                "evidence": "no TTL", "impact": "unbounded memory",
                "scope_rationale": "outside the task", "suggested_action": "evict"}
         ident = review.out_of_scope_fingerprint(row)
-        found = {"items": [{"number": 5,
-                            "html_url": "https://github.com/r0w4n/example/issues/5",
-                            "body": review.FINGERPRINT_TOKEN + ident,
-                            "pull_request": None}]}
+        found = [[{"number": 5,
+                   "html_url": "https://github.com/r0w4n/example/issues/5",
+                   "user": {"login": self.env["AUTOMATION_PR_AUTHOR"], "type": "Bot"},
+                   "body": f"<!-- {review.FINGERPRINT_TOKEN}{ident} origin=r0w4n/example#42 head={'a' * 40} central={'c' * 40} -->",
+                   "pull_request": None}]]
         env = {**self.env, "GITHUB_REPOSITORY": "r0w4n/example",
                "ESCALATION_TOKEN": "test-token", "CENTRAL_SHA": "c" * 40}
         with patch.dict(os.environ, env), \
@@ -450,7 +451,7 @@ class ReviewTests(unittest.TestCase):
                "ESCALATION_TOKEN": "test-token", "CENTRAL_SHA": "c" * 40}
         saved = {"id": 9, "html_url": "https://github.com/r0w4n/example/issues/9"}
         with patch.dict(os.environ, env), \
-                patch.object(review, "gh", side_effect=[json.dumps({"items": []}),
+                patch.object(review, "gh", side_effect=[json.dumps([[]]),
                                                        json.dumps(saved)]) as call:
             links = review.escalate_out_of_scope({"number": 42}, "7", "a" * 40, "b" * 40, [row])
         self.assertEqual(links[ident]["url"], saved["html_url"])
@@ -874,7 +875,7 @@ class ReviewTests(unittest.TestCase):
     def test_stale_publication_is_labelled(self):
         env = {**self.env, "REVIEW_SHA": "c" * 40, "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
                "REVIEW_JOB_RESULT": "success"}
-        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), patch.object(review, "finish") as finish:
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), patch.object(review, "pages", return_value=[[]]), patch.object(review, "finish") as finish:
             review.publish()
             self.assertIn("stale", finish.call_args.args[2])
 
@@ -883,6 +884,7 @@ class ReviewTests(unittest.TestCase):
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
                "REVIEW_EXIT_CODE": "124"}
         with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \
+             patch.object(review, "pages", return_value=[[]]), \
              patch.object(review, "finish") as finish:
             with self.assertRaisesRegex(ValueError, "timed out"):
                 review.publish()
@@ -896,6 +898,7 @@ class ReviewTests(unittest.TestCase):
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
                "REVIEW_EXIT_CODE": "1"}
         with patch.dict(os.environ, env), patch.object(review, "pr", return_value=self.p), \
+             patch.object(review, "pages", return_value=[[]]), \
              patch.object(review, "finish") as finish:
             with self.assertRaisesRegex(ValueError, "execution failed"):
                 review.publish()

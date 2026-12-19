@@ -496,13 +496,10 @@ class ShadowWiringTests(unittest.TestCase):
             self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
 
     def test_event_caller_is_prompt_and_never_checks_out_the_head(self):
-        for trigger in ("pull_request_target:", "workflow_run:", "pull_request_review:",
+        for trigger in ("workflow_run:", "pull_request_review:",
                         "issue_comment:", "issues:", "push:", "workflow_dispatch:"):
             self.assertIn(trigger, self.policy_caller)
-        for action in ("opened", "synchronize", "reopened", "ready_for_review"):
-            self.assertIn(action, self.policy_caller)
-        # pull_request_target runs base-branch code; pull_request would run the
-        # candidate's workflow file and stays banned.
+        self.assertNotIn("  pull_request_target:", self.policy_caller)
         self.assertNotIn("  pull_request:\n", self.policy_caller)
         self.assertIn("uses: ./.github/workflows/ai-policy.yml", self.policy_caller)
         # Base-branch code only: no step and no checkout runs candidate content.

@@ -5,14 +5,10 @@ name: Central AI policy
 # Every trigger runs default-branch workflow code only; no pull request head is
 # checked out or executed. ai-policy.yml checks out this repository at the
 # trusted workflow revision and reads live pull request state through the API.
-# pull_request_target is used instead of pull_request precisely because it runs
-# the base branch's workflow file with a write token; pull_request would run a
-# candidate's workflow file. central-ai-reconciliation.yml keeps the sweep as
-# missed-event recovery; this workflow is the normal prompt path.
+# Public repository default event policy blocks pull_request_target. Do not
+# opt in or substitute candidate-code pull_request. CI/review events and the
+# reconciliation sweep cover changes, including missed PR lifecycle events.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft,
-            labeled, unlabeled, edited]
   workflow_run:
     # Central-owned workflows whose activity changes policy evidence. The
     # publisher resolves the pull request from the run's head SHA, so an

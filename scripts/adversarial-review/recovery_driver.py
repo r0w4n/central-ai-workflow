@@ -26,7 +26,7 @@ from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
                              evidence_pending, failure, first, fresh_evidence,
                              pending_handover, remediation_active,
-                             review_claim_active, trusted)
+                             review_claim_active, trusted, arm_policy_escalation)
 
 # Exactly one of these describes an open AI pull request.
 CLASSES = (
@@ -423,6 +423,15 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     worker = active_worker(pr, comments, now)
     if worker:
         row = _base(pr, observation, "in-flight", f"active-{worker}")
+        row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
+        return row
+
+    timeout = arm_policy_escalation(comments, pr)
+    if timeout:
+        row = _base(pr, observation, "escalated", "policy-pending-timeout",
+                    detail="The native armer already reported the bounded policy wait.",
+                    owner_decision="Restore policy publication and request a fresh review.",
+                    evidence=[timeout.get("html_url")])
         row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
         return row
 
@@ -983,6 +992,8 @@ def episode_decision(classification, comments, p, now=None):
     key = (classification.get("episode") or {}).get("key")
     if kind not in EPISODE_CLASSES:
         return {"action": "skip", "key": key, "reason": kind or "none"}
+    if classification.get("reason") == "policy-pending-timeout":
+        return {"action": "no-op", "key": key, "reason": "already escalated by native armer"}
     ledger = episode_ledger(comments, p)
     if key in ledger:
         latest = ledger[key]
@@ -1065,7 +1076,7 @@ def terminal_decision(classification, comments, p):
     # Live arming counts even when the durable marker is missing or pruned:
     # a held or escalated PR must never stay armed on GitHub's side.
     armed = _armed_record(comments, p) is not None or p.get("auto_merge") is not None
-    recorded = key in episode_ledger(comments, p)
+    recorded = key in episode_ledger(comments, p) or classification.get("reason") == "policy-pending-timeout"
 
     def disarm():
         return {**DISARM_REQUEST,

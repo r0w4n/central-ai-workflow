@@ -694,7 +694,12 @@ the hourly cron and manual dispatch are fallbacks. Pending wake-ups coalesce
 because each run rescans live PR state. The controller observes briefly; later
 events resume durable reservations within the work-state budget described in
 [recovery policy](REVIEW-RECOVERY.md). Remove the old `pull_request_target`
-registration caller. See [incident analysis, recovery policy and live
+registration caller. Public repositories' default event policy blocks that
+trigger; the policy publisher uses CI/workflow, review, comment and issue
+wakeups plus the recovery sweep instead. Never replace it with a privileged
+candidate-controlled `pull_request` trigger. Update installed policy callers
+from [the thin template](examples/ai-policy.yml) while retaining their own CI
+workflow names; no repository event-policy opt-in is needed. See [incident analysis, recovery policy and live
 acceptance gates](REVIEW-RECOVERY.md). OpenCode Go and provider independence are
 preserved.
 

@@ -26,6 +26,7 @@ VERIFICATION_WAIT_SECONDS = 24 * 60 * 60
 GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
+ARM_POLICY_ESCALATION = re.compile(rf"<!-- central-ai-auto-merge-policy-escalated head=({SHA}) base=({SHA}) claim=({NUM}) -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -476,6 +477,18 @@ def pending_handover(p, comments):
                                      "claim": str(c["id"]), "round": m[3],
                                      "digest": m[4], "merge": m[5]}))
     return max(records, key=lambda row: row[0])[1] if records else None
+
+
+def arm_policy_escalation(comments, p, record=None):
+    """Exact reviewed snapshot timeout receipt, not a fresh review failure."""
+    record = record or pending_handover(p, comments)
+    if not record:
+        return None
+    for c in comments:
+        m = ARM_POLICY_ESCALATION.fullmatch(first(c)) if trusted(c, p) else None
+        if m and m.groups() == (record["head"], record["base"], record["claim"]):
+            return c
+    return None
 
 
 def assessment_state(p, comments, record, current_policy, *, historical=False):

@@ -96,9 +96,13 @@ fingerprint **in the current repository**, using a least-privilege
 `issues: write` installation token that no agent receives. Issues carry no
 labels - never `ai-task` - so they cannot trigger implementation. The body
 carries the fingerprint, origin PR, reviewed head and Central policy for
-traceability. Search-before-create plus the per-PR review queue is the
-idempotency control; a cross-PR creation race remains a documented residual and
-would surface as a duplicate issue, never as a missing or altered one. Without
+traceability. Identity uses the repository and sorted exact paths, not title,
+severity, impact, evidence or run-specific prose. This deliberately groups
+out-of-scope obligations covering the same paths; different affected path sets
+stay separate. A direct paginated open-issue read recognises both new and
+legacy trusted markers, avoiding the search index's visibility delay.
+A repository-wide publication job queue serialises issue lookup and creation
+across PRs. The existing issue remains the owner-triage location. Without
 the credential, or on API failure, the PR record states the exact non-creation
 reason and a later review retries. Owner triage decides any follow-up work.
 

@@ -497,6 +497,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
   publish:
+    # All issue-filing publishers share this repository-wide lock, so the
+    # direct issue read and creation cannot race across different PRs.
+    concurrency:
+      group: central-ai-review-publication-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     outputs:
       decision: ${{ steps.publish.outputs.decision }}
       handoff_id: ${{ steps.publish.outputs.handoff_id }}

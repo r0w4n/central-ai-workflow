@@ -123,7 +123,8 @@ class ArmerTests(unittest.TestCase):
                 patch.object(auto_merge, "app_api", side_effect=refusal) as api:
             with self.assertRaises(auto_merge.AutoMergeDeclined):
                 auto_merge.arm(HEAD, BASE)
-            gh.assert_not_called()
+            gh.assert_called_once()
+            self.assertIn("central-ai-auto-merge-policy-wait", gh.call_args.args[-1])
             self.assertEqual(api.call_count, 1)
 
     def test_arm_skips_a_non_candidate_instead_of_failing(self):
@@ -422,12 +423,14 @@ class InvalidationTests(unittest.TestCase):
     def test_real_snapshot_manual_acceptance_round_trips_and_invalidates(self):
         issue = {"number": 42, "state": "open", "labels": [],
                  "body": "- [ ] [manual] Owner must listen and approve"}
-        record = {"head": HEAD, "base": BASE, "claim": "51", "digest": "d" * 64}
+        record = {"head": HEAD, "base": BASE, "request": "50", "claim": "51", "digest": "d" * 64, "merge": "1"}
         env = {**ENV}
         with patch.dict(os.environ, env), \
                 patch.object(auto_merge, "comments_for", return_value=[]), \
                 patch.object(auto_merge, "pending_handover", return_value=record), \
                 patch.object(auto_merge.review, "check_pr", return_value=issue), \
+                patch.object(auto_merge.review, "review_context", return_value={}), \
+                patch.object(auto_merge.review, "context_digest", return_value=record["digest"]), \
                 patch.object(auto_merge, "policy_state", return_value="success"), \
                 patch.object(auto_merge, "claim_current", return_value=True), \
                 patch.object(auto_merge.review, "owner_draft_hold", return_value=False), \
