@@ -132,10 +132,10 @@ These are repository settings, not code:
    required checks, no force push or deletion, squash merge. Do not add an App
    bypass. Native auto-merge capability is not required while the trusted merge
    gate is used.
-5. **Enablement.** Leave the `CENTRAL_MAINTENANCE_ENABLED` repository variable
-   unset (or `false`) until the hosted trial passes. Set it to `true` only to
-   enable scheduled and event-driven scheduling; a manual scheduler dispatch is
-   always available for dry runs and controlled trials.
+5. **Enablement.** Installing the reconciliation caller enables scheduled and
+   event-driven admission for authorised work. A manual scheduler dispatch remains
+   available for dry runs and controlled trials. Remove the caller to disable
+   autonomous maintenance; no separate repository variable is required.
 6. **Hosted trial.** Use a small owner-authored issue, inspect the exact head
    and base, check-run names, review acceptance record and handover. A green
    Actions run alone is not evidence of delivery.
@@ -186,9 +186,8 @@ native dependencies, assignees, AI branches, open AI pull requests and admission
 comments), selects at most one item and, unless it is a dry run, posts the claim
 and dispatches `central-ai-task.yml` with the claim id. The task workflow
 verifies that exact claim before the authorisation gate accepts the bot
-dispatch. Scheduled and event-driven runs stay disabled until the owner sets the
-`CENTRAL_MAINTENANCE_ENABLED` repository variable to `true`; a manual dispatch
-works immediately and defaults to a dry run.
+dispatch. Scheduled and event-driven runs execute on the trusted default branch
+without a second enablement gate; a manual dispatch defaults to a dry run.
 
 An assignee is an explicit owner hold: the scheduler never starts work on an
 assigned issue. Attempts are counted per issue snapshot, so editing the issue
@@ -386,8 +385,9 @@ report open because unknown is not health.
   immediately before merging, so one added after review still prevents delivery;
   remove it only when delivery is intended.
 - **Veto:** close the pull request or issue, or remove `ai-task`.
-- **Pause autonomous admission:** set the `CENTRAL_MAINTENANCE_ENABLED` repository
-  variable to `false`. Existing runs and pull requests are unaffected.
+- **Pause autonomous admission:** disable the installed reconciliation workflow
+  in GitHub Actions (this also pauses its reconciliation handlers); existing runs
+  and pull requests are unaffected. Use an issue assignee for a per-issue hold.
 - **Trust-boundary changes:** approve the exact reviewed head; the merge gate
   refuses automatic merge otherwise.
 
@@ -414,9 +414,8 @@ Per-criterion status and hosted run links:
 
 ## Known limitations at this stage
 - The first fully unattended merge (#263 -> PR #264, `d552d89`) has completed, but
-  multi-item scheduler-driven sequencing has not: scheduled runs are still
-  disabled until `CENTRAL_MAINTENANCE_ENABLED` is set, and admission still
-  requires the existing `ai-task` marker.
+  multi-item scheduler-driven sequencing still needs hosted evidence. The
+  scheduler is the sole Central issue admission owner.
 - `auto_merge` is enabled only in the trusted review caller; the merge gate
   enforces the trust boundary and owner approval for protected paths.
 - A scheduler-driven candidate that misses an acceptance criterion is

@@ -126,7 +126,12 @@ class ObligationOwners(unittest.TestCase):
 
     def test_scheduler_keeps_its_trust_conditions(self):
         block = job_block(self.text, "scheduler")
-        self.assertIn("vars.CENTRAL_MAINTENANCE_ENABLED == 'true'", block)
+        # The scheduler is the sole Central issue admission owner. Installing
+        # the sweep must not require a second enablement flag.
+        self.assertNotIn("CENTRAL_MAINTENANCE_ENABLED", block)
+        self.assertIn("github.event_name != 'workflow_call'", block)
+        self.assertIn("github.event_name != 'workflow_run'", block)
+        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", block)
         self.assertIn("startsWith(github.ref, 'refs/tags/known-good/')", block)
         self.assertIn("PINNED_SHA: ${{ vars.CENTRAL_KNOWN_GOOD_SHA }}", block)
         self.assertIn('[ "${GITHUB_SHA}" = "${PINNED_SHA}" ]', block)
