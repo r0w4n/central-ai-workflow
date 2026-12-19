@@ -22,6 +22,7 @@ URL = f"https://api.github.com/repos/{REPO}/issues/42"
 ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main", "PR_NUMBER": "42",
        "AUTOMATION_PR_AUTHOR": APP, "CENTRAL_SHA": POLICY, "AUTO_MERGE_TOKEN": "token",
        "AI_POLICY_CHECK_CONTEXT": "central-ai/ai-policy", "ESCALATION_TOKEN": "token",
+       "AI_POLICY_SHADOW": "true",
        "GITHUB_RUN_ID": "10", "GITHUB_EVENT_NAME": "issue_comment"}
 ROW = {"title": "Policy publisher fails startup", "severity": "high", "repository": REPO,
        "paths": ["policy.yml", "publisher.yml"], "evidence": "Run 123 startup_failure",

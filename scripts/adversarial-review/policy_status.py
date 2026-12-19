@@ -416,6 +416,9 @@ def recover(p, expected_head=None):
     authoritative result. A changed head, genuine invalidation or owner hold is
     therefore never turned into success.
     """
+    if not shadow_enabled():
+        print("AI-policy recovery skipped: shadow publication is not enabled")
+        return None
     if os.environ.get("SHARED_AI_HEAD") == "true":
         print(f"PR #{p['number']}: ordinary PR shares its head with an AI PR; "
               "the AI assessment is the authoritative publisher")

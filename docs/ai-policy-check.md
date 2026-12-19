@@ -105,6 +105,9 @@ for the **same head** without repeating the independent review:
   failed, or still pending after the documented wait. It calls the same
   publisher (`policy_status.recover`), which re-verifies the frozen claim,
   exact head, reviewed/current base, review validity, holds and assessment.
+  Recovery keeps the existing publication guard: the armer receives the
+  caller's `publish_ai_policy_shadow` as `AI_POLICY_SHADOW`, so a consumer that
+  has not enabled policy publication keeps its previous arming behaviour.
 - Recovery writes only a **success**. Pending or failure publication remains
   with the normal policy flow, so recovery cannot race it by downgrading a
   newer authoritative result. A changed head, changed requirements, owner veto,
@@ -248,7 +251,8 @@ Merging this policy to Central `main` must not silently change every consumer
 surface. The reusable publication job is therefore gated by the opt-in input
 `publish_ai_policy_shadow` (default `false`), and its caller grants only the
 permissions it needs. `AI_POLICY_SHADOW=true` is a second guard: without it the
-publisher is a no-op. Central's event caller (`central-ai-policy.yml`) uses
+publisher is a no-op, including same-head recovery from the armer. Central's
+event caller (`central-ai-policy.yml`) uses
 the dedicated `ai-policy.yml` reusable and cannot reach review or stale-status
 reconciliation; its reconciliation caller (`central-ai-reconciliation.yml`)
 enables the same opt-in for the recovery sweep. Other consumers keep the

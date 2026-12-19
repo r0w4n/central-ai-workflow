@@ -290,6 +290,25 @@ class ArmerRecovery(RecoveryCase):
         self.hub.statuses = [self.hub.status("pending", "Awaiting review")]
         self.assertEqual(policy_status.assess(self.hub.pr).state, "pending")
 
+    def test_recovery_respects_the_existing_shadow_guard(self):
+        self.hub.statuses = [self.hub.status("pending", "Awaiting review", age=8000)]
+        self.wait_marker(auto_merge.PENDING_POLICY_SECONDS + 60)
+        state = auto_merge.snapshot(self.hub.pr)
+        with patch.dict(os.environ, {"AI_POLICY_SHADOW": "false"}):
+            self.assertIsNone(policy_status.recover(self.hub.pr, HEAD))
+            self.assertEqual(self.hub.status_writes(), [])
+            _, outcome = auto_merge.recover_policy_state(self.hub.pr, state)
+            self.assertEqual(outcome, "disabled")
+
+    def test_pending_timeout_still_escalates_when_recovery_is_not_enabled(self):
+        self.hub.statuses = [self.hub.status("pending", "Awaiting review", age=8000)]
+        self.wait_marker(auto_merge.PENDING_POLICY_SECONDS + 60)
+        state = auto_merge.snapshot(self.hub.pr)
+        with patch.dict(os.environ, {"AI_POLICY_SHADOW": "false"}):
+            self.assertTrue(auto_merge.pending_timeout(self.hub.pr, state, {}))
+        self.assertTrue(any("central-ai-auto-merge-policy-escalated" in c["body"]
+                            for c in self.hub.comments))
+
     def test_pending_timeout_reuses_evidence_before_disarming(self):
         self.hub.native_armed = True
         self.hub.statuses = [self.hub.status("pending", "Awaiting review", age=8000)]
@@ -413,6 +432,7 @@ class Diagnostics(RecoveryCase):
                     if re.match(r"^  [A-Za-z0-9_-]+:$", lines[j])), len(lines))
         block = "\n".join(lines[start:end])
         self.assertIn("statuses: write", block)
+        self.assertIn("AI_POLICY_SHADOW: ${{ inputs.publish_ai_policy_shadow }}", block)
         self.assertNotIn("policy_recovery_opt_in", text)
 
 

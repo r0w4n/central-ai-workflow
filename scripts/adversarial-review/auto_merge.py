@@ -648,6 +648,11 @@ def recover_policy_state(p, state, expected_head=None, expected_base=None, now=N
     if state.get("claim_current") is not True:
         return state, "not-needed"
     import policy_status
+    if not policy_status.shadow_enabled():
+        # Publication is opt-in per caller. Without it the armer keeps its
+        # previous wait/escalation behaviour instead of quietly writing a new
+        # required context on the consumer surface.
+        return state, "disabled"
     configured = (os.environ.get(POLICY_CONTEXT) or "").strip()
     if configured and configured != policy_status.CONTEXT:
         # Never publish a different required context than the armer reads.
@@ -714,9 +719,9 @@ def pending_timeout(p, state, current, now=None):
     if not arm_decision(fresh)[0] or fresh["policy"] != "pending" or fresh["claim"] != state["claim"]:
         return False
     fresh, outcome = recover_policy_state(p, fresh, state["head"], state["base"], now)
-    if outcome != "exhausted":
-        # Recovery was attempted or is still inside its durable interval: the
-        # context, not the review, remains the blocker.
+    if outcome not in ("exhausted", "disabled"):
+        # Recovery was attempted, is still inside its durable interval, or the
+        # snapshot moved: the context, not the review, remains the blocker.
         return False
     disarm(p, current, "policy-pending-timeout")
     marker = (f"<!-- central-ai-auto-merge-policy-escalated head={state['head']} "

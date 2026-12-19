@@ -84,7 +84,10 @@ claim, review, assessment and base containment republish the required context
 as success without a new review. Recovery writes only success, so a changed
 head, changed requirements, owner veto, hold or invalid assessment cannot be
 converted into a pass. Two durable attempt records at least 30 minutes apart
-bound the work; a restart or duplicate event cannot reset them. The timeout
+bound the work; a restart or duplicate event cannot reset them. Recovery
+respects the existing `AI_POLICY_SHADOW`/`publish_ai_policy_shadow` guard, so
+a caller that has not enabled policy publication keeps the previous wait and
+escalation behaviour. The timeout
 receipt is operational: once the exact-head context succeeds, the armer,
 required policy and recovery driver no longer treat it as an absorbing block.
 
