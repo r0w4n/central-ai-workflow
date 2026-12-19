@@ -1,6 +1,7 @@
 """#537/#538: one frozen requirements view and a targeted policy wake."""
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -167,6 +168,14 @@ class TargetedWakeTests(unittest.TestCase):
         # A wake is a hint, never a second decision or a status write.
         publish.assert_not_called()
 
+    def test_wake_without_a_handover_head_still_targets_the_live_pr(self):
+        with patch.object(policy_status.review, "pr", return_value=PR), \
+             patch.object(policy_status.review, "api",
+                          return_value={"default_branch": "main"}), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertTrue(policy_status.wake_policy("central-ai-policy.yml", ""))
+        self.assertIn("inputs[pr_number]=42", gh.call_args.args)
+
     def test_wake_never_targets_a_moved_or_closed_pr(self):
         moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
         with patch.object(policy_status.review, "pr", return_value=moved), \
@@ -188,19 +197,41 @@ class TargetedWakeTests(unittest.TestCase):
             gh.assert_not_called()
 
 
+def job(text, name):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+    end = next((j for j in range(start + 1, len(lines))
+                if re.match(r"^  [A-Za-z0-9_-]+:$", lines[j])), len(lines))
+    return "\n".join(lines[start:end])
+
+
 class HandoffWiringTests(unittest.TestCase):
     ROOT = Path(__file__).resolve().parents[1]
 
-    def test_bounded_review_wakes_policy_after_the_final_result(self):
+    def test_bounded_review_wakes_policy_in_a_least_privilege_job(self):
         text = (self.ROOT / ".github/workflows/bounded-review.yml").read_text()
         self.assertIn("      policy_wakeup_workflow:\n", text)
-        self.assertIn("policy_status.py wake-policy", text)
-        self.assertIn("EXPECTED_HEAD: ${{ needs.final.outputs.head }}", text)
-        self.assertIn("actions: write", text)
+        wake = job(text, "wake_policy")
+        self.assertIn("needs: final", wake)
+        self.assertIn("needs.final.result == 'success'", wake)
+        self.assertIn("inputs.policy_wakeup_workflow != ''", wake)
+        self.assertIn("policy_status.py wake-policy", wake)
+        self.assertIn("EXPECTED_HEAD: ${{ needs.final.outputs.head }}", wake)
+        self.assertIn("actions: write", wake)
+        self.assertNotIn("statuses: write", wake)
+        # The status publisher keeps its existing, narrower grant.
+        statuses = job(text, "publish_status")
+        self.assertIn("statuses: write", statuses)
+        self.assertNotIn("actions: write", statuses)
+        self.assertNotIn("wake-policy", statuses)
 
     def test_central_review_passes_its_policy_caller(self):
         text = (self.ROOT / ".github/workflows/central-ai-review.yml").read_text()
         self.assertIn("      policy_wakeup_workflow: central-ai-policy.yml\n", text)
+
+    def test_example_documents_the_optional_wake(self):
+        text = (self.ROOT / "examples/bounded-review.yml").read_text()
+        self.assertIn("# policy_wakeup_workflow:", text)
 
     def test_default_branch_run_completion_never_guesses_a_candidate(self):
         rows = [PR]

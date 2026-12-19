@@ -126,8 +126,9 @@ def assess(p, comments=None, repository=None, expected_app=None):
     if comments is None:
         comments = comments_for(p)
     # The reviewer hashes the frozen requirements view. Evaluating the live
-    # issue here changes only comment metadata and falsely invalidates an
-    # identical requirement set. Holds below still read the live issue.
+    # issue here changes comment metadata (and later issue edits) and falsely
+    # invalidates an identical frozen requirement set. Holds below still read
+    # the live issue.
     requirements = issue_contract.frozen_issue(issue, frozen, marker[0])
     try:
         review_state, review_description, record = review_pass(p, comments, requirements)
@@ -561,6 +562,8 @@ def wake_policy(workflow=None, expected_head=None):
     The review chain knows its pull request, so it does not need the default
     branch run's head SHA to be the candidate head. The live target and head are
     re-read here; a moved head is left to its own event or the requeue path.
+    Without an expected head (no handover) the live head is woken, and the
+    dispatched run still revalidates all evidence before publishing.
     """
     workflow = workflow if workflow is not None else os.environ.get("POLICY_WAKEUP_WORKFLOW", "")
     expected_head = expected_head or os.environ.get("EXPECTED_HEAD") or ""

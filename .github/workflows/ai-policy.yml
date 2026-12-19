@@ -22,7 +22,7 @@ permissions: {}
 concurrency:
   # Duplicate wake-ups for one target coalesce (every run rescans live state);
   # different pull requests or heads never share a group, so no wake is lost.
-  group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
+  group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || github.event.inputs.pr_number || 'sweep' }}
   cancel-in-progress: false
   queue: single
 jobs:

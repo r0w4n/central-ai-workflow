@@ -536,7 +536,8 @@ class ShadowWiringTests(unittest.TestCase):
         reusable = (ROOT / ".github/workflows/ai-policy.yml").read_text()
         self.assertIn("group: ai-policy-wake-${{ github.repository }}-${{ github.event_name }}-"
                       "${{ github.event.pull_request.number || github.event.issue.number || "
-                      "github.event.workflow_run.head_sha || 'sweep' }}", reusable)
+                      "github.event.workflow_run.head_sha || github.event.inputs.pr_number || "
+                      "'sweep' }}", reusable)
         self.assertIn("queue: single", reusable)
         self.assertIn("cancel-in-progress: false", reusable)
 
