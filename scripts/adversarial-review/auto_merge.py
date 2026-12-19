@@ -14,7 +14,7 @@ import sys
 from datetime import datetime, timezone
 
 import review
-from recovery_policy import ESCALATION, assessment_state, pending_handover, trusted, remediation_active, arm_policy_escalation
+from recovery_policy import ESCALATION, POLICY_RECOVERY, assessment_state, pending_handover, trusted, remediation_active, arm_policy_escalation
 
 POLICY_CONTEXT = "AI_POLICY_CHECK_CONTEXT"
 HOLD_LABEL = "ai-no-merge"
@@ -22,6 +22,11 @@ MERGE_METHOD = "SQUASH"
 # Two hourly recovery opportunities before an unchanged pending policy becomes
 # an owner-facing blocker. A new review claim starts a new obligation.
 PENDING_POLICY_SECONDS = 2 * 60 * 60
+# Same-head publication recovery is bounded separately from the review. Each
+# attempt is a durable comment, so a restart or duplicate event neither resets
+# nor multiplies the window. Recovery reuses valid evidence; it never reviews.
+POLICY_RECOVERY_LIMIT = 2
+POLICY_RECOVERY_INTERVAL_SECONDS = 30 * 60
 PENDING_WAIT = re.compile(
     r"<!-- central-ai-auto-merge-policy-wait head=([0-9a-f]{40}) base=([0-9a-f]{40}) claim=([1-9][0-9]*) -->")
 
@@ -48,7 +53,7 @@ ARM_DETAIL = {
     "completion-attempted": "A bounded completion was already reserved for this snapshot",
     "escalated": "A trusted escalation is recorded for this snapshot",
     "feedback": "Owner feedback or an active revision superseded the review",
-    "pending-timeout": "The AI-policy context remained pending beyond the recovery window",
+    "pending-timeout": "The AI-policy context remained pending after bounded publication recovery",
     "unavailable": "Live state could not be revalidated after arming",
 }
 
@@ -288,18 +293,20 @@ def claim_current(p, comments, record):
         os.environ.get("CENTRAL_SHA")) == "current"
 
 
-def escalated(comments, p, record=None):
+def escalated(comments, p, record=None, policy_success=False):
     """A trusted terminal escalation for this exact head and base.
 
     Escalations are terminal records: a later event cannot revive them
-    silently. A marker for another snapshot does not block a fresh review.
+    silently. A marker for another snapshot does not block a fresh review. A
+    publication-timeout receipt is moot once the required context succeeds on
+    the same head; genuine holds and supersession are checked separately.
     """
     for c in comments:
         body = c.get("body") or ""
         match = ESCALATION.fullmatch(body.splitlines()[0]) if body and trusted(c, p) else None
         if match and match[1] == p["head"]["sha"] and match[2] == p["base"]["sha"]:
             return True
-    return arm_policy_escalation(comments, p, record) is not None
+    return arm_policy_escalation(comments, p, record, policy_success=policy_success) is not None
 
 
 def snapshot(p, expected_head=None, expected_base=None):
@@ -308,6 +315,7 @@ def snapshot(p, expected_head=None, expected_base=None):
     record = pending_handover(p, comments)
     issue = review.check_pr(p)
     head, base = p["head"]["sha"], p["base"]["sha"]
+    policy = policy_state(head)
     feedback = bool(record and (
         review.review_superseded(p, comments, record["request"], record["claim"])
         or remediation_active(comments, p)
@@ -322,7 +330,7 @@ def snapshot(p, expected_head=None, expected_base=None):
         "merged": p.get("merged") is True,
         "mergeable": p.get("mergeable") is True,
         "mergeable_state": p.get("mergeable_state"),
-        "policy": policy_state(head),
+        "policy": policy,
         "claim_current": claim_current(p, comments, record),
         "hold": has_hold(p.get("labels")) or has_hold(issue.get("labels")),
         "owner_draft_hold": review.owner_draft_hold(p) is True,
@@ -333,7 +341,7 @@ def snapshot(p, expected_head=None, expected_base=None):
                            == os.environ["GITHUB_REPOSITORY"]),
         "claim": (record or {}).get("claim", "0"),
         "merge": (record or {}).get("merge", "0"),
-        "escalated": escalated(comments, p, record),
+        "escalated": escalated(comments, p, record, policy_success=(policy == "success")),
         "feedback": feedback,
     }
 
@@ -567,18 +575,148 @@ def pending_waits(p, state):
             yield c
 
 
+def recovery_stamp(comment):
+    value = comment.get("created_at") or ""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def policy_recovery_history(p, state):
+    """Durable same-head recovery attempts, oldest first."""
+    rows = []
+    for c in comments_for(p):
+        if not trusted(c, p):
+            continue
+        match = POLICY_RECOVERY.fullmatch((c.get("body") or "").split("\n", 1)[0])
+        if (match and match[1] == state["head"] and match[2] == state["base"]
+                and match[3] == state["claim"]):
+            rows.append((c, match))
+    return rows
+
+
+def record_policy_recovery(p, state, attempt, outcome, detail=""):
+    """One durable attempt record; an ambiguous duplicate POST is idempotent."""
+    marker = (f"<!-- central-ai-auto-merge-policy-recovery head={state['head']} "
+              f"base={state['base']} claim={state['claim']} attempt={attempt} "
+              f"outcome={outcome} -->")
+    try:
+        existing = any(trusted(c, p) and (c.get("body") or "").split("\n", 1)[0] == marker
+                       for c in comments_for(p))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        # The observation failed, not the attempt: still leave the visible
+        # record. A duplicate is harmless because the bound reads the maximum.
+        print(f"AI-policy recovery record could not check duplicates: "
+              f"{review.diagnostic(exc)}")
+        existing = False
+    if existing:
+        return False
+    text = (f"AI-policy publication recovery {attempt}/{POLICY_RECOVERY_LIMIT}: "
+            f"{outcome}. The required context is re-evaluated from live trusted "
+            "evidence; the independent review is not repeated.")
+    if detail:
+        text += " " + re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", detail)[:160]
+    review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST",
+              "-f", "body=" + marker + "\n" + text)
+    return True
+
+
+def note_policy_recovery(p, state, attempt, outcome, detail=""):
+    """Best-effort durable record; a write failure never fails the armer."""
+    try:
+        return record_policy_recovery(p, state, attempt, outcome, detail)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"AI-policy recovery record unavailable: {review.diagnostic(exc)}")
+        return False
+
+
+def recover_policy_state(p, state, expected_head=None, expected_base=None, now=None):
+    """Bounded republication of valid same-head policy evidence.
+
+    Returns ``(state, outcome)`` with outcome ``not-needed``, ``waiting``,
+    ``recovered``, ``moved`` or ``exhausted``. Attempts are durable comments, so
+    a restart or a duplicate event neither resets nor multiplies the bound. The
+    publisher re-derives its decision from live evidence and only writes a pass:
+    a changed snapshot, superseded review, owner veto or hold stays fail-closed.
+    """
+    now = now or datetime.now(timezone.utc)
+    if state.get("policy") not in ("pending", "missing", "failure"):
+        return state, "not-needed"
+    if state.get("claim_current") is not True:
+        return state, "not-needed"
+    import policy_status
+    configured = (os.environ.get(POLICY_CONTEXT) or "").strip()
+    if configured and configured != policy_status.CONTEXT:
+        # Never publish a different required context than the armer reads.
+        print(f"AI-policy recovery skipped: configured context {configured!r} is not "
+              f"the publisher's {policy_status.CONTEXT!r}")
+        return state, "not-needed"
+    try:
+        history = policy_recovery_history(p, state)
+        attempts = max((int(match[4]) for _, match in history), default=0)
+        if attempts >= POLICY_RECOVERY_LIMIT:
+            return state, "exhausted"
+        if history:
+            stamps = [stamp for c, _ in history if (stamp := recovery_stamp(c))]
+            if stamps and (now - max(stamps)).total_seconds() < POLICY_RECOVERY_INTERVAL_SECONDS:
+                return state, "waiting"
+        if state.get("policy") == "pending":
+            waiting = list(pending_waits(p, state)) + [
+                c for c, match in arm_history(p, state) if match[4] == "pending"]
+            stamps = [stamp for c in waiting if (stamp := recovery_stamp(c))]
+            if not stamps or (now - min(stamps)).total_seconds() < PENDING_POLICY_SECONDS:
+                return state, "not-needed"
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        # Cannot prove the attempt is due; the next event retries. Recovery
+        # must never turn an unreadable bound into a repeated write.
+        print(f"AI-policy recovery state unavailable: {review.diagnostic(exc)}")
+        return state, "not-needed"
+    try:
+        decision = policy_status.recover(p, expected_head=state["head"])
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        note_policy_recovery(p, state, attempts + 1, "unavailable",
+                               review.diagnostic(exc))
+        return state, "waiting"
+    if decision is None:
+        return state, "moved"
+    if decision.state == "success":
+        note_policy_recovery(p, state, attempts + 1, "published",
+                               "The required context now reports success.")
+        try:
+            fresh = snapshot(review.pr(), expected_head or state["head"],
+                             expected_base or state["base"])
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            # The required context is published; a later event re-reads the
+            # rest instead of failing the whole arming matrix for one PR.
+            print(f"AI-policy recovery published but live state could not be "
+                  f"re-read: {review.diagnostic(exc)}")
+            return {**state, "policy": "success"}, "recovered"
+        return fresh, "recovered"
+    note_policy_recovery(p, state, attempts + 1, "blocked", decision.description)
+    return state, "waiting"
+
+
 def pending_timeout(p, state, current, now=None):
     if state["policy"] != "pending":
         return False
+    now = now or datetime.now(timezone.utc)
     waiting = list(pending_waits(p, state)) + [c for c, match in arm_history(p, state) if match[4] == "pending"]
     stamps = [datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))
               for c in waiting if c.get("created_at")]
-    if not stamps or ((now or datetime.now(timezone.utc)) - min(stamps)).total_seconds() < PENDING_POLICY_SECONDS:
+    if not stamps or (now - min(stamps)).total_seconds() < PENDING_POLICY_SECONDS:
         return False
     # Caller holds the branch lock. Disarm before recording the terminal
     # obligation, and never escalate a newly superseded or passed snapshot.
     fresh = snapshot(review.pr(), state["head"], state["base"])
     if not arm_decision(fresh)[0] or fresh["policy"] != "pending" or fresh["claim"] != state["claim"]:
+        return False
+    fresh, outcome = recover_policy_state(p, fresh, state["head"], state["base"], now)
+    if outcome != "exhausted":
+        # Recovery was attempted or is still inside its durable interval: the
+        # context, not the review, remains the blocker.
         return False
     disarm(p, current, "policy-pending-timeout")
     marker = (f"<!-- central-ai-auto-merge-policy-escalated head={state['head']} "
@@ -586,8 +724,10 @@ def pending_timeout(p, state, current, now=None):
     if not any(trusted(c, p) and (c.get("body") or "").split("\n", 1)[0] == marker
                for c in comments_for(p)):
         review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
-                  "body=" + marker + "\nAI policy remained pending for two hours after arming. "
-                  "Native auto-merge was disarmed. Investigate policy publication for this exact head, then request a fresh review.")
+                  "body=" + marker + "\nAI policy remained pending after the wait and "
+                  f"{POLICY_RECOVERY_LIMIT} bounded publication recovery attempts. "
+                  "Native auto-merge was disarmed. A later successful publication clears "
+                  "this receipt automatically; otherwise inspect the policy publisher for this exact head.")
     return True
 
 
@@ -602,6 +742,10 @@ def arm(expected_head=None, expected_base=None):
         # reconciliation matrix for every other PR.
         print(f"Native auto-merge not applicable: {exc}")
         return None
+    # Recover a missed/stale publication from durable review evidence before
+    # arming or invalidating. The attempt is bounded by comment records, so a
+    # restart cannot loop it; a genuine invalidation stays pending/failure.
+    state, _ = recover_policy_state(p, state, expected_head, expected_base)
     ok, reason = arm_decision(state)
     if not ok:
         # A live veto must remove any existing native request even when this
@@ -737,6 +881,9 @@ def invalidate():
         # No durable arming record: never guess what was authorised.
         disarm(p, current, "unrecorded")
         return
+    # A stale required context is recoverable from the same valid evidence;
+    # only a genuine invalidation or hold may disarm it.
+    state, _ = recover_policy_state(p, state)
     reason = invalidation(armed, state)
     if not disarm_required(reason):
         print(f"Native auto-merge for PR #{p['number']} remains valid")

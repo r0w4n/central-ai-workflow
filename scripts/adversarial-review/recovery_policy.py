@@ -27,6 +27,12 @@ GRACE_SECONDS = 900
 RESERVATION = re.compile(rf"<!-- central-ai-chain-recovery run=({NUM}) attempt=({NUM}) head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}))? -->")
 ESCALATION = re.compile(rf"<!-- central-ai-chain-recovery-escalated head=({SHA}) base=({SHA})(?: signature=({DIGEST}) scope=({DIGEST}) reason=([a-z-]+))? -->")
 ARM_POLICY_ESCALATION = re.compile(rf"<!-- central-ai-auto-merge-policy-escalated head=({SHA}) base=({SHA}) claim=({NUM}) -->")
+# One bounded same-head AI-policy recovery attempt. The durable comment is the
+# ledger entry, so a restart or a duplicate event can neither reset nor multiply
+# the bound. Recovery only republishes already-valid evidence; it never reviews.
+POLICY_RECOVERY = re.compile(
+    rf"<!-- central-ai-auto-merge-policy-recovery head=({SHA}) base=({SHA}) "
+    rf"claim=({NUM}) attempt=({NUM}) outcome=([a-z-]+) -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head={SHA} base={SHA} -->")
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -479,8 +485,16 @@ def pending_handover(p, comments):
     return max(records, key=lambda row: row[0])[1] if records else None
 
 
-def arm_policy_escalation(comments, p, record=None):
-    """Exact reviewed snapshot timeout receipt, not a fresh review failure."""
+def arm_policy_escalation(comments, p, record=None, policy_success=False):
+    """Exact reviewed snapshot timeout receipt, not a fresh review failure.
+
+    A publication timeout is operational, not evidence that the review is
+    invalid. Once the required context reports success on this exact head the
+    receipt is moot and must not keep otherwise valid work blocked; a genuine
+    hold or supersession is checked separately by every caller.
+    """
+    if policy_success:
+        return None
     record = record or pending_handover(p, comments)
     if not record:
         return None

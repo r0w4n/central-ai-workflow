@@ -145,6 +145,7 @@ def gh(endpoint, *args):
     method = args[args.index("-X") + 1] if "-X" in args else "GET"
     attempts = 3 if method in ("GET", "PATCH") else 1
     for attempt in range(attempts):
+        limited = False
         try:
             return subprocess.check_output(["gh", "api", endpoint, *args], timeout=40, stderr=subprocess.PIPE)
         except subprocess.TimeoutExpired:

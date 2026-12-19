@@ -426,7 +426,11 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
         row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
         return row
 
-    timeout = arm_policy_escalation(comments, pr)
+    # A publication-timeout receipt is operational, not review invalidation:
+    # once the exact-head context succeeds it must not keep the PR escalated.
+    policy_now = policy_state(pr, observation)
+    timeout = arm_policy_escalation(comments, pr,
+                                    policy_success=(policy_now == "success"))
     if timeout:
         row = _base(pr, observation, "escalated", "policy-pending-timeout",
                     detail="The native armer already reported the bounded policy wait.",

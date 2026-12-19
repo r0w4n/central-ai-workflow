@@ -164,6 +164,8 @@ jobs:
       pull-requests: write
       issues: read
       checks: read
+      # Exact-head required-context diagnostics when a merge is deferred.
+      statuses: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -437,6 +439,9 @@ jobs:
       pull-requests: write
       issues: read
       checks: read
+      # Same-head publication recovery reuses the trusted AI-policy publisher;
+      # the caller already grants this for required status publication.
+      statuses: write
     steps:
       - uses: actions/checkout@v7
         with:
