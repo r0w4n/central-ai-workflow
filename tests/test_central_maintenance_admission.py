@@ -108,6 +108,19 @@ class AdmissionContract(unittest.TestCase):
                 admission.make_payload(issue(), REPO, 12345, RUN_URL, NOW,
                                        attempt=attempt)
 
+    def test_release_revokes_claim_but_preserves_attempt_history(self):
+        receipt = comment(body="<!-- central-ai-admission-released claim=77 -->\nReleased", id=78)
+        with self.assertRaisesRegex(ValueError, "released"):
+            admission.verify(issue(), comment(), REPO, NOW, comments=[receipt])
+        claims = admission.claim_list([comment(), receipt], REPO, 7, NOW)
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["attempt"], 1)
+        self.assertFalse(claims[0]["active"])
+        for fake in (dict(receipt, user={"login": "stranger", "type": "User"}),
+                     dict(receipt, updated_at="2026-12-15T00:00:00Z"),
+                     dict(receipt, issue_url="https://api.github.com/repos/r0w4n/other/issues/7")):
+            admission.verify(issue(), comment(), REPO, NOW, comments=[fake])
+
     def test_claim_list_marks_expiry_and_ignores_forged(self):
         old = admission.make_payload(
             issue(), REPO, 12345, RUN_URL, NOW - timedelta(hours=4))

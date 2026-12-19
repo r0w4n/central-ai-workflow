@@ -193,8 +193,26 @@ works immediately and defaults to a dry run.
 An assignee is an explicit owner hold: the scheduler never starts work on an
 assigned issue. Attempts are counted per issue snapshot, so editing the issue
 resets the budget while reusing the same unchanged snapshot cannot retry
-forever. A failed dispatch deletes its claim and fails the run visibly instead
-of leaving authority behind.
+forever. A failed dispatch retains its claim and fails the run visibly: a lost
+response could mean GitHub accepted the dispatch. The scheduler reconciles it
+rather than deleting the attempt or replaying the write.
+
+The task caller includes the exact issue and admission comment ID in the
+native workflow run title. On each sweep, the scheduler reads the bounded task
+run index before reading open PRs. A terminal run (including a successful
+no-op) without an open PR releases its claim immediately via an immutable
+automation-authored issue comment. The task gate rejects a released grant,
+while the scheduler retains it in the snapshot-bound attempt ledger. A
+remaining stale AI branch is preserved and escalated, not reset or dispatched
+again; otherwise the issue may retry up to the existing three-attempt limit.
+The final release records the owner action when the budget is exhausted.
+A live exact run retains its slot even if its grant expires. For old generic
+run titles, the scheduler only releases early after the ten-minute visibility
+grace and a covered run window with no potentially matching live dispatch;
+unknown or incomplete evidence keeps the lease fallback. Central's own
+recovery handler reports fresh issue intake as scheduler-owned rather than
+independently minting claims that could bypass the cap and budget. Existing
+PR continuations and consumer recovery are unchanged.
 
 Admission without a per-item owner label:
 
@@ -247,7 +265,7 @@ environment variable is authoritative, and Gate A/owner confirmation of the
 An admitted item - one with an unexpired admission claim, an AI branch or an
 open AI pull request - is **active** unless it is parked awaiting the owner:
 
-- an unexpired claim is always active: automation is authorised right now;
+- an unexpired, unreleased claim is active; an observed live task retains its slot even after expiry;
 - an explicit hold parks it: `ai-no-merge` on the issue or its pull request, or
   an assignee on the issue;
 - a ready (non-draft) pull request stays active until it merges or closes;
@@ -257,7 +275,7 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
   synchronization skips drafts, so a draft's update reflects real work
   (revision pushes, review comments) rather than sync noise;
 - a branch without a pull request is active only while its latest admission is
-  within six hours.
+  within six hours and has not been released as a dead dispatch.
 
 Continuous branch synchronization (default-branch pushes, schedules and
 completion wake-ups) skips parked drafts and pull requests held with

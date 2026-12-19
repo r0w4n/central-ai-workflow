@@ -233,7 +233,7 @@ class Lifecycle(unittest.TestCase):
             api.assert_called_once_with(f"repos/{REPO}/git/ref/heads/main")
 
     def test_task_run_matching_is_attributable_only(self):
-        for title in ("AI task issue #3", "AI task PR #42"):
+        for title in ("AI task issue #3", "AI task issue #3 claim 901", "AI task PR #42"):
             self.assertTrue(sync.active_task_for([{"display_title": title}], PR))
         for title in ("Close AI CI remediation for PR #42", "legacy run",
                       "AI task issue #42", "AI task PR #3"):

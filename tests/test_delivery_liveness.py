@@ -1088,6 +1088,18 @@ class IssueAdmissionDispatch(unittest.TestCase):
             liveness.audit(observation(issues=[issue])))}
         self.assertTrue(planned[f"issue:{REPO}:303"]["requires_admission"])
 
+    def test_central_fresh_issue_recovery_is_scheduler_owned(self):
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        report = liveness.audit(observation(issues=[issue]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml"}), \
+             patch.object(watchdog.review, "gh") as gh:
+            result = watchdog.recover_live(report, "implement=central-ai-task.yml")
+        gh.assert_not_called()
+        self.assertEqual(result[0]["result"], "scheduler-owned")
+        self.assertEqual(watchdog.driver_budget(result, 3), (3, set()))
+
     def test_issue_dispatch_mints_an_admission_claim(self):
         issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
                  "created_at": at(120), "updated_at": at(60)}
