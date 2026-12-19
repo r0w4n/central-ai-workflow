@@ -75,7 +75,8 @@ class RemediationScopeTests(unittest.TestCase):
         comment = {"id": 123, "user": {"login": "github-actions[bot]", "type": "Bot"},
                    "issue_url": f"https://api.github.com/repos/{repo}/issues/{issue}",
                    "body": "<!-- central-ai-issue-claim v=1 issue=298 sha256=" + digest + " -->"}
-        with patch.object(scope, "comments", return_value=[comment]), \
+        historical = dict(comment, id=122)
+        with patch.object(scope, "comments", return_value=[historical, comment]), \
              patch.object(scope.issue_contract, "decode", return_value=(CONTRACT, digest)) as decode, \
              patch.object(scope.issue_contract, "api") as api:
             self.assertEqual(scope.load_contract(repo, issue, pr), CONTRACT)

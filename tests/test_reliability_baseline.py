@@ -24,14 +24,14 @@ def row(body, user=BOT, at=None):
     return value
 
 
-def claim_comment(body, number=7, repo="r0w4n/example", edited=False):
+def claim_comment(body, number=7, repo="r0w4n/example", edited=False, comment_id=5):
     value = {"issue": number, "repository": repo, "title": "Task", "body": body,
              "author": "r0w4n", "comments": [], "labels": [{"name": "ai-task"}]}
     checksum = baseline.issue_contract.digest(value)
     payload = base64.b64encode(
         zlib.compress(baseline.issue_contract.canonical(value), 9)).decode()
     created = "2026-12-01T00:00:00Z"
-    return {"user": BOT, "id": 5,
+    return {"user": BOT, "id": comment_id,
             "issue_url": f"https://api.github.com/repos/{repo}/issues/{number}",
             "created_at": created,
             "updated_at": "2026-12-02T00:00:00Z" if edited else created,
@@ -405,6 +405,20 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(record["confidence"], "high")
         self.assertEqual(record["current_contract_band"], "simple")
         self.assertTrue(record["current_contract_changed"])
+
+    def test_complexity_selects_the_claim_recorded_by_the_pull_request(self):
+        repo, number = "r0w4n/example", 7
+        historical = claim_comment("<!-- ai-task-config\ncomplexity: simple\n-->",
+                                   comment_id=4)
+        current = claim_comment("<!-- ai-task-config\ncomplexity: medium\n-->",
+                                comment_id=5)
+        checksum = current["body"].split("sha256=", 1)[1].split(" ", 1)[0]
+        pr = {"body": f"<!-- central-ai-issue-claim id=5 sha256={checksum} -->"}
+        claim, revision, error = baseline.claimed_contract(
+            [historical, current], repo, number, pr)
+        self.assertIsNone(error)
+        self.assertRegex(revision, r"^[0-9a-f]{64}$")
+        self.assertEqual(claim["body"], "<!-- ai-task-config\ncomplexity: medium\n-->")
 
     def test_complexity_claim_errors_do_not_fall_back_to_the_current_body(self):
         repo, number = "r0w4n/example", 7

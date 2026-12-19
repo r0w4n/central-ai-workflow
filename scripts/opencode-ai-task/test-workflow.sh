@@ -90,6 +90,8 @@ assert_in "$workflow" "agent verifies the durable claim" \
   'issue_contract.py" read "\$\{GITHUB_REPOSITORY\}" "\$\{ISSUE_NUMBER\}"'
 assert_in "$workflow" "authorization records the claim before the agent starts" \
   'issue_contract.py claim "\$\{GITHUB_REPOSITORY\}" "\$\{ISSUE_NUMBER\}"'
+assert_in "$workflow" "authorization binds the claim to the verified admission" \
+  'admitted "\$\{INPUT_ADMISSION_COMMENT_ID\}"'
 assert_in "$workflow" "publisher receives the claim digest" \
   'ISSUE_CLAIM_SHA256: \$\{\{ needs.authorise.outputs.issue_claim_sha256 \}\}'
 assert_in "$here/publish-pr.sh" "new PR carries the claim ID and digest" \

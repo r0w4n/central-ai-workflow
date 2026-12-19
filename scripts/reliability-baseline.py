@@ -155,17 +155,26 @@ def contract_rationale(body, band):
     return f"declared {band}: {scope}; {acceptance}; {signals}"
 
 
-def claimed_contract(comments, repo, number):
+def claimed_contract(comments, repo, number, pr=None):
     """The trusted pre-implementation contract snapshot, if one exists.
 
     Returns (contract, revision, error). An invalid claim is an error, not a
-    reason to fall back to the mutable current issue body.
+    reason to fall back to the mutable current issue body. When a pull request
+    records its claim, historical claims for other deliveries are irrelevant.
     """
     claims = [c for c in comments
               if issue_contract.MARKER.fullmatch((c.get("body") or "").split("\n", 1)[0])]
     if not claims:
         return None, None, None
-    if len(claims) > 1:
+    try:
+        marker = issue_contract.marker_from_pr((pr or {}).get("body"))
+    except ValueError:
+        return None, None, "pull request claim marker is malformed"
+    if marker is not None:
+        claims = [c for c in claims if c.get("id") == marker[0]]
+        if len(claims) != 1:
+            return None, None, "pull request claim marker does not identify one issue claim"
+    elif len(claims) > 1:
         return None, None, "multiple issue claims"
     try:
         value, checksum = issue_contract.decode(claims[0], repo, number)
@@ -975,7 +984,7 @@ def collect(repo, since, until, ai_pattern, limit):
         pr = prs[0] if prs else None
         issue_comments = compare.pages(f"repos/{repo}/issues/{issue['number']}/comments")
         claim, revision, claim_error = claimed_contract(
-            issue_comments, repo, issue["number"])
+            issue_comments, repo, issue["number"], pr)
         comments = compare.pages(f"repos/{repo}/issues/{pr['number']}/comments") if pr else []
         # Commands after a merge cannot have intervened in its delivery.
         merged_at = (pr or {}).get("merged_at")

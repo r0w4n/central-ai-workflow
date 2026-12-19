@@ -594,8 +594,14 @@ jobs:
             # explicit Backlog -> planned move by the authorised human.
             if [ "${PROCEED}" = true ] && [ "${DRY_RUN}" != true ]; then
               CLAIM_TRIGGER="${GATE_TRIGGER}"
-              [ "${ADMISSION_VERIFIED}" = true ] && CLAIM_TRIGGER=admitted
-              CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" "${CLAIM_TRIGGER}")"
+              if [ "${ADMISSION_VERIFIED}" = true ]; then
+                # The verified admission is the lifecycle identity of this
+                # delivery. It lets a fresh admission replace a retired frozen
+                # contract while active work keeps its original one.
+                CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" admitted "${INPUT_ADMISSION_COMMENT_ID}")"
+              else
+                CLAIM_OUT="$(python3 automation/scripts/adversarial-review/issue_contract.py claim "${GITHUB_REPOSITORY}" "${ISSUE_NUMBER}" "${AUTHORISED_USER}" "${CLAIM_TRIGGER}")"
+              fi
               CLAIM_ID="$(sed -n 's/^claim_id=//p' <<<"${CLAIM_OUT}")"
               CLAIM_SHA="$(sed -n 's/^claim_sha256=//p' <<<"${CLAIM_OUT}")"
               [[ "${CLAIM_ID}" =~ ^[1-9][0-9]*$ && "${CLAIM_SHA}" =~ ^[0-9a-f]{64}$ ]] || exit 1
