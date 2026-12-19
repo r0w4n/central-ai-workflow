@@ -25,7 +25,11 @@ PR = {"number": 42, "state": "open", "merged": False, "draft": False,
       "head": {"sha": HEAD, "ref": "ai/issue-3", "repo": {"full_name": REPO}},
       "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}}}
 ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
-       "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "PR_NUMBER": "42"}
+       "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "PR_NUMBER": "42",
+       # Discovery reads the event that woke the workflow. These tests
+       # simulate their own pull requests, so they must not inherit the
+       # runner's real event and scope away from the fixtures.
+       "GITHUB_EVENT_NAME": "schedule", "GITHUB_EVENT_PATH": ""}
 
 
 class Lifecycle(unittest.TestCase):
