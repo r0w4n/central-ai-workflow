@@ -11,13 +11,20 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import review
-from recovery_policy import ESCALATION, assessment_state, pending_handover, trusted
+from recovery_policy import ESCALATION, assessment_state, pending_handover, trusted, remediation_active, arm_policy_escalation
 
 POLICY_CONTEXT = "AI_POLICY_CHECK_CONTEXT"
 HOLD_LABEL = "ai-no-merge"
 MERGE_METHOD = "SQUASH"
+# Two hourly recovery opportunities before an unchanged pending policy becomes
+# an owner-facing blocker. A new review claim starts a new obligation.
+PENDING_POLICY_SECONDS = 2 * 60 * 60
+PENDING_WAIT = re.compile(
+    r"<!-- central-ai-auto-merge-policy-wait head=([0-9a-f]{40}) base=([0-9a-f]{40}) claim=([1-9][0-9]*) -->")
+
 
 ARMED = re.compile(
     r"<!-- central-ai-auto-merge-armed head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
@@ -40,6 +47,8 @@ ARM_DETAIL = {
     "mergeability": "GitHub mergeability is not clean",
     "completion-attempted": "A bounded completion was already reserved for this snapshot",
     "escalated": "A trusted escalation is recorded for this snapshot",
+    "feedback": "Owner feedback or an active revision superseded the review",
+    "pending-timeout": "The AI-policy context remained pending beyond the recovery window",
 }
 
 
@@ -79,9 +88,13 @@ def arm_decision(state):
     # until the required context passes. Arming while it is pending avoids the
     # deadlock where an already-clean PR can never be armed (Option C, #363).
     # A missing or failed context still refuses.
-    if state.get("policy") in ("failure", "error", "unconfigured", "missing"):
+    if state.get("policy") not in ("success", "pending"):
         return False, "policy-check"
-    if state.get("claim_current") is not True or not re.fullmatch(
+    if state.get("feedback") is True:
+        return False, "feedback"
+    if state.get("escalated") is True:
+        return False, "escalated"
+    if state.get("claim_current") is not True or state.get("merge", "1") != "1" or not re.fullmatch(
             r"[1-9][0-9]*", str(state.get("claim", ""))):
         return False, "claim"
     if state.get("hold") is True or state.get("owner_draft_hold") is True:
@@ -139,9 +152,13 @@ def invalidation(armed, current):
     # A pending required check is legitimate processing, not an invalidation:
     # GitHub still refuses to merge until it passes. Failed, missing,
     # unconfigured or errored evidence is invalidated.
-    if current.get("policy") in ("failure", "error", "unconfigured", "missing"):
+    if current.get("policy") not in ("success", "pending"):
         return "policy-check"
-    if current.get("claim_current") is not True:
+    if current.get("feedback") is True:
+        return "feedback"
+    if "claim" in armed and "claim" in current and armed["claim"] != current["claim"]:
+        return "claim"
+    if current.get("claim_current") is not True or current.get("merge", "1") != "1":
         return "claim"
     return None
 
@@ -251,7 +268,7 @@ def claim_current(p, comments, record):
         os.environ.get("CENTRAL_SHA")) == "current"
 
 
-def escalated(comments, p):
+def escalated(comments, p, record=None):
     """A trusted terminal escalation for this exact head and base.
 
     Escalations are terminal records: a later event cannot revive them
@@ -262,7 +279,7 @@ def escalated(comments, p):
         match = ESCALATION.fullmatch(body.splitlines()[0]) if body and trusted(c, p) else None
         if match and match[1] == p["head"]["sha"] and match[2] == p["base"]["sha"]:
             return True
-    return False
+    return arm_policy_escalation(comments, p, record) is not None
 
 
 def snapshot(p, expected_head=None, expected_base=None):
@@ -271,6 +288,10 @@ def snapshot(p, expected_head=None, expected_base=None):
     record = pending_handover(p, comments)
     issue = review.check_pr(p)
     head, base = p["head"]["sha"], p["base"]["sha"]
+    feedback = bool(record and (
+        review.review_superseded(p, comments, record["request"], record["claim"])
+        or remediation_active(comments, p)
+        or review.context_digest(review.review_context(p, issue, record["request"])) != record["digest"]))
     return {
         "number": p["number"], "id": p.get("node_id"),
         "head": head, "base": base, "base_ref": p["base"]["ref"],
@@ -292,7 +313,8 @@ def snapshot(p, expected_head=None, expected_base=None):
                            == os.environ["GITHUB_REPOSITORY"]),
         "claim": (record or {}).get("claim", "0"),
         "merge": (record or {}).get("merge", "0"),
-        "escalated": escalated(comments, p),
+        "escalated": escalated(comments, p, record),
+        "feedback": feedback,
     }
 
 
@@ -375,6 +397,8 @@ def completion_decision(state):
         return False, "mergeability"
     if state.get("policy") != "success":
         return False, "policy-check"
+    if state.get("feedback") is True:
+        return False, "feedback"
     if state.get("claim_current") is not True or state.get("merge") != "1":
         return False, "claim"
     if state.get("escalated") is True:
@@ -492,10 +516,59 @@ def armed_record(comments, p):
     return max(rows, key=lambda row: row[0])[1] if rows else None
 
 
+def arm_history(p, state):
+    for c in comments_for(p):
+        if not trusted(c, p):
+            continue
+        lines = (c.get("body") or "").splitlines()
+        match = ARMED.fullmatch(lines[0]) if lines else None
+        if match and match[1] == state["head"] and match[2] == state["base"] and match[3] == state["base_ref"] and match[7] == state["claim"]:
+            yield c, match
+
+
 def record_arm(state):
+    # The branch-concurrency domain covers every production arm caller.
+    # GitHub already owns an existing native request; do not write a new
+    # comment for every observation or when only a check's state changed.
+    p = review.pr()
+    if any(match[5] == state["review_decision"] and match[6] == str(int(bool(state["manual_acceptance"])))
+           for _, match in arm_history(p, state)):
+        return
     review.gh(f"{review.repo()}/issues/{state['number']}/comments", "-X", "POST",
               "-f", "body=" + armed_marker(state)
               + "\nTrusted workflow armed native squash auto-merge for this exact snapshot.")
+
+
+def pending_waits(p, state):
+    """Durable pending reservations survive lost/failed mutation responses."""
+    for c in comments_for(p):
+        match = PENDING_WAIT.fullmatch((c.get("body") or "").split("\n", 1)[0]) if trusted(c, p) else None
+        if match and match.groups() == (state["head"], state["base"], state["claim"]):
+            yield c
+
+
+def pending_timeout(p, state, current, now=None):
+    if state["policy"] != "pending":
+        return False
+    waiting = list(pending_waits(p, state)) + [c for c, match in arm_history(p, state) if match[4] == "pending"]
+    stamps = [datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))
+              for c in waiting if c.get("created_at")]
+    if not stamps or ((now or datetime.now(timezone.utc)) - min(stamps)).total_seconds() < PENDING_POLICY_SECONDS:
+        return False
+    # Caller holds the branch lock. Disarm before recording the terminal
+    # obligation, and never escalate a newly superseded or passed snapshot.
+    fresh = snapshot(review.pr(), state["head"], state["base"])
+    if not arm_decision(fresh)[0] or fresh["policy"] != "pending" or fresh["claim"] != state["claim"]:
+        return False
+    disarm(p, current, "policy-pending-timeout")
+    marker = (f"<!-- central-ai-auto-merge-policy-escalated head={state['head']} "
+              f"base={state['base']} claim={state['claim']} -->")
+    if not any(trusted(c, p) and (c.get("body") or "").split("\n", 1)[0] == marker
+               for c in comments_for(p)):
+        review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
+                  "body=" + marker + "\nAI policy remained pending for two hours after arming. "
+                  "Native auto-merge was disarmed. Investigate policy publication for this exact head, then request a fresh review.")
+    return True
 
 
 def arm(expected_head=None, expected_base=None):
@@ -511,6 +584,8 @@ def arm(expected_head=None, expected_base=None):
         return None
     ok, reason = arm_decision(state)
     if not ok:
+        if p.get("auto_merge") is not None:
+            disarm(p, native(p), reason)
         raise AutoMergeDeclined(reason, ARM_DETAIL.get(reason, reason))
     current = native(p)
     review.require(isinstance(state.get("id"), str) and state["id"],
@@ -519,11 +594,38 @@ def arm(expected_head=None, expected_base=None):
                    and current.get("baseRefOid") == state["base"]
                    and current.get("isDraft") is False,
                    "Native PR snapshot changed before arming")
+    if current.get("reviewDecision") == "CHANGES_REQUESTED":
+        disarm(p, current, "changes-requested")
+        raise AutoMergeDeclined("changes-requested", ARM_DETAIL["changes-requested"])
+    if pending_timeout(p, state, current):
+        raise AutoMergeDeclined("pending-timeout", ARM_DETAIL["pending-timeout"])
+    # Re-read after the native query: owner feedback or a branch-writing
+    # revision can arrive between our REST and GraphQL observations.
+    fresh = snapshot(review.pr(), state["head"], state["base"])
+    allowed, reason = arm_decision(fresh)
+    if not allowed or fresh["claim"] != state["claim"]:
+        disarm(p, current, reason if not allowed else "claim")
+        raise AutoMergeDeclined(reason if not allowed else "claim", ARM_DETAIL.get(reason, reason))
+    state = fresh
     if current.get("autoMergeRequest"):
         review.require(current["autoMergeRequest"].get("mergeMethod") == MERGE_METHOD,
                        "A different auto-merge method is already armed")
         record_arm(state)
         return state["head"]
+    if state["policy"] == "pending":
+        if any(pending_waits(p, state)) or any(arm_history(p, state)):
+            # The unchanged pending request disappeared or a prior mutation
+            # was refused/ambiguous. Wait for a policy transition or timeout.
+            raise AutoMergeDeclined("policy-check", "Already attempted arming while policy is pending")
+        # Reserve before the first mutation (under the shared branch queue).
+        marker = (f"<!-- central-ai-auto-merge-policy-wait head={state['head']} "
+                  f"base={state['base']} claim={state['claim']} -->")
+        review.gh(f"{review.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + marker)
+        fresh = snapshot(review.pr(), state["head"], state["base"])
+        allowed, reason = arm_decision(fresh)
+        if not allowed or fresh["claim"] != state["claim"]:
+            raise AutoMergeDeclined(reason if not allowed else "claim", ARM_DETAIL.get(reason, reason))
+        state = fresh
     try:
         result = app_api("graphql", "-f", "query=" + ARM_MUTATION,
                          "-f", "id=" + state["id"], "-f", "oid=" + state["head"])

@@ -25,7 +25,7 @@ import assessments
 import issue_contract
 import review
 import status
-from recovery_policy import CLAIM, HANDOVER_PENDING, REVIEW_READY, trusted
+from recovery_policy import CLAIM, HANDOVER_PENDING, REVIEW_READY, trusted, arm_policy_escalation, remediation_active
 
 CONTEXT = "central-ai/ai-policy"
 GENERATED_MARKER = "<!-- central-ai-generated-pr -->"
@@ -228,8 +228,12 @@ def review_pass(p, comments, issue):
     record = records[0]
     if not base_contains(record["base"], p["base"]["sha"]):
         return "pending", "Reviewed base is not contained in the current base", record
-    if superseded(p, comments, record):
+    if (superseded(p, comments, record)
+            or review.review_superseded(p, comments, record["request"], record["claim"])
+            or remediation_active(comments, p)):
         return "pending", "A newer independent review or handover superseded this pass", record
+    if arm_policy_escalation(comments, p, record):
+        return "pending", "Policy publication wait exhausted; fresh review required", record
     if review.context_digest(review.review_context(p, issue, record["request"])) != record["digest"]:
         return "pending", "Requirements or PR discussion changed since review", record
     latest = assessments.latest(comments, endpoint, claim=record["claim"])

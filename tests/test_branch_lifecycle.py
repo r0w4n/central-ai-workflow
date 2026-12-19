@@ -843,6 +843,7 @@ class Lifecycle(unittest.TestCase):
                     patch.object(sync.review, "check_pr"), \
                     patch.object(sync.review, "assert_chain_origin"), \
                     patch.object(sync.review, "required_checks_green", return_value=True), \
+                    patch.object(sync.review, "pages", return_value=[[]]), \
                     patch.object(sync.review, "gh") as gh:
                 sync.review.final_chain()
             self.assertIn("handover=true", output.read_text())

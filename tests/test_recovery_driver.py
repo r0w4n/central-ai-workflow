@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments  # noqa: E402
 import recovery_driver as driver  # noqa: E402
+import recovery_policy as policy  # noqa: E402
 import watchdog  # noqa: E402
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -106,6 +107,12 @@ def passing_claim(cid=80, head=HEAD, base=BASE, merge="1", number=42):
 def finding(severity="high", path="a.py"):
     return {"severity": severity, "path": path, "line": 1, "evidence": "bad",
             "impact": "breaks delivery", "correction": "fix it"}
+
+
+def evidence_receipt(obligation, result="passed", head=HEAD, base=BASE, run=31, cid=960):
+    return comment(f"<!-- central-ai-verification-evidence obligation={obligation} "
+                   f"scenario=handover-policy-pending result={result} head={head} "
+                   f"base={base} run={run} -->", cid)
 
 
 def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
@@ -280,6 +287,43 @@ class Classification(unittest.TestCase):
                                    policy_revision=POLICY, recorded=recorded)
         self.assertTrue(repeated["episode_recorded"])
         self.assertFalse(repeated["dispatchable"])
+
+    def test_517_evidence_pending_waits_and_wakes_once(self):
+        pull = pr()
+        rows = [review_claim(600, verdict="incomplete"),
+                assessment(claim=600, statuses=(("met", ""), ("unverified", "")),
+                           verdict="incomplete", cid=901)]
+        waiting = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        # A valid assessment with only hosted-evidence gaps is not a code
+        # verdict: it must never dispatch a revision or an owner escalation.
+        self.assertEqual(waiting["class"], "waiting")
+        self.assertEqual(waiting["reason"], "review-awaiting-evidence")
+        self.assertFalse(waiting["dispatchable"])
+        info = driver.evidence_pending(rows, pull, claim="600")
+        self.assertIsNotNone(info)
+        obligation = comment(policy.verification_obligation(info, pull), 910)
+        good = evidence_receipt(info["obligation"])
+        # A previously escalated PR wakes on the fresh evidence instead of
+        # staying absorbed by the old unknown-failure escalation.
+        prior = comment(f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} "
+                        f"signature={'7' * 64} scope={'8' * 64} reason=signature -->", 400)
+        woken = driver.classify(pull, rows + [prior, obligation, good], observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(woken["class"], "review")
+        self.assertEqual(woken["reason"], "review-evidence-received")
+        self.assertTrue(woken["dispatchable"])
+        again = driver.classify(pull, rows + [prior, obligation, good], observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(woken["episode"]["key"], again["episode"]["key"])
+        for bad in (evidence_receipt(info["obligation"], result="failed", cid=961),
+                    evidence_receipt(info["obligation"], head="c" * 40, cid=962),
+                    evidence_receipt("0" * 64, cid=963),
+                    {**evidence_receipt(info["obligation"], cid=964),
+                     "user": {"login": OWNER, "type": "User"}}):
+            row = driver.classify(pull, rows + [obligation, bad], observation(), NOW,
+                                  policy_revision=POLICY)
+            self.assertEqual(row["class"], "waiting")
+            self.assertEqual(row["reason"], "review-awaiting-evidence")
 
     def test_genuinely_owner_blocked_is_an_explicit_named_decision(self):
         rows = [review_claim(600),

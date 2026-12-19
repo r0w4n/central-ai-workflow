@@ -36,6 +36,50 @@ re-apply it to the recorded findings, so a passing claim produced under the
 consumer default cannot release a Central candidate with a blocking P2 or an
 undisposed P3.
 
+## Evidence-pending verification
+
+A published assessment that is `incomplete` only because an acceptance
+criterion is `unverified` with no correction, or because the review recorded an
+explicit limitation, is **evidence-pending** - not a crashed, timed-out or
+failed reviewer. Source reading cannot produce live hosted evidence, so a
+further review or coding revision over the same evidence cannot change the
+outcome.
+
+- The bounded chain records the decision `verify`, names every outstanding
+  criterion ID with its source and evidence gap, states that the assessment was
+  published successfully, and does not hand over, merge or ask the owner for a
+  decision while an authorised hosted scenario or explicit manual acceptance
+  can establish the evidence.
+- Recovery classifies the state as `evidence-pending` rather than an unknown
+  execution failure. It publishes one deduplicated obligation record
+  (`central-ai-verification-obligation`) and returns `awaiting-verification`
+  instead of spending review attempts or escalating. Repeated sweeps, duplicate
+  events and elapsed time over unchanged evidence are no-ops.
+- A trusted hosted-verification receipt (`central-ai-verification-evidence
+  obligation=<digest> scenario=<slug> result=passed head=<sha> base=<sha>
+  run=<id>`, published by trusted automation) wakes at most one re-evaluation
+  of the exact snapshot. Only receipts for the exact obligation, head and base
+  with `result=passed` qualify; partial, failing, stale, mismatched, untrusted
+  or fabricated receipts never wake a review and never authorise a pass or
+  merge themselves. The independent reviewer still assesses the evidence.
+- Receipts are bounded separately (three distinct scenario/run receipts per
+  obligation) from the review episode budget, and a receipt is only meaningful
+  after its obligation was published. Obligation identity is the exact snapshot
+  plus criterion identities, not evidence prose: a reworded gap in a later
+  assessment never mints a second obligation or resets the bound. A published
+  obligation that receives no trusted receipt for 24 hours (or exhausts the
+  receipt allowance) becomes one accurate missing-capability escalation that
+  names the criteria and the owner decision - provide or authorise the hosted
+  scenario, declare manual acceptance, or waive the criterion - instead of
+  waiting forever or claiming a reviewer crash. Genuine execution/validation/transport failures keep their
+  bounded recovery, actionable `unverified` criteria with a correction still
+  route to revision, owner clarification and manual acceptance keep their
+  terminal gates, and owner holds always win.
+
+The operational hosted proof for #460/#482 remains tracked hosted work: these
+unit regressions prove the routing and deduplication, not live GitHub event
+delivery or mutations.
+
 ## Out-of-scope findings
 
 The independent reviewer may report up to five structured P0-P2 defects that are
@@ -52,9 +96,13 @@ fingerprint **in the current repository**, using a least-privilege
 `issues: write` installation token that no agent receives. Issues carry no
 labels - never `ai-task` - so they cannot trigger implementation. The body
 carries the fingerprint, origin PR, reviewed head and Central policy for
-traceability. Search-before-create plus the per-PR review queue is the
-idempotency control; a cross-PR creation race remains a documented residual and
-would surface as a duplicate issue, never as a missing or altered one. Without
+traceability. Identity uses the repository and sorted exact paths, not title,
+severity, impact, evidence or run-specific prose. This deliberately groups
+out-of-scope obligations covering the same paths; different affected path sets
+stay separate. A direct paginated open-issue read recognises both new and
+legacy trusted markers, avoiding the search index's visibility delay.
+A repository-wide publication job queue serialises issue lookup and creation
+across PRs. The existing issue remains the owner-triage location. Without
 the credential, or on API failure, the PR record states the exact non-creation
 reason and a later review retries. Owner triage decides any follow-up work.
 

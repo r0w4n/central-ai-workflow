@@ -6,12 +6,9 @@
 # SHA as every other caller and update them together.
 name: AI policy publication
 on:
-  # pull_request_target runs this default-branch workflow with a write token;
-  # pull_request would run the candidate's workflow file instead. The reusable
-  # workflow never checks out or executes the pull request head.
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft,
-            labeled, unlabeled, edited]
+  # Public repositories cannot rely on pull_request_target under the default
+  # event policy. Never substitute candidate-code pull_request. CI/review
+  # wakeups and the reconciliation sweep cover PR lifecycle changes.
   workflow_run:
     # Consumer-owned workflow display names whose activity changes policy
     # evidence, plus Central's own callers. The publisher resolves the pull
