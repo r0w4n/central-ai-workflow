@@ -11,11 +11,10 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
-                             checkpoint_recovered, remediation_active)
+                             checkpoint_recovered, remediation_active, trusted)
 import assessments
 import issue_contract
 
@@ -55,9 +54,11 @@ def safe_path(path):
 
 
 def out_of_scope_fingerprint(row):
-    key = "\0".join([row["repository"], *sorted(row["paths"]),
-                     " ".join(row["title"].split()).casefold(),
-                     " ".join(row["impact"].split()).casefold()])
+    # A path-set is the stable fallback identity of an out-of-scope backlog
+    # obligation. Severity, titles, run IDs and all explanatory prose can vary
+    # on a re-review. Do not let model wording create a new obligation.
+    key = json.dumps(["paths-v2", row["repository"].casefold(), sorted(row["paths"])],
+                     separators=(",", ":"))
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -769,6 +770,37 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     return " ".join(parts)
 
 
+def review_superseded(p, comments, request_id, claim_id="", run_id=None):
+    """New owner instructions or a newer trusted review invalidate an old result.
+
+    IDs order comments, including feedback arriving before a claim is created.
+    An active revision owns the branch even when it has not pushed a new head.
+    """
+    request = int(request_id) if str(request_id).isdigit() else 0
+    claim = int(claim_id) if str(claim_id).isdigit() else request
+    for c in comments:
+        cid = c.get("id")
+        if type(cid) is not int:
+            continue
+        user = c.get("user") or {}
+        body = c.get("body") or ""
+        if (request and cid > request and user.get("login") == OWNER
+                and user.get("type") == "User" and body.strip()):
+            return True
+        if not trusted(c, p):
+            continue
+        first = body.split("\n", 1)[0]
+        if re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=(?:accepted|checkpoint-pending-ci|published-pending-reconciliation) run=[1-9][0-9]* -->", first):
+            return True
+        if claim and cid > claim and first.startswith("<!-- central-ai-advisory-review comment="):
+            return True
+        if request and cid > request:
+            match = re.fullmatch(r"<!-- central-ai-chain-review run=([1-9][0-9]*) attempt=[1-9][0-9]* round=[1-3] head=[0-9a-f]{40} base=[0-9a-f]{40} -->", first)
+            if match and match[1] != run_id:
+                return True
+    return False
+
+
 def final_chain():
     p = pr()
     issue = check_pr(p)
@@ -779,6 +811,11 @@ def final_chain():
     claim_id = os.environ.get("FINAL_CLAIM_ID", "")
     digest = os.environ.get("FINAL_CONTEXT_DIGEST", "")
     round_number = os.environ.get("FINAL_ROUND", "")
+    comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(p, sha, base))
+            or review_superseded(p, comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
+        print("Bounded review finalization suppressed: superseded by newer work or owner feedback")
+        return
     ready = (os.environ.get("FINAL_DECISION") == "ready" and
              os.environ.get("FINAL_RESULT") == "success" and
              SHA.fullmatch(sha) and SHA.fullmatch(base) and
@@ -802,13 +839,18 @@ def final_chain():
                       "Any original incomplete checkpoint notice is historical." if manual else
                       "The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed."))
     else:
-        comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         summary = (("The chain is waiting for hosted verification evidence. " if verify
                     else "The chain stopped without a passing verdict. ")
                    + final_outcome_reason(comments, p, round_number, claim_id)
                    + " No automatic merge was performed.")
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
             f"### Bounded AI review: {status}\n\n" + summary)
+    latest_pr = pr()
+    latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not same_snapshot(latest_pr, sha, base))
+            or review_superseded(latest_pr, latest_comments, request_id, claim_id, os.environ.get("GITHUB_RUN_ID"))):
+        print("Bounded review finalization suppressed after live revalidation")
+        return
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
     if ready:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -1314,14 +1356,30 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
         if not token:
             links[ident] = {"url": "", "reason": "no trusted issue-creation credential for this caller"}
             continue
-        query = quote(f"repo:{os.environ['GITHUB_REPOSITORY']} {FINGERPRINT_TOKEN}{ident} in:body")
         try:
-            found = json.loads(gh(f"search/issues?q={query}"))
-            existing = next((item for item in found.get("items", [])
-                             if not item.get("pull_request")
-                             and FINGERPRINT_TOKEN + ident in (item.get("body") or "")
-                             and isinstance(item.get("html_url"), str)),
-                            None)
+            # Direct paginated reads avoid the eventual-consistency window of
+            # search/issues. The workflow serialises publication per repository.
+            # Recognise legacy prose-hash records by their rendered path set.
+            inventory = pages(f"{repo()}/issues?state=open&per_page=100")
+            require(isinstance(inventory, list) and all(isinstance(page, list) and
+                    all(isinstance(item, dict) for item in page) for page in inventory),
+                    "Invalid follow-up issue inventory")
+            items = [item for page in inventory for item in page]
+            def matches(item):
+                body = item.get("body") or ""
+                if item.get("pull_request") or not isinstance(item.get("html_url"), str):
+                    return False
+                author = item.get("user") or {}
+                if author.get("login") != os.environ.get("AUTOMATION_PR_AUTHOR") or author.get("type") != "Bot":
+                    return False
+                line = body.split("\n", 1)[0]
+                if not re.fullmatch(r"<!-- " + FINGERPRINT_TOKEN + r"[0-9a-f]{64} origin=[^ ]+ head=[0-9a-f]{40} central=[0-9a-f]* -->", line):
+                    return False
+                paths = re.search(r"^\*\*Paths:\*\* (.+)$", body, re.M)
+                return (FINGERPRINT_TOKEN + ident in line or
+                        (paths is not None and sorted(re.findall(r"`([^`]+)`", paths[1])) == sorted(row["paths"])))
+            existing = next((item for item in sorted(items, key=lambda item: item.get("number", 0))
+                             if matches(item)), None)
             if existing:
                 links[ident] = {"url": existing["html_url"], "reason": "existing follow-up issue"}
                 continue
@@ -1407,6 +1465,11 @@ def publish():
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
     stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
     p = pr()
+    comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if review_superseded(p, comments, cid, claim_id, os.environ.get("GITHUB_RUN_ID")):
+        finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
+               "\n\nSuperseded by newer review or owner feedback; no verdict or escalation published.")
+        return
     if os.environ.get("REUSE_ASSESSMENT") == "true":
         publish_revalidated(p, cid, claim_id, sha, base)
         return

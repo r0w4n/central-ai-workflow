@@ -299,6 +299,10 @@ def scan(wait_for_checks=False, cache=None):
                           else policy.exhaustion_reason(state))
                 body = policy.escalation(sha, base_sha, work, state, reason,
                                          abandoned=action == "abandoned-handoff")
+                latest = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+                if latest != comments:
+                    pending = True
+                    continue
                 if review.same_snapshot(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
                     report_delivery(p, "blocked",
@@ -359,6 +363,14 @@ def scan(wait_for_checks=False, cache=None):
             if not review.same_snapshot(review.pr(), sha, base_sha):
                 continue
             pending = True
+            # The caller serialises all reservation scans across event kinds.
+            # A worker or human may still have written feedback during the CI
+            # read. Re-observe before spending an attempt; do not use a stale
+            # decision or reserve again after another run's ambiguous POST.
+            latest = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+            if latest != comments:
+                print(f"PR #{n}: comments changed before reservation; rescan")
+                continue
             # Durable reservation before dispatch; no blind retry of ambiguous POST.
             # A lost response consumes an attempt and the grace period.
             identity = (f" signature={work['signature']} scope={work['scope']}" if work else "")

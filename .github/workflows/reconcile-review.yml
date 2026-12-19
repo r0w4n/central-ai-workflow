@@ -470,6 +470,12 @@ jobs:
           python3 automation/scripts/adversarial-review/auto_merge.py invalidate
           python3 automation/scripts/adversarial-review/auto_merge.py arm
   reconcile:
+    # Event-specific wake groups are not a reservation lock. Every scan
+    # rescans live state, so coalesce behind one repository-wide writer.
+    concurrency:
+      group: central-ai-review-reservation-${{ github.repository }}
+      cancel-in-progress: false
+      queue: single
     if: >-
       inputs.reconcile_reviews &&
       (github.event_name == 'schedule' ||

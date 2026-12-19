@@ -209,3 +209,11 @@ repository. Before completing a central change, assess it against the design
 principles above, justify any custom alternative to native GitHub functionality,
 verify failure and recovery paths, and disclose any remaining owner intervention
 or unvalidated lifecycle transition.
+
+
+Public-repository callers must not rely on `pull_request_target` under
+GitHub's default event policy. Policy publication uses trusted event wakeups
+and reconciliation, without an opt-in or candidate-code `pull_request`.
+Keep policy callers thin; privileged publication may only execute trusted
+immutable automation, never PR checkout, fork code, untrusted run artifacts
+or writable caches.

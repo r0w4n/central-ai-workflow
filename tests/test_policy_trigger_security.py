@@ -1,0 +1,79 @@
+"""Public event policy and privileged publisher trust-boundary regressions."""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+EXAMPLES = ROOT / "examples"
+
+
+def trigger_text(source):
+    # Recognise block, flow and scalar on declarations (including quoted key).
+    lines = source.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^(?:on|'on'|\"on\")\s*:", line):
+            result = [line.split(":", 1)[1].split("#", 1)[0]]
+            for following in lines[i + 1:]:
+                if following.strip() and not following.startswith((" ", "#", "\t")):
+                    break
+                result.append(following.split("#", 1)[0])
+            return "\n".join(result)
+    return ""
+
+
+class PolicyTriggerSecurity(unittest.TestCase):
+    def test_no_blocked_public_event_anywhere(self):
+        for directory in (WORKFLOWS, EXAMPLES, ROOT / "integration"):
+            for path in directory.rglob("*"):
+                if path.suffix not in (".yml", ".yaml"):
+                    continue
+                with self.subTest(path=path):
+                    self.assertNotRegex(trigger_text(path.read_text()), r"\bpull_request_target\b")
+
+    def test_rejects_block_flow_and_scalar_trigger_spellings(self):
+        for source in ("on:\n  pull_request_target:\n", "'on': [push, pull_request_target]",
+                       '"on": pull_request_target'):
+            self.assertRegex(trigger_text(source), r"\bpull_request_target\b")
+
+    def test_publishers_remain_thin_and_keep_all_supported_wakeups(self):
+        for path in (WORKFLOWS / "central-ai-policy.yml", EXAMPLES / "ai-policy.yml"):
+            text = path.read_text()
+            triggers = trigger_text(text)
+            self.assertEqual(set(re.findall(r"^  ([a-z_]+):", triggers, re.M)),
+                             {"workflow_run", "pull_request_review", "issue_comment",
+                              "issues", "push", "workflow_dispatch"})
+            self.assertNotIn("steps:", text)
+            self.assertNotIn("secrets:", text)
+            self.assertNotIn("contents: write", text)
+            self.assertIn("statuses: write", text)
+            self.assertIn("/ai-policy.yml", text)
+
+    def test_privileged_policy_and_reconcile_never_checkout_pr_code(self):
+        for path in (WORKFLOWS / "ai-policy.yml", WORKFLOWS / "reconcile-review.yml"):
+            text = path.read_text()
+            # No untrusted artifact download, unsafe checkout or mutable cache
+            # in either issue_comment/workflow_run-capable privileged path.
+            for pattern in (r"allow-unsafe-pr-checkout", r"cache-mode:", r"actions/cache",
+                            r"download-artifact", r"\bgit\s+fetch\b", r"\bgh\s+pr\s+checkout\b"):
+                self.assertNotRegex(text, pattern, path.name)
+            checkouts = re.findall(r"(?m)^      - uses: actions/checkout[^\n]*\n((?:        .*\n)+)", text)
+            self.assertTrue(checkouts)
+            for checkout in checkouts:
+                self.assertIn("repository: ${{ job.workflow_repository }}", checkout)
+                self.assertIn("ref: ${{ job.workflow_sha }}", checkout)
+                self.assertIn("persist-credentials: false", checkout)
+                self.assertEqual(len(re.findall(r"\bref:", checkout)), 1)
+                self.assertEqual(len(re.findall(r"\brepository:", checkout)), 1)
+            self.assertEqual(text.count("uses: actions/checkout"), len(checkouts))
+
+    def test_reservation_and_publication_have_repository_wide_writer_locks(self):
+        for name, job, lock in (
+            ("reconcile-review", "reconcile", "reservation"),
+            ("adversarial-review", "publish", "publication"),
+        ):
+            source = (WORKFLOWS / (name + ".yml")).read_text()
+            # Extract full job block, not the first indent.
+            block = re.split(r"\n  [a-zA-Z0-9_-]+:", source.split("\n  " + job + ":\n", 1)[1])[0]
+            self.assertIn("group: central-ai-review-" + lock + "-${{ github.repository }}", block)
+            self.assertIn("cancel-in-progress: false", block)

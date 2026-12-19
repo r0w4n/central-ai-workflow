@@ -85,18 +85,11 @@ class CentralSelfMaintenanceCallers(unittest.TestCase):
                 found = triggers(text)
                 self.assertTrue(found)
                 self.assertNotIn("pull_request", found)
+                self.assertNotIn("pull_request_target", found)
                 if caller.name == "central-ai-policy.yml":
-                    # Owner decision in #471: the policy publisher wakes on
-                    # pull_request_target. That event runs the default branch's
-                    # workflow file with a write token, and this caller has no
-                    # step, no checkout and no contents write, so it can never
-                    # execute or inspect candidate content.
-                    self.assertIn("pull_request_target", found)
                     self.assertNotIn("actions/checkout", text)
                     self.assertNotIn("contents: write", text)
                     self.assertNotIn("\n    steps:", text)
-                else:
-                    self.assertNotIn("pull_request_target", found)
 
     def test_reusable_workflows_are_local_and_exist(self):
         for name in sorted(REUSABLE_CALLERS):
