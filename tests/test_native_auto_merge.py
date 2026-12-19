@@ -534,6 +534,16 @@ class HandoverIntegrationTests(unittest.TestCase):
                 self.assertIn("permission-contents: write", token)
                 self.assertIn("permission-pull-requests: write", token)
 
+    def test_retry_handover_uses_one_scoped_token_for_ready_and_auto_merge(self):
+        # The retry both promotes the PR and arms/disarms native auto-merge.
+        # Both environment names must reference the one token minted with
+        # contents and pull-requests write, so neither operation can drift to
+        # an under-scoped token.
+        workflow = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        step = step_block(workflow, "- name: Retry trusted exact-snapshot handover")
+        for name in ("HANDOVER_TOKEN", "AUTO_MERGE_TOKEN"):
+            self.assertIn(f"{name}: ${{{{ steps.handover-token.outputs.token }}}}", step)
+
     def test_hook_arms_an_authorised_automatic_handover_without_a_switch(self):
         # #484: absence of any cutover variable means arming is on.
         with patch.dict(os.environ, {}, clear=True), \
