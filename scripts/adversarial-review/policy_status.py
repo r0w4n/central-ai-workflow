@@ -125,8 +125,13 @@ def assess(p, comments=None, repository=None, expected_app=None):
 
     if comments is None:
         comments = comments_for(p)
+    # Reviewer, engineering and required policy hash the same frozen
+    # requirements view. Evaluating the live issue here would hash different
+    # comment metadata for identical requirements and falsely invalidate a
+    # valid review. Holds below still read the live issue.
     try:
-        review_state, review_description, record = review_pass(p, comments, issue)
+        requirements = issue_contract.frozen_issue(issue, frozen, marker[0])
+        review_state, review_description, record = review_pass(p, comments, requirements)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return Decision("ai-valid", "pending", "Review evidence could not be verified",
                         {"claim": marker[0], "record": None})
@@ -208,8 +213,10 @@ def review_pass(p, comments, issue):
         return "pending", "A newer independent review or handover superseded this pass", record
     if arm_policy_escalation(comments, p, record):
         return "pending", "Policy publication wait exhausted; fresh review required", record
-    if review.context_digest(review.review_context(p, issue, record["request"])) != record["digest"]:
+    context = review.review_context(p, issue, record["request"])
+    if not review.context_matches(context, record["digest"]):
         return "pending", "Requirements or PR discussion changed since review", record
+    record = review.rebind_context(record, context)
     latest = assessments.latest(comments, endpoint, claim=record["claim"])
     state = assessments.passing_state(latest, record, os.environ.get("CENTRAL_SHA", ""),
                                       assessments.review_policy())

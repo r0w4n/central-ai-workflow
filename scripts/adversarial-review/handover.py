@@ -163,9 +163,13 @@ def handover():
     # this handover even when the head and issue text are unchanged.
     review.require(not review.review_superseded(p, rows, request_id, claim_id),
                    "A newer owner request or independent review superseded this handover")
-    review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
+    context = review.review_context(p, issue, request_id)
+    review.require(review.context_matches(context, digest),
                    "Owner requirements or PR discussion changed after independent review")
-    record = {"claim": claim_id, "head": sha, "base": base, "digest": digest}
+    # A legacy digest accepted for pre-existing evidence is never carried into
+    # the handover record; only the already-published assessment may still use it.
+    record = review.rebind_context({"claim": claim_id, "head": sha, "base": base,
+                                    "digest": digest}, context)
     review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA")) == "current",
                    "Trusted current acceptance record is missing or stale")
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),

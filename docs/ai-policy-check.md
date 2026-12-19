@@ -147,6 +147,18 @@ Validity is still lost when:
 - the review policy changed, or the assessment is not a passing current record;
 - an owner hold applies.
 
+The reviewer, engineering status and this policy derive requirements from the
+same verified frozen claim: owner-controlled issue title, body and owner issue
+comments are frozen at claim time, while live administrative state (holds,
+labels, lifecycle) and authorised PR discussion remain live. The context digest
+covers stable comment identity and content (ID, text, author, author type, and a
+native review state), not API metadata such as edit or submission timestamps,
+author association or inline positions. A digest recorded before this canonical
+schema remains valid only while its exact legacy inputs are unchanged; any
+consumer that carries the evidence forward records the canonical digest, so
+compatibility expires with that pre-existing evidence. Any real requirements or
+discussion change still requires one bounded fresh review.
+
 The direct executor keeps its stricter exact-base recheck until a later stage
 retires it. The shadow parity report therefore expects base-drift
 disagreements and explains them rather than hiding them.

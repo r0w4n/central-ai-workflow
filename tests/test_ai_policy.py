@@ -27,6 +27,7 @@ AI_PR = {**PR, "head": {**PR["head"], "ref": "ai/issue-3"},
          "user": {"login": APP, "type": "Bot"},
          "body": "<!-- central-ai-generated-pr -->\n<!-- central-ai-issue-claim id=11 sha256="
                  + "e" * 64 + " -->\n\nCloses #3"}
+FROZEN = {"author": "r0w4n", "title": "Issue title", "body": "Issue requirements", "comments": []}
 ENV = {"GITHUB_REPOSITORY": "example/repo", "AUTOMATION_PR_AUTHOR": APP,
        "APPROVED_BASE": "main", "PR_NUMBER": "42", "CENTRAL_SHA": POLICY,
        "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "123",
@@ -99,13 +100,13 @@ class ClassificationTests(Base):
     def test_valid_ai_pr_is_pending_until_review_then_passes_without_a_hold(self):
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=(FROZEN, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pending", "Awaiting review", None)):
             self.assertEqual(self.assess(AI_PR).state, "pending")
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=(FROZEN, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pass", "Review passed", {"claim": "11"})), \
              patch.object(policy_status, "holds", return_value=[]):
@@ -113,7 +114,7 @@ class ClassificationTests(Base):
             self.assertEqual((decision.kind, decision.state), ("ai-valid", "success"))
         with patch.object(policy_status.review, "api", return_value=ISSUE), \
              patch.object(policy_status.issue_contract, "load",
-                          return_value=({"author": "r0w4n"}, "e" * 64)), \
+                          return_value=(FROZEN, "e" * 64)), \
              patch.object(policy_status, "review_pass",
                           return_value=("pass", "Review passed", {"claim": "11"})), \
              patch.object(policy_status, "holds", return_value=["ai-no-merge label on linked issue"]):

@@ -800,10 +800,10 @@ class ReviewTests(unittest.TestCase):
     def test_invalid_published_review_reports_validation_stage_without_accepting_verdict(self):
         env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
-               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/not-used"}
+               "REVIEW_CONTEXT_DIGEST": "d" * 64, "REVIEW_RESULT": "/not-used"}
         with patch.dict(os.environ, env), patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
              patch.object(review, "check_pr", return_value=self.issue), patch.object(review, "assert_comment"), \
-             patch.object(review, "review_context", return_value={}), patch.object(review, "context_digest", return_value="digest"), \
+             patch.object(review, "review_context", return_value={}), patch.object(review, "context_digest", return_value="d" * 64), \
              patch.object(review, "pages", return_value=[[{"filename": "a.py"}]]), \
              patch.object(Path, "read_text", return_value='{"verdict":"PRIVATE_MODEL_CONTENT"}'), \
              patch.object(review, "finish") as finish:
@@ -816,7 +816,7 @@ class ReviewTests(unittest.TestCase):
     def test_acceptance_history_failure_after_valid_schema_fails_closed(self):
         env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
-               "REVIEW_CONTEXT_DIGEST": "digest", "REVIEW_RESULT": "/not-used",
+               "REVIEW_CONTEXT_DIGEST": "d" * 64, "REVIEW_RESULT": "/not-used",
                "CENTRAL_SHA": "c" * 40, "PREVIOUS_ASSESSMENT_ID": "0"}
         for error, expected in (
             (review.assessments.AcceptancePolicyError("Previous acceptance criterion omitted or reclassified"),
@@ -828,7 +828,7 @@ class ReviewTests(unittest.TestCase):
                  patch.object(review, "check_pr", return_value=self.issue), \
                  patch.object(review, "assert_comment"), \
                  patch.object(review, "review_context", return_value={}), \
-                 patch.object(review, "context_digest", return_value="digest"), \
+                 patch.object(review, "context_digest", return_value="d" * 64), \
                  patch.object(review, "pages", side_effect=lambda endpoint: [[{"filename": "a.py", "sha": "e" * 40}]] if "/files?" in endpoint else [[]]), \
                  patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
                  patch.object(review.assessments, "transition", side_effect=error) as transition, \

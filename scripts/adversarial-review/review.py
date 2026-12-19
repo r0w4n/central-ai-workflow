@@ -215,8 +215,7 @@ def check_pr(p, require_active=True):
     if claim:
         require(frozen["author"].lower() == OWNER or admit_author,
                 "Claimed issue author is not authorised")
-        issue = {**issue, "title": frozen["title"], "body": frozen["body"],
-                 "_claim_comments": frozen["comments"], "_claim_id": claim[0]}
+        issue = issue_contract.frozen_issue(issue, frozen, claim[0])
     else:
         require(bool((issue.get("body") or "").strip()), "Linked issue requirements are empty")
     return issue
@@ -396,7 +395,22 @@ def trusted_claim_candidate(c, cid):
 
 
 def review_context(p, issue, cid):
+    """The one canonical requirements snapshot shared by every consumer.
+
+    ``issue`` must be the authenticated view from ``check_pr`` (or the
+    equivalent verified policy reader): frozen owner scope overlaid on live
+    administrative state. PR conversation is read live because it is authorised
+    feedback that can invalidate a prior review. A caller that passes a live
+    issue for a claimed AI delivery fails closed instead of silently hashing
+    different requirements.
+    """
     issue_number = int(re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
+    claim = issue_contract.marker_from_pr(p.get("body"))
+    if claim is not None:
+        require(issue.get("_claim_id") == claim[0],
+                "Requirements context is not the verified frozen claim")
+        require(issue.get("_claim_comments") is not None,
+                "Requirements context is missing frozen issue comments")
     n = p["number"]
     return {
         "issue": issue["body"],
@@ -547,16 +561,79 @@ def readable_context(context):
     return "\n".join(lines) + "\n"
 
 
+def requirements_comment(row):
+    """Stable identity and content of one comment, independent of API metadata.
+
+    The frozen claim stores a reduced comment schema while live endpoints add
+    author association, commit, path, submission and edit metadata. None of
+    that changes what the owner asked for; the comment ID, text, author and
+    author type (plus a native review state when one exists) do.
+    """
+    value = {key: row.get(key) for key in ("id", "body", "author", "author_type")}
+    if row.get("state"):
+        value["state"] = row["state"]
+    return value
+
+
+def requirements_rows(context, key):
+    return [requirements_comment(c) for c in context.get(key, [])
+            if c.get("author") == OWNER and c.get("author_type") == "User"
+            and not (c.get("body") or "").strip().startswith("/ai review")]
+
+
 def context_digest(context):
     # Contextual bot/third-party claims may finish or change during review.
     # Only the issue and authorised requirement amendments invalidate it;
     # head/base are independently verified at publication and handoff.
     requirements = {k: context.get(k) for k in ("issue", "issue_number", "requirements_owner")}
     for key in ("issue_comments", "pr_comments", "pr_reviews", "pr_review_comments"):
+        requirements[key] = sorted(requirements_rows(context, key),
+                                   key=lambda row: row.get("id") or 0)
+    return hashlib.sha256(json.dumps(requirements, sort_keys=True).encode()).hexdigest()
+
+
+def legacy_context_digest(context):
+    """The pre-canonical digest, kept only to validate already-published evidence.
+
+    It hashed whole API comment dictionaries, so it is reproducible only while
+    those exact legacy inputs are unchanged. New records never use it.
+    """
+    requirements = {k: context.get(k) for k in ("issue", "issue_number", "requirements_owner")}
+    for key in ("issue_comments", "pr_comments", "pr_reviews", "pr_review_comments"):
         requirements[key] = [c for c in context.get(key, [])
                              if c.get("author") == OWNER and c.get("author_type") == "User"
                              and not (c.get("body") or "").strip().startswith("/ai review")]
     return hashlib.sha256(json.dumps(requirements, sort_keys=True).encode()).hexdigest()
+
+
+def context_matches(context, recorded):
+    """Validate a recorded digest across the canonical digest schema change.
+
+    Existing evidence recorded the legacy digest. It stays valid while the
+    exact legacy inputs are unchanged, so an upgrade does not force a review of
+    identical work. Any real requirement or discussion change still fails both
+    forms and requires one bounded fresh review; obsolete evidence is never
+    silently reused.
+    """
+    if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{64}", recorded):
+        return False
+    return context_digest(context) == recorded or legacy_context_digest(context) == recorded
+
+
+def rebind_context(record, context):
+    """Key an accepted record by the canonical digest, never the legacy form.
+
+    ``context_matches`` may accept pre-existing evidence recorded under the
+    legacy schema. Anything carried forward records the canonical digest;
+    ``legacy_digest`` only lets the assessment already published under the old
+    schema still be found. Compatibility therefore expires with that evidence
+    instead of propagating into new handover, policy or merge records.
+    """
+    recorded = record.get("digest")
+    require(context_matches(context, recorded), "Requirements changed")
+    canonical = context_digest(context)
+    return {**record, "digest": canonical,
+            "legacy_digest": recorded if recorded != canonical else None}
 
 
 def required_checks_green(sha, required):
@@ -1541,7 +1618,7 @@ def publish():
         stage = "review request authorisation"
         assert_comment(p)
         stage = "context verification"
-        if context_digest(review_context(p, issue, cid)) != os.environ["REVIEW_CONTEXT_DIGEST"]:
+        if not context_matches(review_context(p, issue, cid), os.environ["REVIEW_CONTEXT_DIGEST"]):
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
                    "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
             return
@@ -1648,8 +1725,10 @@ def publish_revalidated(p, cid, claim_id, sha, base):
     issue = check_pr(p)
     assert_comment(p)
     require(same_snapshot(p, sha, base), "Revalidation snapshot changed")
-    digest = context_digest(review_context(p, issue, cid))
-    require(digest == os.environ["REVIEW_CONTEXT_DIGEST"], "Requirements changed during revalidation")
+    context = review_context(p, issue, cid)
+    digest = context_digest(context)
+    require(context_matches(context, os.environ["REVIEW_CONTEXT_DIGEST"]),
+            "Requirements changed during revalidation")
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     previous = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
     require(previous and str(previous["id"]) == os.environ["PREVIOUS_ASSESSMENT_ID"],
