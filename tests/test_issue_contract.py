@@ -2,6 +2,7 @@
 import base64
 import copy
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -408,6 +409,51 @@ class AdmissionBoundClaimTests(unittest.TestCase):
         self.assertEqual(value["admission"]["id"], 200)
         self.assertEqual(len(self.claims()), 2)
         self.assertEqual(self.load_claim(claim_id, checksum)[0], value)
+
+    def run_claim_at_subprocess_boundary(self, branch_error):
+        """Exercise real api()/pages(), including check_output's stderr semantics."""
+        check_output = subprocess.check_output
+
+        def gh_command(args, **kwargs):
+            self.assertEqual(args[:2], ["gh", "api"])
+            if args[2:4] == ["--paginate", "--slurp"]:
+                return json.dumps(self.gh.pages(args[4])).encode()
+            path = args[2]
+            if path == f"repos/{ADMISSION_REPO}/branches/ai/issue-{ADMISSION_NUMBER}":
+                # Use a real child process to emit the gh diagnostic. Without
+                # stderr=PIPE, CalledProcessError.stderr really is None.
+                return check_output(
+                    [sys.executable, "-c",
+                     "import sys; print(sys.argv[1], file=sys.stderr); sys.exit(1)",
+                     branch_error],
+                    **kwargs)
+            return json.dumps(self.gh.api(path, *args[3:])).encode()
+
+        with patch.object(subprocess, "check_output", side_effect=gh_command):
+            return issue_contract.claim(
+                ADMISSION_REPO, ADMISSION_NUMBER, "r0w4n", "admitted", 200,
+                now=NOW)
+
+    def test_deleted_branch_404_creates_replacement_via_real_api_wrapper(self):
+        self.incident()
+        claim_id, checksum, value = self.run_claim_at_subprocess_boundary(
+            "gh: Not Found (HTTP 404)")
+        self.assertNotEqual(claim_id, self.legacy["id"])
+        self.assertEqual(value["body"], AMENDED_ISSUE["body"])
+        self.assertEqual(value["admission"]["id"], 200)
+        self.assertEqual(len(self.claims()), 2)
+        self.assertEqual(self.load_claim(claim_id, checksum)[0], value)
+
+    def test_other_branch_lookup_failures_do_not_retire_contract(self):
+        for detail in ("gh: Forbidden (HTTP 403)",
+                       "gh: Internal Server Error (HTTP 500)",
+                       "gh: connection timed out"):
+            with self.subTest(detail=detail):
+                self.incident()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.run_claim_at_subprocess_boundary(detail)
+                self.assertEqual(len(self.claims()), 1)
+                self.assertEqual(self.gh.next_id, 900)
 
     def test_replacement_pr_references_the_new_contract(self):
         self.incident()

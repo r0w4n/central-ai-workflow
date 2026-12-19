@@ -52,7 +52,10 @@ def admission_module():
 
 
 def api(path, *args):
-    return json.loads(subprocess.check_output(["gh", "api", path, *args], timeout=40))
+    # Branch existence checks must distinguish a real HTTP 404 from other
+    # failures. Without stderr=PIPE, CalledProcessError.stderr is always None.
+    return json.loads(subprocess.check_output(
+        ["gh", "api", path, *args], timeout=40, stderr=subprocess.PIPE))
 
 
 def pages(path):
