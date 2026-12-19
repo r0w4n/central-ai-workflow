@@ -278,6 +278,10 @@ def markdown(decision):
                  f"{decision['max_concurrent_admissions']} active admission(s)"
                  + (f" (limit source: {decision['max_concurrent_source']})"
                     if decision.get("max_concurrent_source") else ""))
+    failures = decision.get("admission_errors") or []
+    if failures:
+        lines.append("Admission failures: " + "; ".join(
+            f"#{entry['number']} ({entry['error']})" for entry in failures))
     lines += ["", "| Issue | Priority | State | Reason |", "| --- | --- | --- | --- |"]
     for item in decision["items"]:
         lines.append(f"| #{item['number']} | {item['priority']} | "
