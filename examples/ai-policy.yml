@@ -7,8 +7,10 @@
 name: AI policy publication
 on:
   # Public repositories cannot rely on pull_request_target under the default
-  # event policy. Never substitute candidate-code pull_request. CI/review
-  # wakeups and the reconciliation sweep cover PR lifecycle changes.
+  # event policy. Never substitute candidate-code pull_request or
+  # pull_request_review: GitHub executes those events from the pull request
+  # revision, so a candidate could run its own privileged copy of this caller.
+  # CI/review wakeups and the reconciliation sweep cover PR lifecycle changes.
   workflow_run:
     # Consumer-owned workflow display names whose activity changes policy
     # evidence, plus Central's own callers. The publisher resolves the pull
@@ -16,8 +18,6 @@ on:
     # Replace these with the consumer's names and keep them in sync.
     workflows: [CI, OpenCode AI task, Adversarial AI review routing]
     types: [requested, completed]
-  pull_request_review:
-    types: [submitted, dismissed]
   issue_comment:
     types: [created]
   issues:
@@ -38,11 +38,12 @@ on:
 permissions: {}
 jobs:
   policy:
-    # Review events from fork pull requests run read-only and cannot publish;
-    # an ordinary fork PR is already not-applicable.
+    # A manual dispatch executes the workflow revision the dispatcher selects;
+    # only the consumer's default branch is independently trusted. Automatic
+    # triggers already run default-branch code with a write token.
     if: >-
-      github.event_name != 'pull_request_review' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event_name != 'workflow_dispatch' ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     permissions:
       contents: read
       pull-requests: read

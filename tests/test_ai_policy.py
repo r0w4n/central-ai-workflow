@@ -897,11 +897,14 @@ class ShadowWiringTests(unittest.TestCase):
             self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
 
     def test_event_caller_is_prompt_and_never_checks_out_the_head(self):
-        for trigger in ("workflow_run:", "pull_request_review:",
+        for trigger in ("workflow_run:",
                         "issue_comment:", "issues:", "push:", "workflow_dispatch:"):
             self.assertIn(trigger, self.policy_caller)
         self.assertNotIn("  pull_request_target:", self.policy_caller)
         self.assertNotIn("  pull_request:\n", self.policy_caller)
+        # GitHub executes a review event from the pull request revision, which
+        # would let a candidate run its own privileged copy of this caller.
+        self.assertNotIn("  pull_request_review:", self.policy_caller)
         self.assertIn("uses: ./.github/workflows/ai-policy.yml", self.policy_caller)
         # Base-branch code only: no step and no checkout runs candidate content.
         self.assertNotIn("actions/checkout", self.policy_caller)

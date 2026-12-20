@@ -6,8 +6,13 @@ name: Central AI policy
 # checked out or executed. ai-policy.yml checks out this repository at the
 # trusted workflow revision and reads live pull request state through the API.
 # Public repository default event policy blocks pull_request_target. Do not
-# opt in or substitute candidate-code pull_request. CI/review events and the
-# reconciliation sweep cover changes, including missed PR lifecycle events.
+# opt in or substitute candidate-code pull_request.
+#
+# Do not add pull_request_review: GitHub executes that event from the pull
+# request merge revision, so a candidate could run its own privileged copy of
+# this workflow. A submitted review still wakes publication through the review
+# workflow's workflow_run completion; CI/review events and the reconciliation
+# sweep cover changes, including missed PR lifecycle events.
 on:
   workflow_run:
     # Central-owned workflows whose activity changes policy evidence. The
@@ -17,8 +22,6 @@ on:
                 Central AI task, Central AI review, Central AI CI remediation,
                 Central AI reconciliation sweep]
     types: [requested, completed]
-  pull_request_review:
-    types: [submitted, dismissed]
   issue_comment:
     types: [created]
   issues:
@@ -39,13 +42,13 @@ on:
 permissions: {}
 jobs:
   policy:
-    # Review events from fork pull requests run with a read-only token, so they
-    # cannot publish; an ordinary fork PR is already not-applicable and its
-    # policy decision does not depend on reviews. Every other trigger runs in
-    # the base repository with a write token.
+    # A manual dispatch executes the workflow revision the dispatcher selects;
+    # only the default branch is independently trusted. Every automatic trigger
+    # already runs default-branch code (workflow_run, issue_comment, issues,
+    # push) in the base repository with a write token.
     if: >-
-      github.event_name != 'pull_request_review' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event_name != 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main'
     permissions:
       contents: read
       pull-requests: read

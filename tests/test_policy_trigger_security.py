@@ -41,13 +41,34 @@ class PolicyTriggerSecurity(unittest.TestCase):
             text = path.read_text()
             triggers = trigger_text(text)
             self.assertEqual(set(re.findall(r"^  ([a-z_]+):", triggers, re.M)),
-                             {"workflow_run", "pull_request_review", "issue_comment",
+                             {"workflow_run", "issue_comment",
                               "issues", "push", "workflow_dispatch"})
             self.assertNotIn("steps:", text)
             self.assertNotIn("secrets:", text)
             self.assertNotIn("contents: write", text)
             self.assertIn("statuses: write", text)
             self.assertIn("/ai-policy.yml", text)
+
+    def test_privileged_publishers_never_run_on_candidate_controlled_events(self):
+        # A pull_request* event executes the pull request revision, so the
+        # candidate would control this privileged workflow and its reusable.
+        candidate_events = {"pull_request", "pull_request_review",
+                            "pull_request_review_comment", "pull_request_target"}
+        for path in (WORKFLOWS / "central-ai-policy.yml", EXAMPLES / "ai-policy.yml"):
+            with self.subTest(path=path):
+                triggers = set(re.findall(r"^  ([a-z_]+):", trigger_text(path.read_text()), re.M))
+                self.assertFalse(triggers & candidate_events,
+                                 "privileged policy caller runs on " + str(triggers & candidate_events))
+
+    def test_manual_policy_dispatch_is_bound_to_the_default_branch(self):
+        central = (WORKFLOWS / "central-ai-policy.yml").read_text()
+        self.assertIn("github.event_name != 'workflow_dispatch' ||", central)
+        self.assertIn("github.ref == 'refs/heads/main'", central)
+        example = (EXAMPLES / "ai-policy.yml").read_text()
+        self.assertIn("github.event_name != 'workflow_dispatch' ||", example)
+        self.assertIn(
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            example)
 
     def test_privileged_policy_and_reconcile_never_checkout_pr_code(self):
         for path in (WORKFLOWS / "ai-policy.yml", WORKFLOWS / "reconcile-review.yml"):
