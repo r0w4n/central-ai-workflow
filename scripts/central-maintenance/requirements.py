@@ -19,7 +19,18 @@ Authority rules
       Rationale: <why the earlier requirement is superseded>
 
   ``<target>`` is ``criterion:<sha256>`` (a criterion in the issue body) or
-  ``decision:<id>`` (another decision, resolved transitively).
+  ``decision:<id>`` (another decision, resolved transitively). An owner may
+  instead write a plain directive, which needs no hash or marker::
+
+      Owner decision: replace
+      Supersedes: <exact criterion text>
+      Replacement: <one-line requirement>
+      Rationale: <why the earlier requirement is superseded>
+      Authorised-by: issue:<n>          (optional provenance)
+
+  ``Supersedes`` also accepts ``criterion:<sha256>`` and ``decision:<id>``.
+  ``scripts/central-maintenance/requirements.py`` can print criterion identities
+  and render a directive, so the owner never computes a digest by hand.
 - A decision can ``keep``, ``replace`` or ``withdraw``. It never invents scope:
   a replacement is exactly the owner's text and a withdrawn requirement is
   removed, not silently weakened.
@@ -37,6 +48,7 @@ The module is pure: it performs no network access and reads no credentials.
 import hashlib
 import json
 import re
+import sys
 
 SCHEMA = 1
 MARKER = re.compile(
@@ -44,8 +56,15 @@ MARKER = re.compile(
     r"id=(?P<id>[a-z0-9][a-z0-9-]{2,63}) "
     r"supersedes=(?P<supersedes>\S+) "
     r"outcome=(?P<outcome>keep|replace|withdraw) -->$")
+DIRECTIVE = re.compile(
+    r"^Owner decision:\s*(?P<outcome>keep|replace|withdraw)$")
+MARKER_PREFIX = "<!-- central-ai-owner-decision"
+DIRECTIVE_PREFIX = "Owner decision:"
 REPLACEMENT = re.compile(r"^Replacement:\s*(?P<text>\S.*)$")
 RATIONALE = re.compile(r"^Rationale:\s*(?P<text>\S.*)$")
+SUPERSEDES = re.compile(r"^Supersedes:\s*(?P<text>\S.*)$")
+SOURCE_REF = re.compile(r"^Source:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
+AUTHORISED_BY = re.compile(r"^Authorised-by:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
 CRITERION = re.compile(
     r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(?P<text>\S.*)$")
 OWNER_TYPE = "User"
@@ -71,6 +90,8 @@ REASONS = {
     "unexpected-replacement": "A keep or withdraw decision must not carry a replacement requirement.",
     "invalid-policy": "The trusted policy revision is missing or invalid.",
     "empty-requirements": "The issue has no readable requirement text.",
+    "unknown-source": "An owner decision cites a source comment that does not exist.",
+    "untrusted-source": "An owner decision cites a source comment that is not an authenticated owner comment.",
 }
 
 
@@ -136,16 +157,24 @@ def _author(comment):
 def decisions(comments, issue_number):
     """Parse authenticated owner decision comments.
 
-    Every marker is inspected, including an untrusted one: a forged or edited
-    marker must block rather than be silently ignored. Ordinary owner comments
-    without a marker stay ordinary requirements and are untouched.
+    Every marker or directive prefix is inspected, including an untrusted or
+    malformed one: forged, edited or unreadable evidence must block rather than
+    be silently ignored. Ordinary owner comments without one stay ordinary
+    requirements and are untouched.
     """
     rows = []
     for comment in comments or []:
         body = comment.get("body") or ""
-        first = body.splitlines()[0] if body.splitlines() else ""
+        lines = body.splitlines()
+        first = lines[0].strip() if lines else ""
         match = MARKER.match(first)
-        if not match:
+        directive = DIRECTIVE.match(first)
+        if not match and not directive:
+            if (first.startswith(MARKER_PREFIX)
+                    or first.startswith(DIRECTIVE_PREFIX)):
+                return None, {"reason_code": "malformed-decision",
+                              "reason": (f"owner decision comment {comment.get('id')} "
+                                         "has an unreadable decision prefix")}
             continue
         author, author_type = _author(comment)
         if author_type != OWNER_TYPE or not author:
@@ -160,44 +189,80 @@ def decisions(comments, issue_number):
         if len(body) > MAX_DECISION_BODY:
             return None, {"reason_code": "malformed-decision",
                           "reason": f"owner decision comment {comment.get('id')} is too large"}
-        replacement, rationale, seen = None, None, set()
-        for line in body.splitlines()[1:]:
+        replacement, rationale, authorised_by, source_ref, supersedes, seen = (
+            None, None, None, None, None, set())
+        for line in lines[1:]:
             if not line.strip():
                 continue
-            if REPLACEMENT.match(line):
-                if "replacement" in seen:
-                    return None, {"reason_code": "malformed-decision",
-                                  "reason": f"owner decision comment {comment.get('id')} repeats Replacement"}
-                seen.add("replacement")
-                replacement = normalise(REPLACEMENT.match(line).group("text"))
-            elif RATIONALE.match(line):
-                if "rationale" in seen:
-                    return None, {"reason_code": "malformed-decision",
-                                  "reason": f"owner decision comment {comment.get('id')} repeats Rationale"}
-                seen.add("rationale")
-                rationale = normalise(RATIONALE.match(line).group("text"))
-            else:
+            field = None
+            for name, pattern in (("replacement", REPLACEMENT),
+                                  ("rationale", RATIONALE),
+                                  ("authorised_by", AUTHORISED_BY),
+                                  ("source_ref", SOURCE_REF),
+                                  ("supersedes", SUPERSEDES)):
+                value = pattern.match(line)
+                if value:
+                    field = name
+                    break
+            if field is None:
                 return None, {"reason_code": "malformed-decision",
                               "reason": (f"owner decision comment {comment.get('id')} "
                                          "has an unrecognised line")}
+            if field in seen:
+                return None, {"reason_code": "malformed-decision",
+                              "reason": (f"owner decision comment {comment.get('id')} "
+                                         f"repeats {field}")}
+            seen.add(field)
+            text = normalise(value.group("text"))
+            if field == "replacement":
+                replacement = text
+            elif field == "rationale":
+                rationale = text
+            elif field == "authorised_by":
+                authorised_by = value.group("text")
+            elif field == "source_ref":
+                source_ref = value.group("text")
+            else:
+                supersedes = text
+        if match:
+            if supersedes is not None:
+                return None, {"reason_code": "malformed-decision",
+                              "reason": (f"owner decision comment {comment.get('id')} "
+                                         "repeats Supersedes")}
+            outcome = match.group("outcome")
+            supersedes = match.group("supersedes")
+            decision_id = match.group("id")
+            form = "marker"
+        else:
+            outcome = directive.group("outcome")
+            decision_id = f"dec-{comment.get('id')}"
+            form = "directive"
+            if supersedes is None:
+                return None, {"reason_code": "malformed-decision",
+                              "reason": (f"owner decision comment {comment.get('id')} "
+                                         "has no Supersedes target")}
         entry = {
-            "id": match.group("id"),
+            "id": decision_id,
+            "form": form,
             "comment_id": comment.get("id"),
             "source": f"issue:{issue_number}:comment:{comment.get('id')}",
             "author": author,
             "author_type": author_type,
             "created_at": comment.get("created_at"),
-            "supersedes": match.group("supersedes"),
-            "outcome": match.group("outcome"),
+            "supersedes": supersedes,
+            "outcome": outcome,
             "replacement": replacement,
             "rationale": rationale or "",
+            "source_ref": source_ref,
+            "authorised_by": authorised_by,
         }
         rows.append(entry)
     rows.sort(key=lambda row: (row["created_at"] or "", row["comment_id"] or 0))
     identities = {}
     for row in rows:
         content = digest({key: row[key] for key in
-                          ("supersedes", "outcome", "replacement", "rationale", "author")})
+                          ("form", "supersedes", "outcome", "replacement",
+                           "rationale", "source_ref", "authorised_by", "author")})
         if row["id"] in identities and identities[row["id"]] != content:
             return None, {"reason_code": "duplicate-decision",
                           "reason": f"owner decision {row['id']} is declared twice with different content"}
@@ -237,8 +302,9 @@ def reconcile(issue, comments, policy, owner=None):
         "issue": {"number": number, "title": issue.get("title") or "",
                   "body": issue.get("body") or ""},
         "decisions": [{key: row.get(key) for key in
-                       ("id", "comment_id", "created_at", "supersedes",
-                        "outcome", "replacement", "rationale", "author")}
+                       ("id", "form", "comment_id", "created_at", "supersedes",
+                        "outcome", "replacement", "rationale", "source_ref",
+                        "authorised_by", "author")}
                       for row in rows or []],
         "policy": policy,
     })
@@ -251,11 +317,26 @@ def reconcile(issue, comments, policy, owner=None):
         return _blocked(error["reason_code"], error["reason"], policy,
                         source_digest, rows or [], base)
     if rows:
+        by_comment = {comment.get("id"): comment for comment in comments or []}
         for row in rows:
             if owner is not None and row["author"].lower() != expected_owner:
                 return _blocked("untrusted-decision",
                                 f"owner decision {row['id']} is not authored by the authorised owner",
                                 policy, source_digest, rows, base)
+            reference = row.get("source_ref")
+            if reference and reference.startswith("comment:"):
+                cited = by_comment.get(int(reference.split(":", 1)[1]))
+                if cited is None:
+                    return _blocked("unknown-source",
+                                    f"owner decision {row['id']} cites a missing source comment",
+                                    policy, source_digest, rows, base)
+                author, author_type = _author(cited)
+                if (author_type != OWNER_TYPE or not author
+                        or (owner is not None
+                            and author.lower() != expected_owner)):
+                    return _blocked("untrusted-source",
+                                    f"owner decision {row['id']} cites a source comment that is not an authenticated owner comment",
+                                    policy, source_digest, rows, base)
     by_id = {row["id"]: row for row in rows}
     by_criterion = {row["id"]: row for row in base}
     applied = {}  # criterion id -> decision row that currently governs it
@@ -276,6 +357,17 @@ def reconcile(issue, comments, policy, owner=None):
                 return None, "unknown-target", (
                     f"owner decision {row['id']} targets an unknown decision")
             return resolve(earlier, chain | {row["id"]})
+        if row["form"] == "directive":
+            wanted = target[len("text:"):] if target.startswith("text:") else target
+            matches = [entry for entry in base
+                       if normalise(entry["text"]) == normalise(wanted)]
+            if len(matches) == 1:
+                return matches[0]["id"], None, None
+            if not matches:
+                return None, "unknown-target", (
+                    f"owner decision {row['id']} targets an unknown or reworded requirement")
+            return None, "ambiguous-target", (
+                f"owner decision {row['id']} targets a requirement that is not unique")
         return None, "unknown-target", (
             f"owner decision {row['id']} uses an unsupported supersession target")
 
@@ -376,3 +468,73 @@ def verify(expected, issue, comments, policy, owner=None):
     require(current["digest"] == expected,
             "Requirements changed after selection; retry authorisation")
     return current
+
+
+def criterion_identities(issue):
+    """Numbered criterion identities for an owner writing a decision."""
+    return [{"index": index, "id": row["id"], "text": row["text"],
+             "source": row["source"]}
+            for index, row in enumerate(criteria(issue), 1)]
+
+
+def render_directive(issue, index, outcome, replacement=None, rationale=None,
+                     authorised_by=None, source_ref=None):
+    """Render the no-hash owner directive for one criterion.
+
+    The owner still authors (and is authenticated as the author of) the comment;
+    this only spares them computing ``criterion:<sha256>`` by hand.
+    """
+    rows = criteria(issue)
+    require(type(index) is int and 1 <= index <= len(rows),
+            "Criterion index is out of range")
+    require(outcome in ("keep", "replace", "withdraw"), "Invalid outcome")
+    text = rows[index - 1]["text"]
+    target = f"text:{text}" if text.startswith(("criterion:", "decision:", "text:")) else text
+    lines = [f"Owner decision: {outcome}", f"Supersedes: {target}"]
+    if replacement is not None:
+        lines.append(f"Replacement: {normalise(replacement)}")
+    if rationale is not None:
+        lines.append(f"Rationale: {normalise(rationale)}")
+    if source_ref is not None:
+        lines.append(f"Source: {source_ref}")
+    if authorised_by is not None:
+        lines.append(f"Authorised-by: {authorised_by}")
+    return "\n".join(lines)
+
+
+def _main(argv):
+    import argparse
+    import json as json_module
+    parser = argparse.ArgumentParser(
+        description="Inspect requirement identities and render an owner decision.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    view = commands.add_parser("criteria", help="Print numbered criterion identities")
+    view.add_argument("issue", nargs="?", default="-",
+                      help="Issue JSON file, or - for stdin")
+    render = commands.add_parser("directive", help="Render a no-hash owner directive")
+    render.add_argument("issue", nargs="?", default="-",
+                        help="Issue JSON file, or - for stdin")
+    render.add_argument("--criterion", type=int, required=True)
+    render.add_argument("--outcome", choices=("keep", "replace", "withdraw"),
+                        required=True)
+    render.add_argument("--replacement")
+    render.add_argument("--rationale")
+    render.add_argument("--source")
+    render.add_argument("--authorised-by")
+    options = parser.parse_args(argv)
+    if options.issue == "-":
+        document = json_module.load(sys.stdin)
+    else:
+        with open(options.issue, encoding="utf-8") as handle:
+            document = json_module.load(handle)
+    if options.command == "criteria":
+        for row in criterion_identities(document):
+            print(f"{row['index']}\t{row['id']}\t{row['text']}")
+    else:
+        print(render_directive(document, options.criterion, options.outcome,
+                               options.replacement, options.rationale,
+                               options.authorised_by, options.source))
+
+
+if __name__ == "__main__":
+    _main(sys.argv[1:])

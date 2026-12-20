@@ -249,6 +249,34 @@ and two decisions that target one criterion without an explicit supersession
 chain all fail closed. The item is reported as blocked with one reason-coded
 message, stays unclaimed, and unrelated eligible work continues.
 
+The owner does not have to compute a digest. A plain directive names the exact
+criterion text (or `criterion:<sha256>` / `decision:<id>`) and optionally records
+the issue or comment that authorised it:
+
+```text
+Owner decision: replace
+Supersedes: <exact criterion text>
+Replacement: <one-line requirement>
+Rationale: <why the earlier requirement is superseded>
+Source: comment:<n>
+Authorised-by: issue:<n>
+```
+
+`python3 scripts/central-maintenance/requirements.py criteria ISSUE.json` prints
+the numbered criterion identities, and
+`python3 scripts/central-maintenance/requirements.py directive ISSUE.json
+--criterion N --outcome replace --replacement ... --rationale ...
+--authorised-by issue:529` renders a pasteable directive. A `Supersedes` text
+must match one criterion exactly: rewording is a different, non-matching target.
+`Source` records the owner amendment comment the decision resolves; it is
+verified to exist in the live comment set and to be an authenticated owner
+comment (a missing or foreign source blocks). `Authorised-by` is provenance
+recorded in the effective record; it does not confer authority, which always
+comes from the authenticated owner comment.
+Any first line beginning `<!-- central-ai-owner-decision` or `Owner decision:`
+that does not fully parse is unreadable evidence and blocks instead of being
+ignored as ordinary prose.
+
 The reconciliation result is a deterministic effective record containing the
 exact source issue/comment/criterion, decision identity, actor and provenance,
 rationale, effective requirement text, superseded originals and the policy
@@ -256,8 +284,11 @@ revision. The owner decision comments and frozen issue history remain the
 durable source; the record is recomputable from them. Its digest is carried in
 the admission payload (`requirements_sha256`, `requirements_policy`). The claim boundary recomputes it from the live issue and
 comments and refuses a stale, missing, tampered or superseded record, so the
-admission-to-claim race cannot freeze an unchecked contract. The frozen claim
-still preserves the original issue history and owner comments: a decision that
+admission-to-claim race cannot freeze an unchecked contract. The same check
+runs for owner-label, status-change and recovery-dispatch claims that have no
+admission payload: they have no bound policy revision and reconcile as
+`unversioned`, but still refuse a blocked, contradictory or unreadable decision.
+The frozen claim still preserves the original issue history and owner comments: a decision that
 arrives after a claim never rewrites it and must use the existing clarification
 or a linked follow-up under the same governance. Unchanged input is idempotent;
 changing the issue, the decision set or the policy revision invalidates the

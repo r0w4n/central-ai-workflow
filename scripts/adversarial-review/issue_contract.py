@@ -14,6 +14,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -257,6 +258,18 @@ def delivery_present(repo, number, cache):
     return cache["present"]
 
 
+def claim_policy():
+    """Policy revision for a claim that has no trusted admission.
+
+    An admission-bound claim carries the exact revision in its payload. An
+    owner-label, status or recovery dispatch has no such evidence, so the
+    revision is explicitly ``unversioned``; the effective decision set is still
+    reconciled from the live owner comments before the claim is frozen.
+    """
+    value = os.environ.get("CENTRAL_SHA", "")
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else "unversioned"
+
+
 def current_admission(admission_id, comments, issue, repo, number, now,
                       owner=None):
     """Revalidate one admission and return its immutable claim identity.
@@ -410,6 +423,19 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
             and [x if isinstance(x, str) else x["name"] for x in before.get("labels", [])] == labels
             and (not issue.get("updated_at") or issue.get("updated_at") == before.get("updated_at")),
             "Issue metadata changed while claiming; retry authorization")
+    if admission_id is None:
+        # Owner-label, status-change and recovery-dispatch claims have no
+        # trusted admission to revalidate, so the same effective-requirements
+        # contract is enforced here, against a fresh read at the claim boundary.
+        # A blocked, contradictory or newly superseded decision must not freeze
+        # an obsolete contract merely because the trigger was not "admitted".
+        live_comments = comment_pages(path + "/comments?per_page=100")
+        require({comment.get("id") for comment in live_comments}
+                == {comment.get("id") for comment in snapshot_comments},
+                "Issue comments changed while claiming; retry authorization")
+        module = requirements_module()
+        module.require_effective(module.reconcile(
+            issue, live_comments, claim_policy(), expected_author))
     result = api(path + "/comments", "-X", "POST", "-f", "body=" + body)
     decoded, recorded = decode(result, repo, number, checksum)
     require(decoded == value and recorded == checksum, "Claim write was not verified")

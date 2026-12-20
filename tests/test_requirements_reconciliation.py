@@ -65,6 +65,24 @@ def owner_comment(comment_id, supersedes, outcome="replace", replacement=None,
             "body": "\n".join(lines)}
 
 
+def directive(comment_id, supersedes, outcome="replace", replacement=None,
+              rationale="Owner decision recorded earlier.", authorised_by=None,
+              source=None, author=None, edited=False):
+    lines = [f"Owner decision: {outcome}", f"Supersedes: {supersedes}"]
+    if replacement is not None:
+        lines.append(f"Replacement: {replacement}")
+    if rationale is not None:
+        lines.append(f"Rationale: {rationale}")
+    if source is not None:
+        lines.append(f"Source: {source}")
+    if authorised_by is not None:
+        lines.append(f"Authorised-by: {authorised_by}")
+    return {"id": comment_id, "user": dict(author or OWNER_USER),
+            "created_at": TS,
+            "updated_at": "2026-12-20T08:01:00Z" if edited else TS,
+            "body": "\n".join(lines)}
+
+
 def reconcile(issue_document, comments, policy=POLICY, owner=OWNER):
     return requirements.reconcile(issue_document, comments, policy, owner)
 
@@ -88,13 +106,26 @@ def schedule_item(number, requirements_record=None):
 class SupersessionTests(unittest.TestCase):
     def test_471_replay_applies_529_without_another_owner_comment(self):
         obsolete = criterion("Wire pull_request_target lifecycle publication")
-        comment = owner_comment(
-            7848693665, f"criterion:{obsolete}",
+        # docs/ai-policy-check.md records the authorised outcome: "#471 ...
+        # superseded by the #529 security decision". The directive is the
+        # owner-authorised structured form of that existing decision, so no
+        # second owner comment is needed to restate it.
+        amendment = {
+            "id": 7848693665, "user": dict(OWNER_USER), "created_at": TS,
+            "updated_at": TS,
+            "body": ("Owner amendment: the caller must wake on "
+                     "pull_request_target for lifecycle publication.")}
+        comment = directive(
+            7900000000, "Wire pull_request_target lifecycle publication",
             replacement=("Publish from trusted event-driven callers; keep "
                          "prompt loss-proof exact-head publication and reject "
                          "the blocked pull_request_target trigger."),
-            rationale="#529 authorised trusted event-driven publication.")
-        record = reconcile(issue(), [comment])
+            rationale=("The earlier suggestion in #471 to wake the caller "
+                       "directly on pull_request_target is superseded by the "
+                       "#529 security decision: trusted event mechanisms remain "
+                       "the intended path and the restriction is not relaxed."),
+            source="comment:7848693665", authorised_by="issue:529")
+        record = reconcile(issue(), [amendment, comment])
         self.assertEqual(record["state"], "effective")
         self.assertEqual(record["reason_code"], "reconciled")
         texts = [row["text"] for row in record["requirements"]]
@@ -104,10 +135,13 @@ class SupersessionTests(unittest.TestCase):
         self.assertNotIn(obsolete, [row["id"] for row in record["requirements"]])
         superseded = record["superseded"][0]
         self.assertEqual(superseded["id"], obsolete)
-        self.assertEqual(superseded["decision"], "dec-7848693665")
+        self.assertEqual(superseded["decision"], "dec-7900000000")
         self.assertEqual(record["decisions"][0]["source"],
-                         f"issue:{NUMBER}:comment:7848693665")
+                         f"issue:{NUMBER}:comment:7900000000")
         self.assertEqual(record["decisions"][0]["author"], OWNER)
+        self.assertEqual(record["decisions"][0]["source_ref"],
+                         "comment:7848693665")
+        self.assertEqual(record["decisions"][0]["authorised_by"], "issue:529")
         decision = schedule.decide(backlog([schedule_item(NUMBER, record)]))
         self.assertEqual(decision["selected"], [NUMBER])
         self.assertEqual(decision["items"][0]["requirements_state"], "effective")
@@ -219,6 +253,86 @@ class FailClosedTests(unittest.TestCase):
         record = reconcile(issue(), [owner_comment(8, f"criterion:{obsolete}")])
         self.assert_blocked(record, "missing-replacement")
 
+    def test_malformed_marker_prefix_blocks_instead_of_being_ignored(self):
+        obsolete = criterion("Wire pull_request_target lifecycle publication")
+        for body in (
+                ("<!-- central-ai-owner-decision v=1 "
+                 f"id=dec-1 supersedes=criterion:{obsolete} -->"),
+                ("<!-- central-ai-owner-decision v=1 "
+                 f"id=dec-1 supersedes=criterion:{obsolete} outcome=maybe -->")):
+            with self.subTest(body=body):
+                malformed = {"id": 12, "user": dict(OWNER_USER),
+                             "created_at": TS, "updated_at": TS, "body": body}
+                record = reconcile(issue(), [malformed])
+                self.assert_blocked(record, "malformed-decision")
+
+    def test_malformed_directive_prefix_blocks(self):
+        malformed = {"id": 13, "user": dict(OWNER_USER), "created_at": TS,
+                     "updated_at": TS, "body": "Owner decision: replace"}
+        self.assert_blocked(reconcile(issue(), [malformed]), "malformed-decision")
+
+
+class NoHashDirectiveTests(unittest.TestCase):
+    def test_owner_directive_uses_exact_text_and_records_provenance(self):
+        comment = directive(
+            21, "Wire pull_request_target lifecycle publication",
+            replacement=("Publish from trusted event-driven callers; keep "
+                         "prompt loss-proof exact-head publication."),
+            rationale="The #529 security decision supersedes the earlier trigger.",
+            authorised_by="issue:529")
+        record = reconcile(issue(), [comment])
+        self.assertEqual(record["state"], "effective")
+        self.assertEqual(record["decisions"][0]["form"], "directive")
+        self.assertEqual(record["decisions"][0]["authorised_by"], "issue:529")
+        self.assertEqual(record["superseded"][0]["text"],
+                         "Wire pull_request_target lifecycle publication")
+        self.assertEqual(record["superseded"][0]["decision"], "dec-21")
+
+    def test_reworded_directive_target_blocks(self):
+        comment = directive(22, "Wire the blocked trigger", replacement="X")
+        record = reconcile(issue(), [comment])
+        self.assertEqual(record["state"], "blocked")
+        self.assertEqual(record["reason_code"], "unknown-target")
+
+    def test_helper_prints_identities_and_renders_a_pasteable_directive(self):
+        rows = requirements.criterion_identities(issue())
+        self.assertEqual(rows[0]["text"],
+                         "Wire pull_request_target lifecycle publication")
+        self.assertEqual(rows[0]["index"], 1)
+        rendered = requirements.render_directive(
+            issue(), 1, "replace", "Trusted text", "Because #529 decided.",
+            "issue:529")
+        self.assertIn("Owner decision: replace", rendered)
+        self.assertIn("Supersedes: Wire pull_request_target lifecycle publication",
+                      rendered)
+        self.assertNotIn("criterion:", rendered)
+        record = reconcile(issue(), [{"id": 23, "user": dict(OWNER_USER),
+                                      "created_at": TS, "updated_at": TS,
+                                      "body": rendered}])
+        self.assertEqual(record["state"], "effective")
+
+    def test_directive_source_must_be_an_owner_comment(self):
+        missing = directive(25, "Wire pull_request_target lifecycle publication",
+                            replacement="Trusted", source="comment:999")
+        self.assertEqual(reconcile(issue(), [missing])["reason_code"],
+                         "unknown-source")
+        foreign = {"id": 998, "user": {"login": "someone", "type": "User"},
+                   "created_at": TS, "updated_at": TS, "body": "Ordinary text"}
+        untrusted = directive(26, "Wire pull_request_target lifecycle publication",
+                              replacement="Trusted", source="comment:998")
+        self.assertEqual(reconcile(issue(), [foreign, untrusted])["reason_code"],
+                         "untrusted-source")
+
+    def test_directive_is_idempotent_and_changed_text_invalidates(self):
+        comment = directive(24, "Wire pull_request_target lifecycle publication",
+                            replacement="Trusted text")
+        first = reconcile(issue(), [comment])
+        self.assertEqual(first, reconcile(issue(), [comment]))
+        changed = directive(24, "Wire pull_request_target lifecycle publication",
+                            replacement="Different trusted text")
+        with self.assertRaisesRegex(ValueError, "Requirements changed"):
+            requirements.verify(first["digest"], issue(), [changed], POLICY, OWNER)
+
 
 class ClaimBoundaryTests(unittest.TestCase):
     def setUp(self):
@@ -258,6 +372,64 @@ class ClaimBoundaryTests(unittest.TestCase):
         tampered = dict(self.admission_comment, body=admission.render(payload))
         with self.assertRaisesRegex(ValueError, "Requirements changed"):
             self.current([tampered])
+
+
+class NonAdmissionClaimTests(unittest.TestCase):
+    """Owner-label, status-change and recovery dispatch must not bypass #556."""
+
+    def setUp(self):
+        self.issue = {"number": NUMBER, "state": "open", "title": "Original",
+                      "body": BODY, "user": dict(OWNER_USER),
+                      "labels": [{"name": "ai-task"}],
+                      "status": {"category": "planned"}, "updated_at": TS}
+        self.comments = []
+        self.posts = []
+
+    def api(self, path, *args):
+        if path == f"repos/{REPO}/issues/{NUMBER}" and not args:
+            return dict(self.issue)
+        if (path == f"repos/{REPO}/issues/{NUMBER}/comments"
+                and args[:2] == ("-X", "POST")):
+            created = {
+                "id": 500, "body": args[-1][len("body="):],
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "issue_url": f"https://api.github.com/repos/{REPO}/issues/{NUMBER}",
+                "created_at": TS, "updated_at": TS}
+            self.comments.append(created)
+            self.posts.append(created)
+            return dict(created)
+        if path == f"repos/{REPO}/issues/comments/500" and not args:
+            return dict(self.posts[0])
+        raise AssertionError((path, args))
+
+    def pages(self, path):
+        self.assertEqual(path, f"repos/{REPO}/issues/{NUMBER}/comments?per_page=100")
+        return [list(self.comments)]
+
+    def claim(self, trigger):
+        from unittest.mock import patch
+        with patch.object(issue_contract, "api", side_effect=self.api), \
+                patch.object(issue_contract, "pages", side_effect=self.pages):
+            return issue_contract.claim(REPO, NUMBER, OWNER, trigger)
+
+    def test_blocked_owner_decision_stops_every_non_admission_route(self):
+        self.comments = [owner_comment(31, "criterion:" + "0" * 64)]
+        for trigger in ("labeled", "status_changed", "dispatch"):
+            with self.subTest(trigger=trigger):
+                self.posts = []
+                with self.assertRaisesRegex(ValueError, "unknown-target"):
+                    self.claim(trigger)
+                self.assertEqual(self.posts, [])
+
+    def test_owner_decision_is_reconciled_before_a_non_admission_claim(self):
+        comment = directive(
+            32, "Wire pull_request_target lifecycle publication",
+            replacement="Publish from trusted event-driven callers.")
+        self.comments = [comment]
+        claim_id, _, value = self.claim("status_changed")
+        self.assertEqual(claim_id, 500)
+        self.assertEqual([row["body"] for row in value["comments"]],
+                         [comment["body"]])
 
 
 if __name__ == "__main__":
