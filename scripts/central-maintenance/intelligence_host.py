@@ -475,6 +475,23 @@ def prepare(root, client, event, now, revision, input_dir, matrix_out):
     return result
 
 
+def assessment_path(root, project, event_key):
+    """Locate exactly one uploaded assessment for one project event.
+
+    Artifact download layout differs between the CLI and the Actions helper:
+    the key directory is preserved inside the artifact, but the artifact-name
+    directory may or may not be present. Match on the key directory only and
+    refuse an ambiguous or missing result.
+    """
+    matches = sorted(
+        path for path in Path(root).rglob("assessment.json")
+        if path.parent.name == f"{project}-{event_key}")
+    if len(matches) != 1:
+        raise ValueError(
+            f"assessment was not produced exactly once ({len(matches)} found)")
+    return matches[0]
+
+
 def publish(client, input_dir, assessment_dir, now):
     """Validate assessments and apply the trusted publication plan.
 
@@ -505,11 +522,8 @@ def publish(client, input_dir, assessment_dir, now):
             continue
         created = []
         try:
-            path = (assessment_dir /
-                    f"intelligence-assessment-{config['project']}-{key}" /
-                    "assessment.json")
-            if not path.is_file():
-                raise ValueError("assessment was not produced")
+            path = assessment_path(
+                assessment_dir, config["project"], key)
             assessment = json.loads(path.read_text(encoding="utf-8"))
             report = contract.validate_assessment(
                 config, assessment, event, backlog, now)
@@ -588,13 +602,14 @@ def main(argv=None):
                 contract.parse_time(args.now), args.revision, args.input_dir,
                 args.matrix_out)
             print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         else:
             summary = publish(
                 GitHubClient(args.repository), args.input_dir,
                 args.assessment_dir, contract.parse_time(args.now))
             _write_json(args.summary_out, summary)
             print(json.dumps(summary, indent=2, sort_keys=True))
-        return 0
+            return 1 if summary["failed"] else 0
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2
