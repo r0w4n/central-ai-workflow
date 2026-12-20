@@ -2,11 +2,14 @@
 import importlib.util
 import json
 import re
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
+import watchdog  # noqa: E402
 SPEC = importlib.util.spec_from_file_location(
     "scheduler", ROOT / "scripts/central-maintenance/scheduler.py")
 scheduler = importlib.util.module_from_spec(SPEC)
@@ -525,10 +528,9 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(scheduler.concurrent_limit("", unset, {}),
                          (1, "default"))
         # A permission or transport failure is not proof that the variable is
-        # unset, so it is reported distinctly while still using the finite
-        # default.
-        self.assertEqual(scheduler.concurrent_limit(REPO, forbidden, {}),
-                         (1, "repository-variable-unreadable"))
+        # unset: fail visibly instead of silently collapsing the cap to one.
+        with self.assertRaisesRegex(ValueError, "could not be read"):
+            scheduler.concurrent_limit(REPO, forbidden, {})
         with self.assertRaisesRegex(ValueError, "integer"):
             scheduler.concurrent_limit(REPO, variable("many"), {})
         with self.assertRaisesRegex(ValueError, "between 1 and"):
@@ -626,14 +628,13 @@ class Scheduler(unittest.TestCase):
                 scheduler.gh(["variable", "get", "X", "--repo", "r"])
             self.assertEqual(run.call_count, 1)
 
-    def test_unreadable_wip_limit_falls_back_to_the_finite_default(self):
+    def test_unreadable_wip_limit_fails_visibly(self):
         def runner(args, _):
             raise RuntimeError("gh variable get failed: HTTP 403: Resource not accessible")
 
-        self.assertEqual(scheduler.concurrent_limit("r0w4n/central-ai-workflow",
-                                                    runner=runner, environ={}),
-                         (scheduler.schedule.DEFAULT_MAX_CONCURRENT,
-                          "repository-variable-unreadable"))
+        with self.assertRaisesRegex(ValueError, "refusing to silently"):
+            scheduler.concurrent_limit("r0w4n/central-ai-workflow",
+                                       runner=runner, environ={})
 
     def test_evidence_issue_is_admitted_from_verified_runs(self):
         runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)
@@ -764,6 +765,70 @@ class RequirementAdmission(unittest.TestCase):
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["selected"], [1])
         self.assertEqual(decision["items"][0]["requirements_state"], "effective")
+
+
+class ConsumerBacklogAdmission(unittest.TestCase):
+    """A consumer recovery sweep fills free slots from the same scheduler."""
+
+    def test_the_installed_task_route_is_the_admission_target(self):
+        self.assertEqual(
+            watchdog.admission_task_workflow(
+                "implement=opencode-ai-task.yml,reconcile=adversarial-review.yml", ""),
+            "opencode-ai-task.yml")
+        self.assertEqual(
+            watchdog.admission_task_workflow(
+                "", "remediate=opencode-ai-task.yml,revise=opencode-ai-task.yml"),
+            "opencode-ai-task.yml")
+        self.assertEqual(watchdog.admission_task_workflow("", ""), "")
+        self.assertEqual(watchdog.admission_task_workflow("reconcile=review.yml", ""), "")
+
+    def test_task_workflow_is_configurable_for_a_consumer(self):
+        runner = FakeRunner([node(1, "[P0] owner work", labels=())])
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner, task_workflow="opencode-ai-task.yml")
+        dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
+        self.assertEqual(dispatch[2], "opencode-ai-task.yml")
+
+    def test_a_freed_slot_is_backfilled_and_all_free_slots_fill_in_order(self):
+        # Issue #1 already occupies one slot through its open pull request, so
+        # a cap of three leaves two slots. Severity order picks P0 then P1,
+        # not the oldest or the issue number order.
+        runner = FakeRunner(
+            [node(1, "[P2] active"), node(2, "[P1] next", labels=()),
+             node(3, "[P0] urgent", labels=()),
+             node(4, "[P0] blocked", labels=(), blocked=[(10, "OPEN")])],
+            prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": False,
+                  "labels": [], "updatedAt": "2026-12-14T11:00:00Z"}])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=3,
+            max_concurrent_source="repository-variable", run_id=99,
+            run_url=RUN_URL, runner=runner)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["active_admissions"], 1)
+        self.assertEqual(result["selected"], [3, 2])
+        self.assertEqual(result["max_concurrent_admissions"], 3)
+        self.assertEqual(result["max_concurrent_source"], "repository-variable")
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(
+            [next(value for value in args if value.startswith("issue_number="))
+             for args in dispatched],
+            ["issue_number=3", "issue_number=2"])
+
+    def test_unreadable_cap_fails_visibly_without_admitting(self):
+        runner = FakeRunner([node(1, "[P0] owner", labels=())])
+
+        def unreadable(args, input_text=None):
+            if args[:2] == ["variable", "get"]:
+                raise RuntimeError(
+                    "gh variable get failed: HTTP 403: Resource not accessible")
+            return runner(args, input_text)
+
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, run_id=99, run_url=RUN_URL,
+            runner=unreadable)
+        self.assertFalse(result["ok"])
+        self.assertIn("could not be read", result["error"])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
 
 
 if __name__ == "__main__":

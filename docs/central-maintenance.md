@@ -350,14 +350,25 @@ the limit from `--max-concurrent-admissions`, then the
 `CENTRAL_MAX_CONCURRENT_ADMISSIONS` environment variable, then the repository
 variable of the same name read through the GitHub API, and finally the default.
 The decision output records `max_concurrent_source` (`argument`, `environment`,
-`repository-variable`, `repository-variable-unreadable` or `default`), so a dry
-run shows whether an owner-set repository variable was effective, could not be
-read, or whether the finite default applied. Only a confirmed 404 is reported as
-`default` (unset); a permission or transport failure is reported as
-`repository-variable-unreadable` and still falls back to the finite default.
+`repository-variable` or `default`), so a dry run shows whether an owner-set
+repository variable was effective or whether the finite default applied. Only a
+confirmed 404 is reported as `default` (genuinely unset); a permission or
+transport failure fails the run visibly instead of silently applying the
+default WIP limit of one.
 There is no daily admission cap, so as soon as an item merges, closes or
 otherwise leaves the active lifecycle, the next admission may proceed the same
 day.
+
+The same scheduler serves consumer repositories. The installed recovery caller
+already names the repository's task workflow, so a confirmed recovery pass hands
+fresh issue intake to the scheduler (one severity-ordered queue, native
+`blockedBy` respected, every free WIP slot filled) instead of minting an
+independent admission per issue. Installing that caller is the opt-in: there is
+no separate switch, workflow input or repository variable gating admission. The
+cap is read from the repository variable (or an explicit
+`max_concurrent_admissions` value in the caller's `thresholds`); if it cannot be
+read the pass fails visibly instead of assuming one. A consumer caller with no
+task route keeps its previous recovery behaviour.
 
 The hosted scheduler exports `GH_TOKEN` but not the `vars` context, so the
 repository variable reaches it only through the API read above. Whether the

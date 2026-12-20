@@ -396,7 +396,7 @@ Three independent reusable workflows, each with a caller in `examples/`:
 | --- | --- | --- |
 | `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
-| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs after the audit in the hourly sweep and on owner dispatch | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
+| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs after the audit in the hourly sweep and on owner dispatch, and a consumer caller may add default-branch pushes and workflow completions so a freed admission slot is backfilled | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
 
 The audit caller never receives write permission. The recovery caller in this
 repository runs after the audit in the same sweep and on owner dispatch; the

@@ -26,6 +26,7 @@ import heartbeat_recovery  # noqa: E402
 import liveness  # noqa: E402
 import recovery_driver  # noqa: E402
 import review  # noqa: E402
+import scheduler  # noqa: E402
 
 
 def flatten_pages(pages):
@@ -655,11 +656,101 @@ def mint_continuation_admission(repository, issue_number, attempt=None):
     return claim_id
 
 
-def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None):
+def admission_task_workflow(dispatch_workflow="", routes=""):
+    """The consumer task caller backlog admission may dispatch, if installed.
+
+    The installed recovery caller already declares its task workflow for
+    continuation dispatches. Reusing that declaration keeps the consumer
+    footprint thin: there is no new input, variable or switch, and a repository
+    without a task route simply has no backlog admission to run.
+    """
+    try:
+        targets = parse_dispatch_targets(dispatch_workflow) if dispatch_workflow else {}
+    except ValueError:
+        targets = {}
+    workflow = targets.get("implement") or targets.get("*") or ""
+    if not workflow and routes:
+        try:
+            resolved = driver_routes(routes)
+        except ValueError:
+            resolved = {}
+        workflow = resolved.get("remediate") or resolved.get("revise") or ""
+    return workflow if re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow or "") else ""
+
+
+def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
+                      max_concurrent=None, max_concurrent_source=None,
+                      run_id=None, run_url=None, delivery_ref=None,
+                      runner=None, thresholds=None):
+    """Fill every free admission slot from the severity-ordered backlog.
+
+    This is the same deterministic scheduler Central runs for itself, reused by
+    a consumer's recovery sweep so a slot freed by a merge is backfilled
+    without waiting for a new issue event. The effective WIP limit and its
+    source are returned with the decision; an unreadable cap is a visible
+    failure, never a silent limit of one.
+    """
+    now = now or datetime.now(timezone.utc)
+    runner = runner or scheduler.gh
+    thresholds = thresholds or {}
+    try:
+        if max_concurrent is None:
+            configured = thresholds.get("max_concurrent_admissions")
+            if configured not in (None, "", 0, "0"):
+                max_concurrent = int(configured)
+                max_concurrent_source = "argument"
+            else:
+                max_concurrent, max_concurrent_source = scheduler.concurrent_limit(
+                    repository, runner)
+        run_id = run_id or int(os.environ.get("GITHUB_RUN_ID") or 0)
+        server = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+        run_url = run_url or f"{server}/{repository}/actions/runs/{run_id}"
+        delivery_ref = delivery_ref or os.environ.get("GITHUB_REF_NAME") or "main"
+        decision = scheduler.run(
+            repository, now, apply=True, run_id=run_id, run_url=run_url,
+            runner=runner, delivery_ref=delivery_ref,
+            max_concurrent_admissions=max_concurrent,
+            max_concurrent_source=max_concurrent_source, owner=owner,
+            task_workflow=task_workflow)
+    except (ValueError, RuntimeError, KeyError, OSError,
+            scheduler.subprocess.SubprocessError) as exc:
+        # A ValueError here is our own static policy text (an unreadable cap or
+        # an invalid limit); anything else is reduced to a safe diagnostic.
+        detail = str(exc) if isinstance(exc, ValueError) else review.diagnostic(exc)
+        return {"ok": False, "error": detail,
+                "max_concurrent_source": max_concurrent_source}
+    return {"ok": True, "selected": decision["selected"],
+            "active_admissions": decision["active_admissions"],
+            "max_concurrent_admissions": decision["max_concurrent_admissions"],
+            "max_concurrent_source": decision.get("max_concurrent_source"),
+            "admission_errors": decision.get("admission_errors") or []}
+
+
+def render_backlog_markdown(result):
+    lines = ["", "### Backlog admission", ""]
+    if not result.get("ok"):
+        lines.append(f"- Failed: {result.get('error') or 'unknown error'}")
+        if result.get("max_concurrent_source"):
+            lines.append(f"- Limit source: {result['max_concurrent_source']}")
+        return "\n".join(lines) + "\n"
+    lines.append(f"- Work in progress: {result['active_admissions']}/"
+                 f"{result['max_concurrent_admissions']} active admission(s) "
+                 f"(limit source: {result.get('max_concurrent_source') or 'unknown'})")
+    lines.append("- Selected: " + (", ".join(
+        f"#{number}" for number in result.get("selected") or []) or "nothing eligible"))
+    for entry in result.get("admission_errors") or []:
+        lines.append(f"- Admission failed for #{entry['number']}: {entry['error']}")
+    return "\n".join(lines) + "\n"
+
+
+def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None,
+                 defer_issues=False):
     """Perform the bounded plan against this repository with trusted credentials.
 
     ``plan`` is injectable for exercising the dispatch closure on one obligation;
     production callers always use the plan derived from the live report.
+    ``defer_issues`` hands fresh issue intake to the backlog scheduler instead of
+    minting an independent admission here.
     """
     repository = os.environ["GITHUB_REPOSITORY"]
     cache = {}
@@ -830,9 +921,10 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None)
     plan = recovery_plan(report) if plan is None else list(plan)
     # Central's own reconciliation sweep has a serialized, severity-ordered
     # admission scheduler. Its issue intake must not mint independent claims
-    # here (including retries of a released/exhausted claim). Consumer sweeps
-    # without that scheduler and existing-PR continuations keep their routes.
-    if os.environ.get("WATCHDOG_WORKFLOW") == "central-ai-reconciliation.yml":
+    # here (including retries of a released/exhausted claim). A consumer sweep
+    # that runs the same scheduler for this repository defers its issue intake
+    # too; existing-PR continuations keep their routes either way.
+    if defer_issues or os.environ.get("WATCHDOG_WORKFLOW") == "central-ai-reconciliation.yml":
         deferred = [{"obligation": row["obligation"], "action": row["action"],
                      "repository": row["repository"], "number": row["number"],
                      "result": "scheduler-owned"} for row in plan if row["kind"] == "issue"]
@@ -1062,6 +1154,9 @@ def recovery_failures(report):
         if reason.startswith("failed:") or reason in ("dispatch-exhausted",
                                                      "dispatch-ambiguous"):
             failures.append((row.get("number"), reason))
+    backlog = report.get("backlog_admission") or {}
+    if backlog and not backlog.get("ok"):
+        failures.append(("backlog", f"admission failed: {backlog.get('error') or 'unknown'}"))
     return failures
 
 
@@ -1246,17 +1341,32 @@ def main(argv=None):
     report = liveness.audit(observation, thresholds, mode=mode)
     if args.mode in ("recover-plan", "recover"):
         report["recovery_plan"] = recovery_plan(report)
+    backlog_workflow = ""
+    if args.mode == "recover" and args.confirm \
+            and os.environ.get("WATCHDOG_WORKFLOW") != "central-ai-reconciliation.yml":
+        backlog_workflow = admission_task_workflow(
+            args.dispatch_workflow, args.driver_routes)
     if args.mode == "recover" and args.confirm:
         if not 0 < args.max_writes <= 10:
             raise ValueError("max-writes must be between 1 and 10")
         report["recovery_result"] = recover_live(
-            report, args.dispatch_workflow, args.max_writes)
+            report, args.dispatch_workflow, args.max_writes,
+            defer_issues=bool(backlog_workflow))
         # Recovery is not opt-in (#496): a confirmed recovery pass always runs
         # the bounded driver, sharing the one write budget.
         budget, acted = driver_budget(report["recovery_result"], args.max_writes)
         report["driver_result"] = drive_live(
             observation, driver_routes(args.driver_routes),
             min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
+        # Backlog admission is the issue-intake owner for this repository: a
+        # merge that freed a slot is backfilled on this wake-up instead of
+        # waiting for a new issue event.
+        if backlog_workflow:
+            report["backlog_admission"] = backlog_admission(
+                os.environ.get("GITHUB_REPOSITORY", ""), backlog_workflow,
+                owner=(os.environ.get("OWNER")
+                       or os.environ.get("AUTHORISED_USER") or "r0w4n"),
+                thresholds=thresholds)
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:
@@ -1269,6 +1379,8 @@ def main(argv=None):
             markdown += heartbeat_recovery.render_markdown(heartbeat_rows)
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
+        if report.get("backlog_admission") is not None:
+            markdown += render_backlog_markdown(report["backlog_admission"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
     if args.mode == "recover" and args.confirm:
         failures = recovery_failures(report)

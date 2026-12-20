@@ -6,9 +6,18 @@
 name: Delivery liveness recovery
 on:
   schedule:
-    # Hourly unattended recovery; each pass rescans live state and duplicate
+    # Hourly missed-event recovery; each pass rescans live state and duplicate
     # wake-ups are coalesced by the reusable workflow's concurrency group.
     - cron: '17 * * * *'
+  push:
+    # A merge frees an admission slot: backfill it immediately instead of
+    # waiting for a new issue event.
+    branches: [main]
+  workflow_run:
+    # Replace with this repository's mandatory CI workflow display names.
+    # Completion of a delivery run can also free a slot.
+    workflows: [CI]
+    types: [completed]
   workflow_dispatch:
     inputs:
       max_writes:

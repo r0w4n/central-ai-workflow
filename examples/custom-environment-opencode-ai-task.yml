@@ -57,6 +57,10 @@ on:
         description: Exact target head for a confirmed sync conflict
         required: false
         type: string
+      admission_comment_id:
+        description: Trusted admission comment ID from Central's backlog scheduler
+        required: false
+        type: string
       dry_run:
         description: Run authorisation checks only
         required: false
@@ -96,6 +100,7 @@ jobs:
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       conflict_head: ${{ inputs.conflict_head || '' }}
       conflict_base: ${{ inputs.conflict_base || '' }}
+      admission_comment_id: ${{ inputs.admission_comment_id || '' }}
       # Used to dispatch bounded automatic retries after a failed attempt.
       caller_workflow: opencode-ai-task.yml
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

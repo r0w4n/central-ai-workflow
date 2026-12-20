@@ -30,6 +30,7 @@ import requirements  # noqa: E402
 import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
+TASK_WORKFLOW_VARIABLE = "CENTRAL_TASK_WORKFLOW"
 # The trusted Central revision whose policy an owner decision was reconciled
 # against. The hosted scheduler runs from the protected default branch, so its
 # exact commit is authoritative when available.
@@ -214,10 +215,11 @@ def concurrent_limit(repository, runner=gh, environ=None):
 
     An explicit environment value (or CLI argument, resolved by the caller)
     wins. Otherwise the owner-set repository variable is read through the
-    GitHub API. A confirmed 404 means the variable is unset and the finite
-    default applies; any other failure (for example a token permission error)
-    is reported as unreadable instead of being silently called unset, and the
-    same finite default still bounds admission.
+    GitHub API. A confirmed 404 means the variable is genuinely unset and the
+    finite default applies (source ``default``). Any other failure - a token
+    permission error or a transport failure - is *not* proof that the variable
+    is unset: raising here makes an unreadable cap fail visibly instead of
+    silently collapsing the WIP limit to one.
     """
     environ = os.environ if environ is None else environ
     value = environ.get(MAX_CONCURRENT_VARIABLE)
@@ -232,11 +234,10 @@ def concurrent_limit(repository, runner=gh, environ=None):
             except (subprocess.CalledProcessError, RuntimeError) as exc:
                 detail = _error_detail(exc)
                 if "404" not in detail:
-                    print(f"::warning::{MAX_CONCURRENT_VARIABLE} could not be "
-                          f"read ({detail or 'no diagnostic'}); using the "
-                          f"finite default", file=sys.stderr)
-                    return (schedule.DEFAULT_MAX_CONCURRENT,
-                            "repository-variable-unreadable")
+                    raise ValueError(
+                        f"{MAX_CONCURRENT_VARIABLE} could not be read "
+                        f"({detail or 'no diagnostic'}); refusing to silently "
+                        f"assume the default WIP limit") from exc
                 value = None
         if not value:
             return schedule.DEFAULT_MAX_CONCURRENT, "default"
@@ -459,7 +460,7 @@ def collect(repository, now, runner=gh,
 
 
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
-          delivery_ref="main", owner=OWNER):
+          delivery_ref="main", owner=OWNER, task_workflow=TASK_WORKFLOW):
     attempts = issue["attempts"]
     # Claim boundary: revalidate the effective requirements against live
     # evidence before any write. A decision that arrived after selection, a
@@ -506,7 +507,7 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # A failed response may follow a successful dispatch. Keep the grant and
     # attempt history; reconciliation releases it only with terminal evidence
     # or after expiry. Never delete the attempt or blindly replay the write.
-    runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
+    runner(["workflow", "run", task_workflow, "--repo", repository,
             "--ref", delivery_ref, "-f", "task_mode=implementation",
             "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
             "-f", f"admission_comment_id={comment_id}"], None)
@@ -516,9 +517,12 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
         max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
-        max_concurrent_source="default", owner=OWNER):
+        max_concurrent_source="default", owner=OWNER,
+        task_workflow=TASK_WORKFLOW):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
+        raise ValueError("Invalid task workflow")
     backlog = collect(repository, now, runner, max_concurrent_admissions,
                       max_concurrent_source, owner, apply=apply)
     decision = schedule.decide(backlog)
@@ -533,7 +537,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         for number in decision["selected"]:
             try:
                 admit(by_number[number], repository, now, run_id, run_url,
-                      ttl_minutes, runner, delivery_ref, owner)
+                      ttl_minutes, runner, delivery_ref, owner, task_workflow)
                 admitted += 1
             except (RuntimeError, ValueError, KeyError, OSError,
                     subprocess.CalledProcessError) as exc:
@@ -565,6 +569,8 @@ def main(argv=None):
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
     command.add_argument("--max-concurrent-admissions", type=int)
+    command.add_argument("--task-workflow",
+                         default=os.environ.get(TASK_WORKFLOW_VARIABLE, TASK_WORKFLOW))
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
@@ -578,7 +584,8 @@ def main(argv=None):
                        args.run_url, args.ttl_minutes,
                        delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
                        max_concurrent_admissions=limit,
-                       max_concurrent_source=source)
+                       max_concurrent_source=source,
+                       task_workflow=args.task_workflow)
     except (subprocess.CalledProcessError, RuntimeError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)
