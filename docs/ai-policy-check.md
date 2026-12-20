@@ -72,9 +72,10 @@ wake-ups for different pull requests or heads never share a group. Runs for
 one head serialise so a stale event cannot overwrite a newer decision; a new
 head is a different key that must earn its own result. The job is bound to the
 discovered head: if the live head moved before the job started, it publishes
-nothing for the old head. It does not assume a future wake: it dispatches one
-targeted republish for the live head, bounded to one hop and only when that
-head has no trusted status yet. The dispatched run re-discovers live state
+nothing for the old head. It does not assume a future wake: it dispatches a
+targeted republish for the live head, bounded to a small chain of hops (a burst
+can outrun one dispatched run) and only while that head has no trusted status
+yet. The dispatched run re-discovers live state
 and carries no authority; a failed dispatch fails the run explicitly instead
 of silently falling back to the sweep. Duplicate events are idempotent: an
 identical latest trusted status is not republished.

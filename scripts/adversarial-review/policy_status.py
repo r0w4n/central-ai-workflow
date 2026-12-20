@@ -33,6 +33,12 @@ CLAIM_MARKER = "central-ai-issue-claim"
 SHA = re.compile(r"[0-9a-f]{40}")
 AI_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)")
 DEFAULT_STATUS_CREATOR = "github-actions[bot]"
+# A burst of head moves can outrun one dispatched republish: the dispatched run
+# discovers head H1, the head moves to H2 before its publish job starts, and
+# without another hop H2 would wait for an unrelated event or the sweep. Each
+# hop is still bounded and only dispatches for a live head with no trusted
+# context, so this cannot loop indefinitely.
+MAX_REQUEUE_DEPTH = 3
 
 
 @dataclass(frozen=True)
@@ -589,21 +595,24 @@ def context_state(sha, creator=None):
 
 
 def requeue(depth, expected_head):
-    """Dispatch one targeted republish when the live head moved past this run.
+    """Dispatch one bounded republish when the live head moved past this run.
 
     The event for the new head may be missed or still queued; a bounded
-    one-hop requeue makes publication definitive instead of assuming a future
-    wake. The dispatched run re-discovers live state, so it carries no
-    authority, and ``depth`` stops a requeue chain from looping.
+    requeue makes publication definitive instead of assuming a future wake.
+    The dispatched run re-discovers live state, so it carries no authority.
+    A burst can move the head again while a dispatched run is starting, so a
+    small bounded chain of hops is allowed; ``depth`` stops it. Each hop still
+    requires a live head with no trusted context.
     """
     try:
         depth = int(depth or 0)
     except (TypeError, ValueError):
-        depth = 1  # Malformed depth fails closed: never dispatch.
+        depth = MAX_REQUEUE_DEPTH  # Malformed depth fails closed: never dispatch.
+    if depth < 0 or depth >= MAX_REQUEUE_DEPTH:
+        return False
     p = review.pr()
     head = (p.get("head") or {}).get("sha") or ""
-    if (depth >= 1 or p.get("state") != "open" or p.get("merged")
-            or not expected_head or head == expected_head):
+    if p.get("state") != "open" or p.get("merged") or not expected_head or head == expected_head:
         return False
     if trusted_status(head) is not None:
         print(f"No requeue: {head} already has a trusted AI-policy status")
@@ -616,8 +625,9 @@ def requeue(depth, expected_head):
     review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST",
               "-f", "ref=" + branch,
               "-f", f"inputs[pr_number]={p['number']}",
-              "-f", "inputs[requeue_depth]=1")
-    print(f"Requeued AI-policy publication for PR #{p['number']} at {head}")
+              "-f", f"inputs[requeue_depth]={depth + 1}")
+    print(f"Requeued AI-policy publication for PR #{p['number']} at {head} "
+          f"(hop {depth + 1}/{MAX_REQUEUE_DEPTH})")
     return True
 
 
