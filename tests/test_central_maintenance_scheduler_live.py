@@ -667,5 +667,77 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(runner.label_posts, [])
 
 
+def owner_decision(comment_id, supersedes, replacement):
+    return {"id": comment_id, "user": {"login": "r0w4n", "type": "User"},
+            "created_at": "2026-12-14T10:00:00Z",
+            "updated_at": "2026-12-14T10:00:00Z",
+            "body": ("<!-- central-ai-owner-decision v=1 "
+                     f"id=dec-{comment_id} supersedes={supersedes} outcome=replace -->\n"
+                     f"Replacement: {replacement}\n"
+                     "Rationale: earlier owner decision.")}
+
+
+REQUIREMENT_BODY = "\n".join([
+    "- [ ] Wire pull_request_target lifecycle publication",
+    "- [ ] Preserve prompt loss-proof exact-head publication",
+])
+
+
+class RequirementAdmission(unittest.TestCase):
+    def setUp(self):
+        self.obsolete = scheduler.requirements.criteria(
+            {"number": 1, "body": REQUIREMENT_BODY})[0]["id"]
+        self.decision = owner_decision(
+            501, f"criterion:{self.obsolete}",
+            "Publish from trusted event-driven callers.")
+
+    def posted_payload(self, runner):
+        text = next(value for args, value in runner.calls
+                    if args[:3] == ["api", "--method", "POST"]
+                    and args[3].endswith("/comments"))
+        comment = {"id": 555, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                   "created_at": "2026-12-14T12:00:00Z",
+                   "updated_at": "2026-12-14T12:00:00Z",
+                   "body": json.loads(text)["body"]}
+        return scheduler.admission.decode(comment, REPO, 1)
+
+    def test_collected_decision_is_revalidated_and_bound_into_the_admission(self):
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [self.decision]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        record = decision["items"][0]
+        self.assertEqual(record["requirements_state"], "effective")
+        payload = self.posted_payload(runner)
+        self.assertEqual(payload["requirements_policy"], scheduler.POLICY_REVISION)
+        self.assertEqual(payload["requirements_sha256"], record["requirements_digest"])
+
+    def test_changed_decision_between_selection_and_admission_blocks_the_write(self):
+        first = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                           comments={1: [self.decision]})
+        backlog = scheduler.collect(REPO, NOW, first)
+        later = owner_decision(502, f"decision:dec-501", "Later owner text")
+        second = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [self.decision, later]})
+        with self.assertRaisesRegex(ValueError, "Requirements changed"):
+            scheduler.admit(backlog["issues"][0], REPO, NOW, 99, RUN_URL, 120,
+                            runner=second)
+        self.assertFalse(any(args[:3] == ["api", "--method", "POST"]
+                             for args, _ in second.calls))
+
+    def test_blocked_decision_leaves_the_item_unclaimed(self):
+        unknown = owner_decision(503, "criterion:" + "0" * 64, "Unknown target")
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [unknown]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "blocked")
+        self.assertIn("owner decision required", decision["items"][0]["reason"])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+
+
 if __name__ == "__main__":
     unittest.main()

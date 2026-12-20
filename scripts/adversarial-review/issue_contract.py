@@ -51,6 +51,15 @@ def admission_module():
     return admission
 
 
+def requirements_module():
+    """Load the shared effective-requirements contract on first use."""
+    path = Path(__file__).resolve().parents[1] / "central-maintenance"
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+    import requirements
+    return requirements
+
+
 def api(path, *args):
     # Branch existence checks must distinguish a real HTTP 404 from other
     # failures. Without stderr=PIPE, CalledProcessError.stderr is always None.
@@ -248,8 +257,16 @@ def delivery_present(repo, number, cache):
     return cache["present"]
 
 
-def current_admission(admission_id, comments, issue, repo, number, now):
-    """Revalidate one admission and return its immutable claim identity."""
+def current_admission(admission_id, comments, issue, repo, number, now,
+                      owner=None):
+    """Revalidate one admission and return its immutable claim identity.
+
+    An admission produced by the trusted scheduler also binds the effective
+    requirements identity and policy revision. Recomputing it from this exact
+    live issue and comment set is the admission-to-claim revalidation: stale,
+    missing, tampered or superseded evidence fails closed before a claim is
+    frozen.
+    """
     matches = [comment for comment in comments if comment.get("id") == admission_id]
     require(len(matches) == 1, "Admission comment was not found")
     module = admission_module()
@@ -261,6 +278,12 @@ def current_admission(admission_id, comments, issue, repo, number, now):
     require(created <= now < expires, "Admission is not current")
     require(payload["snapshot_sha256"] == module.snapshot_sha256(issue),
             "Issue changed after admission")
+    expected = payload.get("requirements_sha256")
+    policy = payload.get("requirements_policy")
+    if expected is not None or policy is not None:
+        require(isinstance(expected, str) and isinstance(policy, str),
+                "Admission has incomplete requirement evidence")
+        requirements_module().verify(expected, issue, comments, policy, owner)
     return {"id": admission_id, "sha256": module.digest(payload)}
 
 
@@ -330,7 +353,8 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
 
     identity = None
     if admission_id is not None:
-        identity = current_admission(admission_id, comments, issue, repo, number, now)
+        identity = current_admission(admission_id, comments, issue, repo, number,
+                                     now, expected_author)
         require(not any(not retired(record) for record in records),
                 "Another active issue claim is bound to a different admission")
     elif records:
@@ -360,7 +384,8 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
             "Concurrent issue claim needs owner attention")
     if admission_id is not None:
         identity = current_admission(
-            admission_id, snapshot_comments, issue, repo, number, now)
+            admission_id, snapshot_comments, issue, repo, number, now,
+            expected_author)
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
              "comments": owner_comments(expected_author, snapshot_comments),

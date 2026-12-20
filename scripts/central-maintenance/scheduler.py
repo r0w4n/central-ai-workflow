@@ -26,9 +26,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admission  # noqa: E402
+import requirements  # noqa: E402
 import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
+# The trusted Central revision whose policy an owner decision was reconciled
+# against. The hosted scheduler runs from the protected default branch, so its
+# exact commit is authoritative when available.
+POLICY_REVISION = (os.environ.get("CENTRAL_SHA")
+                   or os.environ.get("GITHUB_SHA") or "unversioned")
 MAX_PAGES = 5
 RUN_VISIBILITY_GRACE = timedelta(minutes=10)
 MAX_CONCURRENT_VARIABLE = "CENTRAL_MAX_CONCURRENT_ADMISSIONS"
@@ -347,6 +353,13 @@ def collect(repository, now, runner=gh,
             f"repos/{repository}/issues/{node['number']}/comments?per_page=100",
             runner)
         claims = admission.claim_list(comments, repository, node["number"], now)
+        # Reconcile authenticated owner decisions against this exact issue
+        # snapshot before selection. The record is data: schedule.decide blocks
+        # an unreconciled item and admit revalidates the same identity.
+        requirement_record = requirements.reconcile(
+            {"number": node["number"], "title": node["title"],
+             "body": node["body"], "user": {"login": node_author}},
+            comments, POLICY_REVISION, owner)
         snapshot = admission.snapshot_sha256({**node, "labels": node_labels})
         branch = f"ai/issue-{node['number']}"
         pull = pull_requests.get(branch)
@@ -394,6 +407,7 @@ def collect(repository, now, runner=gh,
             "active_claim": any(claim["active"] for claim in claims),
             "attempts": attempts,
             "dead_claim": bool(claims and claims[-1]["released"]),
+            "requirements": requirement_record,
         }
         entry["wip_active"] = schedule.wip_active(entry, now)
         issues.append(entry)
@@ -408,8 +422,23 @@ def collect(repository, now, runner=gh,
 
 
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
-          delivery_ref="main"):
+          delivery_ref="main", owner=OWNER):
     attempts = issue["attempts"]
+    # Claim boundary: revalidate the effective requirements against live
+    # evidence before any write. A decision that arrived after selection, a
+    # changed issue, a removed decision or a different policy revision changes
+    # the identity and fails this admission closed instead of freezing stale
+    # requirements.
+    requirement_identity = None
+    if issue.get("requirements") is not None:
+        requirement_identity = requirements.require_effective(issue["requirements"])
+        live = gh_json(["api", f"repos/{repository}/issues/{issue['number']}"],
+                       runner=runner)
+        live_comments = api_pages(
+            f"repos/{repository}/issues/{issue['number']}/comments?per_page=100",
+            runner)
+        requirements.verify(requirement_identity, live, live_comments,
+                            POLICY_REVISION, owner)
     if not issue.get("ai_label"):
         # The marker is bookkeeping for the rest of the stack. The dispatched
         # run is authorised by the admission claim, not by this label event: a
@@ -421,8 +450,10 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
                         runner=runner)
         if "ai-task" not in admission.issue_snapshot(issue)["labels"]:
             raise ValueError("ai-task label was not applied")
-    payload = admission.make_payload(issue, repository, run_id, run_url, now,
-                                     ttl_minutes, attempts + 1)
+    payload = admission.make_payload(
+        issue, repository, run_id, run_url, now, ttl_minutes, attempts + 1,
+        requirements_sha256=requirement_identity,
+        requirements_policy=POLICY_REVISION if requirement_identity else None)
     response = gh_json(
         ["api", "--method", "POST",
          f"repos/{repository}/issues/{issue['number']}/comments", "--input", "-"],
@@ -458,7 +489,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         for number in decision["selected"]:
             try:
                 admit(by_number[number], repository, now, run_id, run_url,
-                      ttl_minutes, runner, delivery_ref)
+                      ttl_minutes, runner, delivery_ref, owner)
                 admitted += 1
             except (RuntimeError, ValueError, KeyError, OSError,
                     subprocess.CalledProcessError) as exc:

@@ -221,7 +221,10 @@ on a fresh runner. The agent and diagnostic workspace never receive those
 credentials. Created issues then enter the ordinary backlog: the existing
 scheduler may select them only under its normal authorisation, priority,
 dependency, hold and budget policy. A project agent may recommend priority or
-dependencies; it cannot decide readiness.
+dependencies; it cannot decide readiness. Owner decisions that supersede an
+issue's requirements are reconciled by the admission path described in
+[central-maintenance.md](central-maintenance.md#superseded-owner-requirements);
+the project agent neither authors nor overrides them.
 
 Deduplication uses a content fingerprint over kind, target, normalised title and
 acceptance criteria. It is checked against open issues carrying the provenance

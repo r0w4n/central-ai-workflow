@@ -227,6 +227,42 @@ contract. A legacy claim without an admission identity is associated with an
 admission by its frozen issue snapshot and that admission's time window; an
 ambiguous association fails closed.
 
+### Superseded owner requirements
+
+An issue contract is not re-litigated when the owner has already decided. Before
+selection, `scripts/central-maintenance/requirements.py` reconciles the issue's
+requirement lines with authenticated owner decision comments and the trusted
+policy revision. A decision is explicit and machine-readable:
+
+```text
+<!-- central-ai-owner-decision v=1 id=<id> supersedes=<target> outcome=<outcome> -->
+Replacement: <one-line requirement>
+Rationale: <why the earlier requirement is superseded>
+```
+
+`<target>` is `criterion:<sha256>` (a requirement line in the issue) or
+`decision:<id>` (another decision, resolved transitively); `<outcome>` is
+`keep`, `replace` or `withdraw`. Only an unedited comment authored by the
+authorised owner (`User`) confers authority. Bot or foreign authors, edited
+comments, malformed markers, unknown or reworded targets, a missing replacement
+and two decisions that target one criterion without an explicit supersession
+chain all fail closed. The item is reported as blocked with one reason-coded
+message, stays unclaimed, and unrelated eligible work continues.
+
+The reconciliation result is a deterministic effective record containing the
+exact source issue/comment/criterion, decision identity, actor and provenance,
+rationale, effective requirement text, superseded originals and the policy
+revision. The owner decision comments and frozen issue history remain the
+durable source; the record is recomputable from them. Its digest is carried in
+the admission payload (`requirements_sha256`, `requirements_policy`). The claim boundary recomputes it from the live issue and
+comments and refuses a stale, missing, tampered or superseded record, so the
+admission-to-claim race cannot freeze an unchecked contract. The frozen claim
+still preserves the original issue history and owner comments: a decision that
+arrives after a claim never rewrites it and must use the existing clarification
+or a linked follow-up under the same governance. Unchanged input is idempotent;
+changing the issue, the decision set or the policy revision invalidates the
+record and requires a new admission.
+
 Admission without a per-item owner label:
 
 - An open issue authored by the authorised owner with an explicit P0-P3 marker

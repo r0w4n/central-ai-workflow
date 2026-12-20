@@ -159,6 +159,15 @@ def validate(issue):
     if "wip_active" in issue:
         require(type(issue["wip_active"]) is bool,
                 f"#{issue['number']}: invalid wip_active")
+    if "requirements" in issue:
+        record = issue["requirements"]
+        require(isinstance(record, dict) and
+                record.get("state") in ("effective", "blocked") and
+                isinstance(record.get("reason"), str) and
+                isinstance(record.get("reason_code"), str) and
+                isinstance(record.get("source_digest"), str) and
+                re.fullmatch(r"[0-9a-f]{64}", record["source_digest"]),
+                f"#{issue['number']}: invalid requirements record")
 
 
 def assess(issue, max_attempts):
@@ -185,6 +194,15 @@ def assess(issue, max_attempts):
         return "in-progress", "AI branch already exists"
     if issue["attempts"] >= max_attempts:
         return "exhausted", f"{issue['attempts']} admission attempts without progress"
+    # A requirement record is produced by the trusted reconciliation before
+    # selection. A blocked record (unanswered or contradictory owner decision,
+    # untrusted or unreadable evidence) never consumes an admission slot: it is
+    # reported once and unrelated eligible work continues.
+    requirements = issue.get("requirements")
+    if requirements is not None and requirements["state"] != "effective":
+        return "blocked", (f"owner decision required "
+                           f"({requirements.get('reason_code') or 'unknown'}): "
+                           f"{requirements['reason']}")
     if open_blockers:
         return "blocked", "blocked by " + ", ".join(f"#{n}" for n in open_blockers)
     return "eligible", "eligible"
@@ -237,6 +255,12 @@ def decide(backlog):
             "reason": reason,
             "_rank": rank,
         })
+        if issue.get("requirements") is not None:
+            items[-1].update({
+                "requirements_state": issue["requirements"]["state"],
+                "requirements_reason_code": issue["requirements"]["reason_code"],
+                "requirements_digest": issue["requirements"].get("digest"),
+            })
 
     eligible = sorted(
         (item for item in items if item["state"] == "eligible"),
