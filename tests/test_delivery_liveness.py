@@ -737,6 +737,16 @@ class RecoveryHardening(unittest.TestCase):
         self.assertEqual([n for n, _ in watchdog.recovery_failures(report)],
                          [1, 2, 6, 7])
 
+    def test_api_failure_reports_a_bounded_reason_without_the_request(self):
+        failure = watchdog.review.subprocess.CalledProcessError
+        exc = failure(1, ["gh", "api"], stderr=b"gh: Validation Failed (HTTP 422)\n")
+        self.assertEqual(watchdog.failure_detail(exc),
+                         "GitHub API request failed (gh: Validation Failed (HTTP 422))")
+        long = failure(1, ["gh", "api"], stderr=b"x" * 500)
+        self.assertEqual(len(watchdog.failure_detail(long)),
+                         len("GitHub API request failed ()") + 200)
+        self.assertEqual(watchdog.failure_detail(ValueError("bad")), "ValueError")
+
     def test_failed_recovery_is_not_reported_as_success(self):
         failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
                    "repository": REPO, "number": 446,
