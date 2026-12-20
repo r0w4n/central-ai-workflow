@@ -91,7 +91,8 @@ def valid(p):
 
 
 WAKE_TITLE = re.compile(
-    r"^(?:AI review PR #|AI task PR #|Close AI CI remediation for PR #)([1-9][0-9]*)$")
+    r"^(?:Central AI review PR #|AI review PR #|AI task PR #|"
+    r"Close AI CI remediation for PR #)([1-9][0-9]*)$")
 WAKE_ISSUE = re.compile(r"^AI task issue #([1-9][0-9]*)(?: claim [1-9][0-9]*)?$")
 ISSUE_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)$")
 
