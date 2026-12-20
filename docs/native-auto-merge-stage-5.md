@@ -759,10 +759,10 @@ enforce.
 
 ## Scenario catalogue
 
-Statuses use the contract in [integration-testing.md](integration-testing.md):
-`untested`, `blocked`, `partial`, `passed`, `failed`. Each row needs the
-candidate-bound evidence fields from the table above plus GitHub run/PR/issue
-URLs.
+Statuses use the drill-recording vocabulary in
+[integration-testing.md](integration-testing.md): `not-run`, `blocked`,
+`partial`, `passed`, `failed`. Each row needs the candidate-bound evidence
+fields from the table above plus GitHub run/PR/issue URLs.
 
 ### A. Classification matrix and source pinning
 

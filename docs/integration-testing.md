@@ -58,15 +58,16 @@ No opt-in variable, input or switch is required: the pin is the only switch.
    expected result, failure signals, evidence to capture and cleanup.
 2. Apply only the documented trigger as the owner (`ai-task` for a normal
    implementation, or the specific label, comment or dispatch the drill tests).
-   Do not perform work the workflow owns.
+   Do not perform work the workflow owns. For a dispatch-only drill, use the
+   workflow's documented inputs, for example
+   `gh workflow run ai-review-reconciliation.yml --repo r0w4n/central-integration`;
+   never dispatch a workflow that is supposed to start from the event under test.
 3. Observe the real lifecycle: discovery, claim, branch, draft PR, CI, review,
-   revision or remediation, handover, merge, issue closure and cleanup.
+   revision or remediation, handover, merge and issue closure.
 4. Inspect exact head/base SHAs, check-run names and conclusions, job steps and
    comments. A green workflow summary is not a pass.
 5. Record the candidate SHA, run/PR/issue links and exact head/base on the
    drill issue.
-6. Clean up: close the scratch PR, delete the AI branch, and close the drill
-   issue once its evidence is captured. Leave `main` clean.
 
 Destructive actions a drill deliberately needs (introducing a conflict, moving
 the base, applying a veto, cancelling a run, breaking a pin, exhausting
@@ -74,12 +75,22 @@ retries) must be stated in the drill and performed only as described. They are
 allowed here because the repository is disposable; they are never staged in a
 production consumer.
 
+## Clean up
+
+Close the scratch PR, delete the AI branch, and close the drill issue once its
+evidence is captured. Leave `main` clean.
+
 ## Recording a drill
 
 Use `not-run`, `blocked`, `partial`, `passed` or `failed`. `passed` requires the
 exact candidate SHA and GitHub evidence links. A pending, cancelled, skipped or
 incomplete execution is never `passed`. Record what happened, not what was
 expected.
+
+Record at least: canary pin SHA, pin PR, drill issue or PR, run IDs, exact
+head/base, check conclusions, status and cleanup. Never paste credentials or raw
+model output; redact logs through the existing Central diagnostics. Evidence
+must let another agent reconstruct the drill without this conversation.
 
 ## Raise findings as Central issues
 

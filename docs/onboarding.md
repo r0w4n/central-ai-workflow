@@ -300,7 +300,7 @@ capability, not a required onboarding step.
 ## 15. What this guide does not prove
 
 Installing callers does not by itself prove a hosted lifecycle. Record a real
-trial, its candidate SHA and its check/review/merge evidence before claiming
-any scenario passed. Unverified steps must stay marked as such in
-[integration-testing.md](integration-testing.md); there is no central coverage
-catalogue.
+trial, its candidate SHA and its check/review/merge evidence on the issue or
+pull request before claiming any scenario passed. Do not mark an unverified
+step as passed; [integration-testing.md](integration-testing.md) is the drill
+runbook, and there is no central coverage catalogue.
