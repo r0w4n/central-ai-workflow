@@ -358,7 +358,7 @@ def linked_evidence(repository, number, texts, runner):
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
             max_concurrent_source="default", owner=OWNER, apply=False,
-            task_workflow=TASK_WORKFLOW):
+            task_workflow=TASK_WORKFLOW, write_budget=None):
     nodes = issue_nodes(repository, runner)
     # Read the task runs of the workflow this scheduler actually dispatches:
     # a consumer's caller is not Central's own ``central-ai-task.yml``.
@@ -371,6 +371,11 @@ def collect(repository, now, runner=gh,
                               "--json", "number,headRefName,isDraft,labels,updatedAt"],
                              runner=runner)}
     issues = []
+    # Release receipts reconcile dead claims during collection, before any
+    # admission is selected. They are writes too, so a shared pass budget must
+    # bound them here rather than only bounding the admissions that follow.
+    writes = 0
+    release_deferred = []
     for node in nodes:
         node_labels = [label["name"] for label in node["labels"]["nodes"]]
         node_author = node["author"]["login"]
@@ -417,14 +422,25 @@ def collect(repository, now, runner=gh,
                     continue
                 active, reason = claim_outcome(claim, node["number"], now, run_index)
                 if reason and not claim["released"]:
-                    if apply:
+                    if not apply:
+                        # A dry run simulates the reconciliation without writes.
+                        claim["released"] = True
+                    elif write_budget is None or writes < write_budget:
                         gh_json(["api", "--method", "POST",
                                  f"repos/{repository}/issues/{node['number']}/comments",
                                  "--input", "-"],
                                 input_text=json.dumps({"body": release_body(
                                     claim, reason, claim is claims[-1] and branch in branches,
                                     claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS)}), runner=runner)
-                    claim["released"] = True
+                        writes += 1
+                        claim["released"] = True
+                    else:
+                        # The claim stays unreleased so a later pass with budget
+                        # can reconcile it; the issue is reported, not admitted
+                        # twice.
+                        release_deferred.append(
+                            {"number": node["number"], "claim": claim["id"],
+                             "reason": "write-budget-exhausted"})
                 claim["active"] = active
         entry = {
             "number": node["number"],
@@ -459,6 +475,8 @@ def collect(repository, now, runner=gh,
                        "max_attempts": admission.MAX_ATTEMPTS,
                        "max_concurrent_admissions": max_concurrent_admissions,
                        "max_concurrent_source": max_concurrent_source},
+            "writes_used": writes,
+            "release_deferred": release_deferred,
             "issues": issues}
 
 
@@ -526,9 +544,11 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         raise ValueError("run_id and run_url are required with apply")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
         raise ValueError("Invalid task workflow")
+    write_budget = None if max_writes is None else max(int(max_writes), 0)
     backlog = collect(repository, now, runner, max_concurrent_admissions,
                       max_concurrent_source, owner, apply=apply,
-                      task_workflow=task_workflow)
+                      task_workflow=task_workflow,
+                      write_budget=write_budget)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -538,7 +558,13 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         # failed admission must not abandon the remaining free slots, so record
         # it visibly and keep filling the queue.
         failures, admitted = [], 0
-        remaining = None if max_writes is None else max(int(max_writes), 0)
+        # Release receipts written during collection already spent part of the
+        # shared budget, so admission only gets what is left.
+        remaining = (None if write_budget is None
+                     else max(write_budget - int(backlog.get("writes_used") or 0), 0))
+        if backlog.get("release_deferred"):
+            decision["release_deferred"] = backlog["release_deferred"]
+        decision["writes_used"] = int(backlog.get("writes_used") or 0)
         for number in decision["selected"]:
             # One admission writes a claim comment and a dispatch, plus the
             # marker label when the issue does not carry it yet. A shared write

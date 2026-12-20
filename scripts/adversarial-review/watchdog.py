@@ -724,7 +724,9 @@ def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
             "max_concurrent_admissions": decision["max_concurrent_admissions"],
             "max_concurrent_source": decision.get("max_concurrent_source"),
             "admission_errors": decision.get("admission_errors") or [],
-            "budget_skipped": decision.get("budget_skipped") or []}
+            "budget_skipped": decision.get("budget_skipped") or [],
+            "writes_used": decision.get("writes_used") or 0,
+            "release_deferred": decision.get("release_deferred") or []}
 
 
 def render_backlog_markdown(result):
@@ -739,6 +741,9 @@ def render_backlog_markdown(result):
                  f"(limit source: {result.get('max_concurrent_source') or 'unknown'})")
     lines.append("- Selected: " + (", ".join(
         f"#{number}" for number in result.get("selected") or []) or "nothing eligible"))
+    for entry in result.get("release_deferred") or []:
+        lines.append(f"- Deferred release for #{entry['number']} claim "
+                     f"{entry['claim']}: {entry['reason']}")
     for entry in result.get("admission_errors") or []:
         lines.append(f"- Admission failed for #{entry['number']}: {entry['error']}")
     for entry in result.get("budget_skipped") or []:

@@ -869,6 +869,70 @@ class ConsumerBacklogAdmission(unittest.TestCase):
         dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
         self.assertEqual(len(dispatched), 2)
 
+    def test_write_budget_also_bounds_claim_release_receipts(self):
+        # A dead claim is reconciled during collection, before selection. Its
+        # release receipt is a write, so it must come out of the same budget
+        # instead of letting the pass exceed max_writes.
+        claimed = node(1, "[P1] stale obligation")
+        claim = claim_comment(claimed)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([claimed, node(2, "[P0] urgent")],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=1)
+        posts = [json.loads(body)["body"] for args, body in runner.calls
+                 if args[:3] == ["api", "--method", "POST"]]
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(posts), 1)
+        self.assertIn("central-ai-admission-released claim=901", posts[0])
+        self.assertEqual(dispatches, [])
+        self.assertEqual(decision["writes_used"], 1)
+        self.assertEqual(decision["budget_skipped"],
+                         [{"number": 2, "reason": "write-budget-exhausted",
+                           "writes_required": 2, "writes_remaining": 0}])
+
+    def test_write_budget_left_after_release_still_admits(self):
+        claimed = node(1, "[P1] stale obligation")
+        claim = claim_comment(claimed)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([claimed, node(2, "[P0] urgent")],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=3)
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("issue_number=2", dispatches[0])
+        self.assertEqual(decision["writes_used"], 1)
+        self.assertEqual(decision.get("budget_skipped", []), [])
+
+    def test_release_deferred_when_the_budget_is_already_spent(self):
+        first, second = node(1, "[P1] first"), node(2, "[P1] second")
+        claims = {1: [claim_comment(first)], 2: [claim_comment(second)]}
+        task_runs = [{"id": 4321 + number,
+                      "display_title": f"AI task issue #{number} claim {900 + number}",
+                      "status": "completed", "conclusion": "success",
+                      "created_at": f"2026-12-14T11:0{number}:00Z",
+                      "updated_at": f"2026-12-14T11:1{number}:00Z"}
+                     for number in (1, 2)]
+        runner = FakeRunner([first, second], comments=claims,
+                            task_runs=task_runs)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=1)
+        posts = [args for args, _ in runner.calls
+                 if args[:3] == ["api", "--method", "POST"]]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(decision["release_deferred"],
+                         [{"number": 2, "claim": 902,
+                           "reason": "write-budget-exhausted"}])
+
     def test_unreadable_cap_fails_visibly_without_admitting(self):
         runner = FakeRunner([node(1, "[P0] owner", labels=())])
 
