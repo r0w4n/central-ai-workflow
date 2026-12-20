@@ -205,13 +205,15 @@ class PermissionFailure(unittest.TestCase):
 
 
 class RecoveryClears(unittest.TestCase):
-    def test_heartbeat_recovery_closes_the_alert(self):
+    def test_heartbeat_recovery_records_recovery_and_leaves_closure_to_the_observer(self):
+        # The delivery observer is the single owner of closing the rolling
+        # heartbeat alert; recovery ends the episode with a durable record.
         requested = bot_comment(7, heartbeat_recovery.record_body(
             "watchdog", WF, "requested", at(40), 1))
         boundary = Boundary(comments=[requested], create=True)
         result = recover(boundary, state="healthy")
         self.assertEqual(result[0]["result"], "recovered")
-        self.assertTrue(boundary.closed)
+        self.assertFalse(boundary.closed)
         self.assertTrue(any("state=recovered" in str(row[2])
                             for row in boundary.written()))
         self.assertEqual(boundary.dispatches, [])

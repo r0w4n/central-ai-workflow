@@ -268,10 +268,12 @@ A repeated sweep is a no-op: an in-flight run, a recent request or an existing
 escalation is deduplicated per episode. Retries are bounded by an attempt cap
 and a growing backoff; only budget exhaustion or an authority/permission
 rejection writes a terminal escalation, and it names the blocker. When the
-heartbeat returns, the episode is recorded as recovered and the alert is
-closed, so admission proceeds without owner labels, comments or a manual
-dispatch. Unknown heartbeat evidence never dispatches: unknown is not proof
-that the scheduler died.
+heartbeat returns, the episode is recorded as recovered and the existing
+delivery observer closes the rolling alert on its healthy-heartbeat pass, so
+admission proceeds without owner labels, comments or a manual dispatch. Alert
+closure keeps its single owner; recovery never closes an issue itself. Unknown
+heartbeat evidence never dispatches: unknown is not proof that the scheduler
+died.
 
 The deterministic behaviour (stale, fresh, failure/backoff, dedupe, permission
 failure, recovery clearing) is covered by mocked-API regression tests. The

@@ -13,8 +13,8 @@ detection, each dispatch attempt and the terminal outcome, so a restarted or
 repeated sweep reads the record instead of creating a second worker. Retries are
 bounded by an attempt cap and a backoff window; only budget exhaustion or an
 authority/permission rejection escalates, and the escalation names the blocker.
-When the heartbeat returns, the episode is recorded as recovered and the alert
-closes.
+When the heartbeat returns, the episode is recorded as recovered; the existing
+delivery observer owns closing the rolling alert on a healthy heartbeat.
 """
 import json
 import os
@@ -303,10 +303,9 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
             # decides; this is not a verified recovery.
             result["result"] = "dispatched-unverified"
         results.append(result)
-    if number and all((heartbeat.get(name) or {}).get("state") == "healthy"
-                      for name in COMPONENTS):
-        gh(f"repos/{repository}/issues/{number}", "-X", "PATCH",
-           "-f", "state=closed", "-f", "state_reason=completed")
+    # Alert closure stays with the delivery observer, which already closes the
+    # rolling alert when the heartbeat is healthy. Recording recovery here ends
+    # the episode without creating a second issue-closure authority.
     return results
 
 
