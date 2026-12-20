@@ -621,7 +621,7 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
             # Everything before the POST is a definite failure: no worker was
             # requested, so the driver may still recover this pull request.
-            outcome = "failed: " + review.diagnostic(exc)
+            outcome = "failed: " + failure_detail(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
                      "result": outcome})
@@ -1065,6 +1065,26 @@ def recovery_failures(report):
     return failures
 
 
+def failure_detail(exc):
+    """Bounded, actionable failure text for a recovery row.
+
+    ``diagnostic`` deliberately reduces an API failure to a category. The last
+    stderr line of a failed gh call names the HTTP status or validation error,
+    which is what makes the recorded failure correctable; keep it short and
+    never echo a request body.
+    """
+    detail = review.diagnostic(exc)
+    if isinstance(exc, review.subprocess.CalledProcessError):
+        stderr = exc.stderr or b""
+        if isinstance(stderr, str):
+            stderr = stderr.encode()
+        lines = [line.strip() for line in
+                 stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        if lines:
+            detail += " (" + lines[-1][:200] + ")"
+    return detail
+
+
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                exclude=frozenset()):
     """Execute the driver inside this recovery pass.
@@ -1121,7 +1141,7 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 lambda number=number: read_comments(number), write, dispatch)
         except (ValueError, KeyError, TypeError, OSError,
                 review.subprocess.SubprocessError) as exc:
-            result = {"dispatched": False, "reason": "failed: " + review.diagnostic(exc)}
+            result = {"dispatched": False, "reason": "failed: " + failure_detail(exc)}
         results.append({"number": number, "class": item["class"],
                         "reason": item["reason"], **result})
     return results
