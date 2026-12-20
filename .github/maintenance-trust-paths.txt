@@ -9,6 +9,7 @@
 .github/CODEOWNERS
 .github/maintenance-trust-paths.txt
 .github/workflows/central-ai-*.yml
+.github/workflows/ai-policy.yml
 .github/workflows/opencode-ai-task.yml
 .github/workflows/project-intelligence.yml
 .github/workflows/adversarial-review.yml
@@ -29,6 +30,8 @@ scripts/opencode-ai-task/apply-validated.sh
 scripts/opencode-ai-task/publish-pr.sh
 scripts/opencode-ai-task/lib.sh
 scripts/adversarial-review/merge.py
+scripts/adversarial-review/auto_merge.py
+scripts/adversarial-review/policy_status.py
 scripts/adversarial-review/handover.py
 scripts/adversarial-review/issue_contract.py
 scripts/adversarial-review/recovery_policy.py

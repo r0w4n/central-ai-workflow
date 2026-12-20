@@ -670,6 +670,9 @@ class MergeGateTests(unittest.TestCase):
                      "scripts/opencode-ai-task/lib.sh",
                      ".github/maintenance-trust-paths.txt",
                      "scripts/adversarial-review/merge.py",
+                     ".github/workflows/ai-policy.yml",
+                     "scripts/adversarial-review/auto_merge.py",
+                     "scripts/adversarial-review/policy_status.py",
                      "scripts/central-maintenance/admission.py"):
             self.assertTrue(any(merge.fnmatchcase(path, pattern) for pattern in real),
                             path)

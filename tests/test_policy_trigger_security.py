@@ -88,6 +88,18 @@ class PolicyTriggerSecurity(unittest.TestCase):
                 self.assertEqual(len(re.findall(r"\brepository:", checkout)), 1)
             self.assertEqual(text.count("uses: actions/checkout"), len(checkouts))
 
+    def test_policy_publication_and_arming_are_owner_protected(self):
+        # The privileged publisher and the native arming/completion authority
+        # must stay inside the trust boundary in both enforcement layers.
+        boundary = (ROOT / ".github/maintenance-trust-paths.txt").read_text()
+        owners = (ROOT / ".github/CODEOWNERS").read_text()
+        for path in (".github/workflows/ai-policy.yml",
+                     "scripts/adversarial-review/policy_status.py",
+                     "scripts/adversarial-review/auto_merge.py"):
+            with self.subTest(path=path):
+                self.assertIn(path, boundary)
+                self.assertIn("/" + path + " @r0w4n", owners)
+
     def test_reservation_and_publication_have_repository_wide_writer_locks(self):
         for name, job, lock in (
             ("reconcile-review", "reconcile", "reservation"),
