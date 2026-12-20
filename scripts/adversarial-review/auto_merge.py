@@ -13,6 +13,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+import assessments
 import event_scope
 import review
 from recovery_policy import ESCALATION, POLICY_RECOVERY, assessment_state, pending_handover, trusted, remediation_active, arm_policy_escalation
@@ -302,7 +303,8 @@ def claim_current(p, comments, record):
         p, comments,
         {"claim": record["claim"], "head": record["head"], "base": record["base"],
          "digest": record["digest"]},
-        os.environ.get("CENTRAL_SHA")) == "current"
+        os.environ.get("CENTRAL_SHA"),
+        current_identity=assessments.review_policy_identity()) == "current"
 
 
 def escalated(comments, p, record=None, policy_success=False):

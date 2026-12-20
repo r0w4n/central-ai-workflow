@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 import review
 import recovery_policy as policy
+import assessments
 from recovery_policy import eligible, checkpoint_recovered, decide, handoff_run_ids, trusted, first, REMEDIATION
 from recovery_policy import GRACE_SECONDS
 import event_scope
@@ -160,7 +161,7 @@ def requirements_digest(issue, comments, endpoint, p, cache):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def work_identity(issue, comments, endpoint, p, sha, cache):
+def work_identity(issue, comments, endpoint, p, sha, cache, policy_identity=None):
     """Durable work state, or None when trusted reads are unavailable."""
     try:
         key = ("files", sha)
@@ -172,7 +173,7 @@ def work_identity(issue, comments, endpoint, p, sha, cache):
                 json.dumps(sorted(files.items())).encode()).hexdigest()
         return policy.work_identity(cache[key],
                                     requirements_digest(issue, comments, endpoint, p, cache),
-                                    os.environ["CENTRAL_SHA"])
+                                    os.environ["CENTRAL_SHA"], policy_identity)
     except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
         print(f"PR #{p['number']}: recovery identity unavailable: {review.diagnostic(exc)}")
         return None
@@ -296,10 +297,13 @@ def scan(wait_for_checks=False, cache=None):
             if not checkpoint_recovered(p, comments):
                 print(f"PR #{n}: recovery checkpoint still pending")
                 continue
-            work = work_identity(issue, comments, endpoint, p, sha, cache)
+            policy_identity = assessments.review_policy_identity()
+            work = work_identity(issue, comments, endpoint, p, sha, cache,
+                                 policy_identity)
             action, attempt = ("active", 0) if active_workers else decide(
                 p, comments, runs, datetime.now(timezone.utc), observed, work,
-                os.environ["CENTRAL_SHA"], review.base_contains)
+                os.environ["CENTRAL_SHA"], review.base_contains,
+                current_identity=policy_identity)
             if action in ("active", "grace"):
                 print(f"PR #{n}: {action}")
                 pending = True

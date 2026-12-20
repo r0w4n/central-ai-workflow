@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import review as policy
+import assessments
 import issue_reference
 import issue_contract
 import policy_status
@@ -285,7 +286,8 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
     # assessment that was already published under the old schema.
     record = policy.rebind_context({"claim": claim, "head": sha, "base": base,
                                     "digest": digest}, context)
-    state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"))
+    state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"),
+                             current_identity=assessments.review_policy_identity())
     if state == "stale-policy":
         raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
     require(state == "current", "Trusted current acceptance record is missing")
@@ -584,7 +586,9 @@ def main():
                 print("Review snapshot changed; no merge recovery needed")
                 merge_result("waiting", "Awaiting current review evidence")
                 return 0
-            if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"), historical=True) == "stale-policy":
+            if assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"),
+                                historical=True,
+                                current_identity=assessments.review_policy_identity()) == "stale-policy":
                 raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
             marker = (f"<!-- central-ai-merge-attempt head={record['head']} "
                       f"base={record['base']} claim={record['claim']} -->")

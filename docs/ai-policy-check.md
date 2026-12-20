@@ -202,6 +202,18 @@ Validity is still lost when:
 - the review policy changed, or the assessment is not a passing current record;
 - an owner hold applies.
 
+The Central SHA is provenance, not policy identity. Each acceptance record also
+stores the content identity of the complete review-policy closure (the review
+engine, its trusted delivery action, the bounded/adversarial/reconcile
+workflows, release policy and review-model configuration). A deployment that
+changes none of those inputs is non-material: the existing evidence is rebound
+to the new revision instead of spending a redundant review. A real policy
+change keeps the evidence stale and re-opens exactly one bounded exact-head
+review. Recovery work keys include the same identity, so an unrelated
+deployment does not reset a durable budget or reopen a terminal scope stop,
+while a material policy change does re-evaluate it. When the identity cannot be
+computed, comparison falls back to the exact Central SHA (fail closed).
+
 The reviewer, engineering status and this policy derive requirements from the
 same verified frozen claim: owner-controlled issue title, body and owner issue
 comments are frozen at claim time, while live administrative state (holds,

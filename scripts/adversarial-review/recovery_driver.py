@@ -286,7 +286,8 @@ def policy_state(pr, observation):
     return max(rows, key=lambda row: row["at"] or "")["state"]
 
 
-def review_state(pr, comments, review_mode, current_policy=None, base_contains=None):
+def review_state(pr, comments, review_mode, current_policy=None, base_contains=None,
+                 policy_identity=None):
     """Latest trusted review evidence for this snapshot.
 
     A passing handover record is only ``passed`` when the matching assessment
@@ -317,7 +318,8 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
                              or "manual_required" in statuses))
     if record is not None:
         verdict = assessments.passing_state(latest, record, current_policy or "",
-                                            review_mode)
+                                            review_mode,
+                                            current_identity=policy_identity)
         if verdict == "current" and compatible(record.get("base"), pr["base"]["sha"]):
             return {"state": "passed", "record": record, "assessment": latest}
         if not blocks:
@@ -403,7 +405,8 @@ def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
 
 
 def classify(pr, comments, observation, now=None, policy_revision="", work=None,
-             review_mode=assessments.CONSUMER_POLICY, recorded=None, base_contains=None):
+             review_mode=assessments.CONSUMER_POLICY, recorded=None, base_contains=None,
+             policy_identity=None):
     """Classify one open AI PR and key its recovery episode.
 
     ``recorded`` is the set of episode keys already durably handled (slice 2's
@@ -458,7 +461,7 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
     candidate = _classify_transition(
         pr, comments, observation, now, rows, owners, latest_assessment,
-        review_mode, policy_revision, base_contains)
+        review_mode, policy_revision, base_contains, policy_identity)
     candidate["episode"] = episode(pr, comments, observation, candidate,
                                    policy_revision, work)
     escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
@@ -485,7 +488,7 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
 def _classify_transition(pr, comments, observation, now, rows, owners,
                          latest_assessment, review_mode, policy_revision,
-                         base_contains=None):
+                         base_contains=None, policy_identity=None):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     health = snapshot_health(pr, now)
     checks = check_state(pr, observation)
@@ -613,7 +616,8 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
         return _base(pr, observation, "waiting", "required-check-queued",
                      detail="A required check has not reported yet.")
 
-    review = review_state(pr, comments, review_mode, policy_revision, base_contains)
+    review = review_state(pr, comments, review_mode, policy_revision, base_contains,
+                          policy_identity)
     state = review["state"]
     assessment = review.get("assessment")
     if state == "assessed" and review.get("pass") and review.get("record") is None:
@@ -1360,7 +1364,7 @@ def ensure_episode(pr, decision, read_comments, write):
 
 def classify_with_ledger(pr, comments, observation, now=None, policy_revision="",
                          work=None, review_mode=assessments.CONSUMER_POLICY,
-                         base_contains=None):
+                         base_contains=None, policy_identity=None):
     """Classify while feeding durable episode keys back as recorded state.
 
     An applicable escalation is absorbed only when its exact key is already
@@ -1372,11 +1376,12 @@ def classify_with_ledger(pr, comments, observation, now=None, policy_revision=""
     return classify(pr, comments, observation, now,
                     policy_revision=policy_revision, work=work,
                     review_mode=review_mode, recorded=recorded,
-                    base_contains=base_contains)
+                    base_contains=base_contains, policy_identity=policy_identity)
 
 
 def classify_observation(observation, now=None, policy_revision="", recorded=None,
-                         review_mode=assessments.CONSUMER_POLICY, base_contains=None):
+                         review_mode=assessments.CONSUMER_POLICY, base_contains=None,
+                         policy_identity=None):
     """Classify every open AI PR in one collected observation.
 
     Pure adapter over ``watchdog.collect`` output. Without an explicit
@@ -1394,9 +1399,11 @@ def classify_observation(observation, now=None, policy_revision="", recorded=Non
         if recorded is None:
             rows.append(classify_with_ledger(
                 pr, comments, observation, now, policy_revision=policy_revision,
-                review_mode=review_mode, base_contains=base_contains))
+                review_mode=review_mode, base_contains=base_contains,
+                policy_identity=policy_identity))
         else:
             rows.append(classify(pr, comments, observation, now,
                                  policy_revision=policy_revision, recorded=recorded,
-                                 review_mode=review_mode, base_contains=base_contains))
+                                 review_mode=review_mode, base_contains=base_contains,
+                                 policy_identity=policy_identity))
     return rows

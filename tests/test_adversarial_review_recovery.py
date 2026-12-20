@@ -495,11 +495,10 @@ class Recovery(unittest.TestCase):
                      "body": conversation[1]["body"].replace('"limitations":', '"broken":')}
         self.assertEqual(policy.failure([conversation[0], truncated], PR)["class"], "unknown")
 
-    def test_escalation_survives_a_central_policy_revision(self):
-        # #262: two independent reviews and two bounded revisions escalated on
-        # hosted lifecycle evidence. A later merged Central change moved
-        # CENTRAL_SHA and reconciliation started a fresh chain for the same
-        # unchanged source and issue contract.
+    def test_central_policy_revision_reopens_bounded_review(self):
+        # #564: an escalation was recorded under one Central policy revision.
+        # A later revision can change how the same evidence is judged, so it
+        # must re-open exactly one bounded episode instead of absorbing work.
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         failed = claim("### Independent AI review: incomplete\n\nReview validation failed at "
                        "review execution: hosted lifecycle evidence unavailable.", id=70)
@@ -507,9 +506,9 @@ class Recovery(unittest.TestCase):
         terminal = escalated(work, "signature")
         self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=work), ("escalated", 0))
         revised = policy.work_identity("d" * 40, "e" * 64, "f" * 40)
-        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=revised), ("escalated", 0))
+        self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=revised), ("dispatch", 1))
         scope_terminal = escalated(work, "scope", id=91)
-        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=revised), ("escalated", 0))
+        self.assertEqual(policy.decide(PR, [scope_terminal], [], NOW, work=revised), ("dispatch", 1))
         # A changed issue contract is a genuinely new source of requirements.
         changed_contract = policy.work_identity("d" * 40, "3" * 64, "f" * 40)
         self.assertEqual(policy.decide(PR, rows + [terminal], [], NOW, work=changed_contract),
