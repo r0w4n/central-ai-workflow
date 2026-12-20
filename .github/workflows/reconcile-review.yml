@@ -164,6 +164,8 @@ jobs:
       pull-requests: write
       issues: read
       checks: read
+      # Exact-head required-context diagnostics when a merge is deferred.
+      statuses: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -437,6 +439,9 @@ jobs:
       pull-requests: write
       issues: read
       checks: read
+      # Same-head publication recovery reuses the trusted AI-policy publisher;
+      # the caller already grants this for required status publication.
+      statuses: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -462,6 +467,9 @@ jobs:
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE: ${{ inputs.approved_base }}
           AI_POLICY_CHECK_CONTEXT: central-ai/ai-policy
+          # Same publication guard as the policy matrix: recovery must not
+          # create a consumer surface the caller has not enabled.
+          AI_POLICY_SHADOW: ${{ inputs.publish_ai_policy_shadow }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail

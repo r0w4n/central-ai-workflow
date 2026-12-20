@@ -95,6 +95,46 @@ remains the missed-event recovery sweep: it publishes for every open pull
 request on schedule, workflow completion and default-branch push. The
 publisher's event triggers never replace that sweep.
 
+## Same-head recovery and truthful diagnostics
+
+An event can be missed, a publication run can fail, or a pending context can
+remain after the review evidence became valid. The required context is recovered
+for the **same head** without repeating the independent review:
+
+- The trusted armer re-evaluates an exact head whose context is missing,
+  failed, or still pending after the documented wait. It calls the same
+  publisher (`policy_status.recover`), which re-verifies the frozen claim,
+  exact head, reviewed/current base, review validity, holds and assessment.
+  Recovery keeps the existing publication guard: the armer receives the
+  caller's `publish_ai_policy_shadow` as `AI_POLICY_SHADOW`, so a consumer that
+  has not enabled policy publication keeps its previous arming behaviour.
+- Recovery writes only a **success**. Pending or failure publication remains
+  with the normal policy flow, so recovery cannot race it by downgrading a
+  newer authoritative result. A changed head, changed requirements, owner veto,
+  hold, stale assessment or invalid handover therefore stays fail-closed.
+- Attempts are durable trusted comments
+  (`central-ai-auto-merge-policy-recovery`), limited to two, at least 30 minutes
+  apart. A restart or duplicate event neither resets nor multiplies the bound.
+  The liveness projection treats an attempt as progress for its stall window.
+- The native armer's two-hour pending escalation runs only after that bounded
+  recovery is exhausted. A later successful publication makes the timeout
+  receipt moot instead of absorbing the pull request: the armer, required
+  policy and recovery driver all ignore a timeout receipt once the exact-head
+  context is successful. Genuine holds and supersession are still checked
+  independently.
+
+Diagnostics name the authoritative evidence, not the workflow job result or
+GitHub's aggregate mergeability:
+
+- the policy publisher logs the required context state and description for the
+  exact head, separately from this workflow's job conclusion;
+- a deferred merge reports the exact-head `central-ai/ai-policy` state (missing,
+  pending, failure with its description) before a generic branch-protection
+  message;
+- the legacy direct/shadow parity adapter reports `not-applicable` when the
+  retired direct executor is not configured, instead of inventing a
+  human-acceptance or auto-merge opt-in that the native path does not have.
+
 ## Classification matrix
 
 | Class | Provenance | Shadow result |
@@ -132,6 +172,11 @@ base equality would move churn from branch synchronization to a fresh review
 after every base update, which is more expensive and no safer once the head is
 unchanged.
 
+The same `review.base_contains` / `snapshot_valid` predicate governs handover,
+arming, engineering status and recovery classification. A diverged base is
+never accepted: it routes to the existing bounded fresh-review or
+conflict-remediation path instead of a continuous branch resync.
+
 Validity is still lost when:
 
 - the head changes (a new head needs its own review);
@@ -159,9 +204,11 @@ consumer that carries the evidence forward records the canonical digest, so
 compatibility expires with that pre-existing evidence. Any real requirements or
 discussion change still requires one bounded fresh review.
 
-The direct executor keeps its stricter exact-base recheck until a later stage
-retires it. The shadow parity report therefore expects base-drift
-disagreements and explains them rather than hiding them.
+The direct executor is retired. The merge-eligibility recheck now uses the same
+loose-base ancestry contract as the required policy: a reviewed base that is
+contained in the live base stays valid. The shadow parity report therefore
+explains any remaining disagreement by the direct gate's human-acceptance and
+auto-merge requirements, not by base drift.
 
 ## Holds
 
@@ -176,8 +223,10 @@ or GitHub-enforced stop:
 
 ## Parity report
 
-For AI App pull requests the shadow job re-runs the existing direct
-engineering/delivery policy and logs one JSON row plus a summary-table row:
+For AI App pull requests the shadow job reports the existing direct
+engineering/delivery policy when that legacy caller provides its inputs; with
+no auto-merge input it reports `not-applicable` instead of inventing an opt-in.
+It logs one JSON row plus a summary-table row:
 
 ```text
 AI-policy parity: {"agree": false, "class": "ai-valid", "direct": "failure",
@@ -187,11 +236,11 @@ AI-policy parity: {"agree": false, "class": "ai-valid", "direct": "failure",
 
 Known disagreements are explained by the different contracts:
 
-- the direct gate additionally requires an exact base, human acceptance and an
-  explicit auto-merge opt-in;
+- the direct gate additionally requires human acceptance and an explicit
+  auto-merge opt-in;
 - the direct gate fails closed when its evidence cannot be revalidated;
 - a shadow failure against a pending direct gate means the shadow check found a
-  hold or invalid evidence while the direct gate is still waiting for its exact
+  hold or invalid evidence while the direct gate is still waiting for its
   snapshot, checks or acceptance;
 - ordinary/fork/bot pull requests have no direct-gate decision.
 
@@ -209,7 +258,8 @@ Merging this policy to Central `main` must not silently change every consumer
 surface. The reusable publication job is therefore gated by the opt-in input
 `publish_ai_policy_shadow` (default `false`), and its caller grants only the
 permissions it needs. `AI_POLICY_SHADOW=true` is a second guard: without it the
-publisher is a no-op. Central's event caller (`central-ai-policy.yml`) uses
+publisher is a no-op, including same-head recovery from the armer. Central's
+event caller (`central-ai-policy.yml`) uses
 the dedicated `ai-policy.yml` reusable and cannot reach review or stale-status
 reconciliation; its reconciliation caller (`central-ai-reconciliation.yml`)
 enables the same opt-in for the recovery sweep. Other consumers keep the
@@ -276,13 +326,15 @@ and base evidence.
 Native arming remains allowed while the required context is pending, but the
 same trusted head/base/review claim is recorded once. Repeated observations
 are no-ops, including when a pending native request has disappeared. After
-two hours (two scheduled recovery opportunities), an unchanged pending
-policy is escalated once and the native request is disarmed; an explicit
-fresh review is required to start another obligation. Owner feedback, active
-revision/remediation, newer claims, changed requirements and human review
-vetoes invalidate delivery even if the head has not changed. The branch queue
-serialises trusted arm/handovers; reconciliation serialises reservation scans
-across wake events and refreshes comments before reserving.
+two hours (two scheduled recovery opportunities), the armer first attempts the
+bounded same-head republication described above: valid durable evidence can
+turn the context into success without another review. Only after those attempts
+are exhausted is the pending policy escalated once and the native request
+disarmed; a later successful publication clears the timeout receipt. Owner
+feedback, active revision/remediation, newer claims, changed requirements and
+human review vetoes invalidate delivery even if the head has not changed. The
+branch queue serialises trusted arm/handovers; reconciliation serialises
+reservation scans across wake events and refreshes comments before reserving.
 
 Checkout audit (#529): both Central's caller and the shipped consumer template
 are migrated. The installed Rudiment and drum-converter `ai-policy.yml`

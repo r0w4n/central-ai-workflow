@@ -64,8 +64,9 @@ consolidation, so a rewrite would recreate existing work:
   `handover.py`, `merge.py`, `status.py`, `review.py` and `branch-sync/sync.py`
   import it rather than re-parsing markers.
 - `review.py` owns the live PR checks (`check_pr`, `same_snapshot`,
-  `base_tip`, `base_fresh`, `required_checks_green`), review context digesting
-  and trusted claim validation.
+  `snapshot_valid`, `base_contains`, `base_tip`, `base_fresh`,
+  `required_checks_green`), review context digesting and trusted claim
+  validation.
 - `merge.py` owns delivery policy (`assert_delivery_policy`), context
   verification (`verify_context`) and human vetoes. `status.py` and
   `handover.py` call those functions instead of copying them.
@@ -85,7 +86,7 @@ functions above.
 | --- | --- | --- | --- |
 | Final handover revalidation | `handover.py::handover`, `merge.py::verify_context` | Both re-read the review request and claim, verify immutability and trust, recompute the context digest, reject superseding comments and re-read the acceptance assessment. | Keep. They run in different trust boundaries with different tokens (pull-request write versus merge). Consolidating them would couple the ready transition to merge authority, which #244 explicitly forbids. The duplicate cost is a bounded number of read-only API calls. |
 | Advisory status recomputation | `status.py::engineering/delivery`, `merge.py::merge_candidate` | Status publishes the same engineering and delivery policy that the merge gate enforces. | Keep. Status is the observational path and must not become a second merge controller. It already delegates to `merge.verify_context` and `merge.assert_delivery_policy`; only presentation is duplicated. |
-| Base freshness interpretation | `review.base_fresh`, `merge.py::merge_candidate`, `branch-sync/sync.py::run` | Three callers read the compare API with stage-specific strictness. | Keep for now. `base_fresh` answers "may review start", merge answers "does the exact reviewed base precede the head", and sync answers "may the native update run". A shared helper would need three distinct contracts; there is no measured divergence. Revisit only with a failing interleaving. |
+| Base freshness interpretation | `review.base_contains`/`snapshot_valid`, `review.base_fresh`, `branch-sync/sync.py::run` | Evidence consumers share one ancestry contract; review-start and sync still answer their own directional questions. | Resolved in #540. `base_contains` proves a reviewed base is an ancestor of the live base and `snapshot_valid` adds the exact-head requirement for review, handover, policy publication, arming, status and recovery. `base_fresh` ("may review start") and sync ("may the native update run") keep their distinct directional contracts. |
 | Review-start preconditions | `review.py::prepare_round`, `reconcile.py::scan` + `recovery_policy.decide` | Both compose remediation activity, checkpoint recovery, terminal evidence and active runs. | Keep. They are already composed from the same helpers and own different things: an event-driven review chain versus a durable recovery reservation. |
 | Stale worker status | `reconcile.py::reconcile_terminal_statuses`, `recovery_policy.remediation_active` | One closes a completed worker's stale marker; the other treats a fresh marker as active. | Keep. They read the same record for different purposes under the PR branch lock; the status reconciler never replays the worker. |
 | Watchdog projection | `watchdog.py`/`liveness.py` versus `reconcile.py` | Both derive obligations from PR state. | Keep. The watchdog is intentionally an independent read-only observer so a controller bug cannot hide itself. |
@@ -145,6 +146,11 @@ Leave the production implementation intact for this increment.
 Revisit when #242/#243 provide matched failure evidence and a specific
 interleaving shows two authorities disagreeing. Until then, incremental
 ownership tests (below) protect the isolation without changing behaviour.
+
+Follow-up: #540 resolved the base-freshness duplication with one shared
+ancestry contract (`review.base_contains` / `snapshot_valid`) across review,
+handover, policy publication, arming, status and recovery. The other
+dispositions in this audit remain unchanged.
 
 ## Executable contract
 

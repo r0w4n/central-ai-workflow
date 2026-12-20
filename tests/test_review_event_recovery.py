@@ -43,6 +43,13 @@ class GitHub:
     def api(self, endpoint):
         if endpoint.endswith("/pulls/42"):
             return copy.deepcopy(self.p)
+        if "/compare/" in endpoint:
+            pair = endpoint.rsplit("/", 1)[1]
+            if "..." in pair:
+                reviewed, current = pair.split("...", 1)
+                if reviewed == current:
+                    return {"status": "identical"}
+                return {"status": getattr(self, "compare_status", "ahead")}
         if endpoint.endswith("/issues/3"):
             return {"state": "open", "body": "Implement the requested change", "user": {"login": "r0w4n"}}
         if "/git/commits/" in endpoint:
@@ -291,7 +298,7 @@ class EventRecovery(unittest.TestCase):
         self.assertGreaterEqual(hub.sleeps, 30)
         self.assertTrue(any("attempt=2 head=" in c["body"] for c in hub.comments))
 
-    def test_accepted_verdict_starts_fresh_episode_after_base_sync(self):
+    def test_accepted_verdict_survives_additive_base_advance(self):
         hub = GitHub("worker-failed")
         sleep = hub.sleep
         def fail_once_then_pass(seconds):
@@ -309,10 +316,14 @@ class EventRecovery(unittest.TestCase):
             if len(hub.dispatches) >= 2:
                 break
         self.assertEqual(len(hub.dispatches), 2)
-        # The base advance invalidates the accepted verdict. The pass closed
-        # the failed episode, so the synchronized snapshot starts at attempt 1
-        # instead of inheriting the exhausted episode.
+        # An additive base advance does not invalidate the accepted verdict:
+        # the reviewed base is still an ancestor of the live base.
         hub.p["base"]["sha"] = "c" * 40
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 2)
+        # Divergence is not an additive advance. The pass closed the failed
+        # episode, so the fresh snapshot starts at attempt 1.
+        hub.compare_status = "diverged"
         self.run_controller(hub)
         self.assertEqual(len(hub.dispatches), 3)
         self.assertFalse(any("recovery-escalated" in c["body"] for c in hub.comments))
@@ -320,8 +331,8 @@ class EventRecovery(unittest.TestCase):
         self.assertIn("attempt=1 head=", reservations[-1]["body"])
         self.assertIn("base=" + hub.p["base"]["sha"], reservations[-1]["body"])
 
-    def test_new_head_or_base_cannot_inherit_verdict(self):
-        for part in ("head", "base"):
+    def test_new_head_or_diverged_base_cannot_inherit_verdict(self):
+        for part, expected in (("head", (2, 2)), ("base", (1, 1))):
             with self.subTest(part=part):
                 hub = GitHub()
                 self.run_controller(hub)
@@ -330,7 +341,14 @@ class EventRecovery(unittest.TestCase):
                 # budget, so the existing reservation grace still applies.
                 hub.now += timedelta(seconds=1000)
                 self.run_controller(hub)
-                self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
+                self.assertEqual((len(hub.dispatches), hub.workers), expected)
+        hub = GitHub()
+        self.run_controller(hub)
+        hub.p["base"]["sha"] = "c" * 40
+        hub.compare_status = "diverged"
+        hub.now += timedelta(seconds=1000)
+        self.run_controller(hub)
+        self.assertEqual((len(hub.dispatches), hub.workers), (2, 2))
 
     def test_exhausted_budget_survives_base_and_empty_revision(self):
         hub = GitHub("worker-failed")

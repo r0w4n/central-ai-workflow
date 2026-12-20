@@ -284,19 +284,23 @@ def policy_state(pr, observation):
     return max(rows, key=lambda row: row["at"] or "")["state"]
 
 
-def review_state(pr, comments, review_mode, current_policy=None):
+def review_state(pr, comments, review_mode, current_policy=None, base_contains=None):
     """Latest trusted review evidence for this snapshot.
 
     A passing handover record is only ``passed`` when the matching assessment
     still validates under the current policy (context, digest, verdict,
     findings). A record whose assessment is stale or invalid is never
     dispatched as a passing handover; it becomes a fresh exact-head review.
+    The reviewed base may be an ancestor of the live base: ``base_contains`` is
+    the shared ancestry contract, so an additive advance keeps evidence while a
+    diverged base does not.
     """
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
     rows = trusted_rows(comments, pr)
     latest = assessments.latest(comments, issue_url(pr))
     record = pending_handover(pr, rows)
     exact = (latest is not None and latest.get("head") == pr["head"]["sha"]
-             and latest.get("base") == pr["base"]["sha"])
+             and compatible(latest.get("base"), pr["base"]["sha"]))
     criteria = (latest or {}).get("criteria") or []
     statuses = {row.get("status") for row in criteria}
     blocking = [row for row in criteria
@@ -312,7 +316,7 @@ def review_state(pr, comments, review_mode, current_policy=None):
     if record is not None:
         verdict = assessments.passing_state(latest, record, current_policy or "",
                                             review_mode)
-        if verdict == "current":
+        if verdict == "current" and compatible(record.get("base"), pr["base"]["sha"]):
             return {"state": "passed", "record": record, "assessment": latest}
         if not blocks:
             return {"state": "stale-policy" if verdict == "stale-policy"
@@ -351,7 +355,7 @@ def review_state(pr, comments, review_mode, current_policy=None):
             return {"state": ("passed-claim" if PASSED_REVIEW.search(body)
                               else "changes-required"),
                     "record": None, "assessment": latest, "claim": c["id"]}
-    info = failure(rows, pr)
+    info = failure(rows, pr, base_contains)
     if info:
         return {"state": "failed", "record": None, "assessment": latest,
                 "failure": info}
@@ -397,13 +401,15 @@ def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
 
 
 def classify(pr, comments, observation, now=None, policy_revision="", work=None,
-             review_mode=assessments.CONSUMER_POLICY, recorded=None):
+             review_mode=assessments.CONSUMER_POLICY, recorded=None, base_contains=None):
     """Classify one open AI PR and key its recovery episode.
 
     ``recorded`` is the set of episode keys already durably handled (slice 2's
     ledger). A recorded escalation with the same key is a no-op; an unrecorded
     key re-evaluates it. Without a ledger an applicable escalation stays
     conservative. ``work`` is the durable review work identity when known.
+    ``base_contains`` is the shared ancestry contract supplied by the GitHub
+    observation boundary; pure callers default to exact base matching.
     """
     comments = comments or []
     observation = observation or {}
@@ -435,7 +441,11 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
         row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
         return row
 
-    timeout = arm_policy_escalation(comments, pr)
+    # A publication-timeout receipt is operational, not review invalidation:
+    # once the exact-head context succeeds it must not keep the PR escalated.
+    policy_now = policy_state(pr, observation)
+    timeout = arm_policy_escalation(comments, pr, base_contains=base_contains,
+                                    policy_success=(policy_now == "success"))
     if timeout:
         row = _base(pr, observation, "escalated", "policy-pending-timeout",
                     detail="The native armer already reported the bounded policy wait.",
@@ -446,10 +456,10 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
     candidate = _classify_transition(
         pr, comments, observation, now, rows, owners, latest_assessment,
-        review_mode, policy_revision)
+        review_mode, policy_revision, base_contains)
     candidate["episode"] = episode(pr, comments, observation, candidate,
                                    policy_revision, work)
-    escalation = _applicable_escalation(comments, pr, rows, owners, work)
+    escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
     if escalation is not None and escalation["applies"]:
         if recorded is None or candidate["episode"]["key"] in set(recorded):
             return {**candidate, "class": "escalated", "dispatchable": False,
@@ -472,7 +482,8 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
 
 
 def _classify_transition(pr, comments, observation, now, rows, owners,
-                         latest_assessment, review_mode, policy_revision):
+                         latest_assessment, review_mode, policy_revision,
+                         base_contains=None):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     health = snapshot_health(pr, now)
     checks = check_state(pr, observation)
@@ -600,7 +611,7 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
         return _base(pr, observation, "waiting", "required-check-queued",
                      detail="A required check has not reported yet.")
 
-    review = review_state(pr, comments, review_mode, policy_revision)
+    review = review_state(pr, comments, review_mode, policy_revision, base_contains)
     state = review["state"]
     assessment = review.get("assessment")
     if state == "assessed" and review.get("pass") and review.get("record") is None:
@@ -617,7 +628,8 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
     if state == "assessed":
         if review.get("evidence_pending"):
             info = evidence_pending(comments, pr,
-                                    claim=str((assessment or {}).get("claim")))
+                                    claim=str((assessment or {}).get("claim")),
+                                    base_contains=base_contains)
             if info is None:
                 # An assessment that cannot be re-bound to the exact snapshot
                 # is not evidence: use the existing bounded review, never a
@@ -699,8 +711,13 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                          dispatchable=True,
                          detail="The review passed and mandatory checks are green.",
                          evidence=[_comment_url(record or assessment)])
+        armed_snapshot = armed_record[1] if armed_record else None
+        compatible_armed = bool(
+            armed_snapshot and armed_snapshot[0] == head
+            and (armed_snapshot[1] == base
+                 or (base_contains and base_contains(armed_snapshot[1], base))))
         if (pr.get("mergeable_state") or "") in ("clean", "has_hooks") \
-                and armed_record and armed_record[1] == (head, base):
+                and compatible_armed:
             return _base(pr, observation, "clean-completion", "already-clean",
                          dispatchable=True,
                          detail="Review, policy and checks are all green on this exact snapshot.",
@@ -746,7 +763,7 @@ def _armed_record(comments, pr):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
-def _applicable_escalation(comments, pr, rows, owners, work):
+def _applicable_escalation(comments, pr, rows, owners, work, base_contains=None):
     """Newest trusted chain escalation, and whether it still covers this state.
 
     A newer owner input, a moved snapshot, a newer assessment or a different
@@ -761,7 +778,8 @@ def _applicable_escalation(comments, pr, rows, owners, work):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     marker_head, marker_base = match[1], match[2]
     signature, scope, reason = match[3], match[4], match[5]
-    if (head, base) != (marker_head, marker_base):
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
+    if marker_head != head or not compatible(marker_base, base):
         applies = False
     elif reason == "handoff":
         applies = bool(work and signature and signature == work["signature"]) \
@@ -1178,7 +1196,7 @@ def terminal_decision(classification, comments, p):
 
 
 def terminal_observation(observation, now=None, policy_revision="",
-                         review_mode=assessments.CONSUMER_POLICY):
+                         review_mode=assessments.CONSUMER_POLICY, base_contains=None):
     """Terminal decision for every open AI PR in one observation.
 
     Pure adapter for the slice-5 recovery pass: it classifies with the durable
@@ -1195,7 +1213,7 @@ def terminal_observation(observation, now=None, policy_revision="",
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
             pr, comments, observation, now, policy_revision=policy_revision,
-            review_mode=review_mode)
+            review_mode=review_mode, base_contains=base_contains)
         rows.append({"number": pr["number"], "class": classification["class"],
                      **terminal_decision(classification, comments, pr)})
     return rows
@@ -1283,7 +1301,8 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
 
 
 def dispatch_observation(observation, read_comments, write, dispatch, now=None,
-                         policy_revision="", review_mode=assessments.CONSUMER_POLICY):
+                         policy_revision="", review_mode=assessments.CONSUMER_POLICY,
+                         base_contains=None):
     """Classify and execute at most one bounded transition per fresh episode.
 
     The production-callable sweep entrypoint. ``read_comments(pr)`` and
@@ -1300,7 +1319,7 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
             pr, comments, observation, now, policy_revision=policy_revision,
-            review_mode=review_mode)
+            review_mode=review_mode, base_contains=base_contains)
         decision = episode_decision(classification, comments, pr, now)
         rows.append({"number": pr["number"], "class": classification["class"],
                      "action": decision["action"],
@@ -1338,7 +1357,8 @@ def ensure_episode(pr, decision, read_comments, write):
 
 
 def classify_with_ledger(pr, comments, observation, now=None, policy_revision="",
-                         work=None, review_mode=assessments.CONSUMER_POLICY):
+                         work=None, review_mode=assessments.CONSUMER_POLICY,
+                         base_contains=None):
     """Classify while feeding durable episode keys back as recorded state.
 
     An applicable escalation is absorbed only when its exact key is already
@@ -1349,11 +1369,12 @@ def classify_with_ledger(pr, comments, observation, now=None, policy_revision=""
     recorded = set(episode_ledger(comments or [], pr))
     return classify(pr, comments, observation, now,
                     policy_revision=policy_revision, work=work,
-                    review_mode=review_mode, recorded=recorded)
+                    review_mode=review_mode, recorded=recorded,
+                    base_contains=base_contains)
 
 
 def classify_observation(observation, now=None, policy_revision="", recorded=None,
-                         review_mode=assessments.CONSUMER_POLICY):
+                         review_mode=assessments.CONSUMER_POLICY, base_contains=None):
     """Classify every open AI PR in one collected observation.
 
     Pure adapter over ``watchdog.collect`` output. Without an explicit
@@ -1371,9 +1392,9 @@ def classify_observation(observation, now=None, policy_revision="", recorded=Non
         if recorded is None:
             rows.append(classify_with_ledger(
                 pr, comments, observation, now, policy_revision=policy_revision,
-                review_mode=review_mode))
+                review_mode=review_mode, base_contains=base_contains))
         else:
             rows.append(classify(pr, comments, observation, now,
                                  policy_revision=policy_revision, recorded=recorded,
-                                 review_mode=review_mode))
+                                 review_mode=review_mode, base_contains=base_contains))
     return rows

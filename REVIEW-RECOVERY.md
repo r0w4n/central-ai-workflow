@@ -261,7 +261,9 @@ mergeability and provenance checks. The trusted claim records
 native merge gate independently prohibits auto-merge while a declared
 manual criterion remains. Leave ai-no-merge in place for tasks that require
 manual merge regardless of checklist status. An authorised explicit review
-or revision can restart work; a changed head/base requires fresh evidence.
+or revision can restart work; a changed head requires fresh evidence, while a
+base advance only invalidates evidence when the reviewed base is no longer
+contained in the live base.
 Unmarked or unverified engineering criteria remain blocking, not manual.
 Old incomplete reviews are not retroactively promoted to passes.
 

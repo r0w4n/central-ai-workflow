@@ -430,6 +430,8 @@ jobs:
       pull-requests: write
       issues: read
       checks: read
+      # Exact-head required-context diagnostics when a merge is deferred.
+      statuses: read
     steps:
       - uses: actions/checkout@v7
         with:
