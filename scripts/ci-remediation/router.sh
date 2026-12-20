@@ -75,10 +75,12 @@ head_of_pr() {
 list_check_runs() {
   # One TSV row per check run of the head; fails loudly so an API
   # error can never be mistaken for "no pending" or "no failing"
-  # checks. Job needs 'checks: read' for this endpoint.
+  # checks. Job needs 'checks: read' for this endpoint. The output
+  # fields let the router distinguish a rate-limited infrastructure
+  # failure from a code failure that justifies remediation.
   local sha="$1"
   gh api --paginate "repos/${REPOSITORY}/commits/${sha}/check-runs?per_page=100" \
-    --jq '.check_runs[] | [.status, (.conclusion // ""), (.name // "")] | @tsv' || {
+    --jq '.check_runs[] | [.status, (.conclusion // ""), (.name // ""), (.id // ""), (.details_url // ""), ((.output.title // "") | gsub("[\\t\\r\\n]"; " ")), ((.output.summary // "") | gsub("[\\t\\r\\n]"; " "))] | @tsv' || {
     echo "::error::Could not list check runs for ${sha:0:12} (GET /repos/${REPOSITORY}/commits/<sha>/check-runs); the router needs 'checks: read'." >&2
     return 2
   }
@@ -142,6 +144,41 @@ dispatch_remediation() {
   echo "::notice::Dispatched ${event} remediation for PR #${pr_number} (trigger run ${REMEDIATION_RUN_ID:-n/a})."
 }
 
+redrive_rate_limited() {
+  # A failed required check caused by installation API exhaustion is an
+  # infrastructure failure: re-run its failed jobs (bounded by run attempt)
+  # instead of asking an AI worker to revise code that is not defective.
+  local rows="$1" run_ids run_id attempt redriven=0
+  run_ids="$(awk -F'\t' '{print $5}' <<<"${rows}" \
+    | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u)"
+  if [ -z "${run_ids}" ]; then
+    echo "::warning::Rate-limit check failures have no attributable workflow run; no code revision is requested." >&2
+    return 0
+  fi
+  for run_id in ${run_ids}; do
+    if ! attempt="$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}" --jq '.run_attempt')"; then
+      echo "::error::Could not read run ${run_id} before deciding whether to re-drive it." >&2
+      return 2
+    fi
+    if [[ ! "${attempt}" =~ ^[0-9]+$ ]]; then
+      echo "::error::Run ${run_id} reported an invalid attempt count; refusing an unbounded re-drive." >&2
+      return 2
+    fi
+    if [ "${attempt}" -ge "${RATE_LIMIT_REDRIVE_MAX_ATTEMPTS:-3}" ]; then
+      echo "::warning::Rate-limited run ${run_id} already has attempt ${attempt}; re-drive is exhausted and no code revision is requested." >&2
+      continue
+    fi
+    if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/rerun-failed-jobs" >/dev/null; then
+      echo "::error::Re-driving rate-limited run ${run_id} failed (POST /repos/${REPOSITORY}/actions/runs/${run_id}/rerun-failed-jobs); the router needs 'actions: write'." >&2
+      return 2
+    fi
+    echo "::notice::Re-driving rate-limited run ${run_id} (attempt ${attempt}); no code revision is requested."
+    redriven=1
+  done
+  [ "${redriven}" -eq 1 ] || echo "::notice::No rate-limited run was re-driven; no code revision is requested."
+  return 0
+}
+
 if [ "${EVENT_NAME}" = workflow_dispatch ]; then
   PR_NUMBER="${INPUT_PR_NUMBER}"
   [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be numeric"; exit 1; }
@@ -194,10 +231,18 @@ quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
 }
 
 CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
-FAILED_CHECKS="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print $3}' <<<"${CHECK_ROWS}" | sort -u)"
+FAILED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print}' <<<"${CHECK_ROWS}")"
+FAILED_CHECKS="$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)"
 FAILED_COUNT="$(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
 
 if [ "${FAILED_COUNT}" -gt 0 ]; then
+  RATE_LIMITED_ROWS="$(awk -F'\t' 'tolower($6 " " $7) ~ /rate limit|secondary rate|abuse detection/ {print}' <<<"${FAILED_ROWS}")"
+  if [ -n "${RATE_LIMITED_ROWS}" ] && \
+      [ "$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)" = "$(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u)" ]; then
+    echo "::notice::Failing checks on ${HEAD_SHA:0:12} are rate-limit infrastructure failures: $(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
+    redrive_rate_limited "${RATE_LIMITED_ROWS}" || exit $?
+    exit 0
+  fi
   echo "::notice::Failing checks on ${HEAD_SHA:0:12}: $(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | paste -sd', ' -); dispatching remediation."
   dispatch_remediation "${PR_NUMBER}" checks-failed
   exit 0

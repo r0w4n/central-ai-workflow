@@ -309,12 +309,17 @@ def event_subscribed(config, event):
 def self_generated(event, actor, labels, automation_actor):
     """Prevent the intelligence agent from re-triggering itself.
 
-    An event caused by the automation identity, or carrying the provenance
-    label this capability writes, is never an input to a new assessment.
+    This capability creates backlog issues, so an issue event caused by the
+    automation identity, or carrying the provenance label it writes, is never
+    an input to a new assessment. Other event kinds are not suppressed merely
+    because automation produced them: a diagnostic dispatch or a workflow
+    completion from a bot can be a legitimate wake-up.
     """
-    if (actor or "").lower() == (automation_actor or "").lower():
+    if PROVENANCE_LABEL in (labels or []):
         return True
-    return PROVENANCE_LABEL in (labels or [])
+    if event.get("event") != "issues":
+        return False
+    return (actor or "").lower() == (automation_actor or "").lower()
 
 
 def run_state(state, key, now, max_attempts=MAX_ATTEMPTS):
@@ -563,8 +568,7 @@ def parse_state_issue(body, project):
             f"State issue belongs to project {match[1]}, not {project}")
     document = "\n".join(lines[1:]).strip()
     start = document.find("{")
-    if start < 0:
-        return {"schema": SCHEMA, "runs": []}
+    require(start >= 0, "State issue is missing its state document")
     try:
         state, _ = json.JSONDecoder().raw_decode(document[start:])
     except json.JSONDecodeError as exc:

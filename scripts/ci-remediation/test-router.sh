@@ -42,10 +42,12 @@ PR48_MOVED="$(jq -c --arg s "$NEW_SHA" '.head.sha = $s' <<<"$PR48")"
 CHECKS_FAILED='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":"https://example.invalid/1"},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_GREEN='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"success","details_url":""},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_PENDING='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":""},{"id":2,"name":"Performance regression checks","status":"in_progress","conclusion":null,"details_url":""}]}'
+CHECKS_RATE_LIMITED='{"total_count":1,"check_runs":[{"id":9,"name":"CodeQL static security analysis","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/777/job/9","output":{"title":"API rate limit exceeded","summary":"API rate limit exceeded for installation"}}]}'
 DISPATCH_BODY_FILE="$tmp/dispatch-body.json"
+RERUN_LOG="$tmp/rerun-calls.log"
 CALL_LOG="$tmp/gh-calls.log"
 GREEN_OUTPUT="$tmp/green-output"
-export DISPATCH_BODY_FILE CALL_LOG
+export DISPATCH_BODY_FILE CALL_LOG RERUN_LOG
 
 # --- gh stub --------------------------------------------------------------------
 # Emulates 'gh api [--paginate] <url> -f k=v ... --jq <expr>' by applying the
@@ -71,6 +73,12 @@ respond() { # $1 = response text, $2 = jq expr (may be empty)
 case "$*" in
   *"actions/workflows/opencode-ai-task.yml/dispatches"*)
     cat >"$DISPATCH_BODY_FILE"
+    ;;
+  *"actions/runs/"*"/rerun-failed-jobs"*)
+    printf '%s\n' "$*" >>"$RERUN_LOG"
+    ;;
+  *"actions/runs/"*)
+    respond "${ROUTER_RUN_FIXTURE}" "${jq_expr:-}"
     ;;
   *"check-runs"*)
     if [ "${ROUTER_CHECKS_FIXTURE}" = "FAIL" ]; then
@@ -143,6 +151,60 @@ check "the triggering run id is forwarded through remediation_run_id" \
 check "the dispatch is not a dry run" "[ \"\$(jq -r '.inputs.dry_run' '$DISPATCH_BODY_FILE')\" = false ]"
 check "a failed check cannot queue green episode closure" "[ ! -s '$GREEN_OUTPUT' ]"
 check "no PR comment is posted" "! grep -q 'issues/48/comments' '$CALL_LOG'"
+
+# --- 1b. A rate-limit check failure is re-driven, never revised -----------------
+make_stub "[${PR48}]" "$PR48" "$CHECKS_RATE_LIMITED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":1}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" \
+  TRIGGER_RUN_ID=46150276705 \
+  REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a rate-limited required check re-runs the failed jobs" \
+  "grep -q 'actions/runs/777/rerun-failed-jobs' '$RERUN_LOG'"
+check "the re-drive is reported as infrastructure work" \
+  "grep -q 'rate-limit infrastructure failures' <<<\"\$OUT\""
+check "a rate-limited check requests no code revision" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko "a rate-limited check dispatches no remediation"
+
+# After the budget resets, a later event for the same run re-drives it again,
+# still bounded by the attempt limit and still without a code revision.
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":2}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" \
+  TRIGGER_RUN_ID=46150276705 \
+  REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a later event after the first re-drive re-runs the failed jobs again" \
+  "grep -q 'actions/runs/777/rerun-failed-jobs' '$RERUN_LOG'"
+check "the second bounded re-drive still requests no code revision" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":3}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" \
+  TRIGGER_RUN_ID=46150276705 \
+  REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an exhausted re-drive is reported instead of looping" \
+  "grep -q 're-drive is exhausted' <<<\"\$OUT\""
+check "an exhausted re-drive still requests no code revision" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+check "an exhausted re-drive re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
+unset ROUTER_RUN_FIXTURE
 
 # --- 2. Green checks close the episode ------------------------------------------
 make_stub "[${PR48}]" "$PR48" "$CHECKS_GREEN"
