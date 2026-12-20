@@ -21,7 +21,8 @@ an authorised automatic handover.
 ## Arming
 
 Arming requires a ready (non-draft), open, same-repository AI App PR whose
-exact head and base match the reviewed snapshot, whose AI-policy check passed,
+exact head matches the reviewed snapshot and whose reviewed base is still
+contained in the live base, whose AI-policy check passed,
 whose trusted review claim is current, which has no owner hold on the PR or
 linked issue, no owner-declared manual acceptance, and which has no outstanding
 `CHANGES_REQUESTED` human review. The GraphQL mutation is:
@@ -33,7 +34,8 @@ enablePullRequestAutoMerge(input:{
 ```
 
 `expectedHeadOid` is the reviewed head. The result is re-read and must show a
-`SQUASH` request on the same head and base. An armed snapshot is recorded in a
+`SQUASH` request on the same head and a live base that still contains the
+reviewed base. An armed snapshot is recorded in a
 trusted PR comment so later reconciliation can compare against what was
 actually authorised.
 
@@ -46,8 +48,8 @@ because the pull request is clean, the trusted gate may perform one immediate
 squash merge. It reserves the attempt first, then re-reads and re-verifies
 every condition once more immediately before the single merge call:
 
-- the exact head and base still match the reviewed handover snapshot, and the
-  live head is unchanged;
+- the exact head still matches the reviewed handover snapshot, the reviewed
+  base is still contained in the live base, and the live head is unchanged;
 - GitHub reports the pull request mergeable and clean;
 - `central-ai/ai-policy` is `success` on that exact head (a pending policy
   never completes; it keeps the native-arming path);
@@ -76,6 +78,53 @@ for each open PR; an unreadable PR is disarmed rather than assumed eligible.
 An armed request without a durable trusted record is disarmed as `unrecorded`
 instead of being guessed from live state. A merged PR is terminal and is left
 for closure verification.
+
+A pending policy is a wait, not an invalidation, but it must not wait forever.
+Before the two-hour pending timeout disarms or escalates, the armer
+re-evaluates the exact head through the one policy publisher. A valid frozen
+claim, review, assessment and base containment republish the required context
+as success without a new review. Recovery writes only success, so a changed
+head, changed requirements, owner veto, hold or invalid assessment cannot be
+converted into a pass. Two durable attempt records at least 30 minutes apart
+bound the work; a restart or duplicate event cannot reset them. Recovery
+respects the existing `AI_POLICY_SHADOW`/`publish_ai_policy_shadow` guard, so
+a caller that has not enabled policy publication keeps the previous wait and
+escalation behaviour. The timeout
+receipt is operational: once the exact-head context succeeds, the armer,
+required policy and recovery driver no longer treat it as an absorbing block.
+
+## Veto representations and convergence limits
+
+Every gate (armer, required AI policy, final handover and merge eligibility)
+re-reads the same live hold and review state:
+
+- an `ai-no-merge` label on the pull request or its linked issue;
+- an owner draft conversion (owner draft hold); the bot never marks the pull
+  request ready over it;
+- a native GitHub `CHANGES_REQUESTED` review from a human user whose latest
+  review state is still a change request (a later approval or dismissal by the
+  same reviewer replaces it);
+- owner-declared manual acceptance, which disables automatic merge;
+- owner feedback or an authorised requirement amendment on the pull request or
+  linked issue, which invalidates the dependent review evidence (fail closed).
+  It is not an approval or a merge command;
+- a newer independent review claim, including a `changes_required` verdict, or
+  a newer non-passing handover status.
+
+Arbitrary comment prose is never treated as a trusted approval or merge
+command. A supported hold is a label, draft state or native review verdict;
+discussion feedback can only revoke evidence. Fresh independent review
+evidence restores eligibility only after the hold is genuinely resolved.
+
+Arming is not atomic with the reads that authorise it. The GraphQL
+`enablePullRequestAutoMerge` call pins the expected head, but GitHub offers no
+mutation that also compares review, label or discussion state. The armer
+therefore revalidates before the mutation and again immediately after it,
+disarms and declines when a veto appeared in between, and authoritative
+reconciliation repairs a missed event. A veto that lands after the final read
+can still race the native merge; GitHub's own branch protection remains the
+atomic enforcement for required checks and formal review decisions. No
+cross-API atomicity is claimed.
 
 ## Issue closure
 

@@ -784,6 +784,8 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(output.read_text(), "prs=[42]\nmerge_prs=[]\n")
             ready_claim = {"id": 8, "issue_url": status["issue_url"],
                            "user": status["user"],
+                           "created_at": "2026-12-06T09:06:00Z",
+                           "updated_at": "2026-12-06T09:06:00Z",
                            "body": f"<!-- central-ai-advisory-review comment=7 -->\n### Independent AI review: pass\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n```text\nCoverage: 1 file\n```\n<!-- central-ai-review-ready head={HEAD} base={BASE} round=1 digest={'d'*64} merge=1 -->"}
             output.write_text("")
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \

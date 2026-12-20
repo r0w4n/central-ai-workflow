@@ -33,7 +33,7 @@ ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
 def eligible(**changes):
     state = {"id": "PR_node", "state": "open", "merged": False,
              "draft": False, "head": HEAD, "expected_head": HEAD,
-             "base": BASE, "expected_base": BASE, "base_ref": "main",
+             "base": BASE, "expected_base": BASE, "base_current": True, "base_ref": "main",
              "approved_base": "main", "policy": "success", "claim_current": True,
              "hold": False, "owner_draft_hold": False, "manual_acceptance": False,
              "review_decision": "APPROVED", "trusted_author": True, "claim": "51"}
@@ -170,8 +170,12 @@ class ArmerTests(unittest.TestCase):
     def test_expected_head_and_base_mismatch_refuse_to_arm(self):
         self.assertEqual(auto_merge.arm_decision(eligible(expected_head=OTHER)),
                          (False, "head-mismatch"))
-        self.assertEqual(auto_merge.arm_decision(eligible(expected_base=OTHER)),
+        self.assertEqual(auto_merge.arm_decision(eligible(base_current=False)),
                          (False, "base-mismatch"))
+        # An additive base advance is represented by a contained reviewed base,
+        # not by exact equality.
+        self.assertEqual(auto_merge.arm_decision(
+            eligible(expected_base=OTHER, base_current=True)), (True, "eligible"))
         with patch.object(auto_merge.review, "pr", return_value=PR), \
                 patch.object(auto_merge, "snapshot", return_value=eligible(expected_head=OTHER)), \
                 patch.object(auto_merge, "app_api") as api:
@@ -213,6 +217,39 @@ class ArmerTests(unittest.TestCase):
                 auto_merge.arm(HEAD, BASE)
             # The durable record exists even though confirmation failed.
             record.assert_called_once()
+
+
+class ArmReceiptTests(unittest.TestCase):
+    """A durable arm receipt is written once per authoritative arm state."""
+
+    def setUp(self):
+        self.env = patch.dict(os.environ, ENV)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_unchanged_state_writes_one_receipt_and_a_new_claim_writes_one_more(self):
+        comments = []
+
+        def post(endpoint, *args):
+            body = next(arg[5:] for arg in args if arg.startswith("body="))
+            comments.append({"id": len(comments) + 1, "body": body,
+                             "user": {"login": "github-actions[bot]", "type": "Bot"},
+                             "issue_url": f"https://api.github.com/repos/{REPO}/issues/42"})
+            return b"{}"
+
+        state = {**eligible(), "number": 42, "claim": "51"}
+        with patch.object(auto_merge.review, "pr", return_value=PR), \
+                patch.object(auto_merge.review, "pages",
+                             side_effect=lambda endpoint: [list(comments)]), \
+                patch.object(auto_merge.review, "gh", side_effect=post) as gh:
+            for _ in range(3):
+                auto_merge.record_arm(state)
+            self.assertEqual(gh.call_count, 1)
+            # A genuinely new review claim is a new obligation, recorded once.
+            auto_merge.record_arm({**state, "claim": "52"})
+            auto_merge.record_arm({**state, "claim": "52"})
+            self.assertEqual(gh.call_count, 2)
+            self.assertEqual(comments[-1]["body"].splitlines()[0].count("claim=52"), 1)
 
 
 class CompletionTests(unittest.TestCase):

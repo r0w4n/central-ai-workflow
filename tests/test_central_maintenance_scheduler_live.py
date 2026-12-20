@@ -128,6 +128,21 @@ def claim_comment(issue, created=NOW - timedelta(hours=1), claim_id=None):
             "body": scheduler.admission.render(payload)}
 
 
+class FailFirstDispatchRunner(FakeRunner):
+    """Fail the first workflow dispatch, then behave normally."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failed = False
+
+    def __call__(self, args, input_text=None):
+        if args[0] == "workflow" and not self.failed:
+            self.failed = True
+            self.calls.append((list(args), input_text))
+            raise RuntimeError("HTTP 403: rate limit exceeded")
+        return super().__call__(args, input_text)
+
+
 class Scheduler(unittest.TestCase):
     def test_collect_maps_branches_prs_claims_and_attempts(self):
         runner = FakeRunner([node(1), node(2)], branches=[{"name": "ai/issue-1"}],
@@ -152,6 +167,124 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertEqual(len(dispatches), 1)
         self.assertIn("admission_comment_id=555", dispatches[0])
+
+    def test_owner_p0_is_selected_before_an_older_ai_task_p1_obligation(self):
+        old = node(10, "[P1] old obligation")
+        old["createdAt"] = "2026-11-01T00:00:00Z"
+        runner = FakeRunner([old, node(11, "[P0] owner urgent", labels=())])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [11])
+
+    def test_one_sweep_fills_all_free_slots_and_a_repeat_sweep_is_a_noop(self):
+        issues = [node(1, "[P0] first", labels=()),
+                  node(2, "[P0] second", labels=()),
+                  node(3, "[P0] third", labels=())]
+        runner = FakeRunner(issues)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner, max_concurrent_admissions=2)
+        self.assertEqual(decision["selected"], [1, 2])
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(sum(args[0] == "workflow" for args, _ in runner.calls), 2)
+
+        admitted = [node(number, "[P0] admitted", labels=("ai-task",))
+                    for number in (1, 2, 3)]
+        claims = {number: [claim_comment(admitted[number - 1], claim_id=900 + number)]
+                  for number in (1, 2)}
+        claims[3] = []
+        live = [{"id": 5000 + number,
+                 "display_title": f"AI task issue #{number} claim {900 + number}",
+                 "status": "in_progress", "created_at": "2026-12-14T11:01:00Z"}
+                for number in (1, 2)]
+        second = FakeRunner(admitted, comments=claims, task_runs=live)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
+                                 runner=second, max_concurrent_admissions=2)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["active_admissions"], 2)
+        self.assertFalse(any(
+            args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
+            for args, _ in second.calls))
+
+    def test_failed_admission_does_not_abandon_the_remaining_free_slots(self):
+        urgent = node(7, "[P0] urgent")
+        urgent["createdAt"] = "2026-11-01T00:00:00Z"
+        later = node(3, "[P0] later")
+        runner = FailFirstDispatchRunner([urgent, later])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner, max_concurrent_admissions=2)
+        # Priority order, not issue-number order: #7 precedes #3.
+        self.assertEqual(decision["selected"], [7, 3])
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 2)
+        self.assertIn("issue_number=7", dispatches[0])
+        self.assertIn("issue_number=3", dispatches[1])
+        self.assertEqual([entry["number"] for entry in decision["admission_errors"]],
+                         [7])
+        states_by_number = {item["number"]: item["state"]
+                            for item in decision["items"]}
+        self.assertEqual(states_by_number[7], "admission-failed")
+        self.assertEqual(states_by_number[3], "selected")
+
+    def test_dead_dispatch_releases_its_slot_and_refills_it_in_the_same_sweep(self):
+        dead = node(1, "[P1] dead obligation")
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "cancelled",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([dead, node(2, "[P0] first"), node(3, "[P0] second")],
+                            comments={1: [claim_comment(dead)]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner, max_concurrent_admissions=2)
+        self.assertEqual(decision["active_admissions"], 0)
+        self.assertEqual(decision["selected"], [2, 3])
+        self.assertEqual(sum(args[0] == "workflow" for args, _ in runner.calls), 2)
+
+    def test_stale_branch_escalates_once_and_is_never_retried_silently(self):
+        stale = node(1, "[P1] stale obligation")
+        claim = claim_comment(stale)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "failure",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([stale], branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "exhausted")
+        receipt_body = [json.loads(body)["body"] for args, body in runner.calls
+                        if args[:3] == ["api", "--method", "POST"]][0]
+        self.assertIn("central-ai-admission-released claim=901", receipt_body)
+        self.assertIn("Owner attention required", receipt_body)
+        self.assertIn("AI branch remains without an open PR", receipt_body)
+
+        second = FakeRunner([stale], branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim, {**claim, "id": 1111,
+                                                  "body": receipt_body}]},
+                            task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
+                                 runner=second)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "exhausted")
+        self.assertFalse(any(
+            args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
+            for args, _ in second.calls))
+
+    def test_all_slot_selection_preserves_holds_dependencies_and_the_cap(self):
+        runner = FakeRunner([
+            node(1, "[P0] held", assignees=("r0w4n",)),
+            node(2, "[P0] blocked", blocked=[(10, "OPEN")]),
+            node(3, "[P0] eligible"),
+            node(4, "[P0] second"),
+            node(5, "[P0] beyond cap"),
+        ])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner,
+                                 max_concurrent_admissions=2)
+        self.assertEqual(decision["selected"], [3, 4])
+        states_by_number = {item["number"]: item["state"]
+                            for item in decision["items"]}
+        self.assertEqual(states_by_number[1], "assigned")
+        self.assertEqual(states_by_number[2], "blocked")
+        self.assertEqual(states_by_number[5], "wip")
 
     def test_recovery_dispatches_at_the_executed_known_good_ref(self):
         runner = FakeRunner([node(1)])

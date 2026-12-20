@@ -99,12 +99,20 @@ carries the fingerprint, origin PR, reviewed head and Central policy for
 traceability. Identity uses the repository and sorted exact paths, not title,
 severity, impact, evidence or run-specific prose. This deliberately groups
 out-of-scope obligations covering the same paths; different affected path sets
-stay separate. A direct paginated open-issue read recognises both new and
-legacy trusted markers, avoiding the search index's visibility delay.
+stay separate. A direct paginated inventory read over open **and closed**
+issues recognises both new and legacy trusted markers, avoiding the search
+index's visibility delay: a closed follow-up remains the durable record of its
+obligation instead of causing a second issue, and a record published under an
+older fingerprint formula is recognised by its exact rendered path set.
 A repository-wide publication job queue serialises issue lookup and creation
 across PRs. The existing issue remains the owner-triage location. Without
 the credential, or on API failure, the PR record states the exact non-creation
 reason and a later review retries. Owner triage decides any follow-up work.
+A duplicate delivery or rerun of the publication job is a no-op once the
+immutable claim carries the final verdict for its exact snapshot: it never
+reposts an assessment or finding record and never overwrites the verdict.
+Only an in-progress or failed claim is retried, and a genuinely new review
+always has a new claim.
 
 Coding agents (implementation, revision and remediation) may include the same
 block with the `central-ai-agent-out-of-scope` marker in their summary. Trusted
@@ -118,6 +126,8 @@ as a warning and never blocks delivery; it is untrusted data, not instructions.
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding.
 
 Each trusted acceptance record carries a stable `AC-` identity per criterion and a stable `F-` identity per finding. The identity is first derived from the attributed source and exact requirement text (or finding path and impact). A later review that faithfully clarifies wording, splits a criterion or refines a finding claims the prior identity with `prior_id` instead of silently minting a new one. Every prior identity must be accounted for exactly once: retained by exact text, claimed by `prior_id`, or, for findings, explicitly resolved with `Finding resolved: F-...` and evidence. A changed criterion text requires a `Criterion updated:` reason; a changed status or finding severity requires `Assessment changed:`. The trusted validator rejects missing, duplicate or unsupported claims and names the affected IDs. The reviewer's bounded repair pass runs the same transition preview before publication, so it can correct an omission rather than repeat it; publication still revalidates the authoritative history and rejects a history that changed during review. Records remain readable across the v1 (content-derived only) and v2 (stable identity plus derived identity) formats. The automatic revision handoff carries prior-attempt rows as context only: every canonical prior status is preserved (a previously met criterion may regress to unmet), but each historical row must map by validated identity to a current actionable requirement, so history never authorises work or overrides a current manual or owner decision.
+
+Recovery reads a claim's verdict only from its trusted prefix: the verdict heading and the reviewed commit line published by trusted orchestration. Model-authored text inside the rendered evidence block can never close a review episode, suppress failure recovery or satisfy a passing-state check.
 
 
 ## Schema repair and diagnostic evidence
@@ -146,11 +156,11 @@ retain it beyond the investigation.
 
 ## Optional automatic squash merge
 
-Only the latest successful bounded review can supply a candidate. The separate gate validates the final bot-authored review request and published pass comment, the claimed issue contract and current owner PR feedback digest, authorised same-repository AI App provenance, exact head and base, and all configured required checks on that head. Legacy PRs without a claim retain live issue invalidation. A later owner review command or independent review claim supersedes the candidate even if the head is unchanged. The current direct gate rejects drafts, the `ai-no-merge` hold label on either the pull request or its original issue (checked live at both merge validations), outstanding human change requests, non-clean/unknown merge state and reruns. No agent receives the merge credential.
+Only the latest successful bounded review can supply a candidate. The separate gate validates the final bot-authored review request and published pass comment, the claimed issue contract and current owner PR feedback digest, authorised same-repository AI App provenance, exact head, a reviewed base still contained in the live base, and all configured required checks on that head. Legacy PRs without a claim retain live issue invalidation. A later owner review command or independent review claim supersedes the candidate even if the head is unchanged. The current direct gate rejects drafts, the `ai-no-merge` hold label on either the pull request or its original issue (checked live at both merge validations), outstanding human change requests, non-clean/unknown merge state and reruns. No agent receives the merge credential.
 
-Before opting in, configure native branch protection/rulesets to require all of the caller's mandatory checks with **Require branches to be up to date before merging** enabled. The publication App must not have a protection bypass. The gate independently checks native strict protection and the App's GitHub-reported ability to bypass rules. It requires the reviewed base to be an ancestor of the reviewed head and still be the current branch tip. Native GitHub squash merge uses the exact reviewed head SHA and still enforces repository rules. No direct push to the protected branch, no fake approving reviews, no admin merge, no retry on refusal. Using the scoped App token rather than the default Actions token permits ordinary push-triggered deployment workflows.
+Before opting in, configure native branch protection/rulesets to require all of the caller's mandatory checks. Under the owner-approved loose-check decision (#356/#366) strict freshness may be off; otherwise **Require branches to be up to date before merging** stays enabled. The publication App must not have a protection bypass. The gate independently checks native strict protection and the App's GitHub-reported ability to bypass rules. It requires the reviewed base to be an ancestor of the reviewed head and, if the base has advanced, still contained in the live base. Native GitHub squash merge uses the exact reviewed head SHA and still enforces repository rules. No direct push to the protected branch, no fake approving reviews, no admin merge, no retry on refusal. Using the scoped App token rather than the default Actions token permits ordinary push-triggered deployment workflows.
 
-GitHub's native merge API atomically guards the head, not the base or discussion. The gate re-reads these, human vetoes, and native protection immediately before merging, serialises automation merges per target branch with GitHub's bounded pending queue, and requires strict native checks to protect against a concurrent base update. It cannot atomically guard human comment/label changes in that final API interval. A newer base requires fresh CI and independent review on an updated branch; this version does not automatically rebase, bypass or silently adopt it. GitHub's queue allows up to 100 pending merges; a larger burst can cancel additional jobs and requires manual recovery. API permission/protection failures stop and report for manual review. Verify actual repository protection and App compatibility before enabling; no settings are modified by this workflow.
+GitHub's native merge API atomically guards the head, not the base or discussion. The gate re-reads these, human vetoes, and native protection immediately before merging, serialises automation merges per target branch with GitHub's bounded pending queue, and relies on either native strict checks or its own ancestry revalidation to protect against a concurrent base update. It cannot atomically guard human comment/label changes in that final API interval. A newer base is accepted only while the reviewed base remains contained in it and native mergeability is clean; a diverged base or a conflict uses the existing bounded branch-update and fresh-review path rather than a continuous resync. GitHub's queue allows up to 100 pending merges; a larger burst can cancel additional jobs and requires manual recovery. API permission/protection failures stop and report for manual review. Verify actual repository protection and App compatibility before enabling; no settings are modified by this workflow.
 
 ## Issue closure and rollout
 

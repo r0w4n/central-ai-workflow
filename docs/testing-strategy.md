@@ -9,7 +9,7 @@ reliability programme.
 
 | Check | Workflow | Merge-gating | What it proves | Disposition |
 | --- | --- | --- | --- | --- |
-| `review-policy` | `adversarial-review-tests.yml` | **Required** by the central ruleset | 182 Python contract/regression tests plus the feedback-classifier smoke checks | Retain |
+| `review-policy` | `adversarial-review-tests.yml` | **Required** by the central ruleset | The Python contract/regression suite plus the feedback-classifier smoke checks | Retain |
 | `OpenCode AI task security regression tests` | `opencode-ai-task-tests.yml` | **Required** by the central ruleset | Pinned actionlint with documented exclusions, queue-policy validation, shell syntax and 35 shell regression suites on Ubuntu | Retain |
 
 Both required checks are consumer-neutral: they run only central code and
@@ -19,7 +19,7 @@ The four shell suites that fail on a macOS developer host (`test-checkpoint`,
 on Linux tools or sandbox setup (`flock`, `timeout`, `bwrap`) and pass on the
 Ubuntu runner; they are host limitations, not flakes.
 
-## Python suite (19 files)
+## Python suite (50 files)
 
 | File | Contract covered | Disposition |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_adversarial_review_stream.py` | Reviewer event-stream parsing and failure handling | Retain |
 | `test_assessments.py` | Acceptance history, frozen requirements, exact/base-only reuse, no-progress | Retain |
 | `test_branch_lifecycle.py` | Branch sync, draft/ready, handover, conflict reservation, token scoping | Retain |
+| `test_loose_base_semantics.py` | One loose-base snapshot contract across review, handover, policy, arming, status and recovery: additive advance, divergence, dirty conflict, policy-version advance, racing base changes and one bounded refresh | Retain |
 | `test_delivery_observability.py` | Metric parsing, missing data, per-model review validity | Retain |
 | `test_issue_contract.py` | Claim-time issue freezing and downstream binding | Retain |
 | `test_native_status.py` | Advisory engineering/delivery statuses, never GitHub merge readiness | Retain |

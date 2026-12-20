@@ -17,7 +17,7 @@ state for the same AI pull requests and issues.
 
 | Caller | Cron | Obligations scanned | Actions | Native events already wired | Overlap |
 | --- | --- | --- | --- | --- | --- |
-| `central-ai-scheduler.yml` | `*/15` | `issue` rows: open `ai-task` issues, dependencies, assignees, AI branches/PRs, admission claims | Select and prioritise, apply `ai-task`, post one admission claim, dispatch `central-ai-task.yml` | `workflow_run` (task, review), `push` main, `issues`, `workflow_dispatch` | Same issues and AI PRs as the audit and recovery |
+| `central-ai-scheduler.yml` | `*/15` | `issue` rows: open `ai-task` issues, dependencies, assignees, AI branches/PRs, admission claims | Select and prioritise, apply `ai-task`, post an admission claim and dispatch `central-ai-task.yml` for each selected issue up to the free slots | `workflow_run` (task, review), `push` main, `issues`, `workflow_dispatch` | Same issues and AI PRs as the audit and recovery |
 | `central-ai-branch-sync.yml` | hourly `:17` | `pr` rows: base behind, conflicts | Update branch (continuous updates off since #366), record a conflict, dispatch remediation | `push` main, `workflow_run` (task, review, consumer CI) | Same PRs as reconciliation and the audit |
 | `central-ai-reconciliation.yml` | hourly `:07` | `command`, `pr`, `ci`, `arm` rows | Route reviews, publish statuses, retry handover, arm native auto-merge, close episodes | `workflow_run` (consumer CI, task), `push` main, `workflow_call` | Same PRs as sync and the audit |
 | `central-ai-liveness.yml` | `*/30` | All six obligation kinds plus heartbeat | Read-only audit and artifact | `push` main, `workflow_run` (task, review) | Scans everything |
@@ -95,7 +95,7 @@ concurrency group.
 
 | Obligation or duty | Before owner | After owner (job in the sweep) |
 | --- | --- | --- |
-| `issue`: admission and one bounded dispatch | scheduler caller | `scheduler` |
+| `issue`: admission and bounded dispatch up to the free slots | scheduler caller | `scheduler` |
 | `pr`: base synchronisation and conflict handoff | branch-sync caller | `synchronize` |
 | `command`, `pr`, `ci`, `arm`: review, statuses, handover, arming | reconciliation caller | `reconcile` |
 | All obligations (including `implementation`): the single read-only view | liveness audit | `obligations` |

@@ -186,7 +186,7 @@ def record_verification_obligation(p, comments, work=None):
     identity: a repeated sweep adds nothing, and a concurrent duplicate is
     harmless because it writes the identical marker.
     """
-    info = policy.verification_state(comments, p)
+    info = policy.verification_state(comments, p, review.base_contains)
     if info is None:
         return None
     if not policy.obligation_recorded(comments, p, info["obligation"]):
@@ -297,14 +297,14 @@ def scan(wait_for_checks=False, cache=None):
             work = work_identity(issue, comments, endpoint, p, sha, cache)
             action, attempt = ("active", 0) if active_workers else decide(
                 p, comments, runs, datetime.now(timezone.utc), observed, work,
-                os.environ["CENTRAL_SHA"])
+                os.environ["CENTRAL_SHA"], review.base_contains)
             if action in ("active", "grace"):
                 print(f"PR #{n}: {action}")
                 pending = True
                 continue
             if action in ("abandoned-handoff", "exhausted"):
                 print(f"PR #{n}: {action}")
-                state = policy.budget(comments, p, work)
+                state = policy.budget(comments, p, work, review.base_contains)
                 reason = ("handoff" if action == "abandoned-handoff"
                           else policy.exhaustion_reason(state))
                 body = policy.escalation(sha, base_sha, work, state, reason,
@@ -313,7 +313,7 @@ def scan(wait_for_checks=False, cache=None):
                 if latest != comments:
                     pending = True
                     continue
-                if review.same_snapshot(review.pr(), sha, base_sha):
+                if review.snapshot_valid(review.pr(), sha, base_sha):
                     review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f", "body=" + body)
                     report_delivery(p, "blocked",
                                     f"independent review recovery escalated ({reason})",
@@ -336,7 +336,7 @@ def scan(wait_for_checks=False, cache=None):
                 # The bounded wait (or receipt allowance) is spent with no trusted
                 # evidence. Report the concrete missing capability once; never
                 # claim the reviewer crashed and never dispatch another review.
-                info = policy.verification_state(comments, p)
+                info = policy.verification_state(comments, p, review.base_contains)
                 reason = (policy.verification_blocked(comments, p, info,
                                                      datetime.now(timezone.utc))
                           if info is not None else None)
@@ -370,7 +370,7 @@ def scan(wait_for_checks=False, cache=None):
                 pending = pending or wait_for_checks
                 continue
             print(f"PR #{n}: dispatch")
-            if not review.same_snapshot(review.pr(), sha, base_sha):
+            if not review.snapshot_valid(review.pr(), sha, base_sha):
                 continue
             pending = True
             # The caller serialises all reservation scans across event kinds.

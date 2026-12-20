@@ -50,9 +50,10 @@ owner attention. Initial implementation and manual revision policy are unchanged
 
 ### Declarative QA registration extension
 
-A remediation may need to register a test that the task itself added in a
-consumer QA manifest. This is not a blanket exception for protected or unrelated
-paths. A consumer may declare exact manifest paths with the
+A remediation may need to register a test that the task itself added, or to
+correct an existing registration that no longer matches the consumer's QA tree,
+in a consumer QA manifest. This is not a blanket exception for protected or
+unrelated paths. A consumer may declare exact manifest paths with the
 `qa_registration_paths` caller input (JSON list of exact repository-relative
 paths, default empty). Each declared manifest must be a declarative JSON
 document:
@@ -63,16 +64,35 @@ document:
 
 Central reads the manifest from the exact Git objects at the start of
 remediation and at the candidate, never from the working tree and never by
-executing consumer code. Existing entries must be preserved in order; only
-appended entries are permitted. Every added entry must be an existing file in
-the exact candidate tree and a path the task already changed or was authorised
-to change. Removals, reordering, metadata changes, malformed documents,
-unassociated tests, and mixed registration-plus-weakening edits are rejected.
-The manifest path is removed from the out-of-scope set only after that
-validation; every other out-of-scope path remains blocked. A consumer whose QA
-manifest is executable JavaScript must expose an equivalent declarative
-manifest or obtain owner follow-up; migrating a specific consumer is separate
-work.
+executing consumer code. The before/after comparison authorises a correction
+only when it preserves runnable coverage:
+
+- a registered entry that is still a regular file in the candidate may not be
+  removed, and retained entries keep their relative order;
+- an entry whose file no longer exists in the candidate is stale and may be
+  corrected or replaced, but the number of registrations may not decrease, so
+  a stale entry is replaced rather than merely dropped;
+- every added entry must be a regular file in the exact candidate tree and a
+  path the task already changed or was authorised to change.
+
+Metadata changes, malformed documents, unassociated tests, and mixed
+registration-plus-weakening edits are rejected. Every changed declared manifest
+is validated, even when the original implementation already touched it. A
+registered test that was runnable at the pull-request snapshot, or at the
+target during conflict reconstruction, may not stay registered after its file
+disappears: the manifest must be corrected with a validated replacement, even
+when the manifest itself is unchanged. A
+conflict reconstruction is additionally compared with the pull-request
+snapshot: a registration for a test that is still a regular file in the
+candidate may not disappear merely because the reconstructed branch is based on
+the target, and a registration the pull request introduced relative to its
+branch point must survive or be replaced by an entry new to both the pull
+request and the target. Registrations that pre-dated the pull request remain
+owned by the target and may be removed there. The
+manifest path is removed from the out-of-scope set only after that validation;
+every other out-of-scope path remains blocked. A consumer whose QA manifest is
+executable JavaScript must expose an equivalent declarative manifest or obtain
+owner follow-up; migrating a specific consumer is separate work.
 
 ## One authoritative agent loop per pull request
 

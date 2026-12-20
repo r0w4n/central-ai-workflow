@@ -153,16 +153,43 @@ def native_strict_checks(native, required):
                 "Native strict up-to-date protection does not cover all configured checks")
 
 
+def policy_context_detail(sha, current_base=None):
+    """Name the exact required-context state instead of aggregate mergeability."""
+    prefix = "GitHub mergeability is not clean"
+    where = f"head {sha}" + (f" (current base {current_base})" if current_base else "")
+    try:
+        context = policy_status.context_state(sha)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        return (prefix + "; the required AI-policy context could not be read ("
+                + policy.diagnostic(exc) + ")")
+    name = policy_status.CONTEXT
+    evidence = f"; evidence: {context['url']}" if context.get("url") else ""
+    if context["state"] == "missing":
+        return (prefix + f": the required {name} context has not been published on "
+                f"{where}; trusted policy publication recovery owns this exact head")
+    if context["state"] != "success":
+        detail = f": {context['description']}" if context["description"] else ""
+        return (prefix + f": the required {name} context is {context['state']} on "
+                f"{where}{detail}{evidence}; the review and its evidence are not the blocker")
+    return (prefix + f": the required {name} context passed on {where}; another "
+            "branch-protection requirement is blocking")
+
+
 def check_native(native, sha, base):
     if native.get("merged") is True:
         raise MergeNoop("PR is already merged")
-    require(native.get("headRefOid") == sha and native.get("baseRefOid") == base,
-            "Native PR snapshot changed")
+    require(native.get("headRefOid") == sha, "Native PR head changed")
+    # Native base is the live target of the merge. It may have advanced past
+    # the reviewed base, but it must still contain it.
+    require(policy_status.base_contains(base, native.get("baseRefOid")),
+            "Reviewed base is not contained in the native base")
     require(isinstance(native.get("isDraft"), bool), "Native draft state unavailable")
     if native["isDraft"]:
         raise MergeDeclined("draft", "Draft PR")
     if native.get("mergeStateStatus") != "CLEAN":
-        raise MergeDeferred("mergeability", "GitHub merge state is not clean")
+        raise MergeDeferred("mergeability", "GitHub merge state is "
+                            + str(native.get("mergeStateStatus") or "unknown") + ": "
+                            + policy_context_detail(sha, base))
     require(native.get("viewerCanMergeAsAdmin") is False,
             "Merge App can bypass protections or bypass permission is unverified")
     if native.get("reviewDecision") == "CHANGES_REQUESTED":
@@ -187,11 +214,10 @@ def assert_delivery_policy(p, sha, base):
     require(p.get("user", {}).get("type") == "Bot", "Only approved AI App PRs may auto-merge")
     require(p["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"],
             "Unexpected base repository")
-    if p["state"] == "open" and p["head"]["sha"] == sha and p["base"]["sha"] != base:
-        if not policy_status.base_contains(base, p["base"]["sha"]):
-            raise MergeDeferred("base", "Approved base moved since review")
-    if not policy.same_snapshot(p, sha, base):
+    if p["state"] != "open" or p["head"]["sha"] != sha:
         raise MergeDeclined("stale", "Reviewed PR snapshot changed")
+    if not policy_status.base_contains(base, p["base"]["sha"]):
+        raise MergeDeferred("base", "Reviewed base is not contained in the current base")
     for source, candidate in (("PR", p), ("linked issue", issue)):
         labels = candidate.get("labels")
         require(isinstance(labels, list)
@@ -209,7 +235,15 @@ def assert_delivery_policy(p, sha, base):
 def assert_live_candidate(p, sha, base):
     issue = assert_delivery_policy(p, sha, base)
     if p.get("mergeable") is not True or p.get("mergeable_state") != "clean":
-        raise MergeDeferred("mergeability", "GitHub mergeability is not clean")
+        if p.get("mergeable") is False or p.get("mergeable_state") == "dirty":
+            detail = ("GitHub mergeability is not clean: the branch has merge "
+                      "conflicts with its base")
+        elif p.get("mergeable_state") == "behind":
+            detail = ("GitHub mergeability is not clean: the branch is behind its "
+                      "base and needs an update")
+        else:
+            detail = policy_context_detail(sha, p["base"]["sha"])
+        raise MergeDeferred("mergeability", detail)
     return issue
 
 
@@ -233,7 +267,8 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
         require(ready and ready.groups() == (sha, base, str(number), digest,
                     "1" if os.environ.get("REQUIRE_AUTO_MERGE", "true") == "true" else "0"),
                 "Passing claim lacks the expected handover authorisation")
-    if policy.context_digest(policy.review_context(p, issue, request)) != digest:
+    context = policy.review_context(p, issue, request)
+    if not policy.context_matches(context, digest):
         raise MergeDeclined("stale", "Requirements or PR discussion changed since review")
     # Review commands are intentionally excluded from the requirements digest.
     # A later command or published claim supersedes this verdict even when it
@@ -242,18 +277,14 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
                 for c in page]
     require(any(c.get("id") == int(claim) and policy.trusted_claim(c, request)
                 for c in comments), "Final review claim is absent from PR discussion")
-    for comment in comments:
-        if type(comment.get("id")) is not int or comment["id"] <= int(claim):
-            continue
-        user = comment.get("user") or {}
-        owner_command = (user.get("login") == policy.OWNER and user.get("type") == "User"
-                         and (comment.get("body") or "").strip().startswith("/ai review"))
-        newer_claim = (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-                       and (comment.get("body") or "").startswith(
-                           "<!-- central-ai-advisory-review comment="))
-        if owner_command or newer_claim:
-            raise MergeDeclined("stale", "A newer independent review superseded this verdict")
-    record = {"claim": claim, "head": sha, "base": base, "digest": digest}
+    # Same shared predicate as the armer and required policy: owner feedback,
+    # a newer claim or a newer non-passing handover supersedes this verdict.
+    if policy.review_superseded(p, comments, request, claim):
+        raise MergeDeclined("stale", "A newer independent review superseded this verdict")
+    # Carry the canonical digest forward; the legacy identity only locates the
+    # assessment that was already published under the old schema.
+    record = policy.rebind_context({"claim": claim, "head": sha, "base": base,
+                                    "digest": digest}, context)
     state = assessment_state(p, comments, record, os.environ.get("CENTRAL_SHA"))
     if state == "stale-policy":
         raise MergeDeclined("stale", "Central review policy changed; fresh independent review required")
@@ -263,14 +294,7 @@ def verify_context(p, issue, number, sha, base, digest, claim, request):
 def human_veto(p):
     if policy.owner_draft_hold(p):
         raise MergeDeclined("draft", "Owner draft hold remains in place")
-    rows = [r for page in policy.pages(f"{policy.repo()}/pulls/{p['number']}/reviews?per_page=100")
-            for r in page]
-    latest = {}
-    for row in sorted(rows, key=lambda r: r["id"]):
-        user = row.get("user") or {}
-        if user.get("type") == "User" and row.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            latest[user["login"]] = row["state"]
-    if "CHANGES_REQUESTED" in latest.values():
+    if policy.human_review_decision(p) == "CHANGES_REQUESTED":
         raise MergeDeclined("human-veto", "Outstanding human change request")
 
 
@@ -440,13 +464,22 @@ def report_deferred(reason, detail):
               f"base={p['base']['sha']} reason={reason} -->")
     comments = [c for page in policy.pages(f"{policy.repo()}/issues/{p['number']}/comments?per_page=100")
                 for c in page]
-    if any(trusted(c, p) and first_line(c) == marker for c in comments):
-        return
     next_step = {"checks": "Wait for the consumer's required checks on this exact head; reconciliation will retry.",
-                 "base": "Synchronize the AI branch with the new base, rerun CI, and obtain a fresh independent review.",
-                 "mergeability": "Check branch protection, CI, and conflicts. The next consumer event or scheduled scan will recheck the PR."}[reason]
+                 "base": "The reviewed base is no longer contained in the current base; use the existing bounded branch update, rerun CI, and obtain a fresh independent review.",
+                 "mergeability": "If the AI-policy context is pending or missing, trusted publication recovery retries this exact head automatically; no owner opt-in or rerun is required. Otherwise check branch protection, CI, and conflicts."}[reason]
+    body = marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step
+    existing = next((c for c in comments
+                     if trusted(c, p) and first_line(c) == marker), None)
+    if existing is not None:
+        # A generic legacy mergeability message must not outlive a precise
+        # blocker. Refresh only that reason; other records stay append-once.
+        if reason != "mergeability" or detail in (existing.get("body") or ""):
+            return
+        policy.gh(f"{policy.repo()}/issues/comments/{existing['id']}", "-X", "PATCH",
+                  "-f", "body=" + body)
+        return
     policy.gh(f"{policy.repo()}/issues/{p['number']}/comments", "-X", "POST", "-f",
-              "body=" + marker + "\n### Automatic merge deferred\n\n" + detail + ". " + next_step)
+              "body=" + body)
 
 
 DECLINE_NEXT = {

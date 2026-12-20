@@ -53,7 +53,8 @@ def engineering(p, comments):
     record = pending_handover(p, comments)
     if record is None:
         latest = assessments.latest(comments, f"https://api.github.com/{review.repo()}/issues/{p['number']}")
-        if latest and latest["head"] == p["head"]["sha"] and latest["base"] == p["base"]["sha"]:
+        if (latest and latest["head"] == p["head"]["sha"]
+                and review.base_contains(latest["base"], p["base"]["sha"])):
             if any(row.get("status") == review.CLARIFICATION_STATUS
                    for row in latest.get("criteria", [])):
                 return "failure", "Owner clarification required for acceptance criteria", None
@@ -78,9 +79,10 @@ def engineering(p, comments):
     merge.verify_context(p, issue, int(record["round"]), record["head"], record["base"],
                          record["digest"], record["claim"], record["request"])
     live_base = review.api(f"{review.repo()}/git/ref/heads/{os.environ['APPROVED_BASE']}")
-    review.require(live_base["object"]["sha"] == record["base"]
-                   and review.same_snapshot(review.pr(), record["head"], record["base"]),
-                   "Reviewed head or base changed")
+    live_base_sha = ((live_base or {}).get("object") or {}).get("sha") or ""
+    review.require(review.base_contains(record["base"], live_base_sha)
+                   and review.snapshot_valid(review.pr(), record["head"], record["base"]),
+                   "Reviewed head changed or reviewed base is not contained in the live base")
     if review.manual_acceptance_criteria(issue):
         return "success", "Engineering passed; manual acceptance remains required", record
     return "success", "Independent review and mandatory acceptance passed", record
@@ -162,10 +164,23 @@ def one(p):
     delivery_state, delivery_description = delivery(p, engineering_state, record)
     # Recheck the head before writing. A subsequent head needs its own statuses.
     current = review.pr()
-    if (current["head"]["sha"] != sha or current["base"]["sha"] != p["base"]["sha"]
-            or current["base"]["ref"] != p["base"]["ref"]
-            or current["state"] != "open" or current.get("merged")):
+    if (current["head"]["sha"] != sha or current["state"] != "open"
+            or current.get("merged")):
         return
+    # The decision stays valid across an additive base advance but never across
+    # a force-push or base switch: re-prove containment before publishing.
+    # A racing divergence is published as pending so an older success status
+    # cannot remain the last word for this head.
+    record_base = (record or {}).get("base")
+    contained = False
+    if record_base and current["base"]["ref"] == p["base"]["ref"]:
+        try:
+            contained = review.base_contains(record_base, current["base"]["sha"])
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            contained = False
+    if record_base and not contained:
+        engineering_state, description = "pending", "Reviewed base is not contained in the current base"
+        delivery_state, delivery_description = "pending", "Reviewed base is not contained in the current base"
     publish(sha, ENGINEERING, engineering_state, description)
     publish(sha, DELIVERY, delivery_state, delivery_description)
     if os.environ.get("REPORT_DELIVERY_LIFECYCLE") == "true":

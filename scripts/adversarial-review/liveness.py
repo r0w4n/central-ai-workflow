@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import assessments
-from recovery_policy import remediation_active
+from recovery_policy import POLICY_RECOVERY, remediation_active
 
 THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
@@ -382,9 +382,11 @@ def hold_reason(pr, observation, comments, draft_is_hold=True):
     if draft_is_hold and pr.get("draft"):
         return "Draft PR hold"
     latest = assessments.latest(comments, f"https://api.github.com/repos/{repository}/issues/{pr['number']}")
-    if latest and (latest.get("head") != (pr.get("head") or {}).get("sha")
-                   or latest.get("base") != (pr.get("base") or {}).get("sha")):
-        latest = None  # A stale assessment cannot hold the current snapshot.
+    if latest and latest.get("head") != (pr.get("head") or {}).get("sha"):
+        # A stale assessment cannot hold the current snapshot. A base advance
+        # on the same head is not stale for an owner-facing hold: only a newer
+        # assessment (or explicit owner action) clears it.
+        latest = None
     statuses = {row.get("status") for row in (latest or {}).get("criteria", [])}
     if "owner_clarification_required" in statuses:
         return "Owner clarification required"
@@ -570,10 +572,19 @@ def project_arming(pr, observation, now, thresholds, comments):
         return rows
     context = observation.get("policy_context") or POLICY_CONTEXT
     evidence = policy_evidence(pr, context)
+    head = (pr.get("head") or {}).get("sha")
+    # A bounded recovery attempt is progress: the armer re-evaluated this exact
+    # head from durable evidence. It must reset the stall window without ever
+    # hiding a context that is still pending.
+    recoveries = [(comment_time(c), m) for c in comments
+                  if (m := POLICY_RECOVERY.fullmatch(marker(c))) and m[1] == head]
+    recovered_at = max((stamp for stamp, _ in recoveries if stamp), default=None)
     if evidence:
         latest = max(evidence, key=lambda row: row["at"] or "")
         if latest["state"] == "pending":
             at = parse_time(latest["at"]) or head_at
+            if recovered_at and recovered_at > at:
+                at = recovered_at
             if seconds_between(now, at) > thresholds["surface_stall_seconds"]:
                 rows.append(obligation(
                     f"arm:{repository}:{number}:policy", "arm", repository, number, "stalled",
@@ -582,7 +593,7 @@ def project_arming(pr, observation, now, thresholds, comments):
                             [latest["url"] or ""]),
                     "Automation: inspect the trusted policy publisher; never merge without it.",
                     evidence=[latest["url"] or ""], detail="policy-stale"))
-    elif seconds_between(now, head_at) > thresholds["work_idle_seconds"]:
+    elif seconds_between(now, max(filter(None, (head_at, recovered_at)))) > thresholds["work_idle_seconds"]:
         rows.append(obligation(
             f"arm:{repository}:{number}:policy", "arm", repository, number, "stalled",
             now, head_at, head_at,

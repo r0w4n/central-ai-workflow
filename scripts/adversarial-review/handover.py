@@ -50,14 +50,21 @@ REVIEW_READY_HEAD = re.compile(r"<!-- central-ai-review-ready head=([0-9a-f]{40}
 
 
 def stale_pending(rows, p):
-    """Every trusted handover marker belongs to a different snapshot.
+    """Every trusted handover marker belongs to an incompatible snapshot.
 
     Discovery is advisory: a push, remediation or newer review can move the PR
     before the matrix job runs. An untrusted lookalike, or a trusted marker for
     the current snapshot that no longer parses as a valid handover, is not stale
-    and must fail closed.
+    and must fail closed. A marker for the same head on an earlier base is not
+    stale when that base is contained in the current one.
     """
     current = (p["head"]["sha"], p["base"]["sha"])
+
+    def compatible(marker):
+        return (marker == current
+                or (marker[0] == current[0]
+                    and review.base_contains(marker[1], current[1])))
+
     markers = []
     for c in rows:
         body = c.get("body") or ""
@@ -68,7 +75,7 @@ def stale_pending(rows, p):
             if not trusted(c, p):
                 return False
             markers.append((match[1], match[2]))
-    return bool(markers) and all(marker != current for marker in markers)
+    return bool(markers) and all(not compatible(marker) for marker in markers)
 
 
 def recover():
@@ -136,7 +143,7 @@ def handover():
                    and re.fullmatch(r"[1-9][0-9]*", request_id)
                    and re.fullmatch(r"[1-9][0-9]*", claim_id)
                    and auto_merge in ("0", "1"), "Invalid handover evidence")
-    review.require(review.same_snapshot(p, sha, base), "PR changed after final review")
+    review.require(review.snapshot_valid(p, sha, base), "PR changed after final review")
     manual_acceptance = bool(review.manual_acceptance_criteria(issue))
     if manual_acceptance:
         review.require(auto_merge == "0", "Manual acceptance cannot authorize auto-merge")
@@ -163,23 +170,23 @@ def handover():
                    or (not ready and auto_merge == "0" and any(
                        "central-ai-handover-pending" in (c.get("body") or "") for c in rows if trusted(c, p))),
                    "Passing claim lacks the authorised handover decision")
-    review.require(not any((c.get("user") or {}).get("login") == review.OWNER
-                           and (c.get("user") or {}).get("type") == "User"
-                           and (c.get("body") or "").strip().startswith("/ai review")
-                           and type(c.get("id")) is int and c["id"] > int(request_id) for c in rows),
-                   "A newer owner review request superseded this handover")
-    review.require(not any(type(c.get("id")) is int and c["id"] > int(claim_id)
-                           and trusted(c, p) and (c.get("body") or "").startswith(
-                               "<!-- central-ai-advisory-review comment=") for c in rows),
-                   "A newer independent review superseded this handover")
-    review.require(review.context_digest(review.review_context(p, issue, request_id)) == digest,
+    # One shared supersession predicate with the armer, required policy and
+    # merge gate: newer owner feedback, claims or non-passing handovers revoke
+    # this handover even when the head and issue text are unchanged.
+    review.require(not review.review_superseded(p, rows, request_id, claim_id),
+                   "A newer owner request or independent review superseded this handover")
+    context = review.review_context(p, issue, request_id)
+    review.require(review.context_matches(context, digest),
                    "Owner requirements or PR discussion changed after independent review")
-    record = {"claim": claim_id, "head": sha, "base": base, "digest": digest}
+    # A legacy digest accepted for pre-existing evidence is never carried into
+    # the handover record; only the already-published assessment may still use it.
+    record = review.rebind_context({"claim": claim_id, "head": sha, "base": base,
+                                    "digest": digest}, context)
     review.require(assessment_state(p, rows, record, os.environ.get("CENTRAL_SHA")) == "current",
                    "Trusted current acceptance record is missing or stale")
     review.require(review.required_checks_green(sha, json.loads(os.environ["REQUIRED_CHECKS"])),
                    "Required checks changed after final review")
-    review.require(review.same_snapshot(review.pr(), sha, base), "PR changed before handover")
+    review.require(review.snapshot_valid(review.pr(), sha, base), "PR changed before handover")
     if manual_acceptance or auto_merge == "0":
         ensure_native_auto_merge_disarmed(
             "manual-acceptance" if manual_acceptance else "merge-not-authorised")
@@ -193,7 +200,7 @@ def handover():
                            "--repo", os.environ["GITHUB_REPOSITORY"]], timeout=40,
                           env={**os.environ, "GH_TOKEN": os.environ["HANDOVER_TOKEN"]})
     updated = review.pr()
-    review.require(review.same_snapshot(updated, sha, base) and updated.get("draft") is False,
+    review.require(review.snapshot_valid(updated, sha, base) and updated.get("draft") is False,
                    "Handover result is uncertain")
     arm_native_auto_merge(sha, base, auto_merge, manual_acceptance)
     print("PR marked ready for human review")

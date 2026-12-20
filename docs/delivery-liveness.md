@@ -36,6 +36,12 @@ policy. The watchdog requests a mechanism and revalidates afterwards; the
 mechanism keeps its own authorisation, attempt limits and merge rules. A row
 with no safe mechanism is escalated instead of guessed.
 
+For the `arm:...:policy` obligation, a bounded same-head publication recovery
+attempt by the armer counts as progress for one stall window: the context is
+still pending, but it is not silently abandoned. The attempt is a durable
+trusted marker, so a restart preserves both the progress and the remaining
+bound; the obligation returns once that window passes without success.
+
 An ordinary open issue, a Dependabot PR or any other PR without an owner
 command is **not** an AI task and creates no obligation. A command creates an
 obligation to acknowledge and answer it even when the PR is not eligible to
@@ -260,11 +266,22 @@ overrides (`driver_routes`) are needed only where a consumer's caller filename
 genuinely differs, and an unroutable mechanism fails loudly in the recovery
 report instead of silently doing nothing. The durable
 `central-ai-recovery-episode` record is written before the dispatch, so a
-duplicate sweep, a lost dispatch response or a restart converges on a no-op
-instead of a second worker. One pass has one write budget: a PR already acted
-on by the liveness recovery is excluded. A recorded escalation is not
-absorbing: a material change mints a fresh episode, while a genuine terminal
-decision names the exact owner decision. Terminal and held PRs plan nothing.
+duplicate sweep or a restart converges on a no-op instead of a second worker.
+A failed dispatch is not absorbed by that reservation: it is recorded as a
+failed attempt on the PR (class, reason and next attempt), the next sweep
+spends exactly one more bounded attempt, and the final attempt records one
+explicit escalation naming the owner decision instead of retrying forever.
+A dispatch whose response is ambiguous (a timeout or transport error) is
+recorded and counted too, but it is never replayed blindly because the POST may
+have started a worker; the next sweep escalates for the owner to verify it.
+Every considered PR is reported in `driver_result`/`recovery.md`, including
+deliberate skips and their reasons (held, in-flight, waiting, already
+recorded, budget, excluded), and sweep-owned transitions are reported without
+consuming an episode. One pass has one write budget: a PR already acted on by
+the liveness recovery is excluded. A recorded escalation is not absorbing: a
+material change mints a fresh episode, while a genuine terminal decision names
+the exact owner decision. Terminal and held PRs plan no transition (a hold is
+reported as a reasoned skip).
 The driver is a handler inside the sweep, not another watchdog and not another
 scheduled loop.
 

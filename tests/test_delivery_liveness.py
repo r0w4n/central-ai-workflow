@@ -1555,6 +1555,17 @@ class ArmingObligations(unittest.TestCase):
         p["statuses"][0]["state"] = "success"
         self.assertNotIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
 
+    def test_bounded_policy_recovery_resets_the_stall_window(self):
+        status = {"context": "central-ai/ai-policy", "state": "pending",
+                  "updated_at": at(90)}
+        p = self.armed(statuses=[status])
+        self.assertIn(f"arm:{REPO}:260:policy", rows(liveness.audit(observation(prs=[p]))))
+        marker = (f"<!-- central-ai-auto-merge-policy-recovery head={HEAD} "
+                  f"base={BASE_TIP} claim=7 attempt=1 outcome=blocked -->")
+        p = self.armed(statuses=[status], comments=[comment(9, marker, 5)])
+        self.assertNotIn(f"arm:{REPO}:260:policy",
+                         rows(liveness.audit(observation(prs=[p]))))
+
 
 class MergedClosureAdvisories(unittest.TestCase):
     """A merged AI PR whose delivery issue is still open is visible, then clears."""
