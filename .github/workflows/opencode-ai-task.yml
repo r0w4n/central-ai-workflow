@@ -1038,6 +1038,7 @@ jobs:
           cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/assessments.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/issue_contract.py "${TRUSTED_SCRIPTS}/"
+          cp automation/scripts/central-maintenance/requirements.py "${TRUSTED_SCRIPTS}/"
           mkdir -p "${RUNNER_TEMP}/trusted-config"
           cp automation/config/models.conf "${RUNNER_TEMP}/trusted-config/models.conf"
           chmod -R u+w automation

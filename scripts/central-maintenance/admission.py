@@ -86,14 +86,15 @@ def snapshot_sha256(issue):
 
 
 def make_payload(issue, repository, run_id, run_url, created_at,
-                 ttl_minutes=DEFAULT_TTL_MINUTES, attempt=1):
+                 ttl_minutes=DEFAULT_TTL_MINUTES, attempt=1,
+                 requirements_sha256=None, requirements_policy=None):
     issue_path(repository, issue["number"])
     require(type(run_id) is int and run_id > 0, "Invalid run id")
     require(re.fullmatch(r"https://\S+", run_url or ""), "Invalid run url")
     require(type(attempt) is int and 1 <= attempt <= MAX_ATTEMPTS,
             f"Attempt must be between 1 and {MAX_ATTEMPTS}")
     require(type(ttl_minutes) is int and ttl_minutes > 0, "Invalid ttl")
-    return {
+    payload = {
         "schema": 1,
         "repository": repository,
         "issue": issue["number"],
@@ -104,6 +105,18 @@ def make_payload(issue, repository, run_id, run_url, created_at,
         "run_url": run_url,
         "snapshot_sha256": snapshot_sha256(issue),
     }
+    # The effective requirement identity is optional so historical payloads
+    # keep decoding. When present it binds the frozen claim to the exact
+    # reconciled owner decisions and policy revision selected before admission.
+    if requirements_sha256 is not None or requirements_policy is not None:
+        require(isinstance(requirements_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", requirements_sha256),
+                "Invalid requirements digest")
+        require(isinstance(requirements_policy, str) and requirements_policy,
+                "Invalid requirements policy revision")
+        payload["requirements_sha256"] = requirements_sha256
+        payload["requirements_policy"] = requirements_policy
+    return payload
 
 
 def render(payload):

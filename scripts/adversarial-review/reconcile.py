@@ -158,6 +158,10 @@ def requirements_digest(issue, comments, endpoint, p, cache):
 
     payload = {"title": issue.get("title"), "issue": issue.get("body"),
                "issue_comments": owner(issue_comments), "pr_comments": owner(comments)}
+    if issue.get("_requirements") is not None:
+        # The frozen effective record also captures linked owner decisions that
+        # are not comments on this issue.
+        payload["effective_requirements"] = issue["_requirements"]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 

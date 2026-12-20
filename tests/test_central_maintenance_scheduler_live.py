@@ -56,11 +56,13 @@ def evidence_issue(created="2026-12-14T11:30:00Z"):
 class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
                  dispatch_error=False, always_more=False, runs=None,
-                 pulls_state="open", task_runs=(), run_total=None):
+                 pulls_state="open", task_runs=(), run_total=None,
+                 linked_unreadable=()):
         self.issues = issues
         self.runs = runs or {}
         self.task_runs = list(task_runs)
         self.run_total = len(self.task_runs) if run_total is None else run_total
+        self.linked_unreadable = set(linked_unreadable)
         self.pulls_state = pulls_state
         self.branches = list(branches)
         self.prs = list(prs)
@@ -107,6 +109,9 @@ class FakeRunner:
             return json.dumps(self.runs.get(number, {}))
         if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/[0-9]+", args[1]):
             number = int(args[1].rsplit("/", 1)[1])
+            if number in self.linked_unreadable:
+                raise RuntimeError(
+                    f"gh api failed after 4 attempts: Not Found (HTTP 404)")
             source = next(entry for entry in self.issues if entry["number"] == number)
             names = [label["name"] for label in source["labels"]["nodes"]]
             if self.label_applied and "ai-task" not in names:
@@ -665,6 +670,100 @@ class Scheduler(unittest.TestCase):
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["selected"], [])
         self.assertEqual(runner.label_posts, [])
+
+
+def owner_decision(comment_id, supersedes, replacement):
+    return {"id": comment_id, "user": {"login": "r0w4n", "type": "User"},
+            "created_at": "2026-12-14T10:00:00Z",
+            "updated_at": "2026-12-14T10:00:00Z",
+            "body": ("<!-- central-ai-owner-decision v=1 "
+                     f"id=dec-{comment_id} supersedes={supersedes} outcome=replace -->\n"
+                     f"Replacement: {replacement}\n"
+                     "Rationale: earlier owner decision.")}
+
+
+REQUIREMENT_BODY = "\n".join([
+    "- [ ] Wire pull_request_target lifecycle publication",
+    "- [ ] Preserve prompt loss-proof exact-head publication",
+])
+
+
+class RequirementAdmission(unittest.TestCase):
+    def setUp(self):
+        self.obsolete = scheduler.requirements.criteria(
+            {"number": 1, "body": REQUIREMENT_BODY})[0]["id"]
+        self.decision = owner_decision(
+            501, f"criterion:{self.obsolete}",
+            "Publish from trusted event-driven callers.")
+
+    def posted_payload(self, runner):
+        text = next(value for args, value in runner.calls
+                    if args[:3] == ["api", "--method", "POST"]
+                    and args[3].endswith("/comments"))
+        comment = {"id": 555, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                   "created_at": "2026-12-14T12:00:00Z",
+                   "updated_at": "2026-12-14T12:00:00Z",
+                   "body": json.loads(text)["body"]}
+        return scheduler.admission.decode(comment, REPO, 1)
+
+    def test_collected_decision_is_revalidated_and_bound_into_the_admission(self):
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [self.decision]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        record = decision["items"][0]
+        self.assertEqual(record["requirements_state"], "effective")
+        payload = self.posted_payload(runner)
+        self.assertEqual(payload["requirements_policy"], scheduler.POLICY_REVISION)
+        self.assertEqual(payload["requirements_sha256"], record["requirements_digest"])
+
+    def test_changed_decision_between_selection_and_admission_blocks_the_write(self):
+        first = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                           comments={1: [self.decision]})
+        backlog = scheduler.collect(REPO, NOW, first)
+        later = owner_decision(502, f"decision:dec-501", "Later owner text")
+        second = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [self.decision, later]})
+        with self.assertRaisesRegex(ValueError, "Requirements changed"):
+            scheduler.admit(backlog["issues"][0], REPO, NOW, 99, RUN_URL, 120,
+                            runner=second)
+        self.assertFalse(any(args[:3] == ["api", "--method", "POST"]
+                             for args, _ in second.calls))
+
+    def test_blocked_decision_leaves_the_item_unclaimed(self):
+        unknown = owner_decision(503, "criterion:" + "0" * 64, "Unknown target")
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [unknown]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "blocked")
+        self.assertIn("owner decision required", decision["items"][0]["reason"])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+
+    def test_dangling_linked_reference_blocks_one_item_and_sweep_continues(self):
+        runner = FakeRunner([
+            node(1, "[P1] reconcile", body=REQUIREMENT_BODY + "\nSee #99"),
+            node(2, "[P2] unrelated")], linked_unreadable={99})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        item = next(row for row in decision["items"] if row["number"] == 1)
+        self.assertEqual(item["state"], "blocked")
+        self.assertIn("unreadable-linked-evidence", item["reason"])
+        self.assertIn("#99", item["reason"])
+
+    def test_bot_reference_is_not_read_as_linked_evidence(self):
+        bot = {"id": 504, "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "created_at": "2026-12-14T10:00:00Z",
+               "updated_at": "2026-12-14T10:00:00Z",
+               "body": "See #99 for the automation discussion."}
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [bot]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(decision["items"][0]["requirements_state"], "effective")
 
 
 if __name__ == "__main__":
