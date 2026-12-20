@@ -75,7 +75,9 @@ discovered head: if the live head moved before the job started, it publishes
 nothing for the old head. It does not assume a future wake: it dispatches a
 targeted republish for the live head, bounded to a small chain of hops (a burst
 can outrun one dispatched run) and only while that head has no trusted status
-yet. The dispatched run re-discovers live state
+yet. Exhausting the chain is never a silent success: it records an explicit
+error and publishes a fail-closed pending diagnostic for the live head when no
+trusted result exists. The dispatched run re-discovers live state
 and carries no authority; a failed dispatch fails the run explicitly instead
 of silently falling back to the sweep. Duplicate events are idempotent: an
 identical latest trusted status is not republished.

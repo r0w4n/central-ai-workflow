@@ -393,12 +393,17 @@ class PublicationTests(Base):
              patch.dict(os.environ, {"CALLER_WORKFLOW": "central-ai-policy.yml"}):
             self.assertTrue(policy_status.requeue("1", HEAD))
         self.assertIn("inputs[requeue_depth]=2", gh.call_args.args)
-        # The chain is bounded: the last allowed hop never dispatches again.
+        # The chain is bounded: the last allowed hop never dispatches again,
+        # but exhaustion is not silent: it records an error and leaves a
+        # fail-closed pending diagnostic for the live head.
         with patch.object(policy_status.review, "pr", return_value=moved), \
              patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status, "fallback") as fallback, \
              patch.object(policy_status.review, "gh") as gh:
             self.assertFalse(policy_status.requeue(str(policy_status.MAX_REQUEUE_DEPTH), HEAD))
             gh.assert_not_called()
+            fallback.assert_called_once()
+            self.assertIn("exhausted", fallback.call_args.args[0])
         # A malformed depth fails closed.
         with patch.object(policy_status.review, "pr", return_value=moved), \
              patch.object(policy_status.review, "gh") as gh:
@@ -809,6 +814,8 @@ class BurstRegressionTests(Base):
         self.assertFalse(policy_status.requeue(
             str(policy_status.MAX_REQUEUE_DEPTH), self.H1))
         self.assertEqual(len(self.hub.dispatches), policy_status.MAX_REQUEUE_DEPTH)
+        # Exhaustion is visible on the live head, never a silent green no-op.
+        self.assertIn(("f" * 40, "pending"), self.hub.writes)
 
 
 def job(text, name):
