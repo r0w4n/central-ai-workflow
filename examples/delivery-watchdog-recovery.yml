@@ -15,7 +15,10 @@ on:
         description: Maximum writes (1-10)
         default: '3'
       dispatch_workflow:
-        description: Existing recovery workflow to request (optional)
+        description: >-
+          Implementation recovery workflow to request (optional). Pull request
+          transitions are owned by the recovery driver and the sweep, so they
+          are never dispatched here.
         default: ''
       driver_routes:
         description: >-

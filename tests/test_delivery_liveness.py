@@ -1111,7 +1111,7 @@ class ReportShape(unittest.TestCase):
 
 
 class RecoveryRouting(unittest.TestCase):
-    def test_each_obligation_kind_routes_to_its_existing_mechanism(self):
+    def test_liveness_dispatches_only_fully_specified_implementation(self):
         automation = {"head_ref": "ai/issue-362", "login": "central-ai-publisher[bot]"}
         ci_pr = pr(number=301, comments=[command(minutes_ago=40)],
                    checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
@@ -1129,6 +1129,11 @@ class RecoveryRouting(unittest.TestCase):
         self.assertNotIn(f"sync:{REPO}:302", plan)
         self.assertEqual(plan[f"issue:{REPO}:303"]["mechanism"], "implement")
         self.assertEqual(plan[f"issue:{REPO}:303"]["action"], "implement-existing-recovery")
+        # A plain pull request obligation and an owner command are owned by the
+        # driver and the sweep too: liveness never dispatches them.
+        pr_plan = watchdog.recovery_plan(liveness.audit(observation(prs=[pr260()])))
+        self.assertEqual([row for row in pr_plan
+                          if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS], [])
 
     def test_an_intentional_hold_is_never_planned(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
@@ -1372,7 +1377,7 @@ class DispatchVerification(unittest.TestCase):
                           if "dispatches" in call.args[0]])
         self.assertTrue(any(row["result"] == "deduplicated-durable" for row in result))
 
-    def test_dispatch_targets_route_each_mechanism(self):
+    def test_dispatch_targets_route_the_configured_mechanism(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(minutes_ago=30)],
                runs=[run(1, 20, jobs=(("review", "failure"),))],
@@ -1395,7 +1400,7 @@ class DispatchVerification(unittest.TestCase):
 
 
 class ProducerPathStages(unittest.TestCase):
-    """The producer path, not hand-crafted records, keeps stages separate."""
+    """The dispatch boundary, not hand-crafted records, keeps stages separate."""
 
     class Clock:
         def __init__(self, when):

@@ -201,11 +201,13 @@ maximum 10):
   routed (`central-ai-obligation-outcome` with `state=escalated`; the legacy
   `central-ai-obligation-escalated` marker is still recognised).
 - Optionally request the existing authorised mechanism for an eligible
-  obligation (`--dispatch-workflow`). A bare workflow name routes the
-  `reconcile` mechanism; `mechanism=workflow.yml` (or `kind=workflow.yml`)
-  routes one mechanism and `*=workflow.yml` is an explicit wildcard, for
-  example
-  `reconcile=central-ai-reconciliation.yml`.
+  implementation obligation (`--dispatch-workflow`). Pull request transitions
+  (review/reconcile, remediation, revision, handover, completion) are not
+  dispatched here: the recovery driver builds their complete requests and the
+  sweep's reconcile handlers own the review reservation, so liveness recovery
+  never issues a bare dispatch. A bare workflow name routes the `implement`
+  mechanism; `mechanism=workflow.yml` (or `kind=workflow.yml`) routes one
+  mechanism and `*=workflow.yml` is an explicit wildcard.
   Invalid or conflicting targets are reported per obligation and never
   dispatched.
 
