@@ -51,13 +51,17 @@ class Boundary:
 
     def __init__(self, comments=(), runs=(), dispatch_error=None,
                  create=False, write_failures=0, dispatch_visible=True,
-                 workflow_sources=None, api_error=None):
+                 workflow_sources=None, api_error=None, api_failures=None,
+                 reject_inputs=False):
         self.comments = list(comments)
         self.runs = list(runs)
         self.dispatch_error = dispatch_error
         self.write_failures = write_failures
         self.dispatch_visible = dispatch_visible
         self.api_error = api_error
+        # ``api_failures`` bounds how often the read fails (None: always).
+        self.api_failures = api_failures
+        self.reject_inputs = reject_inputs
         self.workflow_sources = {
             WF: "on:\n  workflow_dispatch:\n    inputs:\n      dry_run:\n"
                 "        type: boolean\n"}
@@ -84,7 +88,10 @@ class Boundary:
 
     def api(self, endpoint):
         self.calls.append(("read", endpoint))
-        if self.api_error:
+        if self.api_error and (self.api_failures is None
+                               or self.api_failures > 0):
+            if self.api_failures is not None:
+                self.api_failures -= 1
             raise self.api_error
         prefix = f"repos/{REPO}/actions/workflows/"
         if endpoint.startswith(prefix):
@@ -119,6 +126,10 @@ class Boundary:
         if endpoint.endswith("/dispatches"):
             if self.dispatch_error:
                 raise self.dispatch_error
+            if self.reject_inputs and any(str(arg).startswith("inputs[")
+                                          for arg in args):
+                raise OSError('gh: Unexpected inputs provided: ["dry_run"] '
+                              '(HTTP 422)')
             self.dispatches.append(endpoint)
             self.dispatch_args.append(args)
             if self.dispatch_visible:
@@ -215,12 +226,45 @@ class DispatchInputs(unittest.TestCase):
         self.assertEqual(boundary.dispatch_args[0],
                          ("-X", "POST", "-f", "ref=main"))
 
-    def test_an_unreadable_declaration_falls_back_to_a_plain_dispatch(self):
+    def test_an_unreadable_declaration_still_requests_the_applying_run(self):
+        # A plain dispatch would start the registered sweep's report-only
+        # default, conclude successfully, and make a silent non-recovery look
+        # healthy. Unknown declaration means request the applying run.
         boundary = Boundary(api_error=OSError("gh: rate limit exceeded"))
+        with patch.object(heartbeat_recovery.time, "sleep"):
+            result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+        self.assertIn("inputs[dry_run]=false", boundary.dispatch_args[0])
+        # The declaration read is retried before it is treated as unknown.
+        meta_reads = [row[1] for row in boundary.calls
+                      if row[0] == "read"
+                      and row[1] == f"repos/{REPO}/actions/workflows/{WF}"]
+        self.assertGreaterEqual(len(meta_reads), 2)
+
+    def test_a_transient_read_error_is_retried_and_the_input_is_kept(self):
+        boundary = Boundary(api_error=OSError("gh: transient"),
+                            api_failures=1)
         result = recover(boundary)
         self.assertEqual(result[0]["result"], "dispatched-verified:901")
-        self.assertEqual(boundary.dispatch_args[0],
+        self.assertIn("inputs[dry_run]=false", boundary.dispatch_args[0])
+
+    def test_a_target_that_rejects_the_input_is_retried_without_it(self):
+        boundary = Boundary(api_error=OSError("gh: rate limit exceeded"),
+                            reject_inputs=True)
+        with patch.object(heartbeat_recovery.time, "sleep"):
+            result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+        self.assertEqual(boundary.dispatch_args[-1],
                          ("-X", "POST", "-f", "ref=main"))
+        self.assertEqual(len(boundary.dispatches), 1)
+
+    def test_a_422_that_is_not_about_inputs_still_escalates(self):
+        boundary = Boundary(
+            api_error=OSError("gh: rate limit exceeded"),
+            dispatch_error=OSError("gh: No ref found (HTTP 422)"))
+        with patch.object(heartbeat_recovery.time, "sleep"):
+            result = recover(boundary)
+        self.assertEqual(result[0]["result"], "escalated-permission")
 
 
 class FreshHeartbeat(unittest.TestCase):

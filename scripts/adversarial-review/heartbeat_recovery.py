@@ -45,6 +45,14 @@ RUN_PAGE_SIZE = 20
 OPEN_STATES = frozenset(("requested", "escalated"))
 AUTHORITY = re.compile(r"403|401|forbidden|permission|not accessible|"
                        r"resource not accessible|404|422", re.I)
+# A dispatch carrying an input the target does not declare is answered with
+# 422 "Unexpected inputs". That is a retry without the input, not an authority
+# failure: treating it as terminal would strand a scheduler recovery.
+UNEXPECTED_INPUT = re.compile(r"unexpected inputs?|inputs? not (?:defined|declared)",
+                              re.I)
+# The workflow declaration is read from the API; a transient failure must not
+# be mistaken for "the target declares no inputs".
+SOURCE_ATTEMPTS = 3
 # A recovered scheduler must actually apply. The registered heartbeat workflow
 # declares the standard dispatch switch (Central's own reconciliation sweep
 # defaults it to a report-only run), so recovery requests an applying run.
@@ -119,22 +127,30 @@ def dispatch_args(base, inputs=None):
     return args
 
 
-def workflow_source(api, repository, workflow):
-    """The registered workflow's file text, or None when it cannot be read."""
+def workflow_source(api, repository, workflow, attempts=SOURCE_ATTEMPTS):
+    """The registered workflow's file text, or None when it cannot be read.
+
+    A transient API or contents failure is retried a bounded number of times:
+    returning None is the signal that the declaration is genuinely unknown, and
+    callers must not treat that as "the target declares no inputs".
+    """
     if api is None:
         return None
-    try:
-        meta = api(f"repos/{repository}/actions/workflows/{workflow}") or {}
-        path = meta.get("path") or ""
-        if not path:
-            return None
-        row = api(f"repos/{repository}/contents/{path}") or {}
-        content = row.get("content") or ""
-        if not content:
-            return None
-        return base64.b64decode(content).decode("utf-8", "replace")
-    except READ_ERRORS + (binascii.Error,):
-        return None
+    attempts = max(int(attempts or 1), 1)
+    for attempt in range(attempts):
+        try:
+            meta = api(f"repos/{repository}/actions/workflows/{workflow}") or {}
+            path = meta.get("path") or ""
+            if path:
+                row = api(f"repos/{repository}/contents/{path}") or {}
+                content = row.get("content") or ""
+                if content:
+                    return base64.b64decode(content).decode("utf-8", "replace")
+        except READ_ERRORS + (binascii.Error,):
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(min(2 ** attempt, 5))
+    return None
 
 
 def declared_inputs(source, names):
@@ -334,6 +350,32 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
             result["result"] += ":unrecorded"
             result["detail"] = review.diagnostic(exc)
 
+    def dispatch(workflow, inputs, may_fallback):
+        """POST one workflow dispatch, retrying once without rejected inputs.
+
+        Returns ``(error, posts)``: the blocking exception (or None) and the
+        number of successful POSTs. When the declaration could not be read the
+        applying payload is sent first; a target that does not declare it
+        answers 422 "Unexpected inputs", which is retried as a plain dispatch
+        instead of being escalated as an authority failure.
+        """
+        endpoint = f"repos/{repository}/actions/workflows/{workflow}/dispatches"
+        payloads = [inputs]
+        if may_fallback and inputs:
+            payloads.append({})
+        error = None
+        for index, payload in enumerate(payloads):
+            try:
+                gh(endpoint, *dispatch_args(base, payload))
+                return None, 1
+            except WRITE_ERRORS as exc:
+                error = exc
+                if (index + 1 < len(payloads)
+                        and UNEXPECTED_INPUT.search(str(exc))):
+                    continue
+                break
+        return error, 0
+
     dispatched = {}
     inputs_by_workflow = {}
     for row in decisions:
@@ -406,18 +448,23 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
                 continue
             dispatched[workflow] = True
             if workflow not in inputs_by_workflow:
-                # Only inputs the target declares are accepted by GitHub; a
-                # workflow without the standard switch gets a plain dispatch.
-                inputs_by_workflow[workflow] = declared_inputs(
-                    workflow_source(api, repository, workflow), RECOVERY_INPUTS)
-            try:
-                gh(f"repos/{repository}/actions/workflows/{workflow}"
-                   f"/dispatches", *dispatch_args(
-                       base, inputs_by_workflow[workflow]))
-                spent += 1
-            except WRITE_ERRORS as exc:
-                detail = review.diagnostic(exc)
-                raw = str(exc)
+                source = workflow_source(api, repository, workflow)
+                if source is None:
+                    # The declaration is unknown. A plain dispatch would start
+                    # the target's report-only default, which still concludes
+                    # successfully and would make a silent non-recovery look
+                    # healthy. Request the applying run and drop the input only
+                    # on an explicit rejection by the target.
+                    inputs_by_workflow[workflow] = (dict(RECOVERY_INPUTS), True)
+                else:
+                    inputs_by_workflow[workflow] = (
+                        declared_inputs(source, RECOVERY_INPUTS), False)
+            inputs, may_fallback = inputs_by_workflow[workflow]
+            error, posts = dispatch(workflow, inputs, may_fallback)
+            spent += posts
+            if error is not None:
+                detail = review.diagnostic(error)
+                raw = str(error)
                 if AUTHORITY.search(raw):
                     result["result"] = "escalated-permission"
                     result["detail"] = raw or detail
