@@ -1433,5 +1433,94 @@ class SweepIntegration(unittest.TestCase):
         self.assertNotRegex(example, r"(?m)^\s*driver_routes: \$\{\{ inputs\.driver_routes \}\}$")
 
 
+class DeploymentReevaluation(unittest.TestCase):
+    """Acceptance regressions for #466: non-absorbing terminal states.
+
+    A deployment changes the Central policy revision, which is part of the
+    material episode key. Already-escalated and paused consumer pull requests
+    must therefore re-evaluate without an owner comment, while a duplicate
+    sweep on the unchanged revision stays a no-op.
+    """
+
+    def classify(self, pull, rows, policy_revision=POLICY):
+        return driver.classify(pull, rows, observation(), NOW,
+                               policy_revision=policy_revision)
+
+    def recorded(self, classification, number):
+        return comment(driver.episode_body(classification, ["initial"]),
+                       1000, number=number)
+
+    def test_deployment_revision_reopens_escalated_and_paused_episodes(self):
+        # #352 is escalated (conflict exhausted); #446 carries a paused
+        # remediation. Both are stuck without an owner comment.
+        fixtures = {
+            352: rudiment_352(clarification=False),
+            446: rudiment_446(),
+        }
+        for number, (pull, rows, _) in fixtures.items():
+            with self.subTest(pr=number):
+                old = self.classify(pull, rows)
+                stored = rows + [self.recorded(old, number)]
+                unchanged = driver.episode_decision(
+                    driver.classify_with_ledger(pull, stored, observation(), NOW,
+                                                policy_revision=POLICY),
+                    stored, pull)
+                self.assertEqual(unchanged["action"], "no-op")
+                deployed = driver.episode_decision(
+                    driver.classify_with_ledger(pull, stored, observation(), NOW,
+                                                policy_revision=OTHER_POLICY),
+                    stored, pull)
+                self.assertEqual(deployed["action"], "create")
+                self.assertIn("policy", deployed["changed"])
+                # The stored owner/clarification identities did not change:
+                # re-evaluation came from the Central revision alone.
+                self.assertNotIn("owner", deployed["changed"])
+                self.assertNotIn("clarification", deployed["changed"])
+
+    def test_recorded_clarification_and_newer_revision_retry_conflict_without_redemanding(self):
+        pull, rows, _ = rudiment_352(clarification=True)
+        first = self.classify(pull, rows)
+        self.assertEqual(first["class"], "conflict-remediation")
+        self.assertEqual(first["reason"], "conflict-owner-input")
+        # The owner already answered: the driver must not ask again.
+        self.assertEqual(first["owner_decision"], "")
+        self.assertEqual(first["episode"]["material"]["clarification"].split(":")[0],
+                         "clarification")
+        stored = rows + [self.recorded(first, 352)]
+        fresh = driver.episode_decision(
+            driver.classify_with_ledger(pull, stored, observation(), NOW,
+                                        policy_revision=OTHER_POLICY),
+            stored, pull)
+        self.assertEqual(fresh["action"], "create")
+        self.assertIn("policy", fresh["changed"])
+        self.assertNotIn("clarification", fresh["changed"])
+
+    def test_stale_pending_review_dispatches_exact_head_review_then_handover(self):
+        pull, rows, seen = rudiment_446()
+        stale = comment("<!-- central-ai-advisory-review comment=650 -->\n"
+                        "### Independent AI review: in progress",
+                        650, minutes_ago=200, number=446)
+        review = driver.classify(pull, rows + [stale], seen, NOW,
+                                 policy_revision=POLICY)
+        self.assertEqual(review["class"], "review")
+        self.assertEqual(review["reason"], "review-missing")
+        request = driver.dispatch_request(review)
+        self.assertEqual(request["mechanism"], "review")
+        self.assertEqual(request["inputs"]["expected_head"], R446_HEAD)
+        self.assertEqual(request["inputs"]["expected_base"], R446_BASE)
+        # A passing exact-head review and assessment move the same PR to the
+        # handover transition instead of staying in review.
+        accepted = assessment(head=R446_HEAD, base=R446_BASE, claim=80,
+                              context="d" * 64, statuses=(("met", ""),),
+                              verdict="pass", chain_ready=True, cid=902, number=446)
+        passing = passing_claim(cid=80, head=R446_HEAD, base=R446_BASE, number=446)
+        handover = driver.classify(pull, rows + [passing, accepted], seen, NOW,
+                                   policy_revision=POLICY)
+        self.assertEqual(handover["class"], "handover")
+        terminal = driver.terminal_decision(handover, rows + [passing, accepted], pull)
+        self.assertEqual(terminal["outcome"], "handover")
+        self.assertEqual(terminal["on_clean"], "bounded-completion")
+
+
 if __name__ == "__main__":
     unittest.main()
