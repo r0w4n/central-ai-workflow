@@ -13,6 +13,7 @@
 # Self-hosted callers and the reusable delivery stack that wires authority.
 /.github/workflows/central-ai-*.yml @r0w4n
 /.github/workflows/opencode-ai-task.yml @r0w4n
+/.github/workflows/project-intelligence.yml @r0w4n
 /.github/workflows/adversarial-review.yml @r0w4n
 /.github/workflows/bounded-review.yml @r0w4n
 /.github/workflows/reconcile-review.yml @r0w4n

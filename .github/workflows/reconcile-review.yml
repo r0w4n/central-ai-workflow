@@ -15,7 +15,7 @@ on:
         type: string
         default: adversarial-review.yml
       sync_before_review:
-        description: Defer automated review until the branch contains the current base
+        description: Defer automated review only when the branch needs a required refresh (conflict, diverged base or native up-to-date rule)
         type: boolean
         default: false
       handover_recovery:

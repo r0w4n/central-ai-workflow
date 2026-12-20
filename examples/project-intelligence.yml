@@ -1,0 +1,48 @@
+# Thin project-intelligence caller (#251, #562).
+#
+# Installing this caller is the opt-in: there is no workflow input, repository
+# variable or label that switches the capability on. The reusable Central
+# workflow owns event mapping, state, budgets, deduplication, the read-only
+# assessment sandbox and trusted publication. This repository owns only its
+# reviewed prompt/objectives in .central-ai/intelligence/.
+#
+# Proposals become ordinary backlog issues. They never receive ai-task, are
+# never assigned and never dispatch a worker; Central's scheduler and admission
+# gate remain the only authority that can start delivery.
+name: Project intelligence
+
+on:
+  issues:
+    types: [opened, closed, labeled]
+  pull_request:
+    types: [closed]
+  workflow_run:
+    # Replace with this repository's workflow display names whose completion
+    # changes a project assessment.
+    workflows: [CI]
+    types: [completed]
+  repository_dispatch:
+    # Optional structured diagnostic completion: type diagnostic.completed.
+    types: [diagnostic.completed]
+  schedule:
+    # Optional bounded reconciliation; remove it if event wake-ups suffice.
+    - cron: '23 6 * * 1'
+
+permissions: {}
+
+jobs:
+  intelligence:
+    # A fork pull request has a read-only token, so it cannot own durable state
+    # or publish. Same-repository pull requests are the supported case.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      # The reusable workflow narrows each job further: analysis is read-only,
+      # and only the trusted prepare/publish jobs receive issues: write.
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/project-intelligence.yml@main
+    secrets:
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}

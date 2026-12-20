@@ -32,7 +32,7 @@ MAX_DISPATCHES_PER_CONFLICT = 3
 MAX_DISPATCHES_PER_HEAD = 6
 CONFLICT_STALE_SECONDS = 7200
 # Continuous wake-ups (default-branch pushes, schedules and completion events)
-# must not spend synchronization or conflict-remediation work on parked work.
+# must not spend synchronization or conflict-remediation work on owner-held work.
 # A manual dispatch and the ready-for-review handover remain available so the
 # landing lane can still be updated on demand.
 CONTINUOUS_EVENTS = ("push", "schedule", "workflow_run")
@@ -138,16 +138,26 @@ def woken(p, target):
     return bool(match and int(match[1]) in target["issues"])
 
 
-def parked(p):
-    """A draft or explicitly held pull request is parked awaiting the owner.
+def owner_held(p):
+    """An explicit owner hold: merge label or an owner-converted draft.
 
-    Drafts are holds by the maintenance policy and ``ai-no-merge`` is the owner
-    hold. Continuous synchronization skips them; a manual dispatch can still
-    update them when the owner wants to.
+    Automation publishes AI pull requests as drafts; that is a delivery state,
+    not an owner hold. Continuous synchronization still skips any draft, but
+    conflict remediation and a genuinely required refresh may target it.
+    Unreadable draft provenance is treated as held (fail closed).
     """
     labels = {label.get("name") if isinstance(label, dict) else label
               for label in p.get("labels") or []}
-    return bool(p.get("draft")) or "ai-no-merge" in labels
+    if "ai-no-merge" in labels:
+        return True
+    if not p.get("draft"):
+        return False
+    try:
+        return review.owner_draft_hold(p)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"PR #{p['number']}: draft ownership unavailable ({review.diagnostic(exc)}); "
+              "treating it as an owner hold")
+        return True
 
 
 def discover():
@@ -171,10 +181,10 @@ def discover():
         if not woken(p, target):
             print(f"PR #{p['number']} skipped: the completed run did not target it")
             continue
-        if event in CONTINUOUS_EVENTS and parked(p):
-            # Keep drafts and held PRs intact and quiet until the owner resumes
-            # them; manual dispatch and the ready handover remain available.
-            print(f"PR #{p['number']} skipped: parked draft or held pull request")
+        if event in CONTINUOUS_EVENTS and owner_held(p):
+            # Keep owner-held work intact and quiet until the owner resumes it;
+            # manual dispatch and the ready handover remain available.
+            print(f"PR #{p['number']} skipped: owner-held draft or merge hold")
             continue
         if valid(p):
             numbers.append(p["number"])
@@ -510,10 +520,25 @@ def run():
             raise review.ReviewPolicyError("Mergeability stayed unknown; retry on next reconciliation")
         if p["head"]["sha"] != head or base_tip() != base:
             continue
-        if os.environ.get("CONTINUOUS_UPDATE", "true") != "true":
+        refresh = review.branch_refresh_required(p, base)
+        if refresh == "unknown":
+            outcome(n, "deferred", "branch state could not be refreshed safely (unknown)")
+            return
+        required = refresh in ("base-diverged", "native-up-to-date")
+        if (p.get("draft") and not required
+                and os.environ.get("GITHUB_EVENT_NAME") in CONTINUOUS_EVENTS):
+            # Automation drafts are not owner holds, but they must not be
+            # continuously rebased merely because main advanced. Review uses
+            # the loose-base contract; a real native up-to-date rule, a
+            # diverged base or a conflict is handled above/below.
+            outcome(n, "deferred", "automation draft; no branch update is required "
+                                   "under the loose-base contract")
+            return
+        if os.environ.get("CONTINUOUS_UPDATE", "true") != "true" and not required:
             # ACK-D (#366): stop continuous branch updates while keeping the
             # conflict detection and remediation above. Manual dispatch and
-            # the ready handover remain available to update on request.
+            # the ready handover remain available to update on request; a
+            # genuinely required refresh is still performed once.
             outcome(n, "deferred", "continuous synchronization disabled; "
                                    "manual dispatch or ready handover may update")
             return

@@ -191,7 +191,11 @@ class ReviewValidityTests(Base):
              patch.object(policy_status, "human_veto", return_value=False):
             reasons = policy_status.holds({**PR, "draft": True},
                                           {**ISSUE, "labels": [{"name": "ai-no-merge"}]})
-        self.assertEqual(len(reasons), 3)
+        self.assertEqual(len(reasons), 2)
+        # A draft published by the automation is a delivery state, not a hold.
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status, "human_veto", return_value=False):
+            self.assertEqual(policy_status.holds({**PR, "draft": True}, ISSUE), [])
 
     def test_holds_include_an_outstanding_human_change_request(self):
         rows = [{"id": 1, "user": {"login": "r0w4n", "type": "User"},
@@ -301,6 +305,52 @@ class PublicationTests(Base):
         self.assertEqual(self.targets(rows, "pull_request_target",
                                       {"pull_request": {"number": 99}}), [])
 
+    def test_pull_request_lifecycle_actions_wake_their_exact_head(self):
+        # opened/synchronize/reopened/ready_for_review all name the pull
+        # request; the matrix item is still the live head, never the payload.
+        rows = [PR, {**PR, "number": 43, "head": {**PR["head"], "sha": "9" * 40}}]
+        for action in ("opened", "synchronize", "reopened", "ready_for_review"):
+            with self.subTest(action=action):
+                self.assertEqual(
+                    self.targets(rows, "pull_request_target",
+                                 {"action": action, "pull_request": {"number": 43}}),
+                    [{"pr": 43, "head": "9" * 40, "shared_ai": False}])
+
+    def test_ordinary_pr_referencing_an_ai_issue_is_not_applicable_without_reading_it(self):
+        # A frozen AI claim elsewhere (or an AI issue reference in this PR's
+        # text) must not turn an ordinary pull request into a pending AI
+        # decision.
+        p = {**PR, "body": "Related to #3"}
+        with patch.object(policy_status.review, "api") as api, \
+                patch.object(policy_status, "comments_for") as comments:
+            decision = self.assess(p)
+        self.assertEqual((decision.kind, decision.state), ("ordinary", "success"))
+        self.assertIn("Not applicable", decision.description)
+        api.assert_not_called()
+        comments.assert_not_called()
+
+    def test_duplicate_publication_for_one_head_is_an_idempotent_no_op(self):
+        trusted = {"context": policy_status.CONTEXT, "state": "success",
+                   "description": "Not applicable to an ordinary pull request",
+                   "creator": {"login": "github-actions[bot]"}}
+        with patch.object(policy_status.review, "pages", return_value=[[trusted]]), \
+                patch.object(policy_status.review, "gh") as gh:
+            for _ in range(3):
+                self.assertFalse(policy_status.publish(
+                    HEAD, "success", "Not applicable to an ordinary pull request"))
+            gh.assert_not_called()
+
+    def test_a_stale_event_cannot_overwrite_a_newer_head_decision(self):
+        newer = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
+        with patch.object(policy_status, "verify_source"), \
+                patch.object(policy_status.review, "pr", return_value=newer), \
+                patch.object(policy_status, "trusted_status",
+                             return_value={"state": "success"}) as trusted, \
+                patch.object(policy_status, "publish") as publish:
+            self.assertIsNone(policy_status.one(PR, expected_head=HEAD))
+            publish.assert_not_called()
+            trusted.assert_not_called()
+
     def test_issue_events_resolve_only_the_linked_ai_pull_request(self):
         rows = [PR, {**PR, "number": 45, "head": {**PR["head"], "ref": "ai/issue-9"}}]
         self.assertEqual([item["pr"] for item in
@@ -333,7 +383,7 @@ class PublicationTests(Base):
         # No pull request input is the full sweep.
         self.assertEqual(len(self.targets(rows, "workflow_dispatch", {"inputs": {}})), 2)
 
-    def test_requeue_dispatches_once_only_for_a_moved_unpublished_head(self):
+    def test_requeue_dispatches_for_a_moved_unpublished_head_within_a_bound(self):
         moved = {**PR, "head": {**PR["head"], "sha": "0" * 40}}
         with patch.object(policy_status.review, "pr", return_value=moved), \
              patch.object(policy_status, "trusted_status", return_value=None), \
@@ -346,11 +396,31 @@ class PublicationTests(Base):
                       gh.call_args.args[0])
         self.assertIn("inputs[pr_number]=42", gh.call_args.args)
         self.assertIn("inputs[requeue_depth]=1", gh.call_args.args)
-        # One hop only: a requeued run never dispatches again.
+        # A burst can outrun one hop: the dispatched run may itself see a newer
+        # head, so the chain continues with an incremented depth.
         with patch.object(policy_status.review, "pr", return_value=moved), \
              patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status.review, "api",
+                          return_value={"default_branch": "main"}), \
+             patch.object(policy_status.review, "gh") as gh, \
+             patch.dict(os.environ, {"CALLER_WORKFLOW": "central-ai-policy.yml"}):
+            self.assertTrue(policy_status.requeue("1", HEAD))
+        self.assertIn("inputs[requeue_depth]=2", gh.call_args.args)
+        # The chain is bounded: the last allowed hop never dispatches again,
+        # but exhaustion is not silent: it records an error and leaves a
+        # fail-closed pending diagnostic for the live head.
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status, "trusted_status", return_value=None), \
+             patch.object(policy_status, "fallback") as fallback, \
              patch.object(policy_status.review, "gh") as gh:
-            self.assertFalse(policy_status.requeue("1", HEAD))
+            self.assertFalse(policy_status.requeue(str(policy_status.MAX_REQUEUE_DEPTH), HEAD))
+            gh.assert_not_called()
+            fallback.assert_called_once()
+            self.assertIn("exhausted", fallback.call_args.args[0])
+        # A malformed depth fails closed.
+        with patch.object(policy_status.review, "pr", return_value=moved), \
+             patch.object(policy_status.review, "gh") as gh:
+            self.assertFalse(policy_status.requeue("not-a-depth", HEAD))
             gh.assert_not_called()
         # A head that already has a trusted status is not requeued.
         with patch.object(policy_status.review, "pr", return_value=moved), \
@@ -650,6 +720,115 @@ class ReviewCompletionPublicationTests(Base):
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class BurstHub:
+    """Fake GitHub boundary for a pull request whose head moves during a burst.
+
+    Only API/CLI responses are faked; discovery, exact-head binding,
+    assessment, idempotent publication and bounded requeue are production code.
+    """
+
+    def __init__(self, pr):
+        self.pr = pr
+        self.statuses = {}
+        self.dispatches = []
+        self.writes = []
+
+    def move(self, sha):
+        self.pr = {**self.pr, "head": {**self.pr["head"], "sha": sha}}
+
+    def pages(self, endpoint):
+        if "/statuses" in endpoint:
+            sha = endpoint.split("/commits/", 1)[1].split("/", 1)[0]
+            return [self.statuses.get(sha, [])]
+        if endpoint.startswith("repos/example/repo/pulls?"):
+            return [[self.pr]]
+        raise AssertionError(endpoint)
+
+    def gh(self, endpoint, *args):
+        if endpoint.startswith("repos/example/repo/statuses/"):
+            sha = endpoint.rsplit("/", 1)[1]
+            values = {arg.split("=", 1)[0]: arg.split("=", 1)[1]
+                      for arg in args if "=" in arg}
+            self.statuses.setdefault(sha, []).insert(0, {
+                "context": values["context"], "state": values["state"],
+                "description": values["description"],
+                "creator": {"login": "github-actions[bot]"}})
+            self.writes.append((sha, values["state"]))
+        elif endpoint.endswith("/dispatches"):
+            self.dispatches.append(list(args))
+        else:
+            raise AssertionError(endpoint)
+
+    def api(self, endpoint):
+        assert endpoint == "repos/example/repo", endpoint
+        return {"default_branch": "main"}
+
+    def patches(self, test):
+        for patcher in (
+                patch.object(policy_status.review, "pages", side_effect=self.pages),
+                patch.object(policy_status.review, "gh", side_effect=self.gh),
+                patch.object(policy_status.review, "api", side_effect=self.api),
+                patch.object(policy_status.review, "pr", side_effect=lambda: self.pr),
+                patch.dict(os.environ, {"CALLER_WORKFLOW": "central-ai-policy.yml"})):
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+
+class BurstRegressionTests(Base):
+    """#471: rapid head moves and event bursts leave the live head definitive."""
+
+    H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.hub = BurstHub({**PR, "head": {**PR["head"], "sha": self.H1}})
+        self.hub.patches(self)
+
+    def test_rapid_head_moves_never_strand_or_overwrite_the_live_head(self):
+        # Event for H1 discovers the then-live head.
+        h1 = policy_status.target_rows([self.hub.pr], None)[0]["head"]
+        self.assertEqual(h1, self.H1)
+        # Before the H1 publish job starts, the head moves twice.
+        self.hub.move(self.H2)
+        h2 = policy_status.target_rows([self.hub.pr], None)[0]["head"]
+        self.hub.move(self.H3)
+
+        # The H1 job publishes nothing for H1 and does not assume H3 wakes
+        # itself: it dispatches a bounded republish for the live head.
+        self.assertIsNone(policy_status.one(PR, expected_head=h1))
+        self.assertTrue(policy_status.requeue("0", h1))
+        self.assertEqual(len(self.hub.dispatches), 1)
+        self.assertIn("inputs[pr_number]=42", self.hub.dispatches[0])
+        self.assertIn("inputs[requeue_depth]=1", self.hub.dispatches[0])
+        # The H2 event is stale by the time it runs, with the same outcome.
+        self.assertIsNone(policy_status.one(PR, expected_head=h2))
+        self.assertTrue(policy_status.requeue("1", h2))
+        self.assertIn("inputs[requeue_depth]=2", self.hub.dispatches[1])
+
+        # The dispatched run re-discovers H3 and publishes its decision.
+        h3 = policy_status.target_rows([self.hub.pr], None)[0]["head"]
+        self.assertEqual(h3, self.H3)
+        self.assertEqual(policy_status.one(self.hub.pr, expected_head=h3).state, "success")
+        # Duplicate and out-of-order events are idempotent no-ops.
+        self.assertEqual(policy_status.one(self.hub.pr, expected_head=h3).state, "success")
+        self.assertIsNone(policy_status.one(PR, expected_head=h1))
+        self.assertFalse(policy_status.requeue("0", h1))
+        self.assertEqual([write for write in self.hub.writes if write[0] != self.H3], [])
+        self.assertEqual([write for write in self.hub.writes if write[0] == self.H3],
+                         [(self.H3, "success")])
+
+    def test_the_requeue_chain_is_bounded_under_a_continuous_burst(self):
+        for depth in range(policy_status.MAX_REQUEUE_DEPTH):
+            self.hub.move(str(depth + 4) * 40)
+            self.assertTrue(policy_status.requeue(str(depth), self.H1))
+        self.hub.move("f" * 40)
+        self.assertFalse(policy_status.requeue(
+            str(policy_status.MAX_REQUEUE_DEPTH), self.H1))
+        self.assertEqual(len(self.hub.dispatches), policy_status.MAX_REQUEUE_DEPTH)
+        # Exhaustion is visible on the live head, never a silent green no-op.
+        self.assertIn(("f" * 40, "pending"), self.hub.writes)
 
 
 def job(text, name):

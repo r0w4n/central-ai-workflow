@@ -18,7 +18,7 @@ state for the same AI pull requests and issues.
 | Caller | Cron | Obligations scanned | Actions | Native events already wired | Overlap |
 | --- | --- | --- | --- | --- | --- |
 | `central-ai-scheduler.yml` | `*/15` | `issue` rows: open `ai-task` issues, dependencies, assignees, AI branches/PRs, admission claims | Select and prioritise, apply `ai-task`, post an admission claim and dispatch `central-ai-task.yml` for each selected issue up to the free slots | `workflow_run` (task, review), `push` main, `issues`, `workflow_dispatch` | Same issues and AI PRs as the audit and recovery |
-| `central-ai-branch-sync.yml` | hourly `:17` | `pr` rows: base behind, conflicts | Update branch (continuous updates off since #366), record a conflict, dispatch remediation | `push` main, `workflow_run` (task, review, consumer CI) | Same PRs as reconciliation and the audit |
+| `central-ai-branch-sync.yml` | hourly `:17` | `pr` rows: base behind, conflicts | Update branch (continuous updates off since #366; a required native up-to-date refresh or a confirmed conflict still runs once), record a conflict, dispatch remediation | `push` main, `workflow_run` (task, review, consumer CI) | Same PRs as reconciliation and the audit |
 | `central-ai-reconciliation.yml` | hourly `:07` | `command`, `pr`, `ci`, `arm` rows | Route reviews, publish statuses, retry handover, arm native auto-merge, close episodes | `workflow_run` (consumer CI, task), `push` main, `workflow_call` | Same PRs as sync and the audit |
 | `central-ai-liveness.yml` | `*/30` | All six obligation kinds plus heartbeat | Read-only audit and artifact | `push` main, `workflow_run` (task, review) | Scans everything |
 | `central-ai-liveness-observer.yml` | hourly `:43` | Heartbeat only (watchdog, reconciler) | Open or update one alert issue | none (schedule and dispatch) | Watches the two callers above |
@@ -139,12 +139,12 @@ in a workflow that the outage also stops, and is an operational service, not a
 repository loop. It does not need a register entry, but it is the reason the
 observer inside the sweep is not claimed as complete monitoring.
 
-## Hosted scenario: a dropped event is recovered by the sweep
+## Hosted drill: a dropped event is recovered by the sweep
 
 The acceptance scenario cannot be executed from a local checkout; it needs a
-hosted run. It is catalogued as `INT-RES-001` ("Scheduled reconciliation repairs
-a missed event") in `integration/scenarios.json`. Procedure for the owner or a
-validation run:
+hosted run. Run it as an on-demand drill in `r0w4n/central-integration`
+following [integration-testing.md](integration-testing.md). Procedure for the
+owner or a validation run:
 
 1. Create one obligation without letting its event consumer act. For example
    post an owner `/ai review` command on a scratch AI PR while the review
@@ -158,7 +158,8 @@ validation run:
 4. Verify the `recover` job routed the obligation to its mechanism and the
    later obligation view shows a durable outcome or a new worker run, not the
    same silent state.
-5. Record run ids, exact head/base and before/after state in
+5. Record run ids, exact head/base and before/after state on the drill issue.
+   When this is #341 validation, also record them in
    [delivery-liveness-validation.md](delivery-liveness-validation.md).
 
 Status: **hosted evidence pending**. The deterministic lost-event recovery is

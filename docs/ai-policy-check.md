@@ -57,6 +57,13 @@ event-policy opt-in is required. Do not replace it with candidate-controlled
 the hourly reconciliation sweep. The policy context remains required and
 fail-closed until published.
 
+The earlier suggestion in #471 to wake the caller directly on
+`pull_request_target` is superseded by the #529 security decision: the trusted
+event mechanisms above remain the intended path and the restriction is not
+relaxed. Discovery still tolerates a lifecycle event if an environment delivers
+one (for example a private repository), but no caller relies on it, and the
+exact-head publisher re-reads live state either way.
+
 The reusable publisher and sweep check out only the immutable trusted
 `job.workflow_sha` in `job.workflow_repository`, with persisted credentials
 disabled. They read live PR state from the API; no PR code or preceding run
@@ -72,9 +79,12 @@ wake-ups for different pull requests or heads never share a group. Runs for
 one head serialise so a stale event cannot overwrite a newer decision; a new
 head is a different key that must earn its own result. The job is bound to the
 discovered head: if the live head moved before the job started, it publishes
-nothing for the old head. It does not assume a future wake: it dispatches one
-targeted republish for the live head, bounded to one hop and only when that
-head has no trusted status yet. The dispatched run re-discovers live state
+nothing for the old head. It does not assume a future wake: it dispatches a
+targeted republish for the live head, bounded to a small chain of hops (a burst
+can outrun one dispatched run) and only while that head has no trusted status
+yet. Exhausting the chain is never a silent success: it records an explicit
+error and publishes a fail-closed pending diagnostic for the live head when no
+trusted result exists. The dispatched run re-discovers live state
 and carries no authority; a failed dispatch fails the run explicitly instead
 of silently falling back to the sweep. Duplicate events are idempotent: an
 identical latest trusted status is not republished.
@@ -215,11 +225,13 @@ auto-merge requirements, not by base drift.
 A valid AI pull request passes only with no hold. Holds are an owner-requested
 or GitHub-enforced stop:
 
-- the pull request is a draft;
 - an owner draft conversion remains unacknowledged (owner draft hold);
 - an outstanding human change request (`CHANGES_REQUESTED` from a user whose
   latest review state is still a change request);
 - an `ai-no-merge` label on the pull request or linked issue.
+
+Automation publishes AI pull requests as drafts, so draft state alone is not a
+hold; the armer and merge gate still refuse to merge a draft.
 
 ## Parity report
 

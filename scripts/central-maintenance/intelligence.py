@@ -45,6 +45,13 @@ REPOSITORY = re.compile(r"[\w.-]+/[\w.-]+")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
 PROMPT_PATH = re.compile(r"\.central-ai/intelligence/[A-Za-z0-9._/-]+\.md")
 PROMPT_DIRECTORY = ".central-ai/intelligence"
+CONFIG_DIRECTORY = ".central-ai/intelligence"
+MAX_CONFIGS = 5
+STATE_MARKER = re.compile(
+    r"^<!-- central-project-intelligence-state v=1 project=(\S+) -->$")
+STATE_RETENTION_DAYS = 30
+STATE_MAX_RUNS = 100
+MAX_STATE_BODY = 60_000
 
 # Central owns the capability vocabulary. A project may request a subset; it
 # cannot invent one, and a prompt is never consulted for permissions.
@@ -219,6 +226,40 @@ def validate_config(config):
     }
 
 
+def discover_configs(root):
+    """Find the project-intelligence declarations in one pinned checkout.
+
+    Installing the thin caller is the opt-in: there is no workflow input or
+    repository variable that enables a project. Every ``*.json`` directly
+    under ``.central-ai/intelligence`` is one project declaration, validated
+    with the same closed contract as any other configuration input. Duplicate
+    project names are rejected because provenance and durable state are keyed
+    by project.
+    """
+    directory = Path(root) / CONFIG_DIRECTORY
+    if not directory.exists():
+        return []
+    require(directory.is_dir() and not directory.is_symlink(),
+            "Project intelligence configuration directory must be a real directory")
+    entries = []
+    names = set()
+    for path in sorted(directory.glob("*.json")):
+        require(path.is_file() and not path.is_symlink(),
+                f"Project intelligence configuration must be a regular file: {path.name}")
+        config = validate_config(load(path))
+        require(config["project"] not in names,
+                f"Duplicate project intelligence project: {config['project']}")
+        names.add(config["project"])
+        entries.append({
+            "path": path.relative_to(root).as_posix(),
+            "project": config["project"],
+            "config": config,
+        })
+        require(len(entries) <= MAX_CONFIGS,
+                f"At most {MAX_CONFIGS} project intelligence configurations are supported")
+    return entries
+
+
 def event_key(event):
     """Stable identity of one delivered event.
 
@@ -307,13 +348,21 @@ def run_state(state, key, now, max_attempts=MAX_ATTEMPTS):
             "reason": "retry after a bounded failure" if failed else "new event"}
 
 
-def within_budget(config, state, now):
-    """Check the rolling-day run budget and the proposal budget.
+def terminal_outcome(state, key):
+    """The recorded terminal outcome for an event key, or ``None``.
 
-    In-flight (``started``) runs are counted in the rolling window: the budget
-    is reserved when a run starts, not only when it finishes, so concurrent
-    assessments cannot exceed ``max_runs_per_day``.
+    ``run_state`` deliberately returns one skip decision for both a still
+    running assessment and a terminal replay. Publication needs to distinguish
+    them before it performs any durable write.
     """
+    for run in state.get("runs") or []:
+        if (run.get("event_key") == key and run.get("outcome") in OUTCOMES and
+                run.get("outcome") != "failed"):
+            return run["outcome"]
+    return None
+
+
+def _rolling_runs(state, now):
     cutoff = now - timedelta(days=1)
     runs = []
     for run in state.get("runs") or []:
@@ -322,6 +371,17 @@ def within_budget(config, state, now):
         stamp = run.get("finished_at") or run.get("started_at")
         if parse_time(stamp) >= cutoff:
             runs.append(run)
+    return runs
+
+
+def within_budget(config, state, now):
+    """Check the rolling-day run budget and the proposal budget.
+
+    In-flight (``started``) runs are counted in the rolling window: the budget
+    is reserved when a run starts, not only when it finishes, so concurrent
+    assessments cannot exceed ``max_runs_per_day``.
+    """
+    runs = _rolling_runs(state, now)
     limit = config["budgets"]["max_runs_per_day"]
     if len(runs) >= limit:
         return {"allowed": False, "reason": f"daily run budget exhausted ({len(runs)}/{limit})"}
@@ -331,6 +391,13 @@ def within_budget(config, state, now):
         return {"allowed": False,
                 "reason": f"daily issue budget exhausted ({published}/{issue_limit})"}
     return {"allowed": True, "reason": "within budget"}
+
+
+def remaining_issue_budget(config, state, now):
+    """How many backlog issues this project may still create in the window."""
+    published = sum(run.get("published_issues", 0)
+                    for run in _rolling_runs(state, now))
+    return max(0, config["publication"]["max_new_issues_per_day"] - published)
 
 
 def validate_state(state):
@@ -454,6 +521,95 @@ def write_state(path, state):
         json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(temporary, path)
     return state
+
+
+def state_issue_title(project):
+    return f"Central project intelligence state ({project})"
+
+
+def render_state_issue(project, state):
+    """Render one durable state issue body with an exact leading marker.
+
+    The issue is the caller-owned durable store: every invocation reads the
+    same document, so budgets and event replay survive a new runner. It is
+    rendered compactly and pruned before writing because an issue body is
+    bounded.
+    """
+    state = validate_state(state)
+    body = "\n".join([
+        f"<!-- central-project-intelligence-state v=1 project={project} -->",
+        "Durable invocation state for the project intelligence capability. "
+        "This issue is machine-managed; do not edit its body.",
+        json.dumps(state, sort_keys=True, separators=(",", ":")),
+        "",
+    ])
+    require(len(body) <= MAX_STATE_BODY,
+            "Project intelligence state is too large; prune it before writing")
+    return body
+
+
+def parse_state_issue(body, project):
+    """Read back a state issue body, failing closed on corruption.
+
+    Only the leading marker is trusted. A body that belongs to another project,
+    has no marker, or contains an invalid state document is refused rather than
+    silently reset, so corruption cannot release budgets.
+    """
+    lines = (body or "").splitlines()
+    match = STATE_MARKER.match(lines[0]) if lines else None
+    require(match is not None,
+            "State issue does not begin with a project intelligence marker")
+    require(match[1] == project,
+            f"State issue belongs to project {match[1]}, not {project}")
+    document = "\n".join(lines[1:]).strip()
+    start = document.find("{")
+    if start < 0:
+        return {"schema": SCHEMA, "runs": []}
+    try:
+        state, _ = json.JSONDecoder().raw_decode(document[start:])
+    except json.JSONDecodeError as exc:
+        raise ValueError("State issue contains invalid JSON") from exc
+    return validate_state(state)
+
+
+def prune_state(state, now, retention_days=STATE_RETENTION_DAYS,
+                max_runs=STATE_MAX_RUNS):
+    """Bound the durable document so it cannot grow without limit.
+
+    In-flight reservations are always kept (they still protect the runtime
+    deadline and attempt budget). Finished runs are kept for the replay window
+    and then by recency up to ``max_runs``.
+    """
+    state = validate_state(state)
+    cutoff = now - timedelta(days=retention_days)
+    kept = []
+    for run in state["runs"]:
+        if run["outcome"] == "started":
+            deadline = parse_time(run["started_at"]) + timedelta(
+                minutes=run.get("max_runtime_minutes", 30))
+            if now < deadline:
+                kept.append(run)
+            else:
+                # An expired reservation is an interrupted attempt. Keep its
+                # budget effect but stop treating it as in flight forever.
+                kept.append({**run, "outcome": "failed",
+                             "finished_at": format_time(deadline)})
+            continue
+        stamp = parse_time(run.get("finished_at") or run.get("started_at"))
+        if stamp >= cutoff:
+            kept.append(run)
+    require(max_runs >= 1, "max_runs must be positive")
+    if len(kept) > max_runs:
+        started = [run for run in kept if run["outcome"] == "started"]
+        finished = [run for run in kept if run["outcome"] != "started"]
+        room = max(0, max_runs - len(started))
+        finished = sorted(
+            finished,
+            key=lambda run: parse_time(run.get("finished_at") or run["started_at"]),
+            reverse=True)[:room]
+        selected = {id(run) for run in started + finished}
+        kept = [run for run in kept if id(run) in selected]
+    return validate_state({"schema": SCHEMA, "runs": kept})
 
 
 def _state_lock(path):
@@ -852,6 +1008,40 @@ def validate_assessment(config, assessment, event, backlog, now):
         "duplicates": duplicates,
         "denied": denied,
     }
+
+
+def bound_publication(report, remaining):
+    """Apply the remaining daily issue budget to a classified assessment.
+
+    The run budget is reserved before the agent starts, but one assessment can
+    still contain more accepted proposals than the remaining issue budget. The
+    excess is recorded as denied (never silently dropped) and the outcome and
+    next action are re-derived from the bounded result.
+    """
+    require(type(remaining) is int and remaining >= 0,
+            "remaining issue budget must be a non-negative integer")
+    accepted = report.get("accepted") or []
+    if len(accepted) <= remaining:
+        return report
+    kept = accepted[:remaining]
+    excess = [{
+        "index": None,
+        "fingerprint": proposal["fingerprint"],
+        "reason": "daily issue budget exhausted",
+    } for proposal in accepted[remaining:]]
+    denied = list(report.get("denied") or []) + excess
+    if kept:
+        outcome = "published"
+    elif report.get("duplicates") and not denied:
+        outcome = "duplicate"
+    elif excess and not report.get("duplicates") and not report.get("denied"):
+        outcome = "budget"
+    elif denied:
+        outcome = "denied"
+    else:
+        outcome = "no-op"
+    return {**report, "outcome": outcome, "next_action": NEXT_ACTIONS[outcome],
+            "accepted": kept, "denied": denied}
 
 
 def issue_title(proposal):

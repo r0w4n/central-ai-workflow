@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adversarial-review
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from assessments import STATUSES as ASSESSMENT_STATUSES
 from recovery_policy import verify_origin
+import review
 
 def require(ok):
     if not ok:
@@ -50,7 +51,16 @@ def verify(p, c, event, env, live_origin=None):
     head, base = p["head"]["sha"], p["base"]["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", head) and re.fullmatch(r"[0-9a-f]{40}", base))
     marker, sep, payload = c["body"].partition("\n")
-    require(sep and marker == f"<!-- central-ai-chain-handoff run={run} attempt={attempt} round={round_number} head={head} base={base} -->")
+    record = re.fullmatch(
+        r"<!-- central-ai-chain-handoff run=([1-9][0-9]*) attempt=1 round=([1-2]) "
+        r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) -->", marker)
+    require(sep and record and record[1] == run and record[2] == round_number
+            and record[3] == head)
+    # The handoff comment is immutable and was written against the base pinned
+    # when the chain started. The live base may only have advanced since then:
+    # the shared ancestry contract accepts containment, never divergence.
+    marker_base = record[4]
+    require(marker_base == base or review.base_contains(marker_base, base))
     require(len(payload.encode()) <= 40000)
     obj = json.loads(payload)
     require(isinstance(obj, dict) and set(obj) in ({"findings", "requirements"},

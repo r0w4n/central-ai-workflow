@@ -395,16 +395,31 @@ def check_pr(p, require_active=True):
     return issue
 
 
+def owner_draft_hold_events(events, owner=None):
+    """Whether the latest owner draft/ready transition left the PR in draft.
+
+    Automation publishes AI pull requests as drafts, so draft state alone is
+    not an owner hold. Only an owner user's own conversion to draft is, and it
+    persists until that owner marks the pull request ready again. Bot
+    transitions (including Central's deliberate return to draft for review)
+    are not owner holds.
+    """
+    owner = (owner or OWNER).lower()
+    rows = [e for e in events or []
+            if e.get("event") in ("convert_to_draft", "ready_for_review")
+            and ((e.get("actor") or {}).get("login") or "").lower() == owner
+            and (e.get("actor") or {}).get("type") == "User"]
+    if not rows:
+        return False
+    latest = max(rows, key=lambda e: (e.get("created_at") or "", e.get("id") or 0))
+    return latest["event"] == "convert_to_draft"
+
+
 def owner_draft_hold(p):
     """An owner's draft conversion persists until that owner marks PR ready."""
-    events = [e for page in pages(f"{repo()}/issues/{p['number']}/timeline?per_page=100")
-              for e in page if e.get("event") in ("convert_to_draft", "ready_for_review")
-              and (e.get("actor") or {}).get("login", "").lower() == OWNER
-              and (e.get("actor") or {}).get("type") == "User"]
-    if not events:
-        return False
-    latest = max(events, key=lambda e: (e.get("created_at") or "", e.get("id") or 0))
-    return latest["event"] == "convert_to_draft"
+    return owner_draft_hold_events(
+        [e for page in pages(f"{repo()}/issues/{p['number']}/timeline?per_page=100")
+         for e in page])
 
 def auto_round():
     value = os.environ.get("AUTO_ROUND", "0")
@@ -566,6 +581,30 @@ def snapshot_valid(p, sha, base):
     return same_snapshot(p, sha, base) or (
         p.get("state") == "open" and head(p) == sha
         and base_contains(base, p["base"]["sha"]))
+
+
+def branch_refresh_required(p, live_base=None):
+    """Why delivery must refresh the branch, or ``""`` when it may proceed.
+
+    One decision for review preparation, reconciliation and branch
+    synchronisation. An additive base advance is compatible: the reviewed base
+    remains an ancestor of the live base, so evidence stays valid and no
+    continuous synchronisation is needed. A genuine merge conflict, a base that
+    is no longer contained in the live base, or GitHub's explicit ``behind``
+    state (a native up-to-date rule) requires one bounded update instead.
+    """
+    if p.get("mergeable") is False and p.get("mergeable_state") == "dirty":
+        return "conflict"
+    head_sha = (p.get("head") or {}).get("sha")
+    base_sha = (p.get("base") or {}).get("sha")
+    if not (SHA.fullmatch(head_sha or "") and SHA.fullmatch(base_sha or "")):
+        return "unknown"
+    if p.get("mergeable_state") == "behind":
+        return "native-up-to-date"
+    live = live_base or base_tip()
+    if base_sha != live and not base_contains(base_sha, live):
+        return "base-diverged"
+    return ""
 
 
 def advisory_status_comment(c):
@@ -913,10 +952,11 @@ def prepare_round():
     require((number == 1 and not expected) or expected == sha,
             "PR head moved outside the review chain")
     if (number == 1 and os.environ.get("SYNC_BEFORE_REVIEW") == "true"
-            and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch")
-            and (base != base_tip() or not base_fresh(sha, base))):
-        print("Automatic review deferred until branch synchronization")
-        return
+            and os.environ["GITHUB_EVENT_NAME"] in ("pull_request_target", "workflow_dispatch")):
+        refresh = branch_refresh_required(p)
+        if refresh:
+            print(f"Automatic review deferred: branch refresh required ({refresh})")
+            return
     if number == 1:
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
         if remediation_active(comments, p, datetime.now(timezone.utc)):
@@ -1123,7 +1163,7 @@ def review_superseded(p, comments, request_id, claim_id="", run_id=None):
         if not trusted(c, p):
             continue
         first = body.split("\n", 1)[0]
-        if re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=(?:accepted|checkpoint-pending-ci|published-pending-reconciliation) run=[1-9][0-9]* -->", first):
+        if re.fullmatch(r"<!-- central-ai-revision comment=[1-9][0-9]* status=(?:accepted|checkpoint-pending-ci) run=[1-9][0-9]* -->", first):
             return True
         if claim and cid > claim and first.startswith("<!-- central-ai-advisory-review comment="):
             return True
