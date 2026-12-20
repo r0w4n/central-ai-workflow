@@ -130,8 +130,10 @@ TRANSITION_REQUESTS = {
 DISARM_REQUEST = {"mechanism": "handover", "workflow": "reconcile-review.yml",
                   "entrypoint": "auto_merge.py disarm"}
 ACTIVE_RUN = liveness.ACTIVE_RUN
-REVISION_ACTIVE = frozenset(("accepted", "checkpoint-pending-ci",
-                            "published-pending-reconciliation"))
+# Only "accepted" means the revision worker may still write. A checkpoint or
+# published-pending status is a terminal record of an attempt: the branch is
+# stable and needs independent review, not another wait.
+REVISION_ACTIVE = frozenset(("accepted",))
 # Owner commands are material input, but they are requests, not clarifications.
 OWNER_COMMAND = re.compile(r"^/ai(?:\s+[a-z][a-z-]*)?(?:\s|$)")
 
@@ -363,14 +365,14 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
 
 
 def hold_state(pr, comments, observation):
-    """Explicit holds only; a draft is a delivery state, not an owner hold."""
+    """Explicit holds, including an owner-converted draft."""
     owner = (observation.get("owner") or "").lower()
     assigned = list(pr.get("assignees") or []) \
         + list((pr.get("linked_issue") or {}).get("assignees") or [])
     if owner and any(((row or {}).get("login") or "").lower() == owner
                      for row in assigned):
         return "held", "Owner assignment hold"
-    reason = liveness.hold_reason(pr, observation, comments, draft_is_hold=False)
+    reason = liveness.hold_reason(pr, observation, comments, draft_is_hold=True)
     if reason == "Owner clarification required":
         return "owner-clarification", reason
     return ("held", reason) if reason else ("", "")

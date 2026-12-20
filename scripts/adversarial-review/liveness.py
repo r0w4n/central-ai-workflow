@@ -364,13 +364,37 @@ def owner_commands(pr, owner):
     return rows
 
 
+def draft_ownership(pr, automation_author=None):
+    """Who owns a draft pull request, from trusted provenance.
+
+    ``owner`` is an explicit owner conversion to draft (or a draft authored
+    outside the delivery automation), ``automation`` is a draft published or
+    maintained by the delivery automation, and ``unknown`` means the provenance
+    could not be read and must fail closed.
+    """
+    if not pr.get("draft"):
+        return "ready"
+    value = pr.get("owner_draft_hold")
+    if value is True:
+        return "owner"
+    author = ((pr.get("user") or {}).get("login") or "").lower()
+    expected = (automation_author or "").lower()
+    if expected and author and author != expected:
+        # A human (or another bot) created this draft: it is not Central's
+        # delivery draft, so the owner side keeps it until explicit evidence.
+        return "owner"
+    if value is False:
+        return "automation"
+    return "unknown"
+
+
 def hold_reason(pr, observation, comments, draft_is_hold=True):
     """A deliberate hold, not a lost obligation.
 
-    ``draft_is_hold`` is false for an implementation obligation: its PR is
-    expected to stay draft while the implementation is unfinished, so only an
-    explicit owner signal (merge hold, veto, clarification or manual
-    acceptance) is a hold there.
+    ``draft_is_hold`` is false where a draft is the expected delivery state.
+    When it is true, only an owner-converted draft is an owner hold: automation
+    publishes and maintains AI drafts, and unverified draft provenance fails
+    closed instead of being assumed either way.
     """
     repository = observation["repository"]
     linked = pr.get("linked_issue") or {}
@@ -380,7 +404,11 @@ def hold_reason(pr, observation, comments, draft_is_hold=True):
     if pr.get("human_veto") or human_change_requested(pr):
         return "Owner change request (human veto)"
     if draft_is_hold and pr.get("draft"):
-        return "Draft PR hold"
+        ownership = draft_ownership(pr, observation.get("automation_author"))
+        if ownership == "owner":
+            return "Owner draft hold"
+        if ownership == "unknown":
+            return "Draft ownership unverified; treating it as an owner hold"
     latest = assessments.latest(comments, f"https://api.github.com/repos/{repository}/issues/{pr['number']}")
     if latest and latest.get("head") != (pr.get("head") or {}).get("sha"):
         # A stale assessment cannot hold the current snapshot. A base advance
@@ -710,7 +738,7 @@ def project_implementation(pr, observation, now, thresholds, comments):
     if recorded:
         evidence.append(recorded.get("html_url") or "")
 
-    hold = hold_reason(pr, observation, comments, draft_is_hold=False)
+    hold = hold_reason(pr, observation, comments, draft_is_hold=True)
     if hold:
         return [obligation(obligation_id, "implementation", observation["repository"],
                            pr["number"], "held", now, recorded_at, progress,

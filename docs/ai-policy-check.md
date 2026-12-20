@@ -225,11 +225,13 @@ auto-merge requirements, not by base drift.
 A valid AI pull request passes only with no hold. Holds are an owner-requested
 or GitHub-enforced stop:
 
-- the pull request is a draft;
 - an owner draft conversion remains unacknowledged (owner draft hold);
 - an outstanding human change request (`CHANGES_REQUESTED` from a user whose
   latest review state is still a change request);
 - an `ai-no-merge` label on the pull request or linked issue.
+
+Automation publishes AI pull requests as drafts, so draft state alone is not a
+hold; the armer and merge gate still refuse to merge a draft.
 
 ## Parity report
 

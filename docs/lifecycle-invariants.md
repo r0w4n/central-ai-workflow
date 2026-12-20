@@ -36,7 +36,7 @@ The states are `liveness.STATES`. `ACTIONABLE` is
 | State | Entry rule | Exit rule | Owner of next action |
 | --- | --- | --- | --- |
 | `completed` | PR closed/merged, command superseded, or terminal durable outcome (`completed`) | terminal; only a new obligation identity can appear | automation |
-| `held` | Intentional hold: draft PR, `ai-no-merge` label, human change request, manual acceptance, owner clarification, rejected command outcome, or an owner assignee on an `ai-task` issue | the hold is removed, or the work closes | owner |
+| `held` | Intentional hold: owner-converted draft, `ai-no-merge` label, human change request, manual acceptance, owner clarification, rejected command outcome, or an owner assignee on an `ai-task` issue | the hold is removed, or the work closes | owner |
 | `in_flight` | An active run, recent meaningful progress, or a durable `acknowledged`/`recovered` outcome | progress ages past the idle threshold or a run concludes | automation |
 | `waiting` | Inside a documented threshold or legitimate capacity wait | threshold expires | automation |
 | `unacknowledged` | Owner command older than the acknowledgement threshold with no run or durable acknowledgement | a run or durable acknowledgement appears | automation, else owner |
@@ -304,7 +304,7 @@ with these explicit differences:
 | Concern | Intended | As built | Evidence |
 | --- | --- | --- | --- |
 | Command lifecycle | terminal/held/in-flight/actionable from authoritative evidence | implemented in `project_command` in the documented precedence | `docs/delivery-liveness.md`, `tests/test_delivery_liveness.py` |
-| Holds and vetoes | a hold is never actionable and belongs to the owner | implemented by `hold_reason`; draft, `ai-no-merge`, change request, manual acceptance, owner assignee all project `held`/`owner` | harness `test_hold_is_never_actionable` |
+| Holds and vetoes | a hold is never actionable and belongs to the owner | implemented by `hold_reason`; owner-converted draft, `ai-no-merge`, change request, manual acceptance, owner assignee all project `held`/`owner`; automation-published drafts do not, and unknown draft provenance fails closed | harness `test_hold_is_never_actionable` |
 | Merge authority | merge only through the trusted gate after review and checks | **not** modelled by this harness; a merge is only a terminal projection event | `docs/native-auto-merge-assessment.md`, `tests/test_adversarial_review_merge.py` |
 | Non-command escalation | escalation should settle the obligation in the projection | escalation is durable and idempotent but is **not** folded back into `project_checks`/`project_sync`/`project_ai_pr` | known limitation 1 below |
 | #237 self-maintenance | admission, claim and dispatch owned by the scheduler | implemented outside this harness; mapped in the production table | `docs/central-maintenance.md`, `tests/test_central_maintenance*.py` |

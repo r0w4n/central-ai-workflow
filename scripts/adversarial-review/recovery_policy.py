@@ -619,9 +619,15 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None):
                    assessment_state(p, rows, record, current_policy, historical=True) == "stale-policy" else 0)
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
-    # snapshot; they cannot suppress review after subsequent commits.
+    # snapshot; they cannot suppress review after subsequent commits. A
+    # terminal revision status closes its handoff: a later successful revision
+    # produced a new head, which needs a fresh review rather than a replay.
     finished = {m[1] for c in rows if (m := re.fullmatch(
         r"<!-- central-ai-chain-status run=([1-9][0-9]*) -->", first(c)))}
+    finished |= {m[1] for c in rows if (m := re.fullmatch(
+        r"<!-- central-ai-revision comment=[1-9][0-9]* "
+        r"status=(?:completed|failed|rejected|checkpoint-pending-ci|"
+        r"published-pending-reconciliation) run=([1-9][0-9]*) -->", first(c)))}
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
     if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
         return "revision-handoff"

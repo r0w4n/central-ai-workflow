@@ -59,7 +59,7 @@ lifecycle and the watchdog outcome/escalation records. Only comments authored by
 | State | Meaning | Actionable |
 | --- | --- | --- |
 | `completed` | Merged/closed, superseded, or terminally acknowledged | no |
-| `held` | Intentional hold: draft, `ai-no-merge`, human veto, manual acceptance, owner clarification | no (owner visible) |
+| `held` | Intentional hold: owner-converted draft, `ai-no-merge`, human veto, manual acceptance, owner clarification | no (owner visible) |
 | `in_flight` | An active run or recent meaningful progress | no |
 | `waiting` | Inside a documented threshold or legitimate capacity wait | no |
 | `unacknowledged` | Command older than the acknowledgement threshold with no run or durable acknowledgement | yes |

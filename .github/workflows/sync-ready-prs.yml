@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       continuous_update:
-        description: Update AI branches whenever the base advances (false keeps conflict remediation only)
+        description: Update ready AI branches whenever the base advances (false keeps conflict remediation and genuinely required refreshes only)
         type: boolean
         default: true
     secrets:

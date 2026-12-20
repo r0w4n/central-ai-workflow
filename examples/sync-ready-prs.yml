@@ -11,8 +11,10 @@ on:
   schedule:
     # Recovery fallback if an event is missed; normal delivery is event driven.
     # A ready transition converges here because pull_request_target is not
-    # usable on public repositories. Parked drafts and held PRs are skipped by
-    # continuous wake-ups; update them with a manual dispatch when resuming.
+    # usable on public repositories. Owner-held drafts and merge holds are
+    # skipped by continuous wake-ups; automation drafts are still examined for
+    # a genuine conflict or a required native refresh, but are never
+    # continuously updated. Use a manual dispatch when resuming held work.
     - cron: '17 * * * *'
   workflow_dispatch:
 permissions: {}

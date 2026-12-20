@@ -112,9 +112,11 @@ re-reads the same live hold and review state:
   a newer non-passing handover status.
 
 Arbitrary comment prose is never treated as a trusted approval or merge
-command. A supported hold is a label, draft state or native review verdict;
-discussion feedback can only revoke evidence. Fresh independent review
-evidence restores eligibility only after the hold is genuinely resolved.
+command. A supported hold is a label, an owner draft conversion or a native
+review verdict; automation-published draft state alone is not an owner hold, but
+the armer never arms a draft. Discussion feedback can only revoke evidence.
+Fresh independent review evidence restores eligibility only after the hold is
+genuinely resolved.
 
 Arming is not atomic with the reads that authorise it. The GraphQL
 `enablePullRequestAutoMerge` call pins the expected head, but GitHub offers no
