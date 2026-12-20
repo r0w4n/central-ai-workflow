@@ -313,6 +313,11 @@ DISPATCH_VERIFY_DELAY_SECONDS = 5
 DISPATCH_MAX_ATTEMPTS = 3
 DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
+# Liveness recovery dispatches only obligations whose mechanism request it can
+# fully specify. Implementation continuations carry the admission claim and the
+# complete task payload; every other PR transition belongs to the driver or the
+# sweep's reconcile handlers.
+LIVENESS_DISPATCH_KINDS = frozenset(("implementation", "issue"))
 
 
 class DispatchUncertain(RuntimeError):
@@ -895,11 +900,6 @@ def driver_inputs(request):
 # cannot name them in a dispatch, so it reports them without consuming an
 # episode: a later pass re-evaluates instead of losing the transition.
 SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
-# Liveness recovery dispatches only obligations whose mechanism request it can
-# fully specify. Implementation continuations carry the admission claim and the
-# complete task payload; every other PR transition belongs to the driver or the
-# sweep's reconcile handlers.
-LIVENESS_DISPATCH_KINDS = frozenset(("implementation", "issue"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
