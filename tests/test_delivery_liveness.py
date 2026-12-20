@@ -688,6 +688,27 @@ class Aggregation(unittest.TestCase):
 
 
 class RecoveryHardening(unittest.TestCase):
+    def test_failed_recovery_is_not_reported_as_success(self):
+        failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
+                   "repository": REPO, "number": 446,
+                   "result": "failed: ValueError: boom"}]
+        ok = [{**failed[0], "result": "dispatched-verified:1"}]
+
+        def run(rows):
+            with patch.object(watchdog, "collect",
+                              return_value={"repository": REPO}), \
+                 patch.object(watchdog.liveness, "audit",
+                              return_value={"obligations": []}), \
+                 patch.object(watchdog, "recover_live", return_value=rows), \
+                 patch.object(watchdog, "drive_live", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return watchdog.main(["recover", "--confirm", "--max-writes", "3"])
+
+        # A failed actionable transition must not end in a green conclusion.
+        self.assertEqual(run(failed), 1)
+        self.assertEqual(run(ok), 0)
+
     def test_obligation_ids_with_spaces_round_trip(self):
         marker = ("<!-- central-ai-obligation-outcome "
                   "obligation=ci:r0w4n/Rudiment:260:Build / test (ubuntu-latest) state=escalated -->")

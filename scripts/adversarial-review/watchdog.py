@@ -967,13 +967,37 @@ def driver_budget(recovery_result, max_writes):
     """Remaining driver actions and targets the liveness recovery acted on.
 
     One pass has one write budget: a pull request that already received a
-    liveness action must not also receive a driver transition.
+    liveness action must not also receive a driver transition. A failed
+    pre-dispatch action did not act on the pull request, so it must not
+    suppress the driver's fallback recovery; it still spends its write.
     """
     rows = [row for row in recovery_result or ()
             if row.get("result") != "scheduler-owned"]
     acted = {(row.get("repository"), row.get("number")) for row in rows
-             if row.get("number") is not None}
+             if row.get("number") is not None
+             and not str(row.get("result") or "").startswith("failed:")}
     return max(int(max_writes) - len(rows), 0), acted
+
+
+def recovery_failures(report):
+    """Actionable recovery rows that ended in a definite failure or exhaustion.
+
+    A green workflow conclusion must not conceal these: ``main`` exits non-zero
+    after the evidence is written, so the pass is visibly incomplete instead of
+    reporting success. An ambiguous dispatch stays a distinct recorded state
+    and is included because it needs reconciliation, never a blind replay.
+    """
+    failures = []
+    for row in report.get("recovery_result") or ():
+        result = str(row.get("result") or "")
+        if result.startswith("failed:"):
+            failures.append((row.get("number"), result))
+    for row in report.get("driver_result") or ():
+        reason = str(row.get("reason") or "")
+        if reason.startswith("failed:") or reason in ("dispatch-exhausted",
+                                                     "dispatch-ambiguous"):
+            failures.append((row.get("number"), reason))
+    return failures
 
 
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
@@ -1177,6 +1201,15 @@ def main(argv=None):
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
+    if args.mode == "recover" and args.confirm:
+        failures = recovery_failures(report)
+        if failures:
+            # The evidence above is already written; make the incomplete pass
+            # visible instead of ending with a successful conclusion.
+            print("Delivery recovery was incomplete: " + ", ".join(
+                f"#{number} {reason}" for number, reason in failures),
+                file=sys.stderr)
+            return 1
     if args.mode == "self-check":
         states = {name: beat["state"] for name, beat in report["heartbeat"].items()}
         if "missed" in states.values():
