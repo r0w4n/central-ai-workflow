@@ -322,6 +322,29 @@ def release_body(claim, reason, branch_exists, exhausted):
     return "\n\n".join(lines)
 
 
+def linked_evidence(repository, number, texts, runner):
+    """Fetch at most ``MAX_LINKED_ISSUES`` issues explicitly referenced by owner text.
+
+    This is the bounded lookup for cross-issue owner decisions: only issues the
+    owner named (``#529``) are read, never the whole backlog, and the result is
+    passed to the pure reconciler as evidence.
+    """
+    found = []
+    for text in texts:
+        for match in requirements.ISSUE_REFERENCE.finditer(text or ""):
+            linked = int(match.group(1))
+            if linked != number and linked not in found:
+                found.append(linked)
+    evidence = []
+    for linked in found[:requirements.MAX_LINKED_ISSUES]:
+        document = gh_json(["api", f"repos/{repository}/issues/{linked}"],
+                           runner=runner)
+        comments = api_pages(
+            f"repos/{repository}/issues/{linked}/comments?per_page=100", runner)
+        evidence.append({"issue": document, "comments": comments})
+    return evidence
+
+
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
             max_concurrent_source="default", owner=OWNER, apply=False):
@@ -359,7 +382,11 @@ def collect(repository, now, runner=gh,
         requirement_record = requirements.reconcile(
             {"number": node["number"], "title": node["title"],
              "body": node["body"], "user": {"login": node_author}},
-            comments, POLICY_REVISION, owner)
+            comments, POLICY_REVISION, owner,
+            linked=linked_evidence(
+                repository, node["number"],
+                [node["body"]] + [comment.get("body") for comment in comments],
+                runner))
         snapshot = admission.snapshot_sha256({**node, "labels": node_labels})
         branch = f"ai/issue-{node['number']}"
         pull = pull_requests.get(branch)
@@ -437,8 +464,14 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
         live_comments = api_pages(
             f"repos/{repository}/issues/{issue['number']}/comments?per_page=100",
             runner)
-        requirements.verify(requirement_identity, live, live_comments,
-                            POLICY_REVISION, owner)
+        requirements.verify(
+            requirement_identity, live, live_comments,
+            POLICY_REVISION, owner,
+            linked=linked_evidence(
+                repository, issue["number"],
+                [live.get("body")] + [comment.get("body")
+                                      for comment in live_comments],
+                runner))
     if not issue.get("ai_label"):
         # The marker is bookkeeping for the rest of the stack. The dispatched
         # run is authorised by the admission claim, not by this label event: a

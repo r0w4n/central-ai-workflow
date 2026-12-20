@@ -273,9 +273,21 @@ verified to exist in the live comment set and to be an authenticated owner
 comment (a missing or foreign source blocks). `Authorised-by` is provenance
 recorded in the effective record; it does not confer authority, which always
 comes from the authenticated owner comment.
-Any first line beginning `<!-- central-ai-owner-decision` or `Owner decision:`
-that does not fully parse is unreadable evidence and blocks instead of being
-ignored as ordinary prose.
+
+Requirement lines in any authenticated owner comment are owner amendments and
+extend the contract, so an amendment that adds acceptance criteria is not
+invisible to reconciliation. A cross-issue decision is read through a bounded
+lookup: only issues named as `#<n>` in owner text are fetched (at most three),
+never the whole backlog. An unedited owner comment there that begins
+`Owner requirement <date>:` is authoritative only for the requirement naming
+the same mechanism (an explicit code span or snake_case identifier such as
+`pull_request_target`). It records the linked issue as provenance, replaces
+that one requirement with the owner's exact text, and leaves unrelated
+requirements untouched. The linked issue body is not authority by itself, and a
+bot, foreign or edited comment, or a requirement that matches more than one
+criterion, fails closed. Any first line beginning `<!-- central-ai-owner-decision`
+or `Owner decision:` that does not fully parse is unreadable evidence and blocks
+instead of being ignored as ordinary prose.
 
 The reconciliation result is a deterministic effective record containing the
 exact source issue/comment/criterion, decision identity, actor and provenance,

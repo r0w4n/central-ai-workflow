@@ -25,7 +25,8 @@ import schedule  # noqa: E402
 
 REPO = "r0w4n/central-ai-workflow"
 NUMBER = 471
-POLICY = "c" * 40
+# A real Central revision: the trusted policy the incident was reconciled against.
+POLICY = "dc3998bc131d2966ee2c7b3a24493f02a1ab2cbb"
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 OWNER = "r0w4n"
 OWNER_USER = {"login": OWNER, "type": "User"}
@@ -36,6 +37,79 @@ BODY = "\n".join([
     "- [ ] Wire pull_request_target lifecycle publication",
     "- [ ] Preserve prompt loss-proof exact-head publication",
 ])
+# The actual 18 Dec owner amendment on #471 (comment 7848693665). It was edited
+# on 19 Dec, so it is an amendment (a requirement), not a decision.
+AMENDMENT = {
+    "id": 7848693665, "user": dict(OWNER_USER),
+    "created_at": "2026-12-18T17:48:00Z",
+    "updated_at": "2026-12-19T11:32:50Z",
+    "body": (
+        "## Burst/coalescing follow-up (owner-requested review, 2026-12-18)\n\n"
+        "Findings:\n"
+        "- Publisher job correctly keyed per exact head, cancel-in-progress false, queue max.\n"
+        "- Policy caller has no direct pull_request trigger; wake-ups depend on listed "
+        "workflow_run/review/comment/issue/push events, so an owner PR triggering none "
+        "waits for sweep.\n\n"
+        "Additional acceptance criteria:\n"
+        "- [ ] Policy caller wakes directly on pull_request_target "
+        "opened/synchronize/reopened/ready_for_review (default-branch code, no head checkout).\n"
+        "- [ ] Policy path concurrency group separated from full reconciliation, queue max; "
+        "pending policy wake-ups never replaced.\n"
+        "- [ ] Definitive republish: if required context absent on current exact head after "
+        "publish attempt/head move, targeted requeue rather than assuming future wake.\n"
+        "- [ ] Regression with recorded/fake GitHub events: rapid head moves + review/comment "
+        "bursts on armed PR publish exact-head decision without sweep intervention; ordinary "
+        "owner PR publishes not-applicable promptly.")
+}
+# #529's issue body records the authorised decision, and its owner comment
+# 7869001972 restates the requirement that the blocked trigger cannot be
+# reintroduced without a documented scoped policy.
+DECISION_529 = {
+    "id": 7869001972, "user": dict(OWNER_USER),
+    "created_at": "2026-12-19T14:42:39Z", "updated_at": "2026-12-19T14:42:39Z",
+    "body": (
+        "Owner requirement 2026-12-19: this must create tests so it cannot be "
+        "reintroduced. Specifically: trigger-set validation tests that fail if any "
+        "workflow uses a trigger blocked by GitHub default event policy in public "
+        "repos (pull_request_target without documented scoped policy), duplicate-filing "
+        "regression with reworded prose, and re-arm idempotency/backoff/owner-feedback "
+        "tests. Tests mock subprocess/API boundaries, not internal helpers alone. A fix "
+        "without these regressions is not done.")
+}
+LINKED_529 = {
+    "issue": {
+        "number": 529, "user": dict(OWNER_USER), "state": "closed",
+        "title": "[P0][Bug] Policy publisher dead trigger, prose-hash duplicate filing, "
+                 "and re-arm loop without supersession",
+        "body": (
+            "Investigation 2026-12-19. Three defects:\n\n"
+            "1. pull_request_target publisher arm dead by GitHub default policy. "
+            "Public repo; GitHub default Actions event policy blocks pull_request_target "
+            "in public repositories since 2 Dec 2026, runs startup_failure zero jobs.\n"
+            "Fix: owner event policy allowing pull_request_target scoped only to policy "
+            "publisher, or remove dead trigger relying on workflow_run/comment/sweep. "
+            "Do not switch to plain pull_request. Document in AGENTS.md/README; "
+            "thin-caller tenet #522. No opt-in.\n\n"
+            "Acceptance checkout-provable only: trigger validated, duplicate regression, "
+            "second arm posts nothing, bound escalates once, feedback blocks arm, "
+            "superseded no escalation, tests mock subprocess/API boundaries, no opt-in. "
+            "Hosted proof in #520.")},
+    "comments": [DECISION_529],
+}
+# #471's issue body is not the amendment: the pull_request_target criterion was
+# added later in AMENDMENT.
+INCIDENT_BODY = "\n".join([
+    "## Required change",
+    "- [ ] Publish a definitive exact-head result promptly",
+    "- [ ] Preserve prompt loss-proof exact-head publication",
+    "- [ ] Key concurrency by repository + PR + head SHA",
+])
+
+
+def incident_issue():
+    return issue(body=INCIDENT_BODY,
+                 title="[P1] Publish central-ai/ai-policy event-driven")
+
 
 
 def issue(number=NUMBER, body=BODY, title="[P1] Reconcile owner requirements"):
@@ -83,8 +157,9 @@ def directive(comment_id, supersedes, outcome="replace", replacement=None,
             "body": "\n".join(lines)}
 
 
-def reconcile(issue_document, comments, policy=POLICY, owner=OWNER):
-    return requirements.reconcile(issue_document, comments, policy, owner)
+def reconcile(issue_document, comments, policy=POLICY, owner=OWNER, linked=None):
+    return requirements.reconcile(issue_document, comments, policy, owner,
+                                  linked=linked)
 
 
 def backlog(issues, max_dispatch=1):
@@ -105,46 +180,31 @@ def schedule_item(number, requirements_record=None):
 
 class SupersessionTests(unittest.TestCase):
     def test_471_replay_applies_529_without_another_owner_comment(self):
-        obsolete = criterion("Wire pull_request_target lifecycle publication")
-        # docs/ai-policy-check.md records the authorised outcome: "#471 ...
-        # superseded by the #529 security decision". The directive is the
-        # owner-authorised structured form of that existing decision, so no
-        # second owner comment is needed to restate it.
-        amendment = {
-            "id": 7848693665, "user": dict(OWNER_USER), "created_at": TS,
-            "updated_at": TS,
-            "body": ("Owner amendment: the caller must wake on "
-                     "pull_request_target for lifecycle publication.")}
-        comment = directive(
-            7900000000, "Wire pull_request_target lifecycle publication",
-            replacement=("Publish from trusted event-driven callers; keep "
-                         "prompt loss-proof exact-head publication and reject "
-                         "the blocked pull_request_target trigger."),
-            rationale=("The earlier suggestion in #471 to wake the caller "
-                       "directly on pull_request_target is superseded by the "
-                       "#529 security decision: trusted event mechanisms remain "
-                       "the intended path and the restriction is not relaxed."),
-            source="comment:7848693665", authorised_by="issue:529")
-        record = reconcile(issue(), [amendment, comment])
+        # Only the real amendment, #529's recorded decision and the trusted
+        # policy are supplied. There is no synthetic owner directive: the
+        # supersession is read from #529's authenticated owner requirement.
+        record = reconcile(incident_issue(), [AMENDMENT], linked=[LINKED_529])
         self.assertEqual(record["state"], "effective")
         self.assertEqual(record["reason_code"], "reconciled")
         texts = [row["text"] for row in record["requirements"]]
         self.assertIn("Preserve prompt loss-proof exact-head publication", texts)
-        self.assertTrue(any("reject the blocked pull_request_target" in text
-                            for text in texts))
-        self.assertNotIn(obsolete, [row["id"] for row in record["requirements"]])
-        superseded = record["superseded"][0]
-        self.assertEqual(superseded["id"], obsolete)
-        self.assertEqual(superseded["decision"], "dec-7900000000")
-        self.assertEqual(record["decisions"][0]["source"],
-                         f"issue:{NUMBER}:comment:7900000000")
-        self.assertEqual(record["decisions"][0]["author"], OWNER)
-        self.assertEqual(record["decisions"][0]["source_ref"],
-                         "comment:7848693665")
-        self.assertEqual(record["decisions"][0]["authorised_by"], "issue:529")
-        decision = schedule.decide(backlog([schedule_item(NUMBER, record)]))
-        self.assertEqual(decision["selected"], [NUMBER])
-        self.assertEqual(decision["items"][0]["requirements_state"], "effective")
+        self.assertTrue(any("pull_request_target without documented scoped policy"
+                            in text for text in texts))
+        obsolete = next(row for row in record["superseded"]
+                        if row["text"].startswith(
+                            "Policy caller wakes directly on pull_request_target"))
+        self.assertEqual(obsolete["source"],
+                         f"issue:{NUMBER}:comment:7848693665")
+        self.assertEqual(obsolete["decision"], "linked-529-7869001972")
+        decision = next(row for row in record["decisions"]
+                        if row["id"] == "linked-529-7869001972")
+        self.assertEqual(decision["source"], "issue:529:comment:7869001972")
+        self.assertEqual(decision["authorised_by"], "issue:529")
+        self.assertEqual(decision["author"], OWNER)
+        self.assertNotIn("directive", [row["form"] for row in record["decisions"]])
+        planned = schedule.decide(backlog([schedule_item(NUMBER, record)]))
+        self.assertEqual(planned["selected"], [NUMBER])
+        self.assertEqual(planned["items"][0]["requirements_state"], "effective")
 
     def test_marker_in_issue_text_is_not_authority(self):
         obsolete = criterion("Wire pull_request_target lifecycle publication")
@@ -270,6 +330,31 @@ class FailClosedTests(unittest.TestCase):
         malformed = {"id": 13, "user": dict(OWNER_USER), "created_at": TS,
                      "updated_at": TS, "body": "Owner decision: replace"}
         self.assert_blocked(reconcile(issue(), [malformed]), "malformed-decision")
+
+    def test_linked_owner_requirement_must_be_authenticated_and_unedited(self):
+        for author, edited, code in (
+                ({"login": "someone", "type": "User"}, False, "untrusted-decision"),
+                (BOT, False, "untrusted-decision"),
+                (OWNER_USER, True, "edited-decision")):
+            with self.subTest(author=author["login"], edited=edited):
+                comment = dict(DECISION_529, user=dict(author),
+                               updated_at=("2026-12-19T14:43:00Z"
+                                           if edited else DECISION_529["updated_at"]))
+                linked = {"issue": dict(LINKED_529["issue"]),
+                          "comments": [comment]}
+                record = reconcile(incident_issue(), [AMENDMENT], linked=[linked])
+                self.assert_blocked(record, code)
+
+    def test_unrelated_linked_requirement_does_not_supersede(self):
+        comment = dict(DECISION_529, body=(
+            "Owner requirement 2026-12-19: document the cache behaviour in the README."))
+        linked = {"issue": dict(LINKED_529["issue"]), "comments": [comment]}
+        record = reconcile(incident_issue(), [AMENDMENT], linked=[linked])
+        self.assertEqual(record["state"], "effective")
+        self.assertEqual(record["superseded"], [])
+        self.assertTrue(any(row["text"].startswith(
+            "Policy caller wakes directly on pull_request_target")
+            for row in record["requirements"]))
 
 
 class NoHashDirectiveTests(unittest.TestCase):

@@ -258,6 +258,25 @@ def delivery_present(repo, number, cache):
     return cache["present"]
 
 
+def _linked_evidence(repo, issue, comments):
+    """Bounded evidence for owner decisions on issues referenced by owner text."""
+    module = requirements_module()
+    found = []
+    for text in [issue.get("body") or ""] + [
+            comment.get("body") or "" for comment in comments or []]:
+        for match in module.ISSUE_REFERENCE.finditer(text):
+            linked = int(match.group(1))
+            if linked != issue.get("number") and linked not in found:
+                found.append(linked)
+    evidence = []
+    for linked in found[:module.MAX_LINKED_ISSUES]:
+        evidence.append({
+            "issue": api(f"repos/{repo}/issues/{linked}"),
+            "comments": comment_pages(
+                f"repos/{repo}/issues/{linked}/comments?per_page=100")})
+    return evidence
+
+
 def claim_policy():
     """Policy revision for a claim that has no trusted admission.
 
@@ -296,7 +315,9 @@ def current_admission(admission_id, comments, issue, repo, number, now,
     if expected is not None or policy is not None:
         require(isinstance(expected, str) and isinstance(policy, str),
                 "Admission has incomplete requirement evidence")
-        requirements_module().verify(expected, issue, comments, policy, owner)
+        requirements_module().verify(
+            expected, issue, comments, policy, owner,
+            linked=_linked_evidence(repo, issue, comments))
     return {"id": admission_id, "sha256": module.digest(payload)}
 
 
@@ -435,7 +456,8 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
                 "Issue comments changed while claiming; retry authorization")
         module = requirements_module()
         module.require_effective(module.reconcile(
-            issue, live_comments, claim_policy(), expected_author))
+            issue, live_comments, claim_policy(), expected_author,
+            linked=_linked_evidence(repo, issue, live_comments)))
     result = api(path + "/comments", "-X", "POST", "-f", "body=" + body)
     decoded, recorded = decode(result, repo, number, checksum)
     require(decoded == value and recorded == checksum, "Claim write was not verified")

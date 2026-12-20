@@ -31,6 +31,12 @@ Authority rules
   ``Supersedes`` also accepts ``criterion:<sha256>`` and ``decision:<id>``.
   ``scripts/central-maintenance/requirements.py`` can print criterion identities
   and render a directive, so the owner never computes a digest by hand.
+- Requirement lines in an authenticated owner comment are owner amendments and
+  join the contract. A comment on an explicitly linked issue (``#529`` in owner
+  text, at most three issues) that begins ``Owner requirement <date>:`` is an
+  owner decision for the mechanism it names (a code span or snake_case
+  identifier). It never applies to unrelated requirements, and the linked
+  issue's body is provenance, not authority.
 - A decision can ``keep``, ``replace`` or ``withdraw``. It never invents scope:
   a replacement is exactly the owner's text and a withdrawn requirement is
   removed, not silently weakened.
@@ -67,6 +73,17 @@ SOURCE_REF = re.compile(r"^Source:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
 AUTHORISED_BY = re.compile(r"^Authorised-by:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
 CRITERION = re.compile(
     r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(?P<text>\S.*)$")
+# An owner amendment is ordinary prose plus requirement lines. Only the
+# authenticated owner can add one, and it is a requirement (not a decision):
+# it extends the contract until an authoritative decision reconciles it.
+OWNER_REQUIREMENT = re.compile(
+    r"^Owner requirement(?:\s+(?P<date>\d{4}-\d{2}-\d{2}))?:\s*(?P<text>\S.*)$")
+# A named mechanism (snake_case identifier or a code span) is what makes a
+# linked owner decision materially relevant to one requirement. This is a
+# bounded, deterministic match, not a model interpretation of prose.
+MECHANISM = re.compile(r"`([^`\s]+)`|\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+ISSUE_REFERENCE = re.compile(r"(?<![\w/])#([1-9][0-9]*)")
+MAX_LINKED_ISSUES = 3
 OWNER_TYPE = "User"
 MAX_DECISION_BODY = 20_000
 POLICY = re.compile(r"^[0-9a-f]{40}$|^unversioned$")
@@ -273,6 +290,127 @@ def decisions(comments, issue_number):
     return rows, None
 
 
+def _mechanisms(text):
+    """The named mechanisms in owner text (bounded, deterministic matching).
+
+    Only identifiers with an underscore or explicit code spans qualify. Ordinary
+    prose words are deliberately excluded so a reworded comment cannot appear
+    to address an unrelated requirement.
+    """
+    found = set()
+    for match in MECHANISM.finditer(text or ""):
+        token = (match.group(1) or match.group(2) or "").strip().lower()
+        if len(token) >= 3:
+            found.add(token)
+    return found
+
+
+def _amendments(comments, issue_number, owner, expected_owner, decision_ids):
+    """Requirement lines added by authenticated owner comments.
+
+    The incident's 18 Dec amendment added acceptance criteria in a comment, not
+    in the issue body. Those lines are part of the contract, so they participate
+    in reconciliation instead of being invisible to it.
+    """
+    rows = []
+    for comment in comments or []:
+        if comment.get("id") in decision_ids:
+            continue
+        author, author_type = _author(comment)
+        if author_type != OWNER_TYPE or not author:
+            continue
+        if owner is not None and author.lower() != expected_owner:
+            continue
+        for line in (comment.get("body") or "").splitlines():
+            match = CRITERION.match(line.strip())
+            if not match:
+                continue
+            text = normalise(match.group("text"))
+            if text:
+                rows.append({
+                    "id": digest({"text": text}), "text": text,
+                    "source": f"issue:{issue_number}:comment:{comment.get('id')}",
+                    "comment_id": comment.get("id"),
+                    "created_at": comment.get("created_at"),
+                })
+    return rows
+
+
+def _linked_decisions(linked, issue_number, owner, expected_owner):
+    """Owner requirements recorded on explicitly linked issues.
+
+    ``linked`` is bounded, already-fetched evidence (issue document plus
+    comments), so this stays pure and costs no unbounded backlog scan. Only an
+    unedited comment by the authorised owner that is explicitly labelled as an
+    owner requirement becomes a decision. The linked issue's body is retained
+    as provenance but never confers authority by itself.
+    """
+    rows = []
+    for entry in linked or []:
+        document = entry.get("issue") or {}
+        number = document.get("number")
+        require(type(number) is int and number > 0 and number != issue_number,
+                "Invalid linked issue")
+        author, author_type = _author(document)
+        if author_type != OWNER_TYPE or not author or (
+                owner is not None and author.lower() != expected_owner):
+            return None, {"reason_code": "untrusted-decision",
+                          "reason": (f"linked issue #{number} is not authored by the "
+                                     "authorised owner")}
+        for comment in entry.get("comments") or []:
+            body = comment.get("body") or ""
+            lines = body.splitlines()
+            first = lines[0].strip() if lines else ""
+            match = OWNER_REQUIREMENT.match(first)
+            if not match:
+                continue
+            comment_author, comment_type = _author(comment)
+            if comment_type != OWNER_TYPE or not comment_author or (
+                    owner is not None and comment_author.lower() != expected_owner):
+                return None, {"reason_code": "untrusted-decision",
+                              "reason": (f"owner requirement comment {comment.get('id')} "
+                                         f"on issue #{number} is not an authenticated "
+                                         "owner comment")}
+            if (comment.get("created_at") and
+                    comment.get("created_at") != comment.get("updated_at")):
+                return None, {"reason_code": "edited-decision",
+                              "reason": (f"owner requirement comment {comment.get('id')} "
+                                         f"on issue #{number} was edited")}
+            text = normalise(match.group("text"))
+            if not text:
+                return None, {"reason_code": "malformed-decision",
+                              "reason": (f"owner requirement comment {comment.get('id')} "
+                                         f"on issue #{number} is empty")}
+            rows.append({
+                "id": f"linked-{number}-{comment.get('id')}",
+                "form": "linked-owner-requirement",
+                "comment_id": comment.get("id"),
+                "source": f"issue:{number}:comment:{comment.get('id')}",
+                "author": comment_author,
+                "author_type": comment_type,
+                "created_at": comment.get("created_at"),
+                "supersedes": None,
+                "outcome": "replace",
+                "replacement": text,
+                "rationale": f"Owner requirement recorded on issue #{number}",
+                "source_ref": None,
+                "authorised_by": f"issue:{number}",
+            })
+    return rows, None
+
+
+def _linked_target(row, base):
+    """Resolve a linked owner requirement to one requirement by mechanism."""
+    tokens = _mechanisms(row["replacement"])
+    matches = [entry for entry in base if tokens & _mechanisms(entry["text"])]
+    if len(matches) == 1:
+        return matches[0]["id"], None, None
+    if not matches:
+        return None, None, None
+    return None, "ambiguous-target", (
+        f"owner decision {row['id']} matches more than one requirement")
+
+
 def _blocked(reason_code, reason, policy, source_digest, rows, requirements):
     return {
         "schema": SCHEMA, "state": STATE_BLOCKED,
@@ -282,25 +420,55 @@ def _blocked(reason_code, reason, policy, source_digest, rows, requirements):
     }
 
 
-def reconcile(issue, comments, policy, owner=None):
+def reconcile(issue, comments, policy, owner=None, linked=None):
     """Return the effective requirement record for one issue snapshot.
 
     ``owner`` is the authorised owner login; when omitted, any GitHub ``User``
     comment is still rejected as untrusted only if it is not the issue author,
     which keeps the pure function usable in tests. Production always passes the
     configured owner.
+
+    ``linked`` is bounded, already-fetched evidence for owner decisions on
+    explicitly related issues. It is optional so existing callers and historical
+    records stay decodable.
     """
     policy = policy_revision(policy)
     number = issue.get("number")
     require(type(number) is int and number > 0, "Invalid issue number")
     expected_owner = (owner or (issue.get("user") or {}).get("login") or "").lower()
     rows, error = decisions(comments, number)
+    try:
+        base = criteria(issue)
+    except ValueError as exc:
+        return _blocked("empty-requirements", str(exc), policy,
+                        digest({"issue": number, "policy": policy}), rows or [], [])
+    amendments = _amendments(
+        comments, number, owner, expected_owner,
+        {row.get("comment_id") for row in rows or []})
+    linked_rows, linked_error = _linked_decisions(
+        linked, number, owner, expected_owner)
+    if linked_error is not None:
+        rows = rows or []
+        return _blocked(linked_error["reason_code"], linked_error["reason"], policy,
+                        digest({"issue": number, "policy": policy}), rows, base)
+    rows = (rows or []) + (linked_rows or [])
+    seen = set()
+    unique = []
+    for entry in base + amendments:
+        if entry["id"] in seen:
+            continue
+        seen.add(entry["id"])
+        unique.append(entry)
+    base = unique
     # Labels are deliberately excluded: the admission step may add the
     # bookkeeping ai-task marker after reconciliation, while requirements are
     # owner text and owner decisions. The admission snapshot still binds labels.
     source_digest = digest({
         "issue": {"number": number, "title": issue.get("title") or "",
                   "body": issue.get("body") or ""},
+        "amendments": [{key: entry.get(key) for key in
+                        ("id", "text", "source", "comment_id", "created_at")}
+                       for entry in amendments],
         "decisions": [{key: row.get(key) for key in
                        ("id", "form", "comment_id", "created_at", "supersedes",
                         "outcome", "replacement", "rationale", "source_ref",
@@ -308,14 +476,10 @@ def reconcile(issue, comments, policy, owner=None):
                       for row in rows or []],
         "policy": policy,
     })
-    try:
-        base = criteria(issue)
-    except ValueError as exc:
-        return _blocked("empty-requirements", str(exc), policy,
-                        source_digest, rows or [], [])
     if error is not None:
         return _blocked(error["reason_code"], error["reason"], policy,
                         source_digest, rows or [], base)
+
     if rows:
         by_comment = {comment.get("id"): comment for comment in comments or []}
         for row in rows:
@@ -372,7 +536,15 @@ def reconcile(issue, comments, policy, owner=None):
             f"owner decision {row['id']} uses an unsupported supersession target")
 
     for row in rows:
-        identity, code, reason = resolve(row, frozenset())
+        if row["form"] == "linked-owner-requirement":
+            # A linked owner requirement is authoritative only for the exact
+            # mechanism it names. An unrelated decision is a no-op, never a
+            # blanket replacement of the whole contract.
+            identity, code, reason = _linked_target(row, base)
+            if identity is None and code is None:
+                continue
+        else:
+            identity, code, reason = resolve(row, frozenset())
         if code:
             return _blocked(code, reason, policy, source_digest, rows, base)
         if row["outcome"] == "replace" and not row["replacement"]:
@@ -389,11 +561,12 @@ def reconcile(issue, comments, policy, owner=None):
             # decision (directly or through a chain of decisions).
             chain, cursor = set(), row
             while cursor is not None:
-                if cursor["supersedes"] == f"decision:{previous['id']}":
+                if (cursor.get("supersedes") or "") == f"decision:{previous['id']}":
                     break
                 chain.add(cursor["id"])
                 cursor = (by_id.get(cursor["supersedes"][len("decision:"):])
-                          if cursor["supersedes"].startswith("decision:") else None)
+                          if (cursor.get("supersedes") or "").startswith("decision:")
+                          else None)
                 if cursor is not None and cursor["id"] in chain:
                     cursor = None
             else:
@@ -456,14 +629,14 @@ def require_effective(record):
     return identity(record)
 
 
-def verify(expected, issue, comments, policy, owner=None):
+def verify(expected, issue, comments, policy, owner=None, linked=None):
     """Reconcile live evidence and require the exact record selected earlier.
 
     This is the admission-to-claim revalidation: changed source, a new or
     missing decision, tampered evidence or a different policy revision changes
     the digest and fails closed.
     """
-    current = reconcile(issue, comments, policy, owner)
+    current = reconcile(issue, comments, policy, owner, linked)
     require_effective(current)
     require(current["digest"] == expected,
             "Requirements changed after selection; retry authorisation")
