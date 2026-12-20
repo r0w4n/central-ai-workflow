@@ -133,12 +133,13 @@ def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
 
 
 def remediation(number=42, head=HEAD, attempt=1, maximum=3, status="escalated",
-                kind=None, identity=None, run=50174652867, cid=500):
+                kind=None, identity=None, run=50174652867, cid=500, reason=""):
     marker = (f"<!-- central-ai-remediation pr={number} episode={head} "
               f"attempt={attempt} max={maximum} status={status} run={run} head={head}")
     if kind:
         marker += f" kind={kind} identity={identity or '0' * 64}"
-    return comment(marker + " -->", cid, number=number)
+    return comment(marker + " -->" + (f"\n{reason}" if reason else ""),
+                   cid, number=number)
 
 
 def paused(number=42, head=HEAD, cid=501):
@@ -215,6 +216,17 @@ class Classification(unittest.TestCase):
         self.assertTrue(row["dispatchable"])
         self.assertEqual(row["reason"], "ci-remediation-budget-remaining")
         self.assertEqual(row["transition"], "ci")
+
+    def test_466_exhausted_scope_rejection_names_the_offending_paths(self):
+        pull, rows, seen = rudiment_466(remediation_attempt=3)
+        rows[0] = remediation(number=466, head=R466_HEAD, attempt=3, maximum=3,
+                              status="escalated", cid=500,
+                              reason="Trusted scope validation rejected the candidate: "
+                                     "src/unrelated.py exceeds the claimed scope.")
+        row = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertIn("src/unrelated.py", row["detail"])
+        self.assertIn("src/unrelated.py", row["owner_decision"])
 
     def test_352_recorded_clarification_creates_a_fresh_conflict_episode(self):
         blocked = self.classify(rudiment_352(clarification=False))

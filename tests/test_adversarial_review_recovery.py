@@ -698,5 +698,73 @@ class Recovery(unittest.TestCase):
         newer = {**claim, "id": 10, "body": claim["body"].replace("comment=7", "comment=9")}
         self.assertEqual(policy.pending_handover(PR, [old, newer])["claim"], "10")
 
+class RevisionHandoffFeedback(unittest.TestCase):
+    """A named handoff rejection is bounded feedback, not a terminal gate (#575)."""
+
+    def handoff(self, id=84, run=12):
+        return comment(f"<!-- central-ai-chain-handoff run={run} attempt=1 round=1 "
+                       f"head={HEAD} base={BASE} -->", id=id)
+
+    def revision(self, handoff_id=84, status="failed", id=100,
+                 reason="review handoff rejected: handoff_base_containment"):
+        body = (f"<!-- central-ai-revision comment={handoff_id} status={status} run=500 -->\n"
+                f"### Central AI revision failed\n")
+        if reason is not None:
+            body += f"\n{reason}\n"
+        return comment(body, id=id)
+
+    def test_rejected_handoff_is_retryable_but_an_unfinished_one_is_terminal(self):
+        handoff = self.handoff()
+        self.assertEqual(policy.terminal_evidence([handoff], PR, None), "revision-handoff")
+        self.assertEqual(policy.terminal_evidence(
+            [handoff, self.revision()], PR, None), "")
+
+    def test_named_subcheck_is_preserved_in_failure_and_escalation(self):
+        for check in ("pull_request_provenance", "reservation_comment_id",
+                      "handoff_base_containment"):
+            with self.subTest(check=check):
+                rows = [self.handoff(),
+                        self.revision(reason=f"review handoff rejected: {check}")]
+                info = policy.failure(rows, PR)
+                self.assertEqual(info["stage"], "revision handoff")
+                self.assertEqual(info["check"], check)
+                self.assertIn(check, info["detail"])
+                state = policy.budget(rows, PR, None)
+                body = policy.escalation(HEAD, BASE, None, state, "signature")
+                self.assertIn(check, body)
+
+    def test_first_rejection_dispatches_a_fresh_review_instead_of_escalating(self):
+        rows = [self.handoff(), self.revision()]
+        # The coding handoff run is complete and old; replay would be unsafe.
+        self.assertEqual(policy.decide(PR, [self.handoff()], [], NOW,
+                                       {"12": {"status": "completed"}}),
+                         ("abandoned-handoff", 0))
+        self.assertEqual(policy.decide(PR, rows, [], NOW,
+                                       {"12": {"status": "completed"}}),
+                         ("dispatch", 1))
+
+    def test_exhausted_feedback_budget_escalates_once_with_the_final_reason(self):
+        rows = [self.handoff(), self.revision()]
+        rows += [reservation(n, id=200 + n) for n in (1, 2, 3)]
+        self.assertEqual(policy.decide(PR, rows, [], NOW,
+                                       {"12": {"status": "completed"}}),
+                         ("exhausted", 3))
+        state = policy.budget(rows, PR, None)
+        body = policy.escalation(HEAD, BASE, None, state, "signature")
+        self.assertIn("handoff_base_containment", body)
+        # The same durable state replays to the same decision and one record.
+        self.assertEqual(policy.decide(PR, rows, [], NOW,
+                                       {"12": {"status": "completed"}}),
+                         ("exhausted", 3))
+        self.assertEqual(body, policy.escalation(HEAD, BASE, None,
+                                                 policy.budget(rows, PR, None), "signature"))
+
+    def test_a_later_completed_revision_supersedes_the_rejection(self):
+        rows = [self.handoff(), self.revision(),
+                self.revision(status="completed", id=101, reason=None)]
+        self.assertIsNone(policy.failure(rows, PR))
+        self.assertEqual(policy.terminal_evidence(rows, PR, None), "revision-handoff")
+
+
 if __name__ == "__main__":
     unittest.main()

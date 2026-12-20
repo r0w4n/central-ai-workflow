@@ -143,6 +143,20 @@ def clean(text, limit=200):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:limit].strip()
 
 
+def mechanism_rejection(row):
+    """The static rejection line from a trusted mechanism status, if any.
+
+    Scope validation names the offending paths in its status body. Carrying
+    that line into the exhaustion decision keeps the final owner escalation
+    specific instead of asking them to rediscover it in a job log.
+    """
+    body = (row or {}).get("body") or ""
+    for line in body.splitlines():
+        if re.search(r"\b(?:rejected|blocked|violat)", line, re.I):
+            return clean(line, 300)
+    return ""
+
+
 def digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -523,14 +537,18 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
             status = conflict_remediation[1][5]
         exhausted = status == "escalated" and bool(maximum) and attempt >= maximum
         if exhausted and owner_after == "none":
+            rejection = mechanism_rejection(conflict_remediation[2]) \
+                if conflict_remediation else ""
             return _escalate(
                 pr, comments, observation, policy_revision,
                 "conflict-exhausted",
                 f"Conflict remediation exhausted {attempt} of {maximum} bounded attempts "
-                f"for conflict identity {identity[:12]}.",
+                f"for conflict identity {identity[:12]}."
+                + (f" Final rejection: {rejection}" if rejection else ""),
                 "Decide how to resolve the remaining conflict with base "
                 f"{base[:12]}: accept a manual resolution, narrow the change, or "
-                "approve a different strategy.",
+                "approve a different strategy."
+                + (f" The rejected candidate named: {rejection}" if rejection else ""),
                 evidence=[conflict_remediation[2].get("html_url")]
                         if conflict_remediation else [])
         reason = ("conflict-owner-input" if exhausted and owner_after != "none"
@@ -565,12 +583,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                                         ci_remediation[1][5])
         if status == "escalated" and maximum and attempt >= maximum \
                 and owner_after == "none":
+            rejection = mechanism_rejection(ci_remediation[2]) if ci_remediation else ""
             return _escalate(
                 pr, comments, observation, policy_revision,
                 "ci-remediation-exhausted",
-                f"CI remediation exhausted {attempt} of {maximum} bounded attempts on this head.",
+                f"CI remediation exhausted {attempt} of {maximum} bounded attempts on this head."
+                + (f" Final rejection: {rejection}" if rejection else ""),
                 "Decompose the failing CI scope, approve a narrower change, or correct "
-                "the consumer test/policy that cannot be satisfied in this pull request.",
+                "the consumer test/policy that cannot be satisfied in this pull request."
+                + (f" The rejected candidate named: {rejection}" if rejection else ""),
                 evidence=[row["url"] for row in checks["failed"]]
                          + ([ci_remediation[2].get("html_url")] if ci_remediation else []))
         reason = ("ci-remediation-budget-remaining" if status == "escalated"

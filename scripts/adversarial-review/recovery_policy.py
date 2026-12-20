@@ -34,6 +34,12 @@ POLICY_RECOVERY = re.compile(
     rf"<!-- central-ai-auto-merge-policy-recovery head=({SHA}) base=({SHA}) "
     rf"claim=({NUM}) attempt=({NUM}) outcome=([a-z-]+) -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
+# The revision worker's durable status. A failed status can carry the exact
+# validation sub-check that rejected an otherwise well-formed handoff (#575).
+REVISION_STATUS = re.compile(
+    rf"<!-- central-ai-revision comment=({NUM}) status=([a-z-]+) run=({NUM}) -->")
+HANDOFF_REJECTED = re.compile(r"^review handoff rejected: (.+)$", re.M)
+SCOPE_REJECTED = re.compile(r"^(Trusted scope validation rejected[^\n]*)$", re.M)
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 # The optional trailing fields scope an episode by lifecycle kind and, for a
@@ -104,6 +110,36 @@ def episode(comment_id, accepted):
 def clean(text):
     """Keep only bounded static policy text; never model prose."""
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
+
+
+def revision_rejection(comments, p):
+    """The newest trusted revision failure and its named rejection, if any.
+
+    A revision can fail after a perfectly well-formed handoff was published:
+    the handoff gate then names the exact sub-check (provenance, reservation,
+    base containment, ...) and the revision status records that reason. That
+    named rejection is feedback for the next bounded review, not a terminal
+    owner gate (#575).
+    """
+    rows = [c for c in comments or []
+            if trusted(c, p) and type(c.get("id")) is int
+            and (m := REVISION_STATUS.fullmatch(first(c)))]
+    if not rows:
+        return None
+    status = max(rows, key=lambda c: c["id"])
+    match = REVISION_STATUS.fullmatch(first(status))
+    if match[2] != "failed":
+        return None
+    body = status.get("body") or ""
+    rejected = HANDOFF_REJECTED.search(body) or SCOPE_REJECTED.search(body)
+    if not rejected:
+        return None
+    reason = clean(rejected[1]) or "unnamed rejection"
+    check = re.match(r"[A-Za-z0-9_.:-]+", reason)
+    return {"status": status["id"], "comment": int(match[1]),
+            "reason": reason, "check": check[0] if check else "unnamed",
+            "evidence": status.get("html_url")
+            if isinstance(status.get("html_url"), str) else ""}
 
 
 def work_identity(tree, context, policy, policy_identity=None):
@@ -206,6 +242,13 @@ def failure(comments, p, base_contains=None):
     """
     claims = [c for c in comments if trusted(c, p) and type(c.get("id")) is int
               and re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
+    # A failed revision is newer evidence than the review that produced its
+    # handoff. Only a later review claim supersedes it.
+    rejected = revision_rejection(comments, p)
+    if rejected and (not claims or rejected["status"] > max(c["id"] for c in claims)):
+        return {"class": "deterministic", "stage": "revision handoff",
+                "detail": rejected["reason"], "evidence": rejected["evidence"],
+                "check": rejected["check"]}
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
         prefix = trusted_prefix(body)
@@ -642,11 +685,23 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
         r"status=(?:completed|failed|rejected|checkpoint-pending-ci|"
         r"published-pending-reconciliation) run=([1-9][0-9]*) -->", first(c)))}
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
-    if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
+    # A handoff whose revision failed at a named validation sub-check never
+    # produced a patch: it is retryable feedback, not terminal evidence. The
+    # durable reservation budget still bounds the retries and the escalation
+    # names the final rejection.
+    rejected = revision_rejection(rows, p)
+    rejected_handoff = rejected["comment"] if rejected else None
+
+    def retryable(c):
+        return c.get("id") == rejected_handoff
+
+    if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished
+           and not retryable(c) for c in handoffs):
         return "revision-handoff"
     if any((m := HANDOFF.fullmatch(first(c))) and m[1] == head
            and compatible(m[2], base)
-           and (not stale_claim or c.get("id", stale_claim) >= stale_claim) for c in handoffs):
+           and (not stale_claim or c.get("id", stale_claim) >= stale_claim)
+           and not retryable(c) for c in handoffs):
         return "revision-handoff"
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head

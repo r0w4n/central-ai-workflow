@@ -299,6 +299,16 @@ does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
 
+A revision that failed at a named handoff validation sub-check (provenance,
+reservation, base containment, ...) never produced a patch. Its handoff is
+retryable feedback rather than an abandoned coding chain: the recovery driver
+dispatches a fresh bounded independent review instead of escalating on the first
+rejection. The failed revision status, including the named sub-check and its
+expected/actual values, remains in the PR conversation the next review reads.
+The durable recovery reservation budget still bounds the retries; once it is
+exhausted the one escalation names the final rejection. A revision failure
+without a named rejection keeps the existing ambiguous-handoff escalation.
+
 A narrower compatibility fingerprint is deliberately deferred: proving all
 review-policy inputs and their transitive trusted dependencies are equivalent
 is necessary before accepting evidence from different workflow revisions.
