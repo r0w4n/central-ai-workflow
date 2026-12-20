@@ -745,7 +745,17 @@ class RecoveryHardening(unittest.TestCase):
         long = failure(1, ["gh", "api"], stderr=b"x" * 500)
         self.assertEqual(len(watchdog.failure_detail(long)),
                          len("GitHub API request failed ()") + 200)
-        self.assertEqual(watchdog.failure_detail(ValueError("bad")), "ValueError")
+        self.assertEqual(watchdog.failure_detail(ValueError("bad input")),
+                         "ValueError (bad input)")
+
+    def test_a_failed_operation_names_what_it_was_doing(self):
+        failure = watchdog.review.subprocess.CalledProcessError
+        exc = failure(1, ["gh", "api"],
+                      stderr=b"gh: Resource not accessible by integration (HTTP 403)\n")
+        self.assertEqual(
+            str(watchdog.operation_failure("Write comment on #587", exc)),
+            "Write comment on #587 failed: GitHub API request failed "
+            "(gh: Resource not accessible by integration (HTTP 403))")
 
     def test_failed_recovery_is_not_reported_as_success(self):
         failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
