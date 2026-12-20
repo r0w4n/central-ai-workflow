@@ -18,7 +18,7 @@ Only the GitHub boundary is faked; the policy under test is never mocked.
 
 Related contracts: [delivery-liveness.md](delivery-liveness.md) (the #221
 invariant and obligation identities), [integration-testing.md](integration-testing.md)
-(hosted evidence), [central-maintenance.md](central-maintenance.md) (#237
+(hosted drill runbook), [central-maintenance.md](central-maintenance.md) (#237
 self-maintenance), [testing-strategy.md](testing-strategy.md) (check inventory).
 
 ## Scope
@@ -118,16 +118,16 @@ deferral with its owning follow-up. "Deferred" is a gap, not coverage.
 
 | Fault class | Deterministic evidence | Hosted evidence |
 | --- | --- | --- |
-| lost events | `test_lost_events_converge_under_eventual_redelivery` | none for the current candidate |
-| duplicate events | `test_duplicate_delivery_changes_nothing` | none for the current candidate |
-| out-of-order events | all 120 permutations in `test_safety_holds_for_every_delivery_order`, `test_converged_projection_is_order_independent` | none for the current candidate |
-| concurrency | the same generated interleavings (delivery orders) plus duplicate replay; no separate multi-process scheduler replay | none for the current candidate |
-| crash / restart | `RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost` replays a fresh `recover_live` process around the durable dispatch intent | none for the current candidate |
-| uncertain writes | `test_uncertain_write_is_retried_without_duplication` | none for the current candidate |
-| retry exhaustion | `RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying` (one `escalated-no-admission` record, no new POST) and `test_repeated_exhaustion_does_not_duplicate_the_escalation` | none for the current candidate |
-| stale identities | `StaleIdentities.test_stale_run_identity_cannot_reset_progress` | none for the current candidate |
-| dependencies | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` (linked implementation PR only; issue-to-issue `blocked-by` edges are not projected) | none for the current candidate |
-| defective Central candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` | none for the current candidate |
+| lost events | `test_lost_events_converge_under_eventual_redelivery` | none recorded |
+| duplicate events | `test_duplicate_delivery_changes_nothing` | none recorded |
+| out-of-order events | all 120 permutations in `test_safety_holds_for_every_delivery_order`, `test_converged_projection_is_order_independent` | none recorded |
+| concurrency | the same generated interleavings (delivery orders) plus duplicate replay; no separate multi-process scheduler replay | none recorded |
+| crash / restart | `RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost` replays a fresh `recover_live` process around the durable dispatch intent | none recorded |
+| uncertain writes | `test_uncertain_write_is_retried_without_duplication` | none recorded |
+| retry exhaustion | `RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying` (one `escalated-no-admission` record, no new POST) and `test_repeated_exhaustion_does_not_duplicate_the_escalation` | none recorded |
+| stale identities | `StaleIdentities.test_stale_run_identity_cannot_reset_progress` | none recorded |
+| dependencies | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` (linked implementation PR only; issue-to-issue `blocked-by` edges are not projected) | none recorded |
+| defective Central candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` | none recorded |
 | deployment incidents | **deferred**: the release/deployment path is owned by #240 and the #237 hosted validation path; no deployment controller exists in this checkout | none |
 
 ## Fairness and availability assumptions
@@ -164,76 +164,33 @@ report, never a silent success.
 | native status and terminal reporting | `scripts/adversarial-review/status.py` | `tests/test_native_status.py`, `tests/test_reconcile_status.py` |
 | acceptance identity | `scripts/adversarial-review/assessments.py` | `tests/test_assessments.py` |
 
-## Hosted scenario reconciliation
+## Hosted evidence
 
-`integration/scenarios.json` is a catalogue, not a coverage percentage. As
-recorded on 13 December 2026 it has 66 scenarios: 14 `passed`, 1 `partial`, 51
-`untested` (0 `failed`, 0 `blocked` entries; the catalogue `candidate` is
-`blocked` because its pin pull request awaits owner merge). Recheck current
-evidence before treating any entry as still true.
+Hosted drills are on demand and are not tracked here. There is no standing
+scenario catalogue and no coverage percentage:
+[integration-testing.md](integration-testing.md) is the runbook, including how
+to re-pin the canary and how to record evidence and findings. Deterministic
+regressions remain the local evidence mapped below.
 
-Current #224 evidence was **not available in this checkout**: no #224 artifact,
-link or status is present in the repository, so these statuses are reconciled
-only against the 13 December catalogue snapshot and must be rechecked against
-#224's hosted record before they are relied on. Nothing here asserts that an
-untested entry is missing a test; the harness maps invariant groups to catalogue
-IDs below and leaves the hosted status as recorded.
+| Invariant group | Deterministic regression |
+| --- | --- |
+| admission and identity | `GeneratedInterleavings.test_safety_holds_for_every_delivery_order` |
+| safety: terminal evidence | `GeneratedInterleavings.test_safety_holds_for_every_delivery_order` |
+| safety: no silent abandonment | `BoundedRecovery.test_recovery_is_bounded_idempotent_and_explicit` |
+| recovery idempotence | `BoundedRecovery.test_uncertain_write_is_retried_without_duplication` |
+| conditional liveness | `BoundedLiveness.test_reconstructed_228_livelock_escalates` |
+| intentional hold | `BoundedLiveness.test_hold_is_never_actionable` |
+| lost-event recovery | `GeneratedInterleavings.test_lost_events_converge_under_eventual_redelivery` |
+| stale identity | `StaleIdentities.test_stale_run_identity_cannot_reset_progress` |
+| recovery restart | `RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost` |
+| retry exhaustion | `RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying` |
+| dependency | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` |
+| defective candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` |
 
-The harness maps each invariant group to existing catalogue IDs
-(`INVARIANTS` in the test module; the test fails if an ID disappears):
-
-| Invariant group | Scenario IDs | Hosted status at last reconciliation |
-| --- | --- | --- |
-| admission and identity | `INT-TASK-001`, `INT-TASK-003` | passed |
-| safety: terminal evidence | `INT-TASK-001`, `INT-REV-011` | passed |
-| safety: no silent abandonment | `INT-RES-010`, `INT-RES-011` | partial, passed |
-| recovery idempotence | `INT-RES-011`, `INT-REP-004` | passed |
-| conditional liveness | `INT-RES-001`, `INT-RES-010` | untested, partial |
-| intentional hold | `INT-TASK-003`, `INT-BR-008` | passed |
-| lost-event recovery | `INT-RES-001`, `INT-RES-002` | untested |
-| stale identity | `INT-TASK-003` | passed |
-| recovery restart | `INT-RES-011` | passed |
-| retry exhaustion | `INT-RES-011` | passed |
-| dependency | `INT-TASK-001` | passed |
-| defective candidate | `INT-REV-011` | passed |
-
-### Re-scoped validation after Stage 2 (#341, #359)
-
-The #341 validation scope is re-scoped, not expanded:
-
-- **Retained:** cancellation and recovery coverage. `INT-RES-010`
-  (cancellation leaves resumable state and no false success) and the recovery
-  scenarios (`INT-RES-011`, `INT-RES-002`, `INT-RES-004`, `INT-RES-005`) stay
-  in scope. #353 landed the bounded continuation for a cancelled
-  implementation, so cancellation remains a live lifecycle concern.
-- **Deferred:** sync-obligation scenarios. The branch-sync scenarios
-  `INT-BR-001` through `INT-BR-004` are deferred to #367, which deletes the
-  branch-sync path as part of the native pivot. They keep their recorded
-  status and evidence; no new sync-obligation scenario is added here.
-
-Deferral is a gap, not coverage: a deferred scenario is not evidence that the
-behaviour passed. No hosted result is claimed by this re-scope.
-
-### Stage 2 prerequisite status (verified 2026-12-17)
-
-- **#351 merged** as `f8a10cc` with the owner's exact-head approval.
-- **#353 merged** as `94d3c0a`; the automatic recovery caller now runs after
-  each liveness audit (`49921484245`) and coalesces redundant passes.
-- **Cancelled-implementation hosted scenario: partial.** A cancelled worker was
-  followed by an automatic bounded continuation dispatch (`49913275951`,
-  attempt 1 of 3), which then failed and recorded a blocker with budget left.
-  That accounting distinction is tracked as an open defect (#352 follow-up).
-- **#351 hosted inert-fixture evidence: not produced.** The coding model
-  declines to edit allowlisted workflow files even under the explicit
-  owner-authorised proposal instruction (recorded on #319).
-
-Identified gaps: most `INT-RES-*`, `INT-CI-*` and `INT-SEC-*` scenarios have no
-hosted evidence; `INT-RES-010` is only partial; and the candidate pin is
-blocked. No hosted result is produced or claimed by this change. Hosted
-release-gate automation for isolated consumers must go through the existing
-independently controlled #237 validation path
-(`docs/central-maintenance.md`, `docs/release-recovery.md`) and is **not**
-implemented here.
+The #341 hosted validation scope (retained cancellation and recovery work,
+deferred sync obligations) and its prerequisite status are owned by #341 and
+recorded in [delivery-liveness-validation.md](delivery-liveness-validation.md).
+No hosted result is claimed here.
 
 ## Historical failure map
 
@@ -248,14 +205,14 @@ this checkout; original hosted artifacts are not all available. Entries marked
 | policy revision invalidation | #181 | S2, review freshness | existing recovery fixtures | `tests/test_review_event_recovery.py`, `tests/test_assessments.py` | **unavailable**: deterministic suite only; no candidate-bound hosted run recorded |
 | conflict identity changed by unrelated churn | #213 | S1, S5 | existing merge-tree fixtures | `tests/test_branch_lifecycle.py` | **unavailable**: deterministic suite only; no candidate-bound hosted run recorded |
 | terminal status not repaired | #214 | S2 | existing status fixtures | `tests/test_native_status.py`, `tests/test_reconcile_status.py` | **unavailable**: deterministic suite only; no candidate-bound hosted run recorded |
-| orphaned admitted work | #221 | S5, L1, L2 | #260 snapshot | `tests/test_delivery_liveness.py` | hosted #260 evidence in `integration/scenarios.json`; the current candidate (`f2ad4cb...`) has no hosted run |
+| orphaned admitted work | #221 | S5, L1, L2 | #260 snapshot | `tests/test_delivery_liveness.py` | **unavailable**: no current hosted run; recurrence unverified |
 
 A closed defect is not reopened without a reproduced residual failure.
-Recurrence across later releases requires hosted evidence, which is recorded in
-`integration/scenarios.json`, not inferred from a single passing run. Because the
-current candidate is pinned-blocked, recurrence is **not verified** here; the
-"unavailable" entries are an explicit absence of evidence, not a claim that the
-failure cannot recur.
+Recurrence across later releases requires hosted evidence, which is recorded on
+the drill issue or pull request ([integration-testing.md](integration-testing.md)),
+not inferred from a single passing run. No current drill record exists in this
+checkout, so recurrence is **not verified** here; the "unavailable" entries are
+an explicit absence of evidence, not a claim that the failure cannot recur.
 
 ## Known limitations and gaps
 
@@ -271,8 +228,9 @@ failure cannot recur.
    are not reproduced by these tests.
 3. **#228 has no original artifacts here.** Its replay is reconstructed and
    labelled as such; it proves the clock rule, not the exact historical trace.
-4. **The integration candidate is pinned-blocked.** No new hosted evidence can
-   be recorded without the exact candidate SHA.
+4. **Hosted integration is on demand.** There is no standing candidate pin or
+   catalogue; a drill re-pins the canary first
+   ([integration-testing.md](integration-testing.md)).
 5. **No automated hosted release gate** was added; that work belongs to the
    #237 independently controlled validation path.
 6. The generated interleavings are finite (a five-event set, 120 orders plus
@@ -335,14 +293,14 @@ Merely documented, or covered only by other suites, not by this harness:
 
 ### 3. Outstanding hosted candidate-bound proof
 
-No hosted result is claimed. The catalogue candidate is pinned at
-`f2ad4cb7968b1f3c8f6a9a90ae03ee95745305fa` and is `blocked` on owner merge of
-[central-integration#7](https://github.com/r0w4n/central-integration/pull/7).
-The owning follow-up is the independently controlled #237 hosted validation path
-(`docs/central-maintenance.md`, `docs/release-recovery.md`), not a new
-controller in this PR. Hosted proof for live event delivery, App permissions,
-branch protection and scheduler outage remains unverified until that path runs
-against the exact candidate SHA.
+No hosted result is claimed. A drill re-pins the canary to the exact Central
+commit first; [integration-testing.md](integration-testing.md) is the runbook.
+The owning follow-up for liveness hosted validation is #341, with the
+independently controlled #237 release path for release-level checks
+([central-maintenance.md](central-maintenance.md),
+[release-recovery.md](release-recovery.md)). Hosted proof for live event
+delivery, App permissions, branch protection and scheduler outage remains
+unverified until a drill runs against an exact pin.
 
 ### 4. Remaining failure signatures
 
@@ -363,7 +321,6 @@ against the exact candidate SHA.
 ```sh
 python3 -m unittest discover -s tests -p 'test_lifecycle_invariants.py'
 python3 -m unittest discover -s tests -p 'test_delivery_liveness.py'
-python3 scripts/check-integration-catalogue.py integration/scenarios.json
 ```
 
 The harness runs in well under a second and needs no network, browser, model or

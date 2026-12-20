@@ -24,7 +24,6 @@ actionlint \
   -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/*.yml examples/*.yml
 python3 scripts/check-caller-compatibility.py examples/*.yml examples/integration-consumer/.github/workflows/*.yml
-python3 scripts/check-integration-catalogue.py integration/scenarios.json
 git diff --check
 ```
 
@@ -39,13 +38,12 @@ model GitHub's documented `job.workflow_repository`, `job.workflow_sha`, and
 `job.workflow_ref` properties, the issue status event, or queued concurrency.
 The queue validator checks the latter's enum and cancellation constraint.
 
-The hosted integration scenario catalogue in `integration/scenarios.json` is
-validated by `scripts/check-integration-catalogue.py`: scenario IDs are unique,
-every documented area is represented, statuses come from the fixed set, and a
-passed/partial/failed result requires the exact candidate SHA and GitHub
-evidence links. `tests/test_integration_catalogue.py` mutates the catalogue to
-prove each rejection. [docs/integration-testing.md](docs/integration-testing.md)
-defines the execution, evidence and cleanup contract.
+Hosted integration drills are on demand in `r0w4n/central-integration`; there
+is no standing scenario catalogue or status file to validate. The runbook is
+[docs/integration-testing.md](docs/integration-testing.md).
+`tests/test_integration_runbook.py` keeps the retirement honest: the catalogue
+stays absent, the runbook documents re-pinning, drilling, findings and cleanup,
+and central docs do not resurrect stale scenario IDs or status claims.
 
 The regression suite covers authorisation, duplicate prevention, restricted
 artifact export, checksum and metadata integrity, protected paths, symlinks,

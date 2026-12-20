@@ -111,12 +111,12 @@ in a workflow that the outage also stops, and is an operational service, not a
 repository loop. It does not need a register entry, but it is the reason the
 observer inside the sweep is not claimed as complete monitoring.
 
-## Hosted scenario: a dropped event is recovered by the sweep
+## Hosted drill: a dropped event is recovered by the sweep
 
 The acceptance scenario cannot be executed from a local checkout; it needs a
-hosted run. It is catalogued as `INT-RES-001` ("Scheduled reconciliation repairs
-a missed event") in `integration/scenarios.json`. Procedure for the owner or a
-validation run:
+hosted run. Run it as an on-demand drill in `r0w4n/central-integration`
+following [integration-testing.md](integration-testing.md). Procedure for the
+owner or a validation run:
 
 1. Create one obligation without letting its event consumer act. For example
    post an owner `/ai review` command on a scratch AI PR while the review
