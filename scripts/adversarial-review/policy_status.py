@@ -219,8 +219,8 @@ def policy_success(p):
 
 def holds(p, issue):
     reasons = []
-    if p.get("draft") is True:
-        reasons.append("pull request is a draft")
+    # Automation publishes AI pull requests as drafts, so draft state alone is
+    # not a hold. An owner's own conversion to draft is.
     if review.owner_draft_hold(p):
         reasons.append("owner draft hold")
     if human_veto(p):

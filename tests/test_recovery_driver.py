@@ -68,6 +68,7 @@ def pr(number=42, head=HEAD, base=BASE, draft=False, labels=(), mergeable=True,
        reviews=(), runs=(), body=None, updated=10, **extra):
     return {
         "number": number, "state": "open", "merged": False, "draft": draft,
+        "owner_draft_hold": False,
         "user": {"login": AUTHOR, "type": "Bot"},
         "body": body if body is not None else "<!-- central-ai-generated-pr -->",
         "labels": [{"name": name} for name in labels],

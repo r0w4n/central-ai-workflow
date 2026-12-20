@@ -149,7 +149,11 @@ ownership tests (below) protect the isolation without changing behaviour.
 
 Follow-up: #540 resolved the base-freshness duplication with one shared
 ancestry contract (`review.base_contains` / `snapshot_valid`) across review,
-handover, policy publication, arming, status and recovery. The other
+handover, policy publication, arming, status and recovery. It also replaced the
+blanket draft hold with one draft-ownership decision: automation-published
+drafts remain delivery work, only an owner conversion (or unverified
+provenance, which fails closed) is a hold, and branch synchronisation targets a
+draft only for a genuine conflict or a native up-to-date requirement. The other
 dispositions in this audit remain unchanged.
 
 ## Executable contract

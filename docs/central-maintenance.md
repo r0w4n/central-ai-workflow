@@ -364,19 +364,22 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
 - a draft pull request is active only while its latest observable activity -
   the newest admission or pull-request update - is within six hours; an idle
   draft is presumed parked awaiting owner disposition. Continuous branch
-  synchronization skips drafts, so a draft's update reflects real work
-  (revision pushes, review comments) rather than sync noise;
+  synchronization does not update drafts merely because main advanced, so a
+  draft's update reflects real work (revision pushes, review comments,
+  conflict or required-refresh handling) rather than sync noise;
 - a branch without a pull request is active only while its latest admission is
   within six hours and has not been released as a dead dispatch.
 
 Continuous branch synchronization (default-branch pushes, schedules and
-completion wake-ups) skips parked drafts and pull requests held with
-`ai-no-merge`, so parked work keeps its branch and history without spending sync
-or conflict-remediation runs on it. A manual `workflow_dispatch` and the
-explicit ready-for-review handover still synchronise them, which keeps the
-landing lane updatable on demand. A manual synchronization is an owner action,
-so its refresh of the pull-request timestamp still counts as activity for the
-idle lease above.
+completion wake-ups) does not continuously update drafts and skips pull
+requests held with `ai-no-merge` or an owner draft conversion, so held work
+keeps its branch and history. An automation-published draft is still examined
+for a genuine conflict or a native up-to-date requirement, because those are
+real delivery work rather than sync noise. A manual `workflow_dispatch` and the
+explicit ready-for-review handover still synchronise on demand, which keeps the
+landing lane updatable. A manual synchronization is an owner action, so its
+refresh of the pull-request timestamp still counts as activity for the idle
+lease above.
 
 The six-hour idle lease is what keeps the existing stall - several escalated
 drafts awaiting disposition - from deadlocking all later admissions; the owner

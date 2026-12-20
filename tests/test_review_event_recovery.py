@@ -155,23 +155,28 @@ class EventRecovery(unittest.TestCase):
             reconcile.watch()
         return output.getvalue()
 
-    def test_behind_branch_does_not_reserve_review_until_synchronized(self):
+    def test_additive_base_advance_does_not_wait_for_synchronization(self):
         hub = GitHub()
         api = hub.api
-        status = "diverged"
+
         def compare(endpoint):
             if "/git/ref/heads/" in endpoint:
-                return {"object": {"sha": hub.p["base"]["sha"]}}
+                return {"object": {"sha": "c" * 40}}
             if "/compare/" in endpoint:
-                return {"status": status}
+                return {"status": "ahead"}
             return api(endpoint)
+
         hub.api = compare
         with patch.dict(os.environ, {"SYNC_BEFORE_REVIEW": "true"}):
             self.run_controller(hub)
-            self.assertEqual(hub.dispatches, [])
-            status = "ahead"
+        self.assertEqual(len(hub.dispatches), 1)
+
+    def test_native_up_to_date_requirement_defers_review(self):
+        hub = GitHub()
+        hub.p["mergeable_state"] = "behind"
+        with patch.dict(os.environ, {"SYNC_BEFORE_REVIEW": "true"}):
             self.run_controller(hub)
-            self.assertEqual(len(hub.dispatches), 1)
+        self.assertEqual(hub.dispatches, [])
 
     def test_ci_wakes_missing_registration_then_duplicate_is_noop(self):
         hub = GitHub()

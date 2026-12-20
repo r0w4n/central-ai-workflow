@@ -96,9 +96,11 @@ def wip_active(issue, now, idle=WIP_IDLE):
     - a ready (non-draft) pull request stays active until it merges or closes;
     - a draft pull request is active only while its latest observable activity
       - the newest admission or pull-request update - is within ``idle``.
-      Continuous branch synchronization skips drafts, so a draft's update
-      reflects real work (revision pushes, review comments) rather than sync
-      noise. An idle draft is presumed parked awaiting owner disposition;
+      Continuous branch synchronization does not continuously update drafts
+      (only an owner-held draft is skipped, and a genuine conflict or required
+      native refresh still runs), so a draft's update reflects real work
+      (revision pushes, review comments) rather than sync noise. An idle draft
+      is presumed parked awaiting disposition;
     - a branch without a pull request is active only while its latest
       admission is within ``idle`` and has not been released.
 

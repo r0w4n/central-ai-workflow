@@ -299,9 +299,9 @@ drill, is in [native-auto-merge-stage-5.md](native-auto-merge-stage-5.md).
 
 ### Evidence record
 
-Fill this in per repository with exact SHAs and run IDs. Use the status
-vocabulary from [integration-testing.md](integration-testing.md); do not mark a
-row passed without hosted evidence.
+Fill this in per repository with exact SHAs and run IDs. Use the drill-recording
+status vocabulary from [integration-testing.md](integration-testing.md); do not
+mark a row passed without hosted evidence.
 
 | Repository | Settings verified | Publisher verified | Scratch arm/disarm | Armer armed record | Hold disarmed | First native merge | Rollback drill |
 | --- | --- | --- | --- | --- | --- | --- | --- |
