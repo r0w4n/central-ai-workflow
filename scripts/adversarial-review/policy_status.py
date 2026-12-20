@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assessments
+import event_scope
 import issue_contract
 import review
 import status
@@ -447,37 +448,15 @@ def event_numbers(event_name, event, rows):
 
     The event is only a wake-up hint: the publisher always re-reads live state
     for the exact head. Unknown or non-PR events sweep every open pull request,
-    which is also the missed-event recovery path.
+    which is also the missed-event recovery path. Scoping is shared with the
+    other event-driven discovery so a Central-owned run title (for example
+    ``Central AI review PR #n``, whose run head is the default branch) resolves
+    the same pull request everywhere.
     """
-    pull = event.get("pull_request") or {}
-    issue = event.get("issue") or {}
-    if event_name == "workflow_run":
-        # The run's head SHA identifies its open pull request; the associated
-        # pull request list is not populated for every workflow.
-        head = (event.get("workflow_run") or {}).get("head_sha")
-        return {row["number"] for row in rows
-                if head and ((row.get("head") or {}).get("sha")) == head}
-    if event_name in ("pull_request_target", "pull_request_review",
-                      "pull_request_review_comment"):
-        number = pull.get("number")
-        return {number} if type(number) is int and number > 0 else set()
-    if event_name == "issue_comment":
-        number = issue.get("number")
-        return {number} if "pull_request" in issue and type(number) is int else set()
-    if event_name == "issues":
-        number = issue.get("number")
-        if type(number) is not int or number <= 0:
-            return set()
-        # An AI issue's delivery PR lives on ai/issue-<n>. Ordinary PRs do not
-        # depend on issue state, and claim validity is re-read live.
-        return {row["number"] for row in rows
-                if ((row.get("head") or {}).get("ref") or "") == f"ai/issue-{number}"}
-    if event_name == "workflow_dispatch":
-        value = (event.get("inputs") or {}).get("pr_number")
-        if value in (None, ""):
-            return None  # No target: sweep every open pull request.
-        return {int(value)} if re.fullmatch(r"[1-9][0-9]*", str(value)) else set()
-    return None
+    scope = event_scope.scope_for(event_name, event)
+    if scope.full:
+        return None
+    return {row["number"] for row in event_scope.filter_pulls(rows, scope)}
 
 
 def targets():
