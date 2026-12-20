@@ -683,8 +683,11 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None)
     def write(row, body):
         if row["repository"] != repository or type(row["number"]) is not int or row["number"] <= 0:
             raise ValueError("Recovery target is outside this repository")
-        review.gh(f"repos/{row['repository']}/issues/{row['number']}/comments",
-                  "-X", "POST", "-f", "body=" + body)
+        try:
+            review.gh(f"repos/{row['repository']}/issues/{row['number']}/comments",
+                      "-X", "POST", "-f", "body=" + body)
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            raise operation_failure(f"Write comment on #{row['number']}", exc) from exc
 
     dispatch = None
     if dispatch_workflow:
@@ -1014,7 +1017,10 @@ def driver_dispatch(request, routes, repository, base):
     inputs = driver_inputs(request)
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
-    review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    try:
+        review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
     return {"workflow": workflow, "inputs": inputs}
 
 
@@ -1071,7 +1077,7 @@ def failure_detail(exc):
     ``diagnostic`` deliberately reduces an API failure to a category. The last
     stderr line of a failed gh call names the HTTP status or validation error,
     which is what makes the recorded failure correctable; keep it short and
-    never echo a request body.
+    never echo a request body. A local validation error keeps its own message.
     """
     detail = review.diagnostic(exc)
     if isinstance(exc, review.subprocess.CalledProcessError):
@@ -1082,7 +1088,16 @@ def failure_detail(exc):
                  stderr.decode("utf-8", "replace").splitlines() if line.strip()]
         if lines:
             detail += " (" + lines[-1][:200] + ")"
+    elif str(exc).strip():
+        text = str(exc).strip().splitlines()[0]
+        if text != detail:
+            detail += " (" + text[:200] + ")"
     return detail
+
+
+def operation_failure(label, exc):
+    """A ValueError naming the operation that failed, for the recovery row."""
+    return ValueError(f"{label} failed: {failure_detail(exc)}")
 
 
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
@@ -1106,8 +1121,12 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
 
     def read_comments(number):
         if number not in cache:
-            cache[number] = [c for page in review.pages(
-                f"repos/{repository}/issues/{number}/comments?per_page=100") for c in page]
+            try:
+                cache[number] = [c for page in review.pages(
+                    f"repos/{repository}/issues/{number}/comments?per_page=100") for c in page]
+            except (ValueError, KeyError, TypeError, OSError,
+                    review.subprocess.SubprocessError) as exc:
+                raise operation_failure(f"Read comments on #{number}", exc) from exc
         return cache[number]
 
     for item in plan:
@@ -1129,8 +1148,11 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
             continue
 
         def write(body, number=number):
-            review.gh(f"repos/{repository}/issues/{number}/comments",
-                      "-X", "POST", "-f", "body=" + body)
+            try:
+                review.gh(f"repos/{repository}/issues/{number}/comments",
+                          "-X", "POST", "-f", "body=" + body)
+            except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+                raise operation_failure(f"Write comment on #{number}", exc) from exc
 
         def dispatch(request, number=number):
             return driver_dispatch(request, routes, repository, base)
