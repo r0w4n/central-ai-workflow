@@ -1403,6 +1403,14 @@ class SweepIntegration(unittest.TestCase):
         self.assertEqual(watchdog.driver_budget([], 3), (3, set()))
         self.assertEqual(watchdog.driver_budget(recovery * 3, 3)[0], 0)
 
+    def test_heartbeat_rows_spend_their_reported_writes_not_one_each(self):
+        # A heartbeat dispatch can write the intent, the POST and a record.
+        rows = [{"component": "watchdog", "result": "dispatched-verified:1", "writes": 3},
+                {"component": "reconciler", "result": "deduplicated-backoff", "writes": 0}]
+        self.assertEqual(watchdog.driver_budget(rows, 3), (0, set()))
+        # Counting rows would leave one write available (3 - 2 rows).
+        self.assertEqual(watchdog.driver_budget(rows, 4), (1, set()))
+
     def test_failed_pre_dispatch_action_does_not_suppress_driver_recovery(self):
         failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
                    "repository": REPO, "number": 446,
