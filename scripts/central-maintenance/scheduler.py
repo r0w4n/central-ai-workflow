@@ -215,11 +215,13 @@ def concurrent_limit(repository, runner=gh, environ=None):
 
     An explicit environment value (or CLI argument, resolved by the caller)
     wins. Otherwise the owner-set repository variable is read through the
-    GitHub API. A confirmed 404 means the variable is genuinely unset and the
-    finite default applies (source ``default``). Any other failure - a token
-    permission error or a transport failure - is *not* proof that the variable
-    is unset: raising here makes an unreadable cap fail visibly instead of
-    silently collapsing the WIP limit to one.
+    GitHub API. A confirmed 404 means the variable is genuinely unset (source
+    ``default``). Any other failure - a token permission error or a transport
+    failure - is *not* proof of the owner's intent either: apply the finite
+    default and report ``repository-variable-unreadable``. The source is always
+    in the decision output, so the cap is never silently assumed; failing the
+    sweep instead would make the repository variable mandatory, which the
+    no-variable-gating contract forbids.
     """
     environ = os.environ if environ is None else environ
     value = environ.get(MAX_CONCURRENT_VARIABLE)
@@ -234,13 +236,11 @@ def concurrent_limit(repository, runner=gh, environ=None):
             except (subprocess.CalledProcessError, RuntimeError) as exc:
                 detail = _error_detail(exc)
                 if "404" not in detail:
-                    raise ValueError(
-                        f"{MAX_CONCURRENT_VARIABLE} could not be read "
-                        f"({detail or 'no diagnostic'}); refusing to silently "
-                        f"assume the default WIP limit") from exc
+                    source = "repository-variable-unreadable"
                 value = None
         if not value:
-            return schedule.DEFAULT_MAX_CONCURRENT, "default"
+            return schedule.DEFAULT_MAX_CONCURRENT, (
+                "default" if source == "repository-variable" else source)
     try:
         limit = int(value)
     except (TypeError, ValueError) as exc:

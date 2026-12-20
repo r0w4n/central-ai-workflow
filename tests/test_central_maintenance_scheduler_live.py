@@ -532,9 +532,10 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(scheduler.concurrent_limit("", unset, {}),
                          (1, "default"))
         # A permission or transport failure is not proof that the variable is
-        # unset: fail visibly instead of silently collapsing the cap to one.
-        with self.assertRaisesRegex(ValueError, "could not be read"):
-            scheduler.concurrent_limit(REPO, forbidden, {})
+        # unset: apply the finite default but report the unreadable source, so
+        # the cap is visible rather than silently assumed.
+        self.assertEqual(scheduler.concurrent_limit(REPO, forbidden, {}),
+                         (1, "repository-variable-unreadable"))
         with self.assertRaisesRegex(ValueError, "integer"):
             scheduler.concurrent_limit(REPO, variable("many"), {})
         with self.assertRaisesRegex(ValueError, "between 1 and"):
@@ -632,13 +633,14 @@ class Scheduler(unittest.TestCase):
                 scheduler.gh(["variable", "get", "X", "--repo", "r"])
             self.assertEqual(run.call_count, 1)
 
-    def test_unreadable_wip_limit_fails_visibly(self):
+    def test_unreadable_wip_limit_reports_its_source(self):
         def runner(args, _):
             raise RuntimeError("gh variable get failed: HTTP 403: Resource not accessible")
 
-        with self.assertRaisesRegex(ValueError, "refusing to silently"):
+        self.assertEqual(
             scheduler.concurrent_limit("r0w4n/central-ai-workflow",
-                                       runner=runner, environ={})
+                                       runner=runner, environ={}),
+            (1, "repository-variable-unreadable"))
 
     def test_evidence_issue_is_admitted_from_verified_runs(self):
         runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)
@@ -933,7 +935,7 @@ class ConsumerBacklogAdmission(unittest.TestCase):
                          [{"number": 2, "claim": 902,
                            "reason": "write-budget-exhausted"}])
 
-    def test_unreadable_cap_fails_visibly_without_admitting(self):
+    def test_unreadable_cap_reports_its_source_without_over_admitting(self):
         runner = FakeRunner([node(1, "[P0] owner", labels=())])
 
         def unreadable(args, input_text=None):
@@ -945,9 +947,14 @@ class ConsumerBacklogAdmission(unittest.TestCase):
         result = watchdog.backlog_admission(
             REPO, "opencode-ai-task.yml", now=NOW, run_id=99, run_url=RUN_URL,
             runner=unreadable)
-        self.assertFalse(result["ok"])
-        self.assertIn("could not be read", result["error"])
-        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+        # The finite default applies, its source is visible, and the single
+        # slot is never exceeded.
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["max_concurrent_source"],
+                         "repository-variable-unreadable")
+        self.assertEqual(result["max_concurrent_admissions"], 1)
+        self.assertEqual(
+            len([args for args, _ in runner.calls if args[0] == "workflow"]), 1)
 
 
 if __name__ == "__main__":

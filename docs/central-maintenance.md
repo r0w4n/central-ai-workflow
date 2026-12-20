@@ -367,7 +367,10 @@ independent admission per issue. Installing that caller is the opt-in: there is
 no separate switch, workflow input or repository variable gating admission. The
 cap is read from the repository variable (or an explicit
 `max_concurrent_admissions` value in the caller's `thresholds`); if it cannot be
-read the pass fails visibly instead of assuming one. A consumer caller with no
+read the finite default applies and the decision records
+`max_concurrent_source=repository-variable-unreadable` (or `default` when the
+variable is genuinely unset), so the effective cap is always visible and never
+silently assumed. A consumer caller with no
 task route keeps its previous recovery behaviour.
 
 The hosted scheduler exports `GH_TOKEN` but not the `vars` context, so the

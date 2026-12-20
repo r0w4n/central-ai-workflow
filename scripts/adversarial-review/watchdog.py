@@ -692,8 +692,8 @@ def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
     This is the same deterministic scheduler Central runs for itself, reused by
     a consumer's recovery sweep so a slot freed by a merge is backfilled
     without waiting for a new issue event. The effective WIP limit and its
-    source are returned with the decision; an unreadable cap is a visible
-    failure, never a silent limit of one.
+    source are returned with the decision; an unreadable cap applies the finite
+    default and is reported by source, never silently assumed.
     """
     now = now or datetime.now(timezone.utc)
     runner = runner or scheduler.gh
