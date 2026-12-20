@@ -1952,7 +1952,10 @@ def publish():
     mode = assessments.review_policy()
     require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
-    stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
+    stale = ("### Independent AI review: stale\n" + heading +
+             "\n\nThe PR changed or closed during review. This review is superseded; "
+             "bounded automatic review will re-drive for the current head. "
+             "No owner command is required.")
     p = pr()
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
@@ -1992,7 +1995,9 @@ def publish():
         stage = "context verification"
         if not context_matches(review_context(p, issue, cid), os.environ["REVIEW_CONTEXT_DIGEST"]):
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
-                   "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
+                   "\n\nIssue or PR discussion changed during review. This review is "
+                   "superseded; bounded automatic review will re-drive for the current "
+                   "head. No owner command is required.")
             return
         stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]

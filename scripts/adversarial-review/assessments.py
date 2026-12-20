@@ -46,12 +46,19 @@ POLICY_CONFIGS = (
 # these inputs cannot change how a review is judged, so existing evidence may be
 # rebound instead of spending a fresh review. Directories are hashed
 # recursively: a new engine module is material without editing this list.
+# Reviewer model selection is a review input even though it lives in the task
+# scripts, and the entry workflows own the triggers, required checks and policy
+# publication that decide when a review is valid.
 POLICY_CLOSURE = (
     "scripts/adversarial-review",
+    "scripts/opencode-ai-task/select-review-model.sh",
     ".github/actions/delivery-status",
+    ".github/workflows/central-ai-review.yml",
     ".github/workflows/bounded-review.yml",
     ".github/workflows/adversarial-review.yml",
     ".github/workflows/reconcile-review.yml",
+    ".github/workflows/central-ai-policy.yml",
+    ".github/workflows/ai-policy.yml",
     "config/release-policy.conf",
     "config/review-models.conf",
 )

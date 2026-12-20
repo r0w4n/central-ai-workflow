@@ -20,6 +20,23 @@ CONTEXT = "e" * 64
 IDENTITY, OTHER_IDENTITY = "1" * 64, "2" * 64
 REPO = "example/repo"
 NOW = datetime(2026, 12, 20, tzinfo=timezone.utc)
+# Every input that can change how a review is judged or whether its evidence is
+# current. This is deliberately explicit: adding a review input without
+# extending POLICY_CLOSURE fails the test below, so an omitted known input can
+# never silently keep an old identity.
+KNOWN_REVIEW_INPUTS = (
+    "scripts/adversarial-review",
+    "scripts/opencode-ai-task/select-review-model.sh",
+    ".github/actions/delivery-status",
+    ".github/workflows/central-ai-review.yml",
+    ".github/workflows/bounded-review.yml",
+    ".github/workflows/adversarial-review.yml",
+    ".github/workflows/reconcile-review.yml",
+    ".github/workflows/central-ai-policy.yml",
+    ".github/workflows/ai-policy.yml",
+    "config/release-policy.conf",
+    "config/review-models.conf",
+)
 
 
 def comment(body, identifier=10):
@@ -37,6 +54,18 @@ def pull():
 
 
 class PolicyIdentity(unittest.TestCase):
+    def test_closure_enumerates_every_known_review_input(self):
+        # Omission fails closed: a known input missing from the closure would
+        # keep the identity equal after a material review-policy change.
+        self.assertLessEqual(set(KNOWN_REVIEW_INPUTS), set(assessments.POLICY_CLOSURE))
+        root = Path(__file__).resolve().parents[1]
+        for entry in assessments.POLICY_CLOSURE:
+            with self.subTest(entry=entry):
+                self.assertTrue((root / entry).exists(),
+                                f"policy closure input does not exist: {entry}")
+        # A missing or unreadable input is unprovable, never a partial identity.
+        self.assertRegex(assessments.review_policy_identity(root), r"[0-9a-f]{64}")
+
     def test_identity_is_stable_and_sensitive_to_the_policy_closure(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
