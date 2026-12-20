@@ -680,19 +680,31 @@ class HostedContractExtensions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 intelligence.parse_state_issue(broken, "rudiment")
 
-    def test_state_pruning_is_bounded_and_keeps_reservations(self):
+    def test_state_pruning_is_bounded(self):
         runs = [{"event_key": f"old{index}", "outcome": "no-op",
                  "finished_at": "2026-01-01T00:00:00Z"} for index in range(5)]
         runs += [{"event_key": f"new{index}", "outcome": "no-op",
                   "finished_at": "2026-12-16T11:00:00Z"} for index in range(5)]
-        runs.append({"event_key": "live", "outcome": "started",
-                     "started_at": "2026-12-14T00:00:00Z",
-                     "max_runtime_minutes": 30})
         pruned = intelligence.prune_state({"schema": 1, "runs": runs}, NOW,
                                           retention_days=30, max_runs=3)
-        self.assertIn("live", [run["event_key"] for run in pruned["runs"]])
         self.assertLessEqual(len(pruned["runs"]), 3)
-        self.assertNotIn("old0", [run["event_key"] for run in pruned["runs"]])
+        self.assertNotIn("old0",
+                         [run["event_key"] for run in pruned["runs"]])
+
+    def test_state_pruning_keeps_live_and_converts_expired_reservations(self):
+        runs = [
+            {"event_key": "live", "outcome": "started",
+             "started_at": "2026-12-16T11:50:00Z", "max_runtime_minutes": 30},
+            {"event_key": "expired", "outcome": "started",
+             "started_at": "2026-12-14T00:00:00Z", "max_runtime_minutes": 30},
+        ]
+        pruned = intelligence.prune_state({"schema": 1, "runs": runs}, NOW,
+                                          retention_days=30, max_runs=10)
+        by_key = {run["event_key"]: run for run in pruned["runs"]}
+        self.assertEqual(by_key["live"]["outcome"], "started")
+        self.assertEqual(by_key["expired"]["outcome"], "failed")
+        self.assertEqual(by_key["expired"]["finished_at"],
+                         "2026-12-14T00:30:00Z")
 
     def test_terminal_outcome_distinguishes_replay_from_in_flight(self):
         key = intelligence.event_key(event())

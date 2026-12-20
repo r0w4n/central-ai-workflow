@@ -585,7 +585,15 @@ def prune_state(state, now, retention_days=STATE_RETENTION_DAYS,
     kept = []
     for run in state["runs"]:
         if run["outcome"] == "started":
-            kept.append(run)
+            deadline = parse_time(run["started_at"]) + timedelta(
+                minutes=run.get("max_runtime_minutes", 30))
+            if now < deadline:
+                kept.append(run)
+            else:
+                # An expired reservation is an interrupted attempt. Keep its
+                # budget effect but stop treating it as in flight forever.
+                kept.append({**run, "outcome": "failed",
+                             "finished_at": format_time(deadline)})
             continue
         stamp = parse_time(run.get("finished_at") or run.get("started_at"))
         if stamp >= cutoff:
