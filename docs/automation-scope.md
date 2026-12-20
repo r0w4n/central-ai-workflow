@@ -20,8 +20,8 @@ an equal delivery outcome; a graph build alone is not evidence of value.
 
 | Item | Decision | Reason |
 | --- | --- | --- |
-| Advisory AI statuses (`publish_native_statuses`) | Keep as opt-in; do not make required | They duplicate policy evaluation without replacing the direct merge gate. Active consumers rely on them. Retire only after hosted invalidation, source restriction and ordering are proven. |
-| Direct trusted merge executor | Keep | It remains the only authority; no second merge executor, native auto-merge or merge queue is enabled without hosted evidence. |
+| Advisory AI statuses (`publish_native_statuses`) | Keep as opt-in; do not make required | They duplicate policy evaluation without replacing the trusted merge gate. Active consumers rely on them. Retire only after hosted invalidation, source restriction and ordering are proven. |
+| Direct trusted merge executor | Retired | Native auto-merge, armed only behind the trusted merge gate, is the sole automatic delivery mechanism (#365, #452). Keep the armer and the AI-policy publisher; never add a second executor or merge queue. |
 | Complexity metadata (`ai-task-config complexity`) | Keep | Every complexity currently selects the same approved model. Removing the parsed contract would break existing issues; make it meaningful only with a deliberate model-policy change and migration. |
 | Legacy caller inputs (for example `draft`) | Keep | Existing consumer callers still pass them. Removal requires a deprecation window and coordinated caller updates. |
 | Central Graphify opt-in | Keep, off by default | Reversible capability with documented cost; no rollout. |
@@ -30,6 +30,7 @@ an equal delivery outcome; a graph build alone is not evidence of value.
 ## Not done
 
 - No new workflow, agent, controller, polling loop or dependency.
-- No Graphify rollout, no required AI status, no native auto-merge migration and
-  no competing merge mechanism.
+- No Graphify rollout, no required AI status, no merge queue and no competing
+  merge mechanism: native auto-merge behind the trusted gate is the single
+  automatic delivery mechanism.
 - No speculative rewrite of configuration that consumers may still use.
