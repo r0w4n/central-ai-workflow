@@ -506,6 +506,13 @@ def recovery_plan(report):
     owns it. Only actionable rows are planned, so an intentional hold (draft,
     ``ai-no-merge``, veto, manual acceptance, owner clarification) is never
     recovered. The plan requests a mechanism; it does not decide for it.
+
+    One executor owns each transition. Liveness recovery dispatches only the
+    implementation continuation, for which it mints the admission claim and
+    sends the complete task payload. Every other pull request transition is
+    left to the recovery driver (which builds the exact request: reservation,
+    exact head/base, remediation payload) or to the sweep's reconcile handlers;
+    a bare dispatch here reached workflows without their required inputs.
     """
     plan = []
     for row in report["obligations"]:
@@ -514,8 +521,11 @@ def recovery_plan(report):
         mechanism = liveness.RECOVERY_MECHANISMS.get(row["kind"], "escalate")
         if row["kind"] == "command" and not row["eligible"]:
             action = "acknowledge-terminal-outcome"
-        elif mechanism in liveness.DISPATCH_ACTIONS and row["eligible"]:
+        elif (mechanism in liveness.DISPATCH_ACTIONS and row["eligible"]
+              and row["kind"] in LIVENESS_DISPATCH_KINDS):
             action = liveness.DISPATCH_ACTIONS[mechanism]
+        elif mechanism in liveness.DISPATCH_ACTIONS and row["eligible"]:
+            continue
         else:
             action = "escalate"
         issue_number = (row.get("issue_number")
@@ -644,8 +654,12 @@ def mint_continuation_admission(repository, issue_number, attempt=None):
     return claim_id
 
 
-def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
-    """Perform the bounded plan against this repository with trusted credentials."""
+def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None):
+    """Perform the bounded plan against this repository with trusted credentials.
+
+    ``plan`` is injectable for exercising the dispatch closure on one obligation;
+    production callers always use the plan derived from the live report.
+    """
     repository = os.environ["GITHUB_REPOSITORY"]
     cache = {}
 
@@ -812,7 +826,7 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             # The POST succeeded but no run is visible yet. This is a dispatch,
             # not a verified recovery; the next audit decides.
             return "dispatched-unverified"
-    plan = recovery_plan(report)
+    plan = recovery_plan(report) if plan is None else list(plan)
     # Central's own reconciliation sweep has a serialized, severity-ordered
     # admission scheduler. Its issue intake must not mint independent claims
     # here (including retries of a released/exhausted claim). Consumer sweeps
@@ -881,6 +895,11 @@ def driver_inputs(request):
 # cannot name them in a dispatch, so it reports them without consuming an
 # episode: a later pass re-evaluates instead of losing the transition.
 SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
+# Liveness recovery dispatches only obligations whose mechanism request it can
+# fully specify. Implementation continuations carry the admission claim and the
+# complete task payload; every other PR transition belongs to the driver or the
+# sweep's reconcile handlers.
+LIVENESS_DISPATCH_KINDS = frozenset(("implementation", "issue"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,

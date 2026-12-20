@@ -548,34 +548,49 @@ class Collector(unittest.TestCase):
         self.assertFalse(report["summary"]["healthy"])
 
 
+def plan_row(number=260, obligation=None, action="reconcile-existing-recovery",
+             kind="command", mechanism="reconcile"):
+    """A synthetic recovery-plan row for dispatch-closure mechanics.
+
+    Liveness recovery no longer dispatches pull request transitions itself:
+    the recovery driver and the sweep's reconcile handlers own them. These rows
+    keep the generic dispatch closure (durable intent, verification, ambiguity)
+    and the write path under test without recreating the retired plan.
+    """
+    return {"obligation": obligation or f"command:{REPO}:{number}:{COMMAND_ID}",
+            "action": action, "kind": kind, "mechanism": mechanism,
+            "repository": REPO, "number": number, "issue_number": None,
+            "owner": "owner", "state": "unacknowledged", "progress_at": at(60),
+            "requires_admission": False, "attempt": None,
+            "next_action": "Automation: reconcile.", "evidence": [],
+            "blocker": {"class": "unknown", "detail": "test"},
+            "idempotency_key": obligation or f"command:{REPO}:{number}"}
+
+
+def outcome_row(number):
+    return plan_row(number, action="acknowledge-terminal-outcome")
+
+
 class Recovery(unittest.TestCase):
     def test_recovery_writes_once_and_is_idempotent(self):
-        report = liveness.audit(observation(prs=[pr260()]))
         comments = []
 
         def write(row, body):
             comments.append(comment(1000 + len(comments), body, 0))
 
-        plan = watchdog.recovery_plan(report)
-        self.assertEqual(len(plan), 2)
+        plan = [outcome_row(260), outcome_row(261)]
         self.assertEqual(len(watchdog.execute_recovery(plan, lambda row: comments, write)), 2)
         self.assertEqual(watchdog.execute_recovery(plan, lambda row: comments, write), [])
         self.assertEqual(len(comments), 2)
 
     def test_recovery_is_capped(self):
-        report = liveness.audit(observation(prs=[pr260()]))
-        done = watchdog.execute_recovery(watchdog.recovery_plan(report), lambda row: [],
-                                         lambda row, body: None, max_actions=1)
+        done = watchdog.execute_recovery([outcome_row(260), outcome_row(261)],
+                                         lambda row: [], lambda row, body: None,
+                                         max_actions=1)
         self.assertEqual(len(done), 1)
 
     def test_recovery_dispatch_is_deduplicated(self):
-        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
-               comments=[command(minutes_ago=30)],
-               runs=[run(1, 20, jobs=(("review", "failure"),))], created=40, updated=20)
-        report = liveness.audit(observation(prs=[p]))
-        plan = [row for row in watchdog.recovery_plan(report)
-                if row["action"] == "reconcile-existing-recovery"]
-        self.assertTrue(plan)
+        plan = [plan_row(260)]
         runs, dispatched = [], []
 
         def dispatch(row):
@@ -689,10 +704,7 @@ class Aggregation(unittest.TestCase):
 
 class RecoveryHardening(unittest.TestCase):
     def test_ambiguous_dispatch_failure_is_recorded_as_uncertain(self):
-        report = liveness.audit(observation(prs=[eligible_pr()]))
-        plan = [row for row in watchdog.recovery_plan(report)
-                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
-        self.assertTrue(plan)
+        plan = [plan_row(260)]
 
         def uncertain(row):
             raise watchdog.DispatchUncertain("POST timed out")
@@ -769,7 +781,6 @@ class RecoveryHardening(unittest.TestCase):
         write.assert_called()
 
     def test_failed_write_is_reported_without_aborting_the_rest(self):
-        report = liveness.audit(observation(prs=[pr260()]))
         calls = []
 
         def write(row, body):
@@ -777,7 +788,8 @@ class RecoveryHardening(unittest.TestCase):
             if len(calls) == 1:
                 raise OSError("rate limited")
 
-        done = watchdog.execute_recovery(watchdog.recovery_plan(report), lambda row: [], write)
+        done = watchdog.execute_recovery([outcome_row(260), outcome_row(261)],
+                                         lambda row: [], write)
         self.assertEqual(len(done), 2)
         self.assertTrue(done[0]["result"].startswith("failed:"))
         self.assertEqual(len(calls), 2)
@@ -799,13 +811,13 @@ class RecoveryHardening(unittest.TestCase):
              patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh") as write:
-            watchdog.recover_live(report, "reconcile-review.yml")
+            watchdog.recover_live(report, "reconcile-review.yml", plan=[plan_row(260)])
         dispatched = [call for call in write.call_args_list if "dispatches" in call.args[0]]
         self.assertEqual(len(dispatched), 1)
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh") as write:
-            result = watchdog.recover_live(report, "../../evil.yml")
+            result = watchdog.recover_live(report, "../../evil.yml", plan=[plan_row(260)])
         self.assertEqual([call for call in write.call_args_list if "dispatches" in call.args[0]], [])
         self.assertTrue(any(row["result"].startswith("failed:") for row in result))
 
@@ -818,7 +830,6 @@ class RecoveryHardening(unittest.TestCase):
         self.assertTrue(watchdog.existing_outcome([comment(1, escalated, 0)], "x"))
 
     def test_comment_read_failure_is_per_obligation(self):
-        report = liveness.audit(observation(prs=[pr260()]))
         seen, written = [], []
 
         def read(row):
@@ -828,7 +839,7 @@ class RecoveryHardening(unittest.TestCase):
             return []
 
         done = watchdog.execute_recovery(
-            watchdog.recovery_plan(report), read,
+            [outcome_row(260), outcome_row(261)], read,
             lambda row, body: written.append(row["obligation"]))
         self.assertEqual(len(done), 2)
         self.assertTrue(done[0]["result"].startswith("failed:"))
@@ -842,16 +853,18 @@ class RecoveryHardening(unittest.TestCase):
         self.assertEqual(row["state"], "escalated")
         self.assertFalse(row["eligible"])
 
-    def test_surface_escalation_is_planned_with_its_blocker(self):
+    def test_surface_escalation_is_reported_but_not_dispatched_by_liveness(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]",
                comments=[command(minutes_ago=90)],
                runs=[run(1, 80, conclusion="success")], created=90, updated=80)
         report = liveness.audit(observation(prs=[p]))
-        rows_plan = [row for row in watchdog.recovery_plan(report)
-                     if row["obligation"] == f"command:{REPO}:260:{COMMAND_ID}"]
-        self.assertEqual(rows_plan[0]["action"], "reconcile-existing-recovery")
-        self.assertIn("surface threshold", rows_plan[0]["blocker"]["detail"])
-        body = watchdog.outcome_body(rows_plan[0], "escalated")
+        row = rows(report)[f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertIn("surface threshold", row["blocker"]["detail"])
+        # The driver and the sweep own pull request transitions; liveness only
+        # reports the obligation and its blocker.
+        self.assertEqual([item for item in watchdog.recovery_plan(report)
+                          if item["obligation"] == row["id"]], [])
+        body = watchdog.outcome_body({**row, "obligation": row["id"]}, "escalated")
         self.assertIn("surface threshold", body)
 
 
@@ -1110,9 +1123,9 @@ class RecoveryRouting(unittest.TestCase):
                  "created_at": at(120), "updated_at": at(60)}
         plan = {row["obligation"]: row for row in watchdog.recovery_plan(
             liveness.audit(observation(prs=[ci_pr, sync_pr], issues=[issue])))}
-        self.assertEqual(plan[f"ci:{REPO}:301:browser"]["mechanism"], "remediate")
-        self.assertEqual(plan[f"ci:{REPO}:301:browser"]["action"],
-                         "remediate-existing-recovery")
+        # A pull request transition is owned by one executor: the driver (or
+        # the sweep's reconcile handlers), never this liveness dispatch.
+        self.assertNotIn(f"ci:{REPO}:301:browser", plan)
         self.assertNotIn(f"sync:{REPO}:302", plan)
         self.assertEqual(plan[f"issue:{REPO}:303"]["mechanism"], "implement")
         self.assertEqual(plan[f"issue:{REPO}:303"]["action"], "implement-existing-recovery")
@@ -1280,7 +1293,8 @@ class DispatchVerification(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
              patch.object(watchdog.review, "pages", side_effect=self.runs_pages(after)), \
              patch.object(watchdog.review, "gh") as write:
-            result = watchdog.recover_live(report, "reconcile-review.yml")
+            result = watchdog.recover_live(report, "reconcile-review.yml",
+                                           plan=[plan_row(260)])
         self.assertEqual(result[0]["result"], "dispatched-verified:99")
         endpoints = [call.args[0] for call in write.call_args_list]
         self.assertEqual(sum("dispatches" in row for row in endpoints), 1)
@@ -1296,7 +1310,8 @@ class DispatchVerification(unittest.TestCase):
              patch.object(watchdog.review, "pages",
                           side_effect=self.runs_pages([{"total_count": 0, "workflow_runs": []}])), \
              patch.object(watchdog.review, "gh") as write:
-            result = watchdog.recover_live(report, "reconcile-review.yml")
+            result = watchdog.recover_live(report, "reconcile-review.yml",
+                                           plan=[plan_row(260)])
         self.assertEqual(result[0]["result"], "dispatched-unverified")
         endpoints = [call.args[0] for call in write.call_args_list]
         self.assertEqual(sum("dispatches" in row for row in endpoints), 1)
@@ -1323,17 +1338,17 @@ class DispatchVerification(unittest.TestCase):
              patch.object(watchdog.review, "pages", side_effect=self.runs_pages(
                  [{"total_count": 0, "workflow_runs": []}])), \
              patch.object(watchdog.review, "gh", side_effect=gh):
-            result = watchdog.recover_live(report, "reconcile-review.yml", max_actions=4)
+            result = watchdog.recover_live(report, "reconcile-review.yml", max_actions=4,
+                                           plan=[plan_row(260), plan_row(261)])
         self.assertEqual(len(posts), 1)
-        self.assertTrue(result[0]["result"].startswith("failed:"))
+        # The POST may have been accepted: record it as uncertain, never replay.
+        self.assertTrue(result[0]["result"].startswith("uncertain:"))
         self.assertTrue(any(row["result"] == "deduplicated-this-run" for row in result))
 
     def test_a_durable_intent_prevents_a_second_post_after_a_restart(self):
         report = liveness.audit(observation(prs=[eligible_pr()]))
-        plan = [row for row in watchdog.recovery_plan(report)
-                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
-        self.assertTrue(plan)
-        obligation = plan[0]["obligation"]
+        row = plan_row(260)
+        obligation = row["obligation"]
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         intent = comment(77, f"<!-- central-ai-obligation-dispatch obligation={obligation} "
                              f"workflow=reconcile-review.yml state=requested "
@@ -1352,7 +1367,7 @@ class DispatchVerification(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main"}), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh") as write:
-            result = watchdog.recover_live(report, "*=reconcile-review.yml")
+            result = watchdog.recover_live(report, "*=reconcile-review.yml", plan=[row])
         self.assertFalse([call for call in write.call_args_list
                           if "dispatches" in call.args[0]])
         self.assertTrue(any(row["result"] == "deduplicated-durable" for row in result))
@@ -1372,7 +1387,7 @@ class DispatchVerification(unittest.TestCase):
              patch.object(watchdog.review, "gh") as write:
             result = watchdog.recover_live(
                 report, "reconcile=reconcile-review.yml",
-                max_actions=4)
+                max_actions=4, plan=[plan_row(260), plan_row(261, mechanism="remediate")])
         endpoints = [call.args[0] for call in write.call_args_list]
         self.assertEqual(sum("reconcile-review.yml/dispatches" in row for row in endpoints), 1)
         self.assertEqual(sum("sync-ready-prs.yml/dispatches" in row for row in endpoints), 0)
@@ -1397,9 +1412,8 @@ class ProducerPathStages(unittest.TestCase):
                         "conclusion": "success", "updated_at": at(50)}],
                created=70, updated=55)
         report = liveness.audit(observation(prs=[p]))
-        plan = [row for row in watchdog.recovery_plan(report)
-                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
-        obligation = plan[0]["obligation"]
+        row = plan_row(260)
+        obligation = row["obligation"]
         comments = []
         clock = self.Clock(NOW)
         active = {"run": True}
@@ -1431,7 +1445,7 @@ class ProducerPathStages(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(watchdog, "datetime", clock), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh", side_effect=gh):
-            first = watchdog.recover_live(report, "reconcile-review.yml")
+            first = watchdog.recover_live(report, "reconcile-review.yml", plan=[row])
         self.assertTrue(any(row["result"] == "deduplicated-active" for row in first))
         self.assertTrue(any("central-ai-obligation-detected" in row["body"]
                             for row in comments))
@@ -1442,7 +1456,7 @@ class ProducerPathStages(unittest.TestCase):
              patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0), \
              patch.object(watchdog.review, "pages", side_effect=pages), \
              patch.object(watchdog.review, "gh", side_effect=gh):
-            second = watchdog.recover_live(report, "reconcile-review.yml")
+            second = watchdog.recover_live(report, "reconcile-review.yml", plan=[row])
         self.assertTrue(any(row["result"] == "dispatched-unverified" for row in second))
 
         clock.when = NOW + timedelta(minutes=20)
