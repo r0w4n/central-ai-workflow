@@ -610,7 +610,7 @@ class RemediationScopeTests(unittest.TestCase):
                 commit("keep the pull-request registration")
                 scope.check(root, repo, pr, issue, original, target)
 
-    def test_pr_changed_manifest_left_unchanged_by_remediation_is_accepted(self):
+    def test_pr_changed_manifest_is_validated_against_the_pr_head(self):
         repo, issue, pr_number = "r0w4n/example", 7, 8
         with tempfile.TemporaryDirectory() as root:
             def git(*args):
@@ -658,7 +658,16 @@ class RemediationScopeTests(unittest.TestCase):
                  patch.object(scope, "load_contract",
                               return_value={"body": "Repair application behaviour"}), \
                  patch.object(scope.issue_contract, "api", return_value=pull):
+                # An unchanged manifest is not required to change again.
                 scope.check(root, repo, pr_number, issue, original, "")
+                # Reverting the original manifest change is still validated
+                # against the pull-request head, even though the cumulative
+                # diff from the branch point is now empty for that path.
+                write("qa/tests.json", json.dumps(
+                    {"version": 1, "tests": ["tests/a.spec.ts"]}))
+                commit("revert the manifest to the branch point")
+                with self.assertRaisesRegex(scope.ScopeViolation, "still exists"):
+                    scope.check(root, repo, pr_number, issue, original, "")
 
     def test_conflict_reconstruction_preserves_target_registrations(self):
         with tempfile.TemporaryDirectory() as root:

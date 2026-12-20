@@ -84,8 +84,12 @@ def enforce_scope(contract, original_paths, candidate_paths, qa=None):
     if qa:
         # Validate every changed declared manifest, including one that is
         # already inside the original path scope: path membership alone must
-        # never permit weakening registered QA coverage.
-        registrations = set(candidate_paths) & qa["paths"]
+        # never permit weakening registered QA coverage. Compare with the
+        # registration base as well, because a remediation can revert the
+        # original change and make the cumulative diff look unchanged.
+        registrations = (set(candidate_paths)
+                         | changed(qa["root"], qa["registration_base"],
+                                   qa["candidate"])) & qa["paths"]
         if registrations:
             enforce_registrations(qa["root"], registrations, qa["candidate"],
                                   qa["registration_base"], qa["associated"])
