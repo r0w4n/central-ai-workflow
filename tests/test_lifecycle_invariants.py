@@ -458,13 +458,20 @@ class RecoveryRestart(unittest.TestCase):
     """The durable dispatch/outcome boundary survives restart and exhaustion."""
 
     def recover(self, report, store, posts, runs=()):
+        # Liveness no longer dispatches pull request transitions itself; the
+        # report still identifies the obligation, so exercise the dispatch
+        # boundary with one explicit row for it.
+        plan = [{"obligation": row["id"], "action": "remediate-existing-recovery",
+                 "kind": row["kind"], "mechanism": "remediate",
+                 "repository": REPO, "number": NUMBER}
+                for row in report["obligations"]]
         pages, gh = fake_github(store, posts, runs)
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
                 mock.patch.object(watchdog.review, "pages", pages), \
                 mock.patch.object(watchdog.review, "gh", gh), \
                 mock.patch.object(watchdog, "DISPATCH_VERIFY_DELAY_SECONDS", 0):
             return watchdog.recover_live(report, "remediate=reconcile-review.yml",
-                                         max_actions=10)
+                                         max_actions=10, plan=plan)
 
     def test_restart_after_uncertain_dispatch_does_not_repost(self):
         report = dispatchable_report()
