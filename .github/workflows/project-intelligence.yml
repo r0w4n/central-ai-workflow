@@ -224,7 +224,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: intelligence-assessment-${{ matrix.item.project }}-${{ matrix.item.event_key }}
-          path: ${{ runner.temp }}/assessment/${{ matrix.item.project }}-${{ matrix.item.event_key }}
+          path: ${{ runner.temp }}/assessment
           retention-days: 1
           if-no-files-found: error
 
