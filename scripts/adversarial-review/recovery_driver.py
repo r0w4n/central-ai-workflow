@@ -143,17 +143,33 @@ def clean(text, limit=200):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:limit].strip()
 
 
+# Rejection reasons written by the trusted workflow, never by an agent. The
+# status body also carries model-authored findings and failing-check names, so
+# only these exact static lines may become owner-facing policy evidence.
+STATIC_REJECTION_PREFIXES = (
+    "Trusted scope validation rejected",
+)
+
+
 def mechanism_rejection(row):
     """The static rejection line from a trusted mechanism status, if any.
 
-    Scope validation names the offending paths in its status body. Carrying
-    that line into the exhaustion decision keeps the final owner escalation
-    specific instead of asking them to rediscover it in a job log.
+    The status body mixes trusted policy text with agent findings and check
+    names. Only a known static rejection line inside the Diagnosis section is
+    returned; model prose and failing-check names are never republished as
+    trusted evidence.
     """
     body = (row or {}).get("body") or ""
+    section = ""
     for line in body.splitlines():
-        if re.search(r"\b(?:rejected|blocked|violat)", line, re.I):
-            return clean(line, 300)
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            section = stripped.lstrip("#").strip().lower()
+            continue
+        if not section.startswith("diagnosis"):
+            continue
+        if stripped.startswith(STATIC_REJECTION_PREFIXES):
+            return clean(stripped, 300)
     return ""
 
 

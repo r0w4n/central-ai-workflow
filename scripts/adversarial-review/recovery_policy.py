@@ -130,6 +130,11 @@ def revision_rejection(comments, p):
     match = REVISION_STATUS.fullmatch(first(status))
     if match[2] != "failed":
         return None
+    # A newer handoff is a fresh, narrower candidate: the old rejection has
+    # already served as feedback and must not keep tainting the retry.
+    if any(trusted(c, p) and type(c.get("id")) is int and c["id"] > status["id"]
+           and HANDOFF.fullmatch(first(c)) for c in comments or []):
+        return None
     body = status.get("body") or ""
     rejected = HANDOFF_REJECTED.search(body) or SCOPE_REJECTED.search(body)
     if not rejected:

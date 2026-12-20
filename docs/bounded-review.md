@@ -303,11 +303,24 @@ A revision that failed at a named handoff validation sub-check (provenance,
 reservation, base containment, ...) never produced a patch. Its handoff is
 retryable feedback rather than an abandoned coding chain: the recovery driver
 dispatches a fresh bounded independent review instead of escalating on the first
-rejection. The failed revision status, including the named sub-check and its
-expected/actual values, remains in the PR conversation the next review reads.
-The durable recovery reservation budget still bounds the retries; once it is
-exhausted the one escalation names the final rejection. A revision failure
-without a named rejection keeps the existing ambiguous-handoff escalation.
+rejection. The failed revision status names the sub-check and remains in the PR
+conversation the next review reads; the validator's expected/actual values are
+still only in the job log. The durable recovery reservation budget bounds the
+retries; once it is exhausted the one escalation names the final rejection. A
+revision failure without a named rejection keeps the existing ambiguous-handoff
+escalation.
+
+For an exhausted remediation, the escalation republishes only a known static
+rejection line from the trusted status Diagnosis section (for example the scope
+gate's rejection). Failing-check names and agent-authored findings are never
+treated as policy evidence, and the scope gate's offending paths remain in its
+job log rather than the durable status.
+
+The Rudiment PR #517 investigation resolves to the same remediation scope gate,
+not the handoff provenance gate: its durable status comment (issue comment
+7887580595) records "Trusted scope validation rejected the candidate; no patch
+was published." It therefore shares the missing offending-path feedback, while
+the #570 revision failure was a separate handoff validation failure.
 
 A narrower compatibility fingerprint is deliberately deferred: proving all
 review-policy inputs and their transitive trusted dependencies are equivalent

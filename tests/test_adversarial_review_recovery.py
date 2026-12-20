@@ -765,6 +765,15 @@ class RevisionHandoffFeedback(unittest.TestCase):
         self.assertIsNone(policy.failure(rows, PR))
         self.assertEqual(policy.terminal_evidence(rows, PR, None), "revision-handoff")
 
+    def test_a_narrower_retry_handoff_supersedes_the_rejection(self):
+        rows = [self.handoff(id=84, run=12), self.revision(id=100),
+                self.handoff(id=101, run=13)]
+        # The old rejection was feedback for the retry; it must not keep
+        # driving the failure class or the attempt limit of the new candidate.
+        self.assertIsNone(policy.failure(rows, PR))
+        self.assertEqual(policy.budget(rows, PR, None)["limit"], policy.MAX_ATTEMPTS)
+        self.assertEqual(policy.terminal_evidence(rows, PR, None), "revision-handoff")
+
 
 if __name__ == "__main__":
     unittest.main()
