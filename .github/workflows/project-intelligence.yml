@@ -187,7 +187,7 @@ jobs:
           RUNTIME_MINUTES: ${{ steps.plan.outputs.runtime }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/assessment/${{ matrix.item.event_key }}"
+          mkdir -p "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/assessment/${{ matrix.item.project }}-${{ matrix.item.event_key }}"
           model="$(sed -n 's/^medium=//p' automation/config/models.conf | head -n 1)"
           test -n "$model"
           set +e
@@ -212,18 +212,19 @@ jobs:
         env:
           ASSESSMENT_ROOT: ${{ runner.temp }}/assessment
           EVENT_KEY: ${{ matrix.item.event_key }}
+          PROJECT: ${{ matrix.item.project }}
           CAPABILITIES: ${{ runner.temp }}/capabilities.json
         run: |
           set -euo pipefail
           python3 automation/scripts/central-maintenance/intelligence_events.py \
             "$RUNNER_TEMP/agent-events.jsonl" \
             "$(cat "$CAPABILITIES")" \
-            "$ASSESSMENT_ROOT/$EVENT_KEY/assessment.json"
+            "$ASSESSMENT_ROOT/$PROJECT-$EVENT_KEY/assessment.json"
       - name: Upload the structured assessment
         uses: actions/upload-artifact@v7
         with:
           name: intelligence-assessment-${{ matrix.item.project }}-${{ matrix.item.event_key }}
-          path: ${{ runner.temp }}/assessment/${{ matrix.item.event_key }}/assessment.json
+          path: ${{ runner.temp }}/assessment
           retention-days: 1
           if-no-files-found: error
 
