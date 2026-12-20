@@ -76,14 +76,20 @@ class FakeGitHub:
     """The GitHub/API boundary: no network, no gh, no credentials."""
 
     def __init__(self, issues=None, pulls=None, branches=None):
-        self.issues = list(issues or [])
+        self.issue_store = list(issues or [])
         self.pulls = list(pulls or [])
         self.branch_list = list(branches or [])
         self.created = []
         self.next_number = 100
 
+    def issues(self, state="open"):
+        if state == "open":
+            return [issue for issue in self.issue_store
+                    if (issue.get("state") or "open").lower() == "open"]
+        return self.issue_store
+
     def open_issues(self):
-        return self.issues
+        return self.issues("open")
 
     def open_pulls(self):
         return self.pulls
@@ -100,24 +106,25 @@ class FakeGitHub:
         issue = {"number": number, "state": "open", "title": title,
                  "body": body,
                  "labels": [{"name": label} for label in labels],
-                 "assignees": []}
-        self.issues.append(issue)
+                 "assignees": [], "user": {"login": host.AUTOMATION_ACTOR}}
+        self.issue_store.append(issue)
         self.created.append(issue)
         return issue
 
     def update_issue(self, number, body):
-        for issue in self.issues:
+        for issue in self.issue_store:
             if issue["number"] == number:
                 issue["body"] = body
                 return issue
         raise AssertionError(f"issue {number} not found")
 
 
-def state_issue(state, number=1):
-    return {"number": number, "state": "open",
+def state_issue(state, number=1, author=None, issue_state="open"):
+    return {"number": number, "state": issue_state,
             "title": contract.state_issue_title("rudiment"),
             "body": contract.render_state_issue("rudiment", state),
-            "labels": [], "assignees": []}
+            "labels": [], "assignees": [],
+            "user": {"login": author or host.AUTOMATION_ACTOR}}
 
 
 class Fixture:
@@ -146,7 +153,7 @@ class Fixture:
 
     def assess(self, item, value):
         directory = (self.root / "assessments" /
-                     f"intelligence-assessment-{item['event_key']}")
+                     f"intelligence-assessment-{item['project']}-{item['event_key']}")
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "assessment.json").write_text(
             json.dumps(value), encoding="utf-8")
@@ -163,6 +170,9 @@ class PrepareContract(unittest.TestCase):
             result = fixture.prepare()
             self.assertEqual(len(result["items"]), 1)
             self.assertEqual(len(fixture.client.created), 1)  # state issue
+            # The workflow writes this value into GITHUB_OUTPUT, which requires
+            # one line; a pretty-printed matrix would fail the job.
+            self.assertEqual(len(fixture.matrix.read_text().strip().splitlines()), 1)
             replay = fixture.prepare(now=NOW + timedelta(minutes=1))
             self.assertEqual(replay["items"], [])
             self.assertEqual(json.loads(fixture.matrix.read_text()), [])
@@ -222,8 +232,74 @@ class PrepareContract(unittest.TestCase):
             fixture = Fixture(root, FakeGitHub(issues=[broken]))
             with self.assertRaisesRegex(ValueError, "marker"):
                 fixture.prepare()
-            self.assertEqual(fixture.client.issues[0]["body"],
+            self.assertEqual(fixture.client.issue_store[0]["body"],
                              "not a state document")
+
+    def test_two_projects_share_one_event_without_colliding(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            directory = root / ".central-ai/intelligence"
+            directory.mkdir(parents=True)
+            for name in ("alpha", "beta"):
+                (directory / f"{name}.json").write_text(json.dumps(config(
+                    project=name,
+                    prompt=f".central-ai/intelligence/{name}.md")),
+                    encoding="utf-8")
+                (directory / f"{name}.md").write_text(
+                    f"# {name} objectives", encoding="utf-8")
+            (root / ".github").mkdir()
+            (root / ".github/CODEOWNERS").write_text(
+                ".central-ai/intelligence/ @r0w4n\n", encoding="utf-8")
+            client = FakeGitHub()
+            input_dir = root / "input"
+            matrix = root / "matrix.json"
+            result = host.prepare(root, client, event(), NOW, REVISION,
+                                  input_dir, matrix)
+            self.assertEqual({item["project"] for item in result["items"]},
+                             {"alpha", "beta"})
+            self.assertEqual(len({item["prompt_file"]
+                                  for item in result["items"]}), 2)
+            for item in result["items"]:
+                prompt = (input_dir / item["prompt_file"]).read_text()
+                self.assertIn(f"`{item['project']}`", prompt)
+                self.assertIn(f"# {item['project']} objectives", prompt)
+            matrix_value = json.loads(matrix.read_text())
+            self.assertEqual({entry["project"] for entry in matrix_value},
+                             {"alpha", "beta"})
+            for item in result["items"]:
+                directory = (root / "assessments" /
+                             f"intelligence-assessment-{item['project']}-{item['event_key']}")
+                directory.mkdir(parents=True)
+                (directory / "assessment.json").write_text(json.dumps({
+                    "schema": 1, "project": item["project"],
+                    "event_key": item["event_key"],
+                    "summary": "bounded", "proposals": [proposal()],
+                }), encoding="utf-8")
+            summary = host.publish(client, input_dir, root / "assessments",
+                                   NOW + timedelta(minutes=5))
+            self.assertEqual(len(summary["published"]), 2)
+
+    def test_state_issue_requires_the_automation_author(self):
+        with tempfile.TemporaryDirectory() as root:
+            foreign = state_issue({"schema": 1, "runs": []}, number=9,
+                                  author="someone-else")
+            fixture = Fixture(root, FakeGitHub(issues=[foreign]))
+            self.assertEqual(len(fixture.prepare()["items"]), 1)
+            owned = [issue for issue in fixture.client.created
+                     if issue["title"] ==
+                     contract.state_issue_title("rudiment")]
+            self.assertEqual(len(owned), 1)
+            self.assertEqual(owned[0]["user"]["login"],
+                             host.AUTOMATION_ACTOR)
+
+    def test_closed_state_issue_fails_closed_instead_of_resetting(self):
+        with tempfile.TemporaryDirectory() as root:
+            closed = state_issue({"schema": 1, "runs": []},
+                                 issue_state="closed")
+            fixture = Fixture(root, FakeGitHub(issues=[closed]))
+            with self.assertRaisesRegex(ValueError, "closed"):
+                fixture.prepare()
+            self.assertEqual(fixture.client.created, [])
 
     def test_staged_prompt_binds_event_revision_and_denials(self):
         with tempfile.TemporaryDirectory() as root:

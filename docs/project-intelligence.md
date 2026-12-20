@@ -41,11 +41,17 @@ repository:
 | `repository_dispatch: diagnostic.completed` | `diagnostic.completed` |
 | `schedule` | `schedule.reconcile` |
 
-Events run only from the consumer's default-branch workflow code. The caller
-must never use `pull_request_target`, and a fork pull request is skipped
-because its token is read-only. A `workflow_run` caused by the intelligence
-caller itself is discarded, so subscribing to workflow completions cannot
-create a self-loop.
+Events run from the consumer's default-branch workflow code. A caller must
+never use `pull_request_target`. A `pull_request` trigger is also unsafe for a
+caller that receives secrets or a write token: for same-repository pull
+requests GitHub executes the workflow file from the pull request ref, so its
+author could change the caller. Use `issues`, `schedule` or `workflow_run`
+completion instead; the shipped example does not subscribe `pull_request`. The
+`pull_request.closed` mapping remains part of the generic contract for a
+caller that has explicitly evaluated that risk. A fork pull request is
+skipped because its token is read-only. A `workflow_run` caused by the
+intelligence caller itself is discarded, so subscribing to workflow
+completions cannot create a self-loop.
 
 The hosted caller currently provides the `shell` capability (read/search tools
 plus a sandboxed shell). `browser`, `research` and `network` remain part of the
@@ -310,9 +316,12 @@ declared by that caller:
 - no durable source write, production mutation, repository/PR write, worker
   dispatch or unapproved external side effect is permitted;
 - the hosted `project-intelligence.yml` caller provides `shell` (read/search
-  tools plus a sandboxed shell). Browser automation, research and network
-  access remain contract capabilities and are not provided yet; their content
-  is untrusted whenever they are added;
+  tools plus a sandboxed shell). The shell runs on the runner with its normal
+  network egress; `network_domains` is not an egress firewall for shell. The
+  model key is the only credential in the agent process and may be inherited by
+  tool subprocesses. Browser automation, research and network access remain
+  contract capabilities and are not provided yet; their content is untrusted
+  whenever they are added;
 - publication credentials live only in the separate trusted step;
 - runtime, proposal, run and issue budgets bound the work, and a no-op consumes
   no further agent call.
@@ -362,9 +371,16 @@ hosted caller does not have to reinterpret configuration itself.
   proposal issue or a clean no-findings run in a registered consumer) is
   recorded separately after merge. Local tests and fixtures do not prove it.
 - A consumer must add its own prompt path protection (for example
-  `.central-ai/intelligence/ @owner` in `CODEOWNERS`). Central verifies coverage
-  from the pinned revision but cannot configure a consumer repository's
-  ruleset.
+  `.central-ai/intelligence/ @owner` in `CODEOWNERS`). Central verifies pattern
+  coverage from the pinned revision but cannot configure a consumer
+  repository's ruleset; the repository must also enforce code-owner review for
+  that protection to block a merge.
+- The state issue is identified by its exact title and automation author. A
+  same-titled issue from another author is ignored, and a closed state issue
+  fails closed instead of silently resetting budgets.
+- The shell capability has runner network egress and the model key is present
+  in the agent process; network-domain enforcement and key scrubbing for tool
+  subprocesses are not claimed.
 - The state issue is intentionally visible in the consumer's backlog. It is
   machine-managed and excluded from proposal deduplication and refinement
   targets, but it is not hidden from ordinary issue lists.

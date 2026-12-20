@@ -115,7 +115,7 @@ class GitHubClient:
 
     def __init__(self, repository):
         self.repository = repository
-        self._issues = None
+        self._issues = {}
 
     def _gh(self, arguments, data=None):
         result = subprocess.run(
@@ -150,15 +150,18 @@ class GitHubClient:
             return flattened
         return value
 
-    def open_issues(self):
-        if self._issues is None:
-            self._issues = self.api(
-                f"repos/{self.repository}/issues?state=open&per_page=100",
+    def issues(self, state="open"):
+        if state not in self._issues:
+            self._issues[state] = self.api(
+                f"repos/{self.repository}/issues?state={state}&per_page=100",
                 paginate=True) or []
-        return self._issues
+        return self._issues[state]
+
+    def open_issues(self):
+        return self.issues("open")
 
     def invalidate_issues(self):
-        self._issues = None
+        self._issues = {}
 
     def open_pulls(self):
         return self.api(
@@ -239,6 +242,13 @@ def backlog_context(backlog, limit=MAX_BACKLOG_CONTEXT):
     return "\n".join(lines) if lines else "(no open issues)"
 
 
+def _issue_author(issue):
+    user = issue.get("user")
+    if isinstance(user, dict):
+        return user.get("login") or ""
+    return user or ""
+
+
 class StateStore:
     """Durable per-project state held in one machine-managed issue body."""
 
@@ -249,13 +259,25 @@ class StateStore:
         self.number = None
 
     def _find(self):
-        matches = [issue for issue in self.client.open_issues()
-                   if issue.get("title") == contract.state_issue_title(
-                       self.project)]
+        title = contract.state_issue_title(self.project)
+        # Only an issue authored by the automation identity is the durable
+        # store. A same-titled issue from another author is ignored rather than
+        # adopted (and cannot reset budgets); a closed store fails closed so
+        # closing it is never a silent budget reset.
+        matches = [issue for issue in self.client.issues("all")
+                   if issue.get("title") == title and
+                   _issue_author(issue) == AUTOMATION_ACTOR]
         if len(matches) > 1:
             raise ValueError(
                 f"Multiple state issues exist for project {self.project}")
-        return matches[0] if matches else None
+        if not matches:
+            return None
+        issue = matches[0]
+        if (issue.get("state") or "").lower() != "open":
+            raise ValueError(
+                f"The state issue for {self.project} is closed; reopen or "
+                "delete it deliberately instead of silently resetting budgets")
+        return issue
 
     def load(self):
         issue = self._find()
@@ -281,11 +303,15 @@ class StateStore:
         return bounded
 
 
-def _write_json(path, value):
+def _write_json(path, value, compact=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8")
+    if compact:
+        document = json.dumps(value, sort_keys=True,
+                              separators=(",", ":")) + "\n"
+    else:
+        document = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    path.write_text(document, encoding="utf-8")
 
 
 def render_prompt(config, event, prompt_text, plan, backlog_text):
@@ -420,7 +446,7 @@ def prepare(root, client, event, now, revision, input_dir, matrix_out):
         if backlog is None:
             backlog = backlog_from_api(
                 client.open_issues(), client.open_pulls(), client.branches())
-        directory = input_dir / plan["event_key"]
+        directory = input_dir / f"{project}-{plan['event_key']}"
         directory.mkdir(parents=True, exist_ok=True)
         prompt_file = directory / "prompt.txt"
         prompt_file.write_text(
@@ -445,7 +471,7 @@ def prepare(root, client, event, now, revision, input_dir, matrix_out):
     _write_json(input_dir / "items.json", result["items"])
     _write_json(matrix_out, [
         {"project": item["project"], "event_key": item["event_key"]}
-        for item in result["items"]])
+        for item in result["items"]], compact=True)
     return result
 
 
@@ -480,7 +506,8 @@ def publish(client, input_dir, assessment_dir, now):
         created = []
         try:
             path = (assessment_dir /
-                    f"intelligence-assessment-{key}" / "assessment.json")
+                    f"intelligence-assessment-{config['project']}-{key}" /
+                    "assessment.json")
             if not path.is_file():
                 raise ValueError("assessment was not produced")
             assessment = json.loads(path.read_text(encoding="utf-8"))

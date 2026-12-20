@@ -14,11 +14,9 @@ name: Project intelligence
 on:
   issues:
     types: [opened, closed, labeled]
-  pull_request:
-    types: [closed]
   workflow_run:
     # Replace with this repository's workflow display names whose completion
-    # changes a project assessment.
+    # changes a project assessment. Never subscribe this caller's own name.
     workflows: [CI]
     types: [completed]
   repository_dispatch:
@@ -27,16 +25,14 @@ on:
   schedule:
     # Optional bounded reconciliation; remove it if event wake-ups suffice.
     - cron: '23 6 * * 1'
+  # Do not add pull_request or pull_request_target. For same-repository pull
+  # requests GitHub runs the caller file from the pull request ref, and this
+  # caller receives a model secret and an issue-write token.
 
 permissions: {}
 
 jobs:
   intelligence:
-    # A fork pull request has a read-only token, so it cannot own durable state
-    # or publish. Same-repository pull requests are the supported case.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       # The reusable workflow narrows each job further: analysis is read-only,
       # and only the trusted prepare/publish jobs receive issues: write.
