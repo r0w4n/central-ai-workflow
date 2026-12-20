@@ -115,8 +115,9 @@ class Lifecycle(unittest.TestCase):
                            check=True)
             self.assertIn("app-token pr ready 42 --undo", calls.read_text())
 
-    def test_discovery_parks_drafts_and_holds_but_keeps_provenance_rules(self):
+    def test_discovery_keeps_owner_holds_and_admits_automation_drafts(self):
         rows = [PR, {**PR, "number": 43, "draft": True},
+                {**PR, "number": 47, "draft": True},
                 {**PR, "number": 46, "labels": [{"name": "ai-no-merge"}]},
                 {**PR, "number": 44, "head": {**PR["head"], "repo": {"full_name": "other/fork"}}},
                 {**PR, "number": 45, "user": {"login": "other"}}]
@@ -124,17 +125,23 @@ class Lifecycle(unittest.TestCase):
             output = Path(tmp) / "out"
             env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
                    "GITHUB_OUTPUT": str(output)}
-            # Continuous wake-ups skip parked drafts and held PRs.
-            with patch.dict(os.environ, env), patch.object(sync.review, "pages", return_value=[rows]):
+            # Continuous wake-ups admit automation drafts (they are not owner
+            # holds) but still skip owner-converted drafts and merge holds.
+            with patch.dict(os.environ, env), \
+                    patch.object(sync.review, "pages", return_value=[rows]), \
+                    patch.object(sync.review, "owner_draft_hold",
+                                 side_effect=lambda p: p["number"] == 47):
                 sync.discover()
-            self.assertIn("prs=[42]", output.read_text())
+            self.assertIn("prs=[42,43]", output.read_text())
             output.write_text("")
-            # A manual dispatch can still update parked work on demand, so the
+            # A manual dispatch can still update held work on demand, so the
             # landing lane remains reachable without continuous synchronization.
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}), \
-                    patch.object(sync.review, "pages", return_value=[rows]):
+                    patch.object(sync.review, "pages", return_value=[rows]), \
+                    patch.object(sync.review, "owner_draft_hold",
+                                 side_effect=lambda p: p["number"] == 47):
                 sync.discover()
-            self.assertIn("prs=[42,43,46]", output.read_text())
+            self.assertIn("prs=[42,43,47,46]", output.read_text())
             output.write_text("")
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "pull_request_target",
                                       "EVENT_ACTION": "ready_for_review", "EVENT_BASE": "main", "EVENT_PR": "45"}), \
@@ -192,6 +199,7 @@ class Lifecycle(unittest.TestCase):
         self.tip.return_value = NEW
         with patch.dict(os.environ, ENV), patch.object(sync, "current", side_effect=[stale, stale, merged]), \
                 patch.object(sync.review, "api", side_effect=[stale, {"status": "diverged"},
+                                                               {"status": "ahead"},
                                                                {"parents": [{"sha": HEAD}, {"sha": NEW}]}]) as api, \
                 patch.object(sync.time, "sleep"), patch.object(sync.review, "gh") as gh:
             sync.run()
@@ -219,6 +227,7 @@ class Lifecycle(unittest.TestCase):
                     first, {"status": "diverged"},
                     {"parents": [{"sha": HEAD}, {"sha": BASE}]},
                     {"status": "diverged"},
+                    {"status": "ahead"},
                     {"parents": [{"sha": middle["head"]["sha"]}, {"sha": NEW}]}
                 ]) as api, patch.object(sync.review, "gh", side_effect=update) as gh:
             sync.run()
@@ -512,7 +521,9 @@ class Lifecycle(unittest.TestCase):
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output),
                                         "CONTINUOUS_UPDATE": "false"}), \
                     patch.object(sync, "current", return_value=clean), \
-                    patch.object(sync.review, "api", side_effect=[clean, {"status": "behind"}]), \
+                    patch.object(sync.review, "api",
+                                 side_effect=[clean, {"status": "behind"},
+                                              {"status": "ahead"}]), \
                     patch.object(sync.review, "gh") as gh:
                 sync.run()
             self.assertNotIn("update-branch", " ".join(str(c) for c in gh.call_args_list))
@@ -527,7 +538,8 @@ class Lifecycle(unittest.TestCase):
             output = Path(tmp) / "out"
             with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(output)}), \
                     patch.object(sync, "current", side_effect=[clean, clean, dirty, dirty]), \
-                    patch.object(sync.review, "api", side_effect=[clean, {"status": "diverged"}]), \
+                    patch.object(sync.review, "api", side_effect=[clean, {"status": "diverged"},
+                                                                   {"status": "ahead"}]), \
                     patch.object(sync.review, "pages", return_value=[[]]), \
                     patch.object(sync, "probe_conflict", return_value="d" * 64) as probe, \
                     patch.object(sync.review, "gh", side_effect=[rejected, b"", b""]) as gh:

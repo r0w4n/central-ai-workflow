@@ -416,7 +416,7 @@ class FailClosedTests(Fixture):
         self.assertEqual((decision.kind, decision.state), ("ai-valid", "failure"))
         self.assertIn("AI policy hold", decision.description)
 
-    def test_native_change_request_and_draft_block(self):
+    def test_native_change_request_and_owner_draft_block(self):
         self.pr_reviews.append({"id": 70, "user": dict(OWNER), "state": "CHANGES_REQUESTED",
                                 "body": ""})
         with self.boundaries():
@@ -425,10 +425,17 @@ class FailClosedTests(Fixture):
         self.assertIn("outstanding human change request", decision.description)
         self.pr_reviews.clear()
         self.pr["draft"] = True
+        self.timeline = [{"event": "convert_to_draft", "id": 1, "created_at": TS,
+                          "actor": {"login": "r0w4n", "type": "User"}}]
         with self.boundaries():
             decision = self.assess()
         self.assertEqual(decision.state, "failure")
         self.assertIn("draft", decision.description)
+        # Automation publishes AI drafts; draft state alone is not an owner hold.
+        self.timeline = []
+        with self.boundaries():
+            decision = self.assess()
+        self.assertEqual(decision.state, "success")
 
     def test_stale_head_and_superseded_evidence_do_not_pass(self):
         with self.boundaries():

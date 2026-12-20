@@ -279,11 +279,16 @@ class ChainTests(unittest.TestCase):
                         {"body": marker + "\n" + json.dumps({"findings": [{**FINDING, "severity": "medium", "priority": "P1"}], "requirements": []})}):
             with self.assertRaises(ValueError):
                 gate.verify(p, {**c, **changed}, event, env)
-        for key in ("head", "base"):
-            stale = copy.deepcopy(p)
-            stale[key]["sha"] = "c" * 40
+        stale = copy.deepcopy(p)
+        stale["head"]["sha"] = "c" * 40
+        with self.assertRaises(ValueError):
+            gate.verify(stale, c, event, env)
+        advanced = {**p, "base": {**p["base"], "sha": "c" * 40}}
+        with patch.object(gate.review, "base_contains", return_value=True):
+            gate.verify(advanced, c, event, env)
+        with patch.object(gate.review, "base_contains", return_value=False):
             with self.assertRaises(ValueError):
-                gate.verify(stale, c, event, env)
+                gate.verify(advanced, c, event, env)
         owner = {"login": "r0w4n", "type": "User"}
         origin = {"id": 99, "user": owner, "body": "/ai review", "issue_url": c["issue_url"],
                   "created_at": "a", "updated_at": "a"}

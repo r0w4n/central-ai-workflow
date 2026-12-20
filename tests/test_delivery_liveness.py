@@ -48,6 +48,7 @@ def run(rid, minutes_ago, conclusion="failure", status="completed", name="AI rev
 def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabot/npm/x",
        comments=(), runs=(), checks=(), created=600, updated=300, **change):
     return {"number": number, "state": "open", "merged": False, "draft": False,
+            "owner_draft_hold": False,
             "user": {"login": login, "type": user_type},
             "head": {"ref": head_ref, "sha": HEAD, "repo": {"full_name": REPO}},
             "base": {"ref": "main", "sha": BASE_TIP, "repo": {"full_name": REPO}},
@@ -388,9 +389,17 @@ class IntentionalHolds(unittest.TestCase):
         return pr(**row)
 
     def test_draft_merge_hold_and_human_veto(self):
-        self.assert_held(self.base(draft=True))
+        # Only an owner conversion to draft is an owner hold. An automation
+        # draft is expected delivery state, and unverified provenance fails
+        # closed rather than being assumed either way.
+        self.assert_held(self.base(draft=True, owner_draft_hold=True))
+        self.assert_held(self.base(draft=True, owner_draft_hold=None))
         self.assert_held(self.base(labels=[{"name": "ai-no-merge"}]))
         self.assert_held(self.base(human_veto=True))
+        automation = rows(liveness.audit(observation(prs=[
+            self.base(draft=True, owner_draft_hold=False)])))[
+                f"command:{REPO}:260:{COMMAND_ID}"]
+        self.assertNotEqual(automation["state"], "held")
 
     def test_manual_acceptance_and_owner_clarification(self):
         for status in ("manual_required", "owner_clarification_required"):
@@ -1052,6 +1061,7 @@ class RecoveryRouting(unittest.TestCase):
 
     def test_an_intentional_hold_is_never_planned(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
+               owner_draft_hold=True,
                comments=[command(minutes_ago=40)],
                checks=[{"name": "browser", "head_sha": HEAD, "status": "completed",
                         "conclusion": "success", "updated_at": at(10)}],
@@ -1631,14 +1641,22 @@ class RepositoryAdvisories(unittest.TestCase):
 
 
 class HeldPullRequests(unittest.TestCase):
-    """A held or draft PR needs no CI, but an armed draft is still reported."""
+    """An owner-held draft needs no CI, but an armed draft is still reported."""
 
     def test_held_draft_projects_no_ci_but_an_armed_draft_is_still_reported(self):
         p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
-               auto_merge={"merge_method": "squash"}, created=80, updated=70)
+               owner_draft_hold=True, auto_merge={"merge_method": "squash"},
+               created=80, updated=70)
         found = rows(liveness.audit(observation(prs=[p])))
         self.assertEqual([key for key in found if key.startswith("ci:")], [])
         self.assertEqual(found[f"arm:{REPO}:260:draft"]["detail"], "armed-on-draft")
+
+    def test_automation_draft_is_not_a_hold_for_ci_projection(self):
+        p = pr(head_ref="ai/issue-362", login="central-ai-publisher[bot]", draft=True,
+               owner_draft_hold=False, created=80, updated=70)
+        found = rows(liveness.audit(observation(prs=[p])))
+        self.assertIn(f"ci:{REPO}:260:browser", found)
+        self.assertNotEqual(found[f"pr:{REPO}:260"]["state"], "held")
 
 
 class RollingAlert(unittest.TestCase):

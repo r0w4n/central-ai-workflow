@@ -191,7 +191,11 @@ class ReviewValidityTests(Base):
              patch.object(policy_status, "human_veto", return_value=False):
             reasons = policy_status.holds({**PR, "draft": True},
                                           {**ISSUE, "labels": [{"name": "ai-no-merge"}]})
-        self.assertEqual(len(reasons), 3)
+        self.assertEqual(len(reasons), 2)
+        # A draft published by the automation is a delivery state, not a hold.
+        with patch.object(policy_status.review, "owner_draft_hold", return_value=False), \
+             patch.object(policy_status, "human_veto", return_value=False):
+            self.assertEqual(policy_status.holds({**PR, "draft": True}, ISSUE), [])
 
     def test_holds_include_an_outstanding_human_change_request(self):
         rows = [{"id": 1, "user": {"login": "r0w4n", "type": "User"},

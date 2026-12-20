@@ -205,6 +205,18 @@ def collect(limit=50, api=None, pages=None):
                 f"{endpoint}/pulls/{number}/reviews?per_page=100"))
         except (ValueError, OSError, review.subprocess.SubprocessError):
             unknowns.append(f"reviews unavailable for PR #{number}")
+        if pr.get("draft"):
+            # A draft is an owner hold only when the owner converted it.
+            # Automation publishes AI drafts, so draft state alone cannot
+            # transfer the next action to the owner. Unreadable provenance is
+            # recorded as unknown and fails closed in the projection.
+            try:
+                events = flatten_pages(pages(
+                    f"{endpoint}/issues/{number}/timeline?per_page=100"))
+                row["owner_draft_hold"] = review.owner_draft_hold_events(events, owner)
+            except (ValueError, OSError, review.subprocess.SubprocessError):
+                row["owner_draft_hold"] = None
+                unknowns.append(f"draft ownership unavailable for PR #{number}")
         if head:
             try:
                 commit = api(f"{endpoint}/commits/{head}")
