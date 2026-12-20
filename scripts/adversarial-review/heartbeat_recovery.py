@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Re-dispatch a consumer scheduler whose heartbeat stopped firing.
+
+GitHub scheduled workflows can silently stop. The delivery watchdog already
+observes the watchdog and reconciler heartbeats; this module consumes that
+same evidence and, inside the existing confirmed recovery pass, requests the
+dead workflow through the GitHub dispatch API. It is not a second controller:
+there is no new schedule, no opt-in switch, and the target is the workflow the
+caller already registered for heartbeat evidence.
+
+Every step is durable. A trusted marker on the rolling heartbeat alert records
+detection, each dispatch attempt and the terminal outcome, so a restarted or
+repeated sweep reads the record instead of creating a second worker. Retries are
+bounded by an attempt cap and a backoff window; only budget exhaustion or an
+authority/permission rejection escalates, and the escalation names the blocker.
+When the heartbeat returns, the episode is recorded as recovered and the alert
+closes.
+"""
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+
+import liveness
+import review
+
+ALERT_TITLE = "Delivery watchdog heartbeat missed or unknown"
+ALERT_TITLE_PREFIX = "Delivery watchdog heartbeat"
+ALERT_MARKER = "<!-- central-ai-heartbeat-alert v=1 -->"
+COMPONENTS = ("watchdog", "reconciler")
+# One episode may request at most this many dispatches before the owner sees a
+# terminal escalation. Backoff grows with the attempt so a broken workflow is
+# not hammered every sweep.
+MAX_ATTEMPTS = 3
+RETRY_AFTER_SECONDS = 30 * 60
+BACKOFF_SECONDS = (0, 30 * 60, 60 * 60)
+VERIFY_ATTEMPTS = 3
+VERIFY_DELAY_SECONDS = 5
+RUN_PAGE_SIZE = 20
+# States that describe a still-open episode. ``recovered`` closes it, so a
+# later miss starts a fresh episode with a fresh attempt budget.
+OPEN_STATES = frozenset(("requested", "escalated"))
+AUTHORITY = re.compile(r"403|401|forbidden|permission|not accessible|"
+                       r"resource not accessible|404|422", re.I)
+
+RECORD = re.compile(
+    r"<!-- central-ai-heartbeat-recovery component=([a-z]+) "
+    r"workflow=([A-Za-z0-9_.-]+) state=([a-z-]+) at=(\S+) attempt=([0-9]+)"
+    r"(?: run=([1-9][0-9]*))?(?: detail=(.*?))? -->")
+
+
+def record_body(component, workflow, state, at, attempt, run=None, detail=""):
+    """Encode one durable heartbeat-recovery record. It carries no authority."""
+    if not re.fullmatch(r"[a-z]+", component or ""):
+        raise ValueError("Invalid heartbeat component")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow or ""):
+        raise ValueError("Invalid heartbeat workflow")
+    if state not in OPEN_STATES | {"recovered"}:
+        raise ValueError("Invalid heartbeat recovery state")
+    text = (f"<!-- central-ai-heartbeat-recovery component={component} "
+            f"workflow={workflow} state={state} at={at} attempt={attempt}")
+    if run is not None:
+        text += f" run={run}"
+    if detail:
+        text += " detail=" + " ".join(str(detail).split())[:300].replace("-->", "")
+    return text + " -->"
+
+
+def parse_records(comments):
+    """Latest trusted record per component from the alert's comment list."""
+    records = {}
+    for index, comment in enumerate(comments or []):
+        match = RECORD.match(liveness.marker(comment))
+        if not match:
+            continue
+        component, workflow, state, at, attempt, run, detail = match.groups()
+        stamp = liveness.parse_time(at) or liveness.comment_time(comment)
+        key = (stamp or datetime.min.replace(tzinfo=timezone.utc),
+               comment.get("id") or index)
+        previous = records.get(component)
+        if previous is not None and key < previous["_key"]:
+            continue
+        records[component] = {"component": component, "workflow": workflow,
+                              "state": state, "at": at,
+                              "attempt": int(attempt),
+                              "run": run, "detail": detail or "",
+                              "_key": key}
+    for row in records.values():
+        row.pop("_key", None)
+    return records
+
+
+def plan(heartbeat, records, now, workflows=None, max_attempts=MAX_ATTEMPTS,
+         retry_after=RETRY_AFTER_SECONDS):
+    """Pure decision per heartbeat component from current evidence.
+
+    ``dispatch`` requests the registered workflow, ``escalate`` writes the
+    terminal record, ``clear`` records recovery, and ``none`` is an explicit
+    no-op with its reason. A healthy or unknown heartbeat never dispatches:
+    unknown is missing evidence, not proof that the scheduler died.
+    """
+    workflows = workflows or {}
+    decisions = []
+    for component in COMPONENTS:
+        beat = (heartbeat or {}).get(component) or {}
+        state = beat.get("state") or "unknown"
+        record = records.get(component) or {}
+        workflow = workflows.get(component) or record.get("workflow") or ""
+        row = {"component": component, "workflow": workflow,
+               "heartbeat": state, "record": record.get("state") or ""}
+        if state == "healthy":
+            if record.get("state") in OPEN_STATES:
+                decisions.append({**row, "action": "clear",
+                                  "result": "heartbeat-recovered"})
+            else:
+                decisions.append({**row, "action": "none", "result": "healthy"})
+            continue
+        if state != "missed":
+            decisions.append({**row, "action": "none", "result": "unknown"})
+            continue
+        if not workflow:
+            decisions.append({**row, "action": "escalate", "attempt": 0,
+                              "result": "escalated-no-workflow",
+                              "detail": "no heartbeat workflow is registered"})
+            continue
+        if record.get("state") == "escalated":
+            decisions.append({**row, "action": "none",
+                              "result": "deduplicated-escalated"})
+            continue
+        requested = liveness.parse_time(record.get("at"))
+        attempt = int(record.get("attempt") or 0)
+        if record.get("state") == "requested" and requested is not None:
+            age = liveness.seconds_between(now, requested)
+            if attempt >= max_attempts:
+                decisions.append({**row, "action": "escalate", "attempt": attempt,
+                                  "result": "escalated-budget",
+                                  "detail": f"{attempt} of {max_attempts} dispatch "
+                                            "attempts produced no heartbeat"})
+                continue
+            backoff = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
+            wait = max(int(retry_after), backoff)
+            if age < wait:
+                decisions.append({**row, "action": "none",
+                                  "result": "deduplicated-backoff",
+                                  "attempt": attempt})
+                continue
+        decisions.append({**row, "action": "dispatch", "attempt": attempt + 1,
+                          "result": "planned"})
+    return decisions
+
+
+def workflow_runs(pages):
+    rows = []
+    for page in pages or []:
+        if isinstance(page, dict):
+            rows.extend(page.get("workflow_runs") or [])
+        elif isinstance(page, list):
+            rows.extend(row for row in page if isinstance(row, dict))
+    return rows
+
+
+def find_alert(pages, repository):
+    for page in pages(f"repos/{repository}/issues?state=open&per_page=100") or []:
+        for item in page or []:
+            if not isinstance(item, dict) or item.get("pull_request"):
+                continue
+            if (item.get("user") or {}).get("login") != "github-actions[bot]":
+                # The title is public text; only the automation identity's own
+                # issue may carry durable recovery records.
+                continue
+            if str(item.get("title") or "").startswith(ALERT_TITLE_PREFIX):
+                return item
+    return None
+
+
+def alert_comments(pages, repository, number):
+    return [comment for page in pages(
+        f"repos/{repository}/issues/{number}/comments?per_page=100") or []
+            for comment in page or [] if isinstance(comment, dict)]
+
+
+def recover(report, repository, api, pages, gh, base="main", workflows=None,
+            max_attempts=MAX_ATTEMPTS, retry_after=RETRY_AFTER_SECONDS,
+            verify_attempts=VERIFY_ATTEMPTS, verify_delay=VERIFY_DELAY_SECONDS,
+            now=None):
+    """Execute the bounded heartbeat recovery plan. All I/O is injected.
+
+    Returns one row per component decision. ``api`` is unused by the current
+    evidence reads but kept so the call site matches the other handlers.
+    """
+    del api  # heartbeat evidence and run lists are paginated reads
+    now = now or datetime.now(timezone.utc)
+    heartbeat = report.get("heartbeat") or {}
+    alert = find_alert(pages, repository)
+    number = alert.get("number") if isinstance(alert, dict) else None
+    comments = ([c for c in alert_comments(pages, repository, number)
+                 if liveness.trusted(c, repository, number)] if number else [])
+    records = parse_records(comments)
+    decisions = plan(heartbeat, records, now, workflows, max_attempts, retry_after)
+    results = []
+
+    def write(body):
+        gh(f"repos/{repository}/issues/{number}/comments",
+           "-X", "POST", "-f", "body=" + body)
+
+    def ensure_alert():
+        nonlocal number
+        if number:
+            return
+        raw = gh(f"repos/{repository}/issues", "-X", "POST",
+                 "-f", f"title={ALERT_TITLE}",
+                 "-f", "body=" + ALERT_MARKER + "\nThe delivery heartbeat "
+                 "stopped and recovery is requesting its workflow.")
+        created = json.loads(raw or b"{}")
+        number = created.get("number")
+        if not number:
+            raise ValueError("Heartbeat alert issue was not created")
+
+    dispatched = {}
+    for row in decisions:
+        result = dict(row)
+        if row["action"] == "none":
+            results.append(result)
+            continue
+        ensure_alert()
+        if row["action"] == "clear":
+            write(record_body(row["component"], row["workflow"], "recovered",
+                              liveness.iso(now), row.get("attempt") or 0))
+            result["result"] = "recovered"
+            results.append(result)
+            continue
+        if row["action"] == "escalate":
+            write(record_body(row["component"], row["workflow"] or "unknown.yml",
+                              "escalated", liveness.iso(now),
+                              row.get("attempt") or 0,
+                              detail=row.get("detail") or "heartbeat recovery "
+                              "budget exhausted"))
+            result["result"] = row.get("result") or "escalated-budget"
+            results.append(result)
+            continue
+        workflow = row["workflow"]
+        if workflow in dispatched:
+            result["result"] = "deduplicated-this-run"
+            results.append(result)
+            continue
+        try:
+            runs = workflow_runs(pages(
+                f"repos/{repository}/actions/workflows/{workflow}"
+                f"/runs?per_page={RUN_PAGE_SIZE}"))
+        except (ValueError, KeyError, TypeError, OSError,
+                review.subprocess.SubprocessError):
+            runs = []
+        if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+            result["result"] = "deduplicated-active"
+            results.append(result)
+            continue
+        seen = {str(run.get("id")) for run in runs if run.get("id") is not None}
+        attempt = int(row.get("attempt") or 1)
+        # The durable intent is written before the POST: a lost response must
+        # consume the attempt rather than replay it on the next sweep.
+        write(record_body(row["component"], workflow, "requested",
+                          liveness.iso(now), attempt))
+        try:
+            gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
+               "-X", "POST", "-f", f"ref={base}")
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            detail = review.diagnostic(exc)
+            raw = str(exc)
+            if AUTHORITY.search(raw):
+                write(record_body(row["component"], workflow, "escalated",
+                                  liveness.iso(now), attempt,
+                                  detail="dispatch rejected: " + (raw or detail)))
+                result["result"] = "escalated-permission"
+                result["detail"] = raw or detail
+            else:
+                result["result"] = "dispatch-failed"
+                result["detail"] = detail
+            results.append(result)
+            continue
+        dispatched[workflow] = True
+        verified = ""
+        for poll in range(verify_attempts):
+            if poll and verify_delay:
+                time.sleep(verify_delay)
+            try:
+                after = workflow_runs(pages(
+                    f"repos/{repository}/actions/workflows/{workflow}"
+                    f"/runs?per_page={RUN_PAGE_SIZE}"))
+            except (ValueError, KeyError, TypeError, OSError,
+                    review.subprocess.SubprocessError):
+                break
+            fresh = [run for run in after if str(run.get("id")) not in seen]
+            if fresh:
+                verified = str(fresh[0].get("id"))
+                break
+        if verified:
+            write(record_body(row["component"], workflow, "requested",
+                              liveness.iso(now), attempt, run=verified))
+            result["result"] = "dispatched-verified:" + verified
+        else:
+            # The POST succeeded but no run is visible yet. The next sweep
+            # decides; this is not a verified recovery.
+            result["result"] = "dispatched-unverified"
+        results.append(result)
+    if number and all((heartbeat.get(name) or {}).get("state") == "healthy"
+                      for name in COMPONENTS):
+        gh(f"repos/{repository}/issues/{number}", "-X", "PATCH",
+           "-f", "state=closed", "-f", "state_reason=completed")
+    return results
+
+
+def target_workflows():
+    """Registered heartbeat workflows from the caller's existing inputs."""
+    return {"watchdog": os.environ.get("WATCHDOG_WORKFLOW", ""),
+            "reconciler": os.environ.get("RECONCILER_WORKFLOW", "")}
+
+
+def render_markdown(results):
+    if not results:
+        return ""
+    lines = ["", "## Heartbeat recovery", "",
+             "| Component | Heartbeat | Action | Result |",
+             "| --- | --- | --- | --- |"]
+    for row in results:
+        lines.append(f"| {row['component']} | {row['heartbeat']} | "
+                     f"{row['action']} | {row['result']} |")
+    return "\n".join(lines) + "\n"

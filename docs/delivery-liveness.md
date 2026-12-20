@@ -251,6 +251,32 @@ code, approves a review, changes a check or merges. A failing or rate-limited
 write is reported and does not abort the audit. Only actionable rows are
 planned, so an intentional hold is never recovered.
 
+### Heartbeat recovery
+
+A missed watchdog or reconciler heartbeat is recovered by the same confirmed
+recovery pass, not by a new loop. It reuses the heartbeat evidence in the audit
+report and the caller's already-registered `watchdog_workflow` /
+`reconciler_workflow` names, so there is no opt-in switch, input or repository
+variable and no consumer-side logic beyond the existing thin caller.
+
+The rolling `Delivery watchdog heartbeat missed or unknown` alert is the
+durable record. Trusted `central-ai-heartbeat-recovery` markers on it record the
+first request, each attempt and the terminal outcome, and only an issue authored
+by the automation identity is adopted. Before a dispatch the pass writes the
+requested record, then calls `workflow_dispatch` for the registered workflow.
+A repeated sweep is a no-op: an in-flight run, a recent request or an existing
+escalation is deduplicated per episode. Retries are bounded by an attempt cap
+and a growing backoff; only budget exhaustion or an authority/permission
+rejection writes a terminal escalation, and it names the blocker. When the
+heartbeat returns, the episode is recorded as recovered and the alert is
+closed, so admission proceeds without owner labels, comments or a manual
+dispatch. Unknown heartbeat evidence never dispatches: unknown is not proof
+that the scheduler died.
+
+The deterministic behaviour (stale, fresh, failure/backoff, dedupe, permission
+failure, recovery clearing) is covered by mocked-API regression tests. The
+hosted end-to-end proof is integration coverage (#520), not a checkout claim.
+
 ### Recovery driver
 
 The same recovery pass always runs the bounded recovery driver for open AI

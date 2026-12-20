@@ -22,6 +22,7 @@ if str(_CENTRAL_MAINTENANCE) not in sys.path:
 
 import admission  # noqa: E402
 import assessments  # noqa: E402
+import heartbeat_recovery  # noqa: E402
 import liveness  # noqa: E402
 import recovery_driver  # noqa: E402
 import review  # noqa: E402
@@ -809,7 +810,21 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
         plan = [row for row in plan if row["kind"] != "issue"]
     else:
         deferred = []
-    return execute_recovery(plan, read_comments, write, dispatch, max_actions) + deferred
+    # A dead consumer scheduler is recovered before ordinary obligations: no
+    # other dispatch can make progress while the loop that wakes them is gone.
+    # This reuses the heartbeat evidence in the report and the registered
+    # watchdog/reconciler workflow names, so there is no opt-in switch and no
+    # parallel controller. It only runs when a heartbeat is actually missed.
+    heartbeat_result = []
+    if any((beat or {}).get("state") == "missed"
+           for beat in (report.get("heartbeat") or {}).values()):
+        heartbeat_result = heartbeat_recovery.recover(
+            report, repository, review.api, review.pages, review.gh,
+            base=os.environ.get("APPROVED_BASE", "main"),
+            workflows=heartbeat_recovery.target_workflows())
+    return (heartbeat_result
+            + execute_recovery(plan, read_comments, write, dispatch, max_actions)
+            + deferred)
 
 
 DRIVER_MAX_ACTIONS = 3
@@ -1174,6 +1189,10 @@ def main(argv=None):
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     if args.markdown:
         markdown = liveness.render_markdown(report)
+        heartbeat_rows = [row for row in report.get("recovery_result") or []
+                          if isinstance(row, dict) and "component" in row]
+        if heartbeat_rows:
+            markdown += heartbeat_recovery.render_markdown(heartbeat_rows)
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
