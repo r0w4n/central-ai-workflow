@@ -302,5 +302,5 @@ capability, not a required onboarding step.
 Installing callers does not by itself prove a hosted lifecycle. Record a real
 trial, its candidate SHA and its check/review/merge evidence before claiming
 any scenario passed. Unverified steps must stay marked as such in
-[integration-testing.md](integration-testing.md) and
-[`integration/scenarios.json`](../integration/scenarios.json).
+[integration-testing.md](integration-testing.md); there is no central coverage
+catalogue.

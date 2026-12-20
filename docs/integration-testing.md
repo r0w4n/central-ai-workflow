@@ -1,92 +1,102 @@
-# Hosted integration testing
+# Hosted integration drills
 
-`central-integration` is the disposable hosted consumer used to exercise the real
-Central workflow. The durable scenario catalogue is
-[`integration/scenarios.json`](../integration/scenarios.json); this document is
-its contract.
+`r0w4n/central-integration` is Central's disposable hosted consumer: an
+on-demand canary and destructive-drill sandbox. It is not a product, and it is
+not a coverage record. There is no standing scenario catalogue and no coverage
+percentage. A hosted drill exists only for the request that asked for it, and
+its evidence lives on that issue or pull request. Deterministic behaviour
+belongs in the local suites; a hosted drill answers what only real GitHub
+events, App permissions, checks, protection and merge gates can show.
 
 ## Assets and responsibilities
 
 | Asset | Owner | Purpose |
 | --- | --- | --- |
-| `integration/scenarios.json` | Central AI Workflow | Version-controlled scenario catalogue, statuses and evidence links |
-| `scripts/check-integration-catalogue.py` | Central AI Workflow | Schema, identity, status and evidence validation |
-| `central-integration` issues | Central Integration | One synthetic issue per executed scenario |
-| Central-generated PRs | Central AI Workflow | Observable test outcome; never edited by the tester |
-| Central AI Workflow run logs | Central AI Workflow | Authoritative execution evidence |
+| `r0w4n/central-integration` | Central Integration | Disposable consumer, canary and destructive-drill sandbox |
+| Its caller workflows | Central AI Workflow contract | Real reusable workflows pinned to one Central commit |
+| The drill issue or pull request | The requester | Objective, expected result, exact evidence and cleanup |
+| Central AI Workflow issues | Central AI Workflow | Findings raised from a drill |
 
-Central Integration stays a simple, isolated fixture. It must not implement
-Central behaviour or orchestrate around it: test scenarios drive the documented
-consumer interface (labels, comments, dispatches, base moves) and observe the
-real result.
+The fixture stays simple. It must not implement Central behaviour or
+orchestrate around it: a drill drives the documented consumer interface and
+observes the real result.
 
-## Candidate pinning
+## Before a drill
 
-Every reusable workflow call in Central Integration is pinned to one full
-Central commit SHA, consistently. The current intended candidate, the pinning
-pull request and any blocker are recorded in the catalogue's `candidate` block
-and in the Central Integration README.
+- State the question the drill answers and its pass/fail criteria. "Run the
+  workflow and see" is not a drill.
+- Get owner authorisation for any destructive step: changing settings,
+  protection, pins, or deliberately breaking delivery.
+- Check the canary is clean: no open scratch PRs or AI branches, `main` green.
+- Never put production data or credentials in the canary.
 
-- Update the pin only through a reviewed fixture pull request.
-- Record the exact candidate SHA with every result.
-- Never mix candidates within one scenario execution.
-- Re-run affected scenarios after a candidate correction.
-- A pin whose commit is no longer resolvable must be replaced, not worked
-  around.
+## Re-pin to current Central main
 
-## Statuses
+A drill that needs current Central pins every cross-repository caller in
+`central-integration` to one full commit SHA.
 
-| Status | Meaning |
-| --- | --- |
-| `untested` | No execution on the recorded candidate |
-| `blocked` | Cannot execute; `blocked_by` states the exact dependency |
-| `partial` | Some observable evidence; success criteria not established |
-| `passed` | Every success criterion is supported by recorded evidence |
-| `failed` | Expected behaviour was not observed; raise a Central defect |
+1. Resolve current Central main:
 
-A green workflow conclusion alone is not `passed`. A pending, cancelled,
-skipped or incomplete execution is never `passed`.
+   ```sh
+   gh api repos/r0w4n/central-ai-workflow/commits/main --jq .sha
+   ```
 
-## Executing one scenario
+2. In a reviewed fixture pull request, update every
+   `uses: r0w4n/central-ai-workflow/...@SHA` in
+   `central-integration/.github/workflows/*.yml` to that SHA, consistently,
+   and update the candidate line in the canary README. Never mix revisions in
+   one drill.
+3. Merge through the canary's normal protection. Never bypass it.
+4. On the first run, verify `job.workflow_sha` is the pin for each reusable
+   call. A pin that no longer resolves must be replaced, not worked around.
 
-1. Select an `untested` scenario whose preconditions can be satisfied.
-2. Create a synthetic Central Integration issue describing the scenario and
-   the objective acceptance criteria. Include the catalogue ID.
-3. Apply only the documented trigger (`ai-task`, an owner comment, a label or
-   a dispatch). Do not perform work the workflow owns.
-4. Observe the actual lifecycle: discovery, claim, branch, draft PR, CI,
-   review, revision/remediation, handover, merge, issue closure and cleanup.
-5. Inspect exact head/base SHAs, check-run names and conclusions, job steps and
-   relevant comments. Do not trust only the displayed summary.
-6. Record the result in the catalogue: status, `candidate_sha`, GitHub
-   `evidence_links`, the synthetic issue/PR, and any notes.
-7. On a deviation, raise a Central AI Workflow defect issue with the candidate
-   SHA, run/PR links and a reproducible scenario before changing code.
-8. Clean up: close the scratch PR, delete AI branches, and close the synthetic
-   issue when it has no further value. Terminal merged scenarios need no
-   cleanup.
+No opt-in variable, input or switch is required: the pin is the only switch.
 
-External actions that a scenario deliberately requires (introducing a
-conflict, applying a veto label, cancelling a run, moving a target branch) must
-be stated in the scenario and performed only as described.
+## Run a drill
 
-## Evidence
+1. Create one synthetic issue in `central-integration` with the objective,
+   expected result, failure signals, evidence to capture and cleanup.
+2. Apply only the documented trigger as the owner (`ai-task` for a normal
+   implementation, or the specific label, comment or dispatch the drill tests).
+   Do not perform work the workflow owns.
+3. Observe the real lifecycle: discovery, claim, branch, draft PR, CI, review,
+   revision or remediation, handover, merge, issue closure and cleanup.
+4. Inspect exact head/base SHAs, check-run names and conclusions, job steps and
+   comments. A green workflow summary is not a pass.
+5. Record the candidate SHA, run/PR/issue links and exact head/base on the
+   drill issue.
+6. Clean up: close the scratch PR, delete the AI branch, and close the drill
+   issue once its evidence is captured. Leave `main` clean.
 
-Each executed scenario records GitHub URLs for the relevant run, PR, issue,
-check suite or comment. Never paste credentials or raw model output. Redact
-logs through the existing Central diagnostics. Evidence must let another agent
-reconstruct what happened without this conversation.
+Destructive actions a drill deliberately needs (introducing a conflict, moving
+the base, applying a veto, cancelling a run, breaking a pin, exhausting
+retries) must be stated in the drill and performed only as described. They are
+allowed here because the repository is disposable; they are never staged in a
+production consumer.
 
-Historical hosted results before this catalogue live in
-[Central Integration #8](https://github.com/r0w4n/central-integration/issues/8).
+## Recording a drill
 
-## Validation
+Use `not-run`, `blocked`, `partial`, `passed` or `failed`. `passed` requires the
+exact candidate SHA and GitHub evidence links. A pending, cancelled, skipped or
+incomplete execution is never `passed`. Record what happened, not what was
+expected.
 
-```sh
-python3 scripts/check-integration-catalogue.py integration/scenarios.json
-python3 -m unittest discover -s tests -p 'test_integration_catalogue.py'
-```
+## Raise findings as Central issues
 
-The validator rejects duplicate IDs, unknown areas or statuses, missing
-required fields, unbacked `passed`/`partial`/`failed` statuses, non-GitHub
-evidence links, `blocked` without a reason, and an area with no scenario.
+When a drill deviates from documented behaviour, raise an issue in
+`r0w4n/central-ai-workflow` before changing Central code. Include:
+
+- the canary pin (full SHA), drill issue or PR, and run links;
+- exact head/base and check conclusions;
+- expected versus actual behaviour and the smallest reproduction;
+- impact, and whether delivery was stranded.
+
+The canary is evidence, not the fix location. Fix Central in Central, then
+re-run the drill on the new pin if needed.
+
+## Historical records
+
+[Central Integration #8](https://github.com/r0w4n/central-integration/issues/8)
+is a retired status matrix from earlier trials. It is history, not coverage
+evidence. There is no maintained catalogue and no central status file; do not
+recreate one. Record each drill on its issue or pull request.

@@ -543,48 +543,40 @@ class DefectiveCentralCandidate(unittest.TestCase):
         self.assertFalse(late_report["summary"]["healthy"])
 
 
-# Invariant -> (hosted scenario IDs, deterministic regression method).
-# The catalogue IDs are reconciled in docs/lifecycle-invariants.md; a missing
-# scenario or a renamed test fails this contract instead of drifting silently.
+# Invariant -> deterministic regression method. Hosted drills are on demand
+# and are not mapped here (docs/integration-testing.md is the runbook); a
+# renamed test fails this contract instead of drifting silently.
 INVARIANTS = {
-    "admission-and-identity": (["INT-TASK-001", "INT-TASK-003"],
-                               "GeneratedInterleavings.test_safety_holds_for_every_delivery_order"),
-    "safety-terminal-evidence": (["INT-TASK-001", "INT-REV-011"],
-                                 "GeneratedInterleavings.test_safety_holds_for_every_delivery_order"),
-    "safety-no-silent-abandonment": (["INT-RES-010", "INT-RES-011"],
-                                    "BoundedRecovery.test_recovery_is_bounded_idempotent_and_explicit"),
-    "recovery-idempotence": (["INT-RES-011", "INT-REP-004"],
-                             "BoundedRecovery.test_uncertain_write_is_retried_without_duplication"),
-    "conditional-liveness": (["INT-RES-001", "INT-RES-010"],
-                             "BoundedLiveness.test_reconstructed_228_livelock_escalates"),
-    "intentional-hold": (["INT-TASK-003", "INT-BR-008"],
-                         "BoundedLiveness.test_hold_is_never_actionable"),
-    "lost-event-recovery": (["INT-RES-001", "INT-RES-002"],
-                            "GeneratedInterleavings.test_lost_events_converge_under_eventual_redelivery"),
-    "stale-identity": (["INT-TASK-003"],
-                       "StaleIdentities.test_stale_run_identity_cannot_reset_progress"),
-    "recovery-restart": (["INT-RES-011"],
-                         "RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost"),
-    "retry-exhaustion": (["INT-RES-011"],
-                         "RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying"),
-    "dependency": (["INT-TASK-001"],
-                   "Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible"),
-    "defective-candidate": (["INT-REV-011"],
-                            "DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight"),
+    "admission-and-identity":
+        "GeneratedInterleavings.test_safety_holds_for_every_delivery_order",
+    "safety-terminal-evidence":
+        "GeneratedInterleavings.test_safety_holds_for_every_delivery_order",
+    "safety-no-silent-abandonment":
+        "BoundedRecovery.test_recovery_is_bounded_idempotent_and_explicit",
+    "recovery-idempotence":
+        "BoundedRecovery.test_uncertain_write_is_retried_without_duplication",
+    "conditional-liveness":
+        "BoundedLiveness.test_reconstructed_228_livelock_escalates",
+    "intentional-hold":
+        "BoundedLiveness.test_hold_is_never_actionable",
+    "lost-event-recovery":
+        "GeneratedInterleavings.test_lost_events_converge_under_eventual_redelivery",
+    "stale-identity":
+        "StaleIdentities.test_stale_run_identity_cannot_reset_progress",
+    "recovery-restart":
+        "RecoveryRestart.test_restart_after_uncertain_dispatch_does_not_repost",
+    "retry-exhaustion":
+        "RecoveryRestart.test_retry_exhaustion_escalates_visibly_instead_of_retrying",
+    "dependency":
+        "Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible",
+    "defective-candidate":
+        "DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight",
 }
 
 
 class InvariantMapping(unittest.TestCase):
-    def test_every_mapped_scenario_exists(self):
-        catalogue = json.loads((ROOT / "integration/scenarios.json").read_text())
-        known = {scenario["id"] for scenario in catalogue["scenarios"]}
-        for invariant, (scenarios, _) in INVARIANTS.items():
-            with self.subTest(invariant=invariant):
-                self.assertTrue(set(scenarios) <= known,
-                                f"{invariant} references an unknown scenario")
-
     def test_every_mapped_regression_exists(self):
-        for invariant, (_, path) in INVARIANTS.items():
+        for invariant, path in INVARIANTS.items():
             with self.subTest(invariant=invariant):
                 cls, method = path.split(".")
                 self.assertTrue(hasattr(globals()[cls], method),
