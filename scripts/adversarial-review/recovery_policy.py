@@ -39,6 +39,13 @@ HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} ro
 REVISION_STATUS = re.compile(
     rf"<!-- central-ai-revision comment=({NUM}) status=([a-z-]+) run=({NUM}) -->")
 HANDOFF_REJECTED = re.compile(r"^review handoff rejected: (.+)$", re.M)
+# The validator's full diagnostic, when the trusted status carries it: the
+# sub-check plus the expected and actual values that disagreed. Keeping them
+# intact is what makes the next attempt and the final escalation specific
+# instead of an opaque aggregate failure (#575).
+HANDOFF_REJECTED_DETAIL = re.compile(
+    r"^review handoff rejected: (?P<check>[A-Za-z0-9_.:-]+)"
+    r"(?: expected=(?P<expected>.*?) actual=(?P<actual>.*))?$", re.M)
 SCOPE_REJECTED = re.compile(r"^(Trusted scope validation rejected[^\n]*)$", re.M)
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
@@ -112,6 +119,11 @@ def clean(text):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
 
 
+def bounded_detail(text, limit=500):
+    """One line of trusted diagnostic text, bounded and control-free."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
+
+
 def revision_rejection(comments, p):
     """The newest trusted revision failure and its named rejection, if any.
 
@@ -140,9 +152,19 @@ def revision_rejection(comments, p):
     if not rejected:
         return None
     reason = clean(rejected[1]) or "unnamed rejection"
+    detail = HANDOFF_REJECTED_DETAIL.search(body)
     check = re.match(r"[A-Za-z0-9_.:-]+", reason)
+    check = check[0] if check else "unnamed"
+    if check == "Trusted":
+        check = "scope_validation"
+    expected = bounded_detail(detail["expected"]) if detail and detail["expected"] else ""
+    actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""
+    structured = (f" (expected={expected}; actual={actual})"
+                  if expected or actual else "")
     return {"status": status["id"], "comment": int(match[1]),
-            "reason": reason, "check": check[0] if check else "unnamed",
+            "reason": reason, "check": check,
+            "expected": expected, "actual": actual,
+            "detail": bounded_detail(reason + structured, 700),
             "evidence": status.get("html_url")
             if isinstance(status.get("html_url"), str) else ""}
 
@@ -252,7 +274,7 @@ def failure(comments, p, base_contains=None):
     rejected = revision_rejection(comments, p)
     if rejected and (not claims or rejected["status"] > max(c["id"] for c in claims)):
         return {"class": "deterministic", "stage": "revision handoff",
-                "detail": rejected["reason"], "evidence": rejected["evidence"],
+                "detail": rejected["detail"], "evidence": rejected["evidence"],
                 "check": rejected["check"]}
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""

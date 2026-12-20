@@ -1,0 +1,199 @@
+"""Feedback loop for a named revision/handoff rejection (#575).
+
+A named rejection is bounded feedback, not a terminal owner gate: the next
+bounded review is dispatched with the named sub-check, a narrower candidate
+passes the real validator or scope gate, and only the durable budget
+exhaustion escalates once with the final reason. The validator and scope gate
+are the real trusted modules; only their external Git/API boundary is mocked.
+"""
+import importlib.util
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
+import recovery_policy as policy  # noqa: E402
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = load("feedback_handoff_gate",
+            ROOT / "scripts/opencode-ai-task/verify-review-handoff.py")
+scope = load("feedback_remediation_scope",
+             ROOT / "scripts/opencode-ai-task/remediation-scope.py")
+
+HEAD, BASE, ADVANCED = "a" * 40, "b" * 40, "c" * 40
+REPO = "r0w4n/example"
+PR = {"number": 42, "state": "open", "draft": False, "merged": False,
+      "user": {"login": "central-ai-publisher[bot]"},
+      "body": "<!-- central-ai-generated-pr -->",
+      "changed_files": 1,
+      "head": {"ref": "ai/issue-3", "sha": HEAD, "repo": {"full_name": REPO}},
+      "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}}}
+
+
+def comment(body, id):
+    return {"id": id, "body": body,
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+            "created_at": "2025-12-31T23:00:00Z",
+            "updated_at": "2025-12-31T23:00:00Z"}
+
+
+def handoff(id=84, run=12, base=BASE):
+    return comment(f"<!-- central-ai-chain-handoff run={run} attempt=1 round=1 "
+                   f"head={HEAD} base={base} -->", id)
+
+
+def revision_status(check, expected="", actual="", id=100):
+    body = (f"<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
+            f"### Central AI revision failed\n\nreview handoff rejected: {check}")
+    if expected or actual:
+        body += f" expected={expected} actual={actual}"
+    return comment(body, id)
+
+
+def reservation(n, id):
+    return comment(f"<!-- central-ai-chain-recovery run=10 attempt={n} "
+                   f"head={HEAD} base={BASE} -->", id)
+
+
+def handoff_input(base=BASE):
+    """A well-formed trusted handoff plus its validator environment."""
+    env = {"PR_NUMBER": "42", "COMMENT_ID": "5", "AUTO_REVIEW_ROUND": "1",
+           "REPOSITORY": REPO, "APPROVED_BASE_BRANCH": "main",
+           "EXPECTED_PR_AUTHOR": "central-ai-publisher[bot]",
+           "REQUIRED_AUTHOR": "r0w4n", "GITHUB_RUN_ID": "10",
+           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "pull_request_target"}
+    p = {"number": 42, "state": "open", "merged": False,
+         "base": {"ref": "main", "sha": base},
+         "head": {"ref": "ai/issue-3", "repo": {"full_name": REPO}, "sha": HEAD},
+         "user": {"login": env["EXPECTED_PR_AUTHOR"]}}
+    event = {"action": "opened", "number": 42, "pull_request": {"user": p["user"]}}
+    marker = (f"<!-- central-ai-chain-handoff run=10 attempt=1 round=1 "
+              f"head={HEAD} base={base} -->")
+    work = {"findings": [{"severity": "high", "priority": "P1", "path": "a.py",
+                          "line": 1, "evidence": "bad", "impact": "failure",
+                          "correction": "fix"}], "requirements": []}
+    c = {"id": 5, "user": {"login": "github-actions[bot]", "type": "Bot"},
+         "issue_url": f"https://api.github.com/repos/{REPO}/issues/42",
+         "created_at": "2025-12-31T23:00:00Z",
+         "updated_at": "2025-12-31T23:00:00Z",
+         "body": marker + "\n" + json.dumps(work)}
+    return p, c, event, env
+
+
+class RevisionRejectionFeedbackTests(unittest.TestCase):
+    def test_provenance_rejection_reaches_the_retry_and_the_narrower_candidate_passes(self):
+        p, c, event, env = handoff_input()
+        bad_env = {**env, "EXPECTED_PR_AUTHOR": "someone-else"}
+        with self.assertRaises(gate.HandoffError) as raised:
+            gate.verify(p, c, event, bad_env)
+        error = raised.exception
+        self.assertEqual(error.check, "pull_request_provenance")
+
+        status = revision_status(
+            error.check,
+            json.dumps(error.expected, sort_keys=True),
+            json.dumps(error.actual, sort_keys=True))
+        rejection = policy.revision_rejection([handoff(), status], PR)
+        self.assertEqual(rejection["check"], error.check)
+        self.assertIn("someone-else", rejection["detail"])
+        self.assertIn("central-ai-publisher[bot]", rejection["detail"])
+
+        # The named rejection is retryable feedback: a fresh bounded review.
+        self.assertEqual(
+            policy.decide(PR, [handoff(), status], [], policy.datetime(
+                2026, 1, 1, tzinfo=policy.timezone.utc),
+                {"12": {"status": "completed"}}), ("dispatch", 1))
+        # The narrower candidate corrects the named value and passes.
+        self.assertIsNone(gate.verify(p, c, event, env))
+
+    def test_base_containment_rejection_reaches_the_retry_and_the_narrower_candidate_passes(self):
+        p, c, event, env = handoff_input()
+        advanced = {**p, "base": {**p["base"], "sha": ADVANCED}}
+        with patch.object(gate.review, "base_contains", return_value=False):
+            with self.assertRaises(gate.HandoffError) as raised:
+                gate.verify(advanced, c, event, env)
+        error = raised.exception
+        self.assertEqual(error.check, "handoff_base_containment")
+
+        status = revision_status(
+            error.check,
+            json.dumps(error.expected, sort_keys=True),
+            json.dumps(error.actual, sort_keys=True))
+        info = policy.failure([handoff(), status], PR)
+        self.assertEqual(info["stage"], "revision handoff")
+        self.assertEqual(info["check"], "handoff_base_containment")
+        self.assertIn(BASE, info["detail"])
+        self.assertIn(ADVANCED, info["detail"])
+
+        # The retry is dispatched; a synchronized (narrower) candidate passes.
+        self.assertEqual(
+            policy.terminal_evidence([handoff(), status], PR, None), "")
+        with patch.object(gate.review, "base_contains", return_value=True):
+            self.assertIsNone(gate.verify(advanced, c, event, env))
+        self.assertIsNone(gate.verify(p, c, event, env))
+
+    def test_scope_rejection_names_offending_paths_and_the_narrower_candidate_passes(self):
+        doc = "docs/ai-pr-previews.md"
+        test = "tests/e2e/adaptive-handoff-dense.spec.ts"
+        contract = {"body": "- Change documentation only; do not alter workflows, "
+                              "application code, or repository settings."}
+        with self.assertRaises(scope.ScopeViolation) as raised:
+            scope.enforce_scope(contract, {doc}, {doc, test})
+        self.assertIn(test, str(raised.exception))
+        # The narrower candidate drops the offending path and passes.
+        scope.enforce_scope(contract, {doc}, {doc})
+
+        status = revision_status(
+            "scope_validation",
+            "allowed paths ['docs/ai-pr-previews.md']",
+            f"candidate paths ['docs/ai-pr-previews.md', '{test}']")
+        rejection = policy.revision_rejection([handoff(), status], PR)
+        self.assertEqual(rejection["check"], "scope_validation")
+        self.assertIn(test, rejection["detail"])
+
+        # The static trusted scope line is still carried into one escalation.
+        static = comment(
+            "<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
+            "### Central AI revision failed\n\n"
+            "Trusted scope validation rejected the candidate; no patch was published.\n", 101)
+        rejection = policy.revision_rejection([handoff(), static], PR)
+        self.assertEqual(rejection["check"], "scope_validation")
+        state = policy.budget([handoff(), static], PR, None)
+        escalation = policy.escalation(
+            HEAD, BASE, None, state, "signature")
+        self.assertIn("Trusted scope validation rejected", escalation)
+
+    def test_exhausted_feedback_escalates_once_with_the_final_reason(self):
+        status = revision_status(
+            "handoff_base_containment",
+            json.dumps({"reviewed_base": BASE, "live_base": ADVANCED}),
+            json.dumps({"contained": False}))
+        rows = [handoff(), status] + [reservation(n, 200 + n) for n in (1, 2, 3)]
+        now = policy.datetime(2026, 1, 1, tzinfo=policy.timezone.utc)
+        self.assertEqual(policy.decide(PR, rows, [], now,
+                                       {"12": {"status": "completed"}}), ("exhausted", 3))
+        state = policy.budget(rows, PR, None)
+        body = policy.escalation(HEAD, BASE, None, state, "signature")
+        self.assertIn("handoff_base_containment", body)
+        self.assertIn(ADVANCED, body)
+        self.assertEqual(body.count("central-ai-chain-recovery-escalated"), 1)
+        # Replay of the same durable state is idempotent.
+        self.assertEqual(policy.decide(PR, rows, [], now,
+                                       {"12": {"status": "completed"}}), ("exhausted", 3))
+        self.assertEqual(body, policy.escalation(
+            HEAD, BASE, None, policy.budget(rows, PR, None), "signature"))
+
+
+if __name__ == "__main__":
+    unittest.main()

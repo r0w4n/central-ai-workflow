@@ -305,7 +305,13 @@ retryable feedback rather than an abandoned coding chain: the recovery driver
 dispatches a fresh bounded independent review instead of escalating on the first
 rejection. The failed revision status names the sub-check and remains in the PR
 conversation the next review reads; the validator's expected/actual values are
-still only in the job log. The durable recovery reservation budget bounds the
+still only in the job log. Recovery preserves the full structured diagnostic
+(sub-check plus expected and actual values) in the retry and escalation text
+whenever the trusted status carries it, and maps the static scope-rejection line
+to the named `scope_validation` sub-check. Persisting that structured line and
+the scope gate's offending paths from `revision-gate.sh`/`revision-status.sh`
+requires changes to protected workflow paths, so it is carried into
+re-admission rather than dropped. The durable recovery reservation budget bounds the
 retries; once it is exhausted the one escalation names the final rejection. A
 revision failure without a named rejection keeps the existing ambiguous-handoff
 escalation.
