@@ -149,6 +149,12 @@ class EventContract(unittest.TestCase):
             event(), "r0w4n", ["project-intelligence"], "central-intelligence[bot]"))
         self.assertFalse(intelligence.self_generated(
             event(), "r0w4n", [], "central-intelligence[bot]"))
+        # A bot-produced diagnostic or workflow completion is a legitimate
+        # wake-up; only issue events can be self-created.
+        for kind in ("diagnostic", "workflow_run", "deployment"):
+            self.assertFalse(intelligence.self_generated(
+                event(event=kind), "github-actions[bot]", [],
+                "github-actions[bot]"))
 
     def test_run_state_reconciles_replays_and_bounded_retries(self):
         key = intelligence.event_key(event())
@@ -675,7 +681,8 @@ class HostedContractExtensions(unittest.TestCase):
              "finished_at": "2026-12-16T11:00:00Z"}]}
         body = intelligence.render_state_issue("rudiment", state)
         self.assertEqual(intelligence.parse_state_issue(body, "rudiment"), state)
-        for broken in ("", "no marker", body.replace("rudiment", "other"),
+        for broken in ("", "no marker", body.splitlines()[0],
+                       body.replace("rudiment", "other"),
                        body.rsplit("}", 1)[0] + "]"):
             with self.assertRaises(ValueError):
                 intelligence.parse_state_issue(broken, "rudiment")

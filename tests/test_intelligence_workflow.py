@@ -33,6 +33,9 @@ class HostedCallerContract(unittest.TestCase):
             text = yaml.safe_dump(document)
             self.assertNotIn("pull_request_target", text)
         triggers = self.caller["on"]
+        # A pull_request trigger runs the caller file from the PR ref while the
+        # caller holds a model secret and an issue-write token.
+        self.assertNotIn("pull_request", triggers)
         self.assertNotIn("workflow_dispatch", triggers)
         caller_text = EXAMPLE.read_text(encoding="utf-8")
         self.assertNotIn("vars.", caller_text)
