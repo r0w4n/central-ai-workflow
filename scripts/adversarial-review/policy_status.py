@@ -33,6 +33,12 @@ CLAIM_MARKER = "central-ai-issue-claim"
 SHA = re.compile(r"[0-9a-f]{40}")
 AI_BRANCH = re.compile(r"ai/issue-([1-9][0-9]*)")
 DEFAULT_STATUS_CREATOR = "github-actions[bot]"
+# A burst of head moves can outrun one dispatched republish: the dispatched run
+# discovers head H1, the head moves to H2 before its publish job starts, and
+# without another hop H2 would wait for an unrelated event or the sweep. Each
+# hop is still bounded and only dispatches for a live head with no trusted
+# context, so this cannot loop indefinitely.
+MAX_REQUEUE_DEPTH = 3
 
 
 @dataclass(frozen=True)
@@ -588,22 +594,57 @@ def context_state(sha, creator=None):
             "created_at": row.get("created_at") or ""}
 
 
+def requeue_exhausted(depth, expected_head):
+    """Record a stopped requeue chain instead of returning silently.
+
+    The publish job treats a zero exit as success, so exhaustion must leave
+    evidence: an explicit error, and a fail-closed pending diagnostic when the
+    live head still has no trusted context. Never overwrite an existing
+    trusted result and never write the head this run was already keyed for.
+    """
+    message = (f"AI-policy republish chain exhausted at hop {depth}/"
+               f"{MAX_REQUEUE_DEPTH}; the live head still needs a trusted decision")
+    p = review.pr()
+    head = (p.get("head") or {}).get("sha") or ""
+    if p.get("state") != "open" or p.get("merged") or not head:
+        print(f"::warning::{message}: the pull request is no longer open")
+        return False
+    if expected_head and head == expected_head:
+        print(f"::warning::{message}: the live head is the expected head")
+        return False
+    if trusted_status(head) is not None:
+        print(f"::warning::{message}: {head} already has a trusted status")
+        return False
+    fallback(message)
+    return False
+
+
 def requeue(depth, expected_head):
-    """Dispatch one targeted republish when the live head moved past this run.
+    """Dispatch one bounded republish when the live head moved past this run.
 
     The event for the new head may be missed or still queued; a bounded
-    one-hop requeue makes publication definitive instead of assuming a future
-    wake. The dispatched run re-discovers live state, so it carries no
-    authority, and ``depth`` stops a requeue chain from looping.
+    requeue makes publication definitive instead of assuming a future wake.
+    The dispatched run re-discovers live state, so it carries no authority.
+    A burst can move the head again while a dispatched run is starting, so a
+    small bounded chain of hops is allowed; ``depth`` stops it. Each hop still
+    requires a live head with no trusted context. Exhausting the chain records
+    an explicit diagnostic rather than a silent green no-op.
     """
     try:
         depth = int(depth or 0)
     except (TypeError, ValueError):
-        depth = 1  # Malformed depth fails closed: never dispatch.
+        print("::error::AI-policy requeue depth is malformed; refusing to dispatch",
+              file=sys.stderr)
+        return False
+    if depth < 0:
+        print("::error::AI-policy requeue depth is negative; refusing to dispatch",
+              file=sys.stderr)
+        return False
+    if depth >= MAX_REQUEUE_DEPTH:
+        return requeue_exhausted(depth, expected_head)
     p = review.pr()
     head = (p.get("head") or {}).get("sha") or ""
-    if (depth >= 1 or p.get("state") != "open" or p.get("merged")
-            or not expected_head or head == expected_head):
+    if p.get("state") != "open" or p.get("merged") or not expected_head or head == expected_head:
         return False
     if trusted_status(head) is not None:
         print(f"No requeue: {head} already has a trusted AI-policy status")
@@ -616,8 +657,9 @@ def requeue(depth, expected_head):
     review.gh(f"{review.repo()}/actions/workflows/{workflow}/dispatches", "-X", "POST",
               "-f", "ref=" + branch,
               "-f", f"inputs[pr_number]={p['number']}",
-              "-f", "inputs[requeue_depth]=1")
-    print(f"Requeued AI-policy publication for PR #{p['number']} at {head}")
+              "-f", f"inputs[requeue_depth]={depth + 1}")
+    print(f"Requeued AI-policy publication for PR #{p['number']} at {head} "
+          f"(hop {depth + 1}/{MAX_REQUEUE_DEPTH})")
     return True
 
 
