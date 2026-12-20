@@ -129,6 +129,14 @@ Each trusted acceptance record carries a stable `AC-` identity per criterion and
 
 Recovery reads a claim's verdict only from its trusted prefix: the verdict heading and the reviewed commit line published by trusted orchestration. Model-authored text inside the rendered evidence block can never close a review episode, suppress failure recovery or satisfy a passing-state check.
 
+A review invalidated by newer discussion or a head change is supersession, not
+a human escalation. Its final status says so and points to bounded automatic
+re-drive; it does not ask the owner for a command. Recovery episodes are keyed
+by the requirements scope and the verified content identity of the review
+policy: an unrelated Central deployment keeps the same budget and terminal stop,
+while a material policy change opens exactly one fresh exact-head review.
+Duplicate events for one identity remain no-ops.
+
 
 ## Schema repair and diagnostic evidence
 

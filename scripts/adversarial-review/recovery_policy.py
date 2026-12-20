@@ -106,20 +106,27 @@ def clean(text):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
 
 
-def work_identity(tree, context, policy):
+def work_identity(tree, context, policy, policy_identity=None):
     """Stable identity of the reviewed work, independent of the base commit.
 
-    The signature changes only when the reviewed source or the owner
-    requirements change. A base advance, an empty revision, a duplicate event
-    or a merged Central policy revision cannot reset the durable budget or
-    revive an escalated chain. ``policy`` remains validated because callers
-    must still supply the immutable Central revision they reviewed under.
+    The signature changes only when the reviewed source, the owner
+    requirements or the effective review policy change. A base advance, an
+    empty revision or a duplicate event cannot reset the durable budget or
+    revive an escalated chain. ``policy_identity`` is the verified content
+    identity of the review-policy closure: an unrelated Central deployment
+    keeps the same key, while a real policy change opens a fresh bounded
+    episode. Without it the immutable Central SHA is the conservative key.
     """
+    if policy_identity not in (None, "") and not re.fullmatch(DIGEST, policy_identity):
+        return None
     if not (re.fullmatch(rf"(?:{SHA}|{DIGEST})", tree or "") and re.fullmatch(DIGEST, context or "")
             and re.fullmatch(SHA, policy or "")):
         return None
-    signature = hashlib.sha256(("v2\0" + tree + "\0" + context).encode()).hexdigest()
-    scope = hashlib.sha256(("v2\0" + context).encode()).hexdigest()
+    policy_key = policy_identity or policy
+    signature = hashlib.sha256(
+        ("v3\0" + tree + "\0" + context + "\0" + policy_key).encode()).hexdigest()
+    scope = hashlib.sha256(
+        ("v3\0" + context + "\0" + policy_key).encode()).hexdigest()
     return {"signature": signature, "scope": scope}
 
 
@@ -539,13 +546,15 @@ def arm_policy_escalation(comments, p, record=None, base_contains=None, policy_s
     return None
 
 
-def assessment_state(p, comments, record, current_policy, *, historical=False):
+def assessment_state(p, comments, record, current_policy, *, historical=False,
+                     current_identity=None):
     """Historical lookup is only for detecting stale obligations, never delivery."""
     endpoint = f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
     latest = (assessments.latest(comments, endpoint, claim=record["claim"]) if historical
               else assessments.latest(comments, endpoint))
     return assessments.passing_state(latest, record, current_policy,
-                                     assessments.review_policy())
+                                     assessments.review_policy(),
+                                     current_identity=current_identity)
 
 
 def verify_origin(p, event, env, reservation):
@@ -599,12 +608,14 @@ def clarification_terminal(rows, head):
     return False
 
 
-def terminal_evidence(comments, p, current_policy=None, base_contains=None):
+def terminal_evidence(comments, p, current_policy=None, base_contains=None,
+                      current_identity=None):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed).
 
     ``base_contains`` is the shared ancestry contract for callers that can prove
-    an additive base advance; without it only an exact base matches.
+    an additive base advance; without it only an exact base matches. A verified
+    ``current_identity`` rebinds evidence when the policy closure is unchanged.
     """
     compatible = base_contains or (lambda reviewed, current: reviewed == current)
     rows = [c for c in comments if trusted(c, p)]
@@ -616,7 +627,9 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None):
     # Only a matching parsed assessment proves this specific invalidation.
     record = pending_handover(p, rows) if current_policy else None
     stale_claim = (int(record["claim"]) if record and
-                   assessment_state(p, rows, record, current_policy, historical=True) == "stale-policy" else 0)
+                   assessment_state(p, rows, record, current_policy, historical=True,
+                                    current_identity=current_identity) == "stale-policy"
+                   else 0)
     # An unfinished handoff may have pushed, even if its original snapshot is
     # old. Reconcile it before replay. Completed handoffs only cover their own
     # snapshot; they cannot suppress review after subsequent commits. A
@@ -837,7 +850,7 @@ def escalation(head, base, work, state, reason, abandoned=False):
 
 
 def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
-           base_contains=None):
+           base_contains=None, current_identity=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -863,7 +876,8 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         elif (not m[3] and m[1] == head
               and (m[2] == base or (base_contains and base_contains(m[2], base)))):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p, current_policy, base_contains)
+    terminal = terminal_evidence(rows, p, current_policy, base_contains,
+                                 current_identity)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":

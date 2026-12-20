@@ -366,6 +366,33 @@ class Episodes(unittest.TestCase):
         self.assertTrue(driver.no_op(first["episode"], [first["episode"]["key"]]))
         self.assertFalse(driver.no_op(first["episode"], []))
 
+    def test_non_material_central_sha_move_keeps_the_episode_key(self):
+        # #564: the episode is keyed by verified policy identity, not the raw
+        # Central SHA. An unrelated deployment must stay a durable no-op...
+        pull, rows, seen = rudiment_446()
+        pull = {**pull, "comments": rows}
+        identity = "1" * 64
+        first = driver.classify_observation(
+            {**seen, "pull_requests": [pull]}, now=NOW,
+            policy_revision=POLICY, policy_identity=identity)[0]
+        moved = driver.classify_observation(
+            {**seen, "pull_requests": [copy.deepcopy(pull)]}, now=NOW,
+            policy_revision=OTHER_POLICY, policy_identity=identity)[0]
+        self.assertEqual(first["episode"]["key"], moved["episode"]["key"])
+        self.assertEqual(moved["episode"]["provenance"]["policy_revision"],
+                         OTHER_POLICY)
+        # ...while a material policy change still mints a fresh bounded episode.
+        material = driver.classify_observation(
+            {**seen, "pull_requests": [copy.deepcopy(pull)]}, now=NOW,
+            policy_revision=OTHER_POLICY,
+            policy_identity="2" * 64)[0]
+        self.assertNotEqual(first["episode"]["key"], material["episode"]["key"])
+        # Without a verified identity the moved SHA remains the fail-closed key.
+        fallback = driver.classify_observation(
+            {**seen, "pull_requests": [copy.deepcopy(pull)]}, now=NOW,
+            policy_revision=OTHER_POLICY)[0]
+        self.assertNotEqual(first["episode"]["key"], fallback["episode"]["key"])
+
     def test_material_changes_mint_a_new_episode(self):
         pull, rows, seen = rudiment_466()
         baseline = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
@@ -447,6 +474,20 @@ class EpisodeLedger(unittest.TestCase):
     def recorded(self, classification, cid=990, number=42):
         return comment(driver.episode_body(classification, ["initial"]), cid,
                        number=number)
+
+    def test_episode_marker_reads_legacy_sha_and_verified_identity(self):
+        pull, rows, _ = rudiment_352(clarification=False)
+        number = pull["number"]
+        legacy = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        parsed = driver.episode_records(
+            [self.recorded(legacy, number=number)], pull)
+        self.assertEqual(parsed[0]["policy"], POLICY)
+        identified = driver.classify(pull, rows, observation(), NOW,
+                                     policy_revision=OTHER_POLICY,
+                                     policy_identity="1" * 64)
+        parsed = driver.episode_records(
+            [self.recorded(identified, cid=991, number=number)], pull)
+        self.assertEqual(parsed[0]["policy"], "1" * 64)
 
     def test_escalated_pr_reevaluates_on_policy_revision_without_owner_comment(self):
         pull, rows, _ = rudiment_352(clarification=False)

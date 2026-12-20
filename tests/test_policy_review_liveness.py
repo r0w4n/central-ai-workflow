@@ -235,3 +235,41 @@ class Liveness(unittest.TestCase):
             with patch.dict(os.environ, env):
                 review.final_chain()
         self.assertEqual(self.hub.writes, [])
+
+    def test_stale_claim_is_reported_as_supersession_not_human_escalation(self):
+        stale = self.hub.comment(
+            f"<!-- central-ai-advisory-review comment={self.hub.request} -->\n"
+            f"### Independent AI review: stale\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+            "Issue or PR discussion changed during review. This review is "
+            "superseded; bounded automatic review will re-drive for the current "
+            "head. No owner command is required.")
+        with tempfile.TemporaryDirectory() as root:
+            event = Path(root, "event.json")
+            event.write_text(json.dumps({"action": "created", "sender": {"login": "r0w4n"},
+                                        "issue": {"number": 42, "pull_request": {"url": URL}},
+                                        "comment": {"id": 1}}))
+            env = {"GITHUB_EVENT_PATH": str(event), "FINAL_HEAD": HEAD, "FINAL_BASE": BASE,
+                   "FINAL_REQUEST_ID": self.hub.request, "FINAL_CLAIM_ID": str(stale["id"]),
+                   "FINAL_RESULT": "failure", "FINAL_DECISION": "escalate", "FINAL_ROUND": "1",
+                   "FINAL_CONTEXT_DIGEST": self.hub.digest}
+            with patch.dict(os.environ, env):
+                review.final_chain()
+        published = self.hub.comments[-1]["body"]
+        self.assertIn("superseded; automatic review will re-drive", published)
+        self.assertIn("supersession, not a human escalation", published)
+        self.assertNotIn("escalated to human", published)
+        self.assertNotIn("central-ai-handover-pending", published)
+
+    def test_stale_claim_points_to_automatic_redrive(self):
+        # The durable claim must not ask the owner to re-run what bounded
+        # recovery re-drives itself. A moved head takes the stale branch.
+        with patch.dict(os.environ, {"COMMENT_ID": self.hub.request,
+                                     "REVIEW_CLAIM_ID": self.hub.claim,
+                                     "REVIEW_SHA": "f" * 40, "REVIEW_BASE": BASE,
+                                     "REVIEW_JOB_RESULT": "success",
+                                     "REUSE_ASSESSMENT": "false"}):
+            review.publish()
+        body = self.hub.comments[int(self.hub.claim) - 1]["body"]
+        self.assertIn("superseded", body)
+        self.assertIn("automatic review will re-drive", body)
+        self.assertNotIn("Post a new /ai review", body)

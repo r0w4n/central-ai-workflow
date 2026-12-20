@@ -1019,7 +1019,8 @@ def prepare_round():
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
             require(base_contains(event["inputs"]["expected_base"], base),
                     "Recovery base diverged")
-        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), base_contains):
+        if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), base_contains,
+                             current_identity=assessments.review_policy_identity()):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -1221,6 +1222,18 @@ def review_superseded(p, comments, request_id, claim_id="", run_id=None):
     return False
 
 
+def review_claim_stale(comments, claim_id):
+    """Whether this exact claim was published as superseded, not failed.
+
+    A review invalidated by newer discussion or a head change is a lifecycle
+    outcome. It must not be reported as a human escalation or ask the owner to
+    re-run what bounded recovery can re-drive itself.
+    """
+    row = next((c for c in comments if str(c.get("id")) == str(claim_id)), None)
+    prefix = ((row or {}).get("body") or "").split("\n```text\n", 1)[0]
+    return "\n### Independent AI review: stale" in prefix
+
+
 def final_chain():
     p = pr()
     issue = check_pr(p)
@@ -1247,12 +1260,23 @@ def final_chain():
     # Only the separate trusted merge job receives a merge credential.
     candidate = bool(ready and not manual and os.environ.get("AUTO_MERGE_ENABLED") == "true")
     verify = os.environ.get("FINAL_DECISION") == "verify"
-    status = ("awaiting hosted verification evidence" if verify else
-              ("passed; awaiting human acceptance" if manual else "passed; handover pending") if ready
-              else "escalated to human")
+    superseded = review_claim_stale(comments, claim_id)
+    if superseded:
+        status = "superseded; automatic review will re-drive"
+    elif verify:
+        status = "awaiting hosted verification evidence"
+    elif ready:
+        status = ("passed; awaiting human acceptance" if manual else "passed; handover pending")
+    else:
+        status = "escalated to human"
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
-               f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n" if ready else "")
-    if ready:
+               f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n"
+               if ready and not superseded else "")
+    if superseded:
+        summary = ("The pinned independent review was invalidated by newer discussion or a "
+                   "head change. This is supersession, not a human escalation: bounded "
+                   "recovery requests a fresh exact-head review. No owner command is required.")
+    elif ready:
         summary = (f"Final independent review and mandatory CI passed for head {sha} (base {base}). "
                    "No blocking P0/P1 findings remain; advisory findings and diagnostic gaps may remain. The handover step will recheck and mark the PR ready. "
                    + ("Manual acceptance remains outstanding; automatic merge is disabled. See the independent review for the exact criteria. "
@@ -1272,7 +1296,7 @@ def final_chain():
         print("Bounded review finalization suppressed after live revalidation")
         return
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
-    if ready:
+    if ready and not superseded:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"handover=true\nhead={sha}\nbase={base}\nrequest_id={request_id}\n"
                          f"claim_id={claim_id}\ncontext_digest={digest}\nround={round_number}\nauto_merge={int(candidate)}\n")
@@ -1979,7 +2003,10 @@ def publish():
     mode = assessments.review_policy()
     require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
-    stale = "### Independent AI review: stale\n" + heading + "\n\nThe PR changed or closed during review. Post a new /ai review."
+    stale = ("### Independent AI review: stale\n" + heading +
+             "\n\nThe PR changed or closed during review. This review is superseded; "
+             "bounded automatic review will re-drive for the current head. "
+             "No owner command is required.")
     p = pr()
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
@@ -2019,7 +2046,9 @@ def publish():
         stage = "context verification"
         if not context_matches(review_context(p, issue, cid), os.environ["REVIEW_CONTEXT_DIGEST"]):
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
-                   "\n\nIssue or PR discussion changed during review. Post a new /ai review.")
+                   "\n\nIssue or PR discussion changed during review. This review is "
+                   "superseded; bounded automatic review will re-drive for the current "
+                   "head. No owner command is required.")
             return
         stage = "changed-file inventory"
         expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
