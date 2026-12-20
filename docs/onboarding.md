@@ -288,13 +288,19 @@ For escalation, recovery and owner controls beyond the checks below, use the
 ## 14. Optional project intelligence
 
 A consumer that wants event-driven project analysis commits
-`.central-ai/intelligence/<project>.json` and its prompt, then asks the owner to
-enable the hosted capability under an approved budget. The mechanism is generic:
-the prompt defines objectives, and Central validates the configuration,
-capabilities, proposals, deduplication and budgets. Proposals become ordinary
-backlog issues; they do not start delivery or grant `ai-task`. Start from the
-two examples in [`examples/project-intelligence/`](../examples/project-intelligence)
-and read [project-intelligence.md](project-intelligence.md). This is an opt-in
+`.central-ai/intelligence/<project>.json` and its prompt, protects that
+directory in `CODEOWNERS`, and installs the thin caller
+[`examples/project-intelligence.yml`](../examples/project-intelligence.yml)
+(renamed to its own caller filename). Installing the caller is the opt-in: there
+is no workflow input, repository variable or label to enable. The mechanism is
+generic: the prompt defines objectives, and Central validates the
+configuration, capabilities, proposals, deduplication and budgets. Proposals
+become ordinary backlog issues; they do not start delivery or grant `ai-task`.
+Central keeps durable invocation state in a machine-managed
+`Central project intelligence state (<project>)` issue so budgets and event
+replay survive across runs. Start from the two configuration examples in
+[`examples/project-intelligence/`](../examples/project-intelligence) and read
+[project-intelligence.md](project-intelligence.md). This is an opt-in
 capability, not a required onboarding step.
 
 ## 15. What this guide does not prove

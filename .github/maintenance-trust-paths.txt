@@ -10,6 +10,7 @@
 .github/maintenance-trust-paths.txt
 .github/workflows/central-ai-*.yml
 .github/workflows/opencode-ai-task.yml
+.github/workflows/project-intelligence.yml
 .github/workflows/adversarial-review.yml
 .github/workflows/bounded-review.yml
 .github/workflows/reconcile-review.yml

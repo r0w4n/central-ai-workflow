@@ -652,5 +652,80 @@ class PromptAndPlanContract(unittest.TestCase):
 
 
 
+class HostedContractExtensions(unittest.TestCase):
+    def test_discovery_validates_every_declaration_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / ".central-ai/intelligence"
+            directory.mkdir(parents=True)
+            (directory / "one.json").write_text(json.dumps(config()), encoding="utf-8")
+            entries = intelligence.discover_configs(root)
+            self.assertEqual([entry["project"] for entry in entries], ["rudiment"])
+            self.assertEqual(entries[0]["path"], ".central-ai/intelligence/one.json")
+            (directory / "two.json").write_text(json.dumps(config()), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                intelligence.discover_configs(root)
+
+    def test_discovery_is_empty_without_a_declaration(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(intelligence.discover_configs(root), [])
+
+    def test_state_issue_round_trips_and_fails_closed(self):
+        state = {"schema": 1, "runs": [
+            {"event_key": "k", "outcome": "no-op",
+             "finished_at": "2026-12-16T11:00:00Z"}]}
+        body = intelligence.render_state_issue("rudiment", state)
+        self.assertEqual(intelligence.parse_state_issue(body, "rudiment"), state)
+        for broken in ("", "no marker", body.replace("rudiment", "other"),
+                       body.rsplit("}", 1)[0] + "]"):
+            with self.assertRaises(ValueError):
+                intelligence.parse_state_issue(broken, "rudiment")
+
+    def test_state_pruning_is_bounded_and_keeps_reservations(self):
+        runs = [{"event_key": f"old{index}", "outcome": "no-op",
+                 "finished_at": "2026-01-01T00:00:00Z"} for index in range(5)]
+        runs += [{"event_key": f"new{index}", "outcome": "no-op",
+                  "finished_at": "2026-12-16T11:00:00Z"} for index in range(5)]
+        runs.append({"event_key": "live", "outcome": "started",
+                     "started_at": "2026-12-14T00:00:00Z",
+                     "max_runtime_minutes": 30})
+        pruned = intelligence.prune_state({"schema": 1, "runs": runs}, NOW,
+                                          retention_days=30, max_runs=3)
+        self.assertIn("live", [run["event_key"] for run in pruned["runs"]])
+        self.assertLessEqual(len(pruned["runs"]), 3)
+        self.assertNotIn("old0", [run["event_key"] for run in pruned["runs"]])
+
+    def test_terminal_outcome_distinguishes_replay_from_in_flight(self):
+        key = intelligence.event_key(event())
+        self.assertIsNone(intelligence.terminal_outcome({}, key))
+        running = {"runs": [{"event_key": key, "outcome": "started",
+                             "started_at": "2026-12-16T11:50:00Z"}]}
+        self.assertIsNone(intelligence.terminal_outcome(running, key))
+        done = {"runs": [{"event_key": key, "outcome": "published",
+                          "finished_at": "2026-12-16T11:55:00Z"}]}
+        self.assertEqual(intelligence.terminal_outcome(done, key), "published")
+        failed = {"runs": [{"event_key": key, "outcome": "failed",
+                            "finished_at": "2026-12-16T11:55:00Z"}]}
+        self.assertIsNone(intelligence.terminal_outcome(failed, key))
+
+    def test_remaining_issue_budget_and_publication_bound(self):
+        value = intelligence.validate_config(config())
+        state = {"runs": [{"event_key": "k", "outcome": "published",
+                           "published_issues": 1,
+                           "finished_at": "2026-12-16T11:00:00Z"}]}
+        self.assertEqual(
+            intelligence.remaining_issue_budget(value, state, NOW), 1)
+        report = intelligence.validate_assessment(
+            value, assessment([proposal(), proposal(title="Second distinct proposal")]),
+            event(), [], NOW)
+        bounded = intelligence.bound_publication(report, 1)
+        self.assertEqual(len(bounded["accepted"]), 1)
+        self.assertEqual(len(bounded["denied"]), 1)
+        self.assertEqual(bounded["outcome"], "published")
+        exhausted = intelligence.bound_publication(report, 0)
+        self.assertEqual(exhausted["accepted"], [])
+        self.assertEqual(exhausted["outcome"], "budget")
+        self.assertEqual(exhausted["next_action"], "none")
+
+
 if __name__ == "__main__":
     unittest.main()
