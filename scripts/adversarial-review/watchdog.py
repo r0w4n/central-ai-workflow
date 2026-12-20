@@ -681,7 +681,7 @@ def admission_task_workflow(dispatch_workflow="", routes=""):
 def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
                       max_concurrent=None, max_concurrent_source=None,
                       run_id=None, run_url=None, delivery_ref=None,
-                      runner=None, thresholds=None):
+                      runner=None, thresholds=None, max_writes=None):
     """Fill every free admission slot from the severity-ordered backlog.
 
     This is the same deterministic scheduler Central runs for itself, reused by
@@ -711,7 +711,7 @@ def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
             runner=runner, delivery_ref=delivery_ref,
             max_concurrent_admissions=max_concurrent,
             max_concurrent_source=max_concurrent_source, owner=owner,
-            task_workflow=task_workflow)
+            task_workflow=task_workflow, max_writes=max_writes)
     except (ValueError, RuntimeError, KeyError, OSError,
             scheduler.subprocess.SubprocessError) as exc:
         # A ValueError here is our own static policy text (an unreadable cap or
@@ -723,7 +723,8 @@ def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
             "active_admissions": decision["active_admissions"],
             "max_concurrent_admissions": decision["max_concurrent_admissions"],
             "max_concurrent_source": decision.get("max_concurrent_source"),
-            "admission_errors": decision.get("admission_errors") or []}
+            "admission_errors": decision.get("admission_errors") or [],
+            "budget_skipped": decision.get("budget_skipped") or []}
 
 
 def render_backlog_markdown(result):
@@ -740,6 +741,10 @@ def render_backlog_markdown(result):
         f"#{number}" for number in result.get("selected") or []) or "nothing eligible"))
     for entry in result.get("admission_errors") or []:
         lines.append(f"- Admission failed for #{entry['number']}: {entry['error']}")
+    for entry in result.get("budget_skipped") or []:
+        lines.append(f"- Not admitted #{entry['number']}: {entry['reason']} "
+                     f"({entry['writes_required']} write(s) required, "
+                     f"{entry['writes_remaining']} left)")
     return "\n".join(lines) + "\n"
 
 
@@ -1189,25 +1194,35 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
         number = item["number"]
         if item.get("action") == "skip":
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"],
+                            "reason": item["reason"], "writes": 0,
                             "skip": item.get("skip") or "none"})
             continue
         if item.get("action") == "sweep":
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"], "sweep_owned": True})
+                            "reason": item["reason"], "writes": 0,
+                            "sweep_owned": True})
             continue
         if item.get("action") == "disarm":
             # The sweep's armer owns the actual disarm: it invalidates a hold,
             # manual acceptance or a trusted escalation before arming.
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"], "disarm_required": True})
+                            "reason": item["reason"], "writes": 0,
+                            "disarm_required": True})
             continue
 
+        writes = 0
+
         def write(body, number=number):
+            nonlocal writes
+            # Count before the call: a failed or ambiguous POST may still have
+            # written, so it is never treated as free.
+            writes += 1
             review.gh(f"repos/{repository}/issues/{number}/comments",
                       "-X", "POST", "-f", "body=" + body)
 
         def dispatch(request, number=number):
+            nonlocal writes
+            writes += 1
             return driver_dispatch(request, routes, repository, base)
 
         try:
@@ -1218,7 +1233,7 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 review.subprocess.SubprocessError) as exc:
             result = {"dispatched": False, "reason": "failed: " + review.diagnostic(exc)}
         results.append({"number": number, "class": item["class"],
-                        "reason": item["reason"], **result})
+                        "reason": item["reason"], **result, "writes": writes})
     return results
 
 
@@ -1360,13 +1375,18 @@ def main(argv=None):
             min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
         # Backlog admission is the issue-intake owner for this repository: a
         # merge that freed a slot is backfilled on this wake-up instead of
-        # waiting for a new issue event.
+        # waiting for a new issue event. It shares the one recovery-pass write
+        # budget with obligation, heartbeat and driver recovery (documented as
+        # covering the whole pass), so it only gets what they left.
         if backlog_workflow:
+            driver_writes = sum(int(row.get("writes", 0))
+                                for row in report["driver_result"])
             report["backlog_admission"] = backlog_admission(
                 os.environ.get("GITHUB_REPOSITORY", ""), backlog_workflow,
                 owner=(os.environ.get("OWNER")
                        or os.environ.get("AUTHORISED_USER") or "r0w4n"),
-                thresholds=thresholds)
+                thresholds=thresholds,
+                max_writes=max(budget - driver_writes, 0))
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:

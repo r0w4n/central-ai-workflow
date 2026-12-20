@@ -641,6 +641,24 @@ class Recovery(unittest.TestCase):
         self.assertTrue(recover.call_args.kwargs["defer_issues"])
         drive.assert_called_once()
         backlog.assert_called_once()
+        # The whole pass shares one write budget; the driver spent none here,
+        # so admission gets all of the default cap.
+        self.assertEqual(backlog.call_args.kwargs["max_writes"], watchdog.WRITE_CAP)
+
+    def test_backlog_admission_gets_only_the_budget_the_driver_left(self):
+        decision = {"ok": True, "selected": [], "active_admissions": 0,
+                    "max_concurrent_admissions": 1,
+                    "max_concurrent_source": "default", "admission_errors": []}
+        driver_rows = [{"number": 7, "reason": "dispatch", "dispatched": True,
+                        "writes": 2}]
+        with patch.object(watchdog, "collect", return_value=observation()), \
+             patch.object(watchdog, "recover_live", return_value=[]), \
+             patch.object(watchdog, "drive_live", return_value=driver_rows), \
+             patch.object(watchdog, "backlog_admission", return_value=decision) as backlog, \
+             contextlib.redirect_stdout(io.StringIO()):
+            watchdog.main(["recover", "--confirm", "--max-writes", "5",
+                           "--dispatch-workflow", "implement=opencode-ai-task.yml"])
+        self.assertEqual(backlog.call_args.kwargs["max_writes"], 3)
 
     def test_central_sweep_does_not_run_backlog_admission(self):
         with patch.object(watchdog, "collect", return_value=observation()), \

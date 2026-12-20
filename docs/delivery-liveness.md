@@ -274,8 +274,11 @@ an existing escalation is deduplicated per episode. Retries are bounded by an
 attempt cap and a growing backoff; only budget exhaustion or an
 authority/permission rejection writes a terminal escalation, and it names the
 blocker. Heartbeat writes (alert creation, records and dispatches) share the one
-recovery-pass write budget with obligation recovery and the driver, so the
-documented `max_writes` cap covers the whole pass. When the heartbeat returns,
+recovery-pass write budget with obligation recovery, the driver and backlog
+admission, so the documented `max_writes` cap covers the whole pass; backlog
+admission stops filling slots once the remaining budget cannot cover an
+admission's claim, dispatch and any marker label, and reports the skipped
+issue. When the heartbeat returns,
 the episode is recorded as recovered and the existing delivery observer closes
 the rolling alert on its healthy-heartbeat pass, so admission proceeds without
 owner labels, comments or a manual dispatch. Alert closure keeps its single

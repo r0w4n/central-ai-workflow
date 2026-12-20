@@ -521,7 +521,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
         max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
         max_concurrent_source="default", owner=OWNER,
-        task_workflow=TASK_WORKFLOW):
+        task_workflow=TASK_WORKFLOW, max_writes=None):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
@@ -538,7 +538,22 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         # failed admission must not abandon the remaining free slots, so record
         # it visibly and keep filling the queue.
         failures, admitted = [], 0
+        remaining = None if max_writes is None else max(int(max_writes), 0)
         for number in decision["selected"]:
+            # One admission writes a claim comment and a dispatch, plus the
+            # marker label when the issue does not carry it yet. A shared write
+            # budget (the recovery pass) must bound admissions too, so a
+            # selected issue that cannot fit is reported, never half-admitted.
+            cost = 2 + (0 if by_number[number].get("ai_label") else 1)
+            if remaining is not None and cost > remaining:
+                decision.setdefault("budget_skipped", []).append(
+                    {"number": number, "reason": "write-budget-exhausted",
+                     "writes_required": cost, "writes_remaining": remaining})
+                continue
+            if remaining is not None:
+                # Spend the budget before the writes: a failed or ambiguous
+                # admission may still have written, so it is never refunded.
+                remaining -= cost
             try:
                 admit(by_number[number], repository, now, run_id, run_url,
                       ttl_minutes, runner, delivery_ref, owner, task_workflow)

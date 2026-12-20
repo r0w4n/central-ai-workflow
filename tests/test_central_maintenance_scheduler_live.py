@@ -837,6 +837,38 @@ class ConsumerBacklogAdmission(unittest.TestCase):
              for args in dispatched],
             ["issue_number=3", "issue_number=2"])
 
+    def test_write_budget_bounds_admission_and_reports_the_skipped_issue(self):
+        # Each admission writes a claim comment and a dispatch, plus the marker
+        # label when absent: three writes here. A budget of five admits one and
+        # stops instead of overspending on the second.
+        runner = FakeRunner([node(1, "[P0] first", labels=()),
+                             node(2, "[P1] second", labels=())])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=5,
+            max_concurrent_source="argument", run_id=99, run_url=RUN_URL,
+            runner=runner, max_writes=5)
+        self.assertTrue(result["ok"], result)
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(
+            [next(value for value in args if value.startswith("issue_number="))
+             for args in dispatched], ["issue_number=1"])
+        self.assertEqual(result["budget_skipped"],
+                         [{"number": 2, "reason": "write-budget-exhausted",
+                           "writes_required": 3, "writes_remaining": 2}])
+
+    def test_write_budget_admits_every_slot_it_can_afford(self):
+        # An issue already carrying the marker costs two writes, so a budget of
+        # four still fills both free slots.
+        runner = FakeRunner([node(1, "[P0] first"), node(2, "[P1] second")])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=5,
+            max_concurrent_source="argument", run_id=99, run_url=RUN_URL,
+            runner=runner, max_writes=4)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["budget_skipped"], [])
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatched), 2)
+
     def test_unreadable_cap_fails_visibly_without_admitting(self):
         runner = FakeRunner([node(1, "[P0] owner", labels=())])
 
