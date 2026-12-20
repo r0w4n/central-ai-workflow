@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -674,6 +675,12 @@ class ReconcilerWiringTests(unittest.TestCase):
         discover = job_block(self.reusable, "discover_auto_merge")
         self.assertIn("if: inputs.reconcile_reviews", discover)
         self.assertNotIn("native_auto_merge", discover)
+        # Workflow-level discovery is event-scoped like the script paths: the
+        # trusted script resolves the trigger's pull requests, and no inline
+        # open-PR listing can fan out the arming matrix again.
+        self.assertIn("auto_merge.py discover", discover)
+        self.assertIn("job.workflow_sha", discover)
+        self.assertNotIn("gh pr list", discover)
 
     def test_no_workflow_example_or_doc_declares_the_removed_switch(self):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"),
@@ -709,6 +716,58 @@ class ReconcilerWiringTests(unittest.TestCase):
             for name in names:
                 with self.subTest(path=path.name, name=name):
                     self.assertNotIn(name, text)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.output = Path(self.tmp.name) / "output"
+        self.event = Path(self.tmp.name) / "event.json"
+        env = patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output),
+                                     "GITHUB_REPOSITORY": "owner/example",
+                                     "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def rows(self):
+        return [{**PR, "number": number,
+                 "head": {**PR["head"], "sha": f"{number:040d}", "ref": f"ai/issue-{issue}"}}
+                for number, issue in ((42, 3), (43, 4), (44, 5))]
+
+    def discover(self, name, event):
+        self.event.write_text(json.dumps(event))
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": name,
+                                     "GITHUB_EVENT_PATH": str(self.event)}), \
+                patch.object(auto_merge.review, "pages", return_value=[self.rows()]):
+            auto_merge.discover()
+        value = json.loads(self.output.read_text().split("prs=", 1)[1].strip())
+        self.output.unlink()
+        return value
+
+    def test_event_discovery_targets_only_the_changed_pr(self):
+        # One completion re-arms one PR, not every open AI PR.
+        self.assertEqual(self.discover(
+            "workflow_run", {"workflow_run": {"head_sha": f"{43:040d}"}}), [43])
+        self.assertEqual(self.discover(
+            "pull_request_target", {"pull_request": {"number": 44}}), [44])
+        # A readable event that names nothing is a no-op, never a rescan.
+        self.assertEqual(self.discover(
+            "workflow_run", {"workflow_run": {"head_sha": "f" * 40}}), [])
+
+    def test_scheduled_discovery_is_the_bounded_full_scan(self):
+        self.assertEqual(self.discover("schedule", {}), [42, 43, 44])
+
+    def test_foreign_or_non_ai_pull_requests_are_not_targets(self):
+        rows = self.rows() + [
+            {**PR, "number": 45, "head": {**PR["head"], "ref": "feature"}},
+            {**PR, "number": 46, "user": {"login": "someone", "type": "User"}},
+        ]
+        with patch.object(auto_merge.review, "pages", return_value=[rows]):
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+                auto_merge.discover()
+        self.assertEqual(json.loads(self.output.read_text().split("prs=", 1)[1].strip()),
+                         [42, 43, 44])
 
 
 class AppApiDiagnosticsTests(unittest.TestCase):

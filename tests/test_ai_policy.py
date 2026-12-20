@@ -364,6 +364,15 @@ class PublicationTests(Base):
         self.assertEqual(self.targets(
             rows, "workflow_run", {"workflow_run": {"head_sha": "0" * 40}}), [])
 
+    def test_workflow_run_title_resolves_a_default_branch_dispatch(self):
+        # central-ai-review is dispatched from the default branch, so its run
+        # head is not an open PR head; its run-name names the reviewed PR.
+        rows = [PR, {**PR, "number": 43, "head": {**PR["head"], "sha": "9" * 40}}]
+        self.assertEqual([item["pr"] for item in self.targets(
+            rows, "workflow_run",
+            {"workflow_run": {"head_sha": "0" * 40,
+                              "display_title": "Central AI review PR #43"}})], [43])
+
     def test_a_targeted_dispatch_publication_scopes_to_its_pull_request(self):
         rows = [PR, {**PR, "number": 43}]
         self.assertEqual([item["pr"] for item in self.targets(

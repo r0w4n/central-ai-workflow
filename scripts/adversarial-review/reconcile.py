@@ -12,6 +12,7 @@ import review
 import recovery_policy as policy
 from recovery_policy import eligible, checkpoint_recovered, decide, handoff_run_ids, trusted, first, REMEDIATION
 from recovery_policy import GRACE_SECONDS
+import event_scope
 
 # A short observation window absorbs CI visibility delays. Completion events
 # and the consumer's scheduled fallback resume durable reservations after it.
@@ -104,7 +105,11 @@ def stale_status_run_ids(p, comments, now):
 def discover_status():
     endpoint = review.repo()
     base = os.environ["APPROVED_BASE"]
+    scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
+                                  event_scope.load_event())
     prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = event_scope.filter_pulls(prs, scope)
+    print(f"Status discovery: {scope.describe()}; {len(prs)} pull request(s)")
     candidates = []
     for p in prs:
         if not eligible(p, os.environ["GITHUB_REPOSITORY"], base, os.environ["AUTOMATION_PR_AUTHOR"]):
@@ -227,8 +232,13 @@ def scan(wait_for_checks=False, cache=None):
                 for page in review.pages(f"{endpoint}/actions/workflows/{router}/runs?status={status}&per_page=100")
                 for r in page["workflow_runs"]]
     # Trigger payloads are wake-up signals only. Never trust a CI artifact,
-    # branch checkout, PR number, or result supplied by the preceding workflow.
+    # branch checkout, PR number, or result supplied by the preceding workflow;
+    # the event only narrows which live pull requests this run revalidates.
+    scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
+                                  event_scope.load_event())
     prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = event_scope.filter_pulls(prs, scope)
+    print(f"Reconciliation scan: {scope.describe()}; {len(prs)} pull request(s)")
     pending = False
     runs = active_runs() if any(eligible(p, repository, base, author) for p in prs) else []
     for candidate in prs:
@@ -422,5 +432,8 @@ def watch():
 
 if __name__ == "__main__":
     command = __import__("sys").argv[1] if len(__import__("sys").argv) > 1 else "watch"
-    {"watch": watch, "discover-status": discover_status,
-     "reconcile-status": reconcile_status_one}[command]()
+    try:
+        {"watch": watch, "discover-status": discover_status,
+         "reconcile-status": reconcile_status_one}[command]()
+    finally:
+        review.budget_report(query=True)
