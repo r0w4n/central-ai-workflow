@@ -1403,6 +1403,19 @@ class SweepIntegration(unittest.TestCase):
         self.assertEqual(watchdog.driver_budget([], 3), (3, set()))
         self.assertEqual(watchdog.driver_budget(recovery * 3, 3)[0], 0)
 
+    def test_failed_pre_dispatch_action_does_not_suppress_driver_recovery(self):
+        failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
+                   "repository": REPO, "number": 446,
+                   "result": "failed: ValueError: Recovery target is outside this repository"}]
+        # The failed action spends its write but did not act on the PR, so the
+        # driver must still be allowed to recover it.
+        self.assertEqual(watchdog.driver_budget(failed, 3), (2, set()))
+        acted = [{**failed[0], "result": "dispatched-verified:1"}]
+        self.assertEqual(watchdog.driver_budget(acted, 3), (2, {(REPO, 446)}))
+        # An ambiguous dispatch may have started a worker: never duplicate it.
+        uncertain = [{**failed[0], "result": "uncertain: subprocess timed out"}]
+        self.assertEqual(watchdog.driver_budget(uncertain, 3), (2, {(REPO, 446)}))
+
     def test_a_dispatch_episode_costs_the_comment_and_the_dispatch(self):
         pull, rows, _ = rudiment_352(clarification=True)
         observation = self.observation({**pull, "comments": rows})
