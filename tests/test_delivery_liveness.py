@@ -688,6 +688,35 @@ class Aggregation(unittest.TestCase):
 
 
 class RecoveryHardening(unittest.TestCase):
+    def test_ambiguous_dispatch_failure_is_recorded_as_uncertain(self):
+        report = liveness.audit(observation(prs=[eligible_pr()]))
+        plan = [row for row in watchdog.recovery_plan(report)
+                if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
+        self.assertTrue(plan)
+
+        def dispatch(row):
+            raise watchdog.review.subprocess.SubprocessError("timed out")
+
+        done = watchdog.execute_recovery([plan[0]], lambda row: [],
+                                         lambda row, body: None, dispatch)
+        self.assertTrue(done[0]["result"].startswith("uncertain:"))
+
+    def test_only_actionable_failures_make_the_conclusion_non_green(self):
+        report = {
+            "recovery_result": [
+                {"number": 1, "result": "failed: ValueError"},
+                {"number": 2, "result": "uncertain: timeout"},
+                {"number": 3, "result": "dispatched-unverified"},
+                {"number": 4, "result": "scheduler-owned"},
+                {"number": 5, "result": "deduplicated-durable"}],
+            "driver_result": [
+                {"number": 6, "reason": "dispatch-exhausted"},
+                {"number": 7, "reason": "dispatch-ambiguous"},
+                {"number": 8, "reason": "deduplicated-active"},
+                {"number": 9, "reason": "waiting", "skip": "waiting"}]}
+        self.assertEqual([n for n, _ in watchdog.recovery_failures(report)],
+                         [1, 2, 6, 7])
+
     def test_failed_recovery_is_not_reported_as_success(self):
         failed = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
                    "repository": REPO, "number": 446,

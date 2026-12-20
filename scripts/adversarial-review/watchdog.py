@@ -586,16 +586,25 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
                  else "escalated")
         dispatchable = row["action"] in RECOVERY_DISPATCH_ACTIONS
         intended = None if dispatchable else state
+        dispatched = False
         try:
             if existing_outcome(read_comments(row), row["obligation"], intended):
                 continue
             if dispatchable and dispatch is not None:
+                dispatched = True
                 outcome = dispatch(row)
             else:
                 write(row, outcome_body(row, state))
                 outcome = f"wrote-{state}"
-        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+        except ValueError as exc:
+            # A definite rejection: the request was not accepted.
             outcome = "failed: " + review.diagnostic(exc)
+        except (OSError, review.subprocess.SubprocessError) as exc:
+            # Only an attempted dispatch can have reached GitHub. A transport
+            # failure after the POST is ambiguous, so it must keep suppressing
+            # a second driver transition for the same pull request.
+            outcome = ("uncertain: " if dispatched else "failed: ") \
+                + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
                      "result": outcome})
@@ -967,9 +976,11 @@ def driver_budget(recovery_result, max_writes):
     """Remaining driver actions and targets the liveness recovery acted on.
 
     One pass has one write budget: a pull request that already received a
-    liveness action must not also receive a driver transition. A failed
-    pre-dispatch action did not act on the pull request, so it must not
-    suppress the driver's fallback recovery; it still spends its write.
+    liveness action must not also receive a driver transition. A definitely
+    failed pre-dispatch action did not act on the pull request, so it must not
+    suppress the driver's fallback recovery; it still spends its write. An
+    ambiguous dispatch (``uncertain:``) may have started a worker and keeps
+    suppressing the driver.
     """
     rows = [row for row in recovery_result or ()
             if row.get("result") != "scheduler-owned"]
@@ -985,12 +996,14 @@ def recovery_failures(report):
     A green workflow conclusion must not conceal these: ``main`` exits non-zero
     after the evidence is written, so the pass is visibly incomplete instead of
     reporting success. An ambiguous dispatch stays a distinct recorded state
-    and is included because it needs reconciliation, never a blind replay.
+    and is included because it needs reconciliation, never a blind replay. A
+    definite rejection with retry budget remaining is recorded in the episode
+    ledger and retried by the next sweep, so it is not a final failure here.
     """
     failures = []
     for row in report.get("recovery_result") or ():
         result = str(row.get("result") or "")
-        if result.startswith("failed:"):
+        if result.startswith(("failed:", "uncertain:")):
             failures.append((row.get("number"), result))
     for row in report.get("driver_result") or ():
         reason = str(row.get("reason") or "")
