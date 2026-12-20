@@ -22,6 +22,7 @@ if str(_CENTRAL_MAINTENANCE) not in sys.path:
 
 import admission  # noqa: E402
 import assessments  # noqa: E402
+import heartbeat_recovery  # noqa: E402
 import liveness  # noqa: E402
 import recovery_driver  # noqa: E402
 import review  # noqa: E402
@@ -838,7 +839,27 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None)
         plan = [row for row in plan if row["kind"] != "issue"]
     else:
         deferred = []
-    return execute_recovery(plan, read_comments, write, dispatch, max_actions) + deferred
+    # A dead consumer scheduler is recovered before ordinary obligations: no
+    # other dispatch can make progress while the loop that wakes them is gone.
+    # This reuses the heartbeat evidence in the report and the registered
+    # watchdog/reconciler workflow names, so there is no opt-in switch and no
+    # parallel controller. It only runs when a heartbeat is actually missed.
+    heartbeat_result = []
+    if any((beat or {}).get("state") == "missed"
+           for beat in (report.get("heartbeat") or {}).values()):
+        heartbeat_result = heartbeat_recovery.recover(
+            report, repository, review.api, review.pages, review.gh,
+            base=os.environ.get("APPROVED_BASE", "main"),
+            workflows=heartbeat_recovery.target_workflows(),
+            max_writes=max_actions)
+    # One pass has one write budget: heartbeat recovery runs first, so only
+    # what it left is available to the obligation recovery below.
+    heartbeat_writes = sum(int(row.get("writes") or 0)
+                           for row in heartbeat_result)
+    return (heartbeat_result
+            + execute_recovery(plan, read_comments, write, dispatch,
+                               max(max_actions - heartbeat_writes, 0))
+            + deferred)
 
 
 DRIVER_MAX_ACTIONS = 3
@@ -1012,7 +1033,11 @@ def driver_budget(recovery_result, max_writes):
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None
              and not str(row.get("result") or "").startswith("failed:")}
-    return max(int(max_writes) - len(rows), 0), acted
+    # A row reports its actual GitHub writes when it knows them (heartbeat
+    # recovery); an ordinary obligation row is one write. A definitely failed
+    # pre-dispatch action still spends its write but is not in ``acted``.
+    spent = sum(int(row.get("writes", 1)) for row in rows)
+    return max(int(max_writes) - spent, 0), acted
 
 
 def recovery_failures(report):
@@ -1238,6 +1263,10 @@ def main(argv=None):
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     if args.markdown:
         markdown = liveness.render_markdown(report)
+        heartbeat_rows = [row for row in report.get("recovery_result") or []
+                          if isinstance(row, dict) and "component" in row]
+        if heartbeat_rows:
+            markdown += heartbeat_recovery.render_markdown(heartbeat_rows)
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
