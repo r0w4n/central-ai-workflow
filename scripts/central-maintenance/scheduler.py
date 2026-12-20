@@ -252,11 +252,11 @@ def concurrent_limit(repository, runner=gh, environ=None):
     return limit, source
 
 
-def task_runs(repository, runner):
+def task_runs(repository, runner, task_workflow=TASK_WORKFLOW):
     """One bounded Actions read; unknown coverage cannot prove a dead claim."""
     try:
         page = gh_json(["api", f"repos/{repository}/actions/workflows/"
-                        f"{TASK_WORKFLOW}/runs?event=workflow_dispatch&per_page=100"],
+                        f"{task_workflow}/runs?event=workflow_dispatch&per_page=100"],
                        runner=runner)
         return page["workflow_runs"], page["total_count"]
     except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError,
@@ -357,9 +357,12 @@ def linked_evidence(repository, number, texts, runner):
 
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
-            max_concurrent_source="default", owner=OWNER, apply=False):
+            max_concurrent_source="default", owner=OWNER, apply=False,
+            task_workflow=TASK_WORKFLOW):
     nodes = issue_nodes(repository, runner)
-    run_index = task_runs(repository, runner)
+    # Read the task runs of the workflow this scheduler actually dispatches:
+    # a consumer's caller is not Central's own ``central-ai-task.yml``.
+    run_index = task_runs(repository, runner, task_workflow)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
     pull_requests = {entry["headRefName"]: entry for entry in
@@ -524,7 +527,8 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
         raise ValueError("Invalid task workflow")
     backlog = collect(repository, now, runner, max_concurrent_admissions,
-                      max_concurrent_source, owner, apply=apply)
+                      max_concurrent_source, owner, apply=apply,
+                      task_workflow=task_workflow)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}

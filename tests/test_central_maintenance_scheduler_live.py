@@ -75,6 +75,7 @@ class FakeRunner:
         self.label_applied = False
         self.label_posts = []
         self.calls = []
+        self.task_run_workflows = []
 
     def __call__(self, args, input_text=None):
         self.calls.append((list(args), input_text))
@@ -89,7 +90,10 @@ class FakeRunner:
             match = re.search(r"/issues/(\d+)/comments", path)
             assert match, path
             return json.dumps([self.comments.get(int(match[1]), [])])
-        if args[0] == "api" and "/actions/workflows/central-ai-task.yml/runs?" in args[-1]:
+        task_runs = (re.search(r"/actions/workflows/([^/]+)/runs\?", args[-1])
+                     if args[0] == "api" else None)
+        if task_runs:
+            self.task_run_workflows.append(task_runs[1])
             return json.dumps({"workflow_runs": self.task_runs, "total_count": self.run_total})
         if args[:2] == ["pr", "list"]:
             return json.dumps(self.prs)
@@ -788,6 +792,25 @@ class ConsumerBacklogAdmission(unittest.TestCase):
                       runner=runner, task_workflow="opencode-ai-task.yml")
         dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
         self.assertEqual(dispatch[2], "opencode-ai-task.yml")
+
+    def test_consumer_run_index_reads_the_effective_task_workflow(self):
+        # A still-running consumer dispatch must retain its expired admission
+        # claim. The run index has to come from the caller the scheduler
+        # actually dispatches, not from Central's own central-ai-task.yml.
+        issue = node(1, "[P1] consumer work")
+        claim = claim_comment(issue, created=NOW - timedelta(hours=3))
+        task = {"id": 7001, "display_title": "AI task issue #1 claim 901",
+                "status": "in_progress", "created_at": "2026-12-14T09:01:00Z",
+                "updated_at": "2026-12-14T09:02:00Z"}
+        runner = FakeRunner([issue], comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner,
+                                 max_concurrent_admissions=2,
+                                 task_workflow="opencode-ai-task.yml")
+        self.assertEqual(runner.task_run_workflows, ["opencode-ai-task.yml"])
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
 
     def test_a_freed_slot_is_backfilled_and_all_free_slots_fill_in_order(self):
         # Issue #1 already occupies one slot through its open pull request, so
