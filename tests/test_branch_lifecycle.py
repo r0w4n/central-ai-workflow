@@ -28,8 +28,10 @@ ENV = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
        "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "PR_NUMBER": "42",
        # Discovery reads the event that woke the workflow. These tests
        # simulate their own pull requests, so they must not inherit the
-       # runner's real event and scope away from the fixtures.
-       "GITHUB_EVENT_NAME": "schedule", "GITHUB_EVENT_PATH": ""}
+       # runner's real event and scope away from the fixtures. A manual
+       # dispatch is a full, non-continuous scan: exactly the fixture rows are
+       # considered and draft/continuous-update deferrals stay opt-in per test.
+       "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": ""}
 
 
 class Lifecycle(unittest.TestCase):
