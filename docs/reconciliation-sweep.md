@@ -130,7 +130,8 @@ owner or a validation run:
 4. Verify the `recover` job routed the obligation to its mechanism and the
    later obligation view shows a durable outcome or a new worker run, not the
    same silent state.
-5. Record run ids, exact head/base and before/after state in
+5. Record run ids, exact head/base and before/after state on the drill issue.
+   When this is #341 validation, also record them in
    [delivery-liveness-validation.md](delivery-liveness-validation.md).
 
 Status: **hosted evidence pending**. The deterministic lost-event recovery is

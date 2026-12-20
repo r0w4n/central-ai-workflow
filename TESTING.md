@@ -267,8 +267,9 @@ context tests reject assumptions about consumer-specific report artifacts.
 `test_lifecycle_invariants.py` drives the real obligation projection and the
 bounded recovery boundary with generated delivery interleavings, duplicate and
 lost events, virtual time and uncertain writes. [docs/lifecycle-invariants.md](docs/lifecycle-invariants.md)
-maps each safety and conditional-liveness invariant to production functions,
-regression tests and hosted scenario IDs, and records the remaining gaps.
+maps each safety and conditional-liveness invariant to production functions and
+deterministic regression tests, and records the remaining gaps. Hosted drills
+are on demand and are not mapped there.
 
 `test_review_event_recovery.py` exercises the real discovery/observation loop
 with fault-injected GitHub responses and a simulated clock, including lost POST

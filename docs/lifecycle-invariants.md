@@ -187,10 +187,10 @@ regressions remain the local evidence mapped below.
 | dependency | `Dependencies.test_linked_pr_keeps_issue_in_flight_and_lost_dependency_is_visible` |
 | defective candidate | `DefectiveCentralCandidate.test_defective_candidate_run_escalates_instead_of_staying_in_flight` |
 
-The #341 hosted validation scope (retained cancellation and recovery work,
-deferred sync obligations) and its prerequisite status are owned by #341 and
-recorded in [delivery-liveness-validation.md](delivery-liveness-validation.md).
-No hosted result is claimed here.
+The #341 hosted validation scope, deferrals and prerequisites are tracked on
+#341 and the owning follow-ups. Its hosted validation record is
+[delivery-liveness-validation.md](delivery-liveness-validation.md). No hosted
+result is claimed here.
 
 ## Historical failure map
 
