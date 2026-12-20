@@ -22,7 +22,7 @@ state for the same AI pull requests and issues.
 | `central-ai-reconciliation.yml` | hourly `:07` | `command`, `pr`, `ci`, `arm` rows | Route reviews, publish statuses, retry handover, arm native auto-merge, close episodes | `workflow_run` (consumer CI, task), `push` main, `workflow_call` | Same PRs as sync and the audit |
 | `central-ai-liveness.yml` | `*/30` | All six obligation kinds plus heartbeat | Read-only audit and artifact | `push` main, `workflow_run` (task, review) | Scans everything |
 | `central-ai-liveness-observer.yml` | hourly `:43` | Heartbeat only (watchdog, reconciler) | Open or update one alert issue | none (schedule and dispatch) | Watches the two callers above |
-| `central-ai-liveness-recovery.yml` | hourly `:47` | All six obligation kinds | Bounded writes: durable outcomes, escalations, dispatch `implement`/`reconcile` | `workflow_run` (liveness) | Acts on what the audit sees |
+| `central-ai-liveness-recovery.yml` | hourly `:47` | All six obligation kinds | Bounded writes: durable outcomes, escalations, dispatch `implement` (pull request transitions are owned by the recovery driver and the sweep) | `workflow_run` (liveness) | Acts on what the audit sees |
 
 Observed overlaps:
 

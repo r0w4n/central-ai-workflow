@@ -103,7 +103,7 @@ outcome evidence in trusted comments.
 | ID | Invariant | Production function | Regression |
 | --- | --- | --- | --- |
 | L1 | Every admitted obligation eventually reaches `completed`, `held`, or an explicit `escalated` state (or is acknowledged in flight) within bounded thresholds. | `audit`, `summary`, thresholds | harness `test_reconstructed_228_livelock_escalates` |
-| L2 | Bounded recovery makes every actionable obligation explicit: a durable outcome, a dispatch, or a non-actionable projection. | `recovery_plan`, `execute_recovery` | harness `test_recovery_is_bounded_idempotent_and_explicit` |
+| L2 | Bounded recovery makes every actionable obligation explicit: a durable outcome, a dispatch, or a non-actionable projection. | `recovery_plan`, `driver_plan`, `execute_recovery` | harness `test_recovery_is_bounded_idempotent_and_explicit` |
 | L3 | Lost events converge once the transport redelivers them; duplicate delivery is a no-op. | `discover` (pure projection) | harness `test_lost_events_converge_under_eventual_redelivery`, `test_duplicate_delivery_changes_nothing`, `test_converged_projection_is_order_independent` |
 | L4 | Recovery survives crash/restart and uncertain writes without duplicating side effects. | `existing_outcome`, `execute_recovery`, `recover_live` | harness `test_uncertain_write_is_retried_without_duplication`, `test_restart_after_uncertain_dispatch_does_not_repost` |
 

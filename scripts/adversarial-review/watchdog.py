@@ -315,6 +315,11 @@ DISPATCH_VERIFY_DELAY_SECONDS = 5
 DISPATCH_MAX_ATTEMPTS = 3
 DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
+# Liveness recovery dispatches only obligations whose mechanism request it can
+# fully specify. Implementation continuations carry the admission claim and the
+# complete task payload; every other PR transition belongs to the driver or the
+# sweep's reconcile handlers.
+LIVENESS_DISPATCH_KINDS = frozenset(("implementation", "issue"))
 
 
 class DispatchUncertain(RuntimeError):
@@ -617,7 +622,7 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
             # Everything before the POST is a definite failure: no worker was
             # requested, so the driver may still recover this pull request.
-            outcome = "failed: " + review.diagnostic(exc)
+            outcome = "failed: " + failure_detail(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
                      "result": outcome})
@@ -779,8 +784,11 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None,
     def write(row, body):
         if row["repository"] != repository or type(row["number"]) is not int or row["number"] <= 0:
             raise ValueError("Recovery target is outside this repository")
-        review.gh(f"repos/{row['repository']}/issues/{row['number']}/comments",
-                  "-X", "POST", "-f", "body=" + body)
+        try:
+            review.gh(f"repos/{row['repository']}/issues/{row['number']}/comments",
+                      "-X", "POST", "-f", "body=" + body)
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            raise operation_failure(f"Write comment on #{row['number']}", exc) from exc
 
     dispatch = None
     if dispatch_workflow:
@@ -1018,11 +1026,6 @@ def driver_inputs(request):
 # cannot name them in a dispatch, so it reports them without consuming an
 # episode: a later pass re-evaluates instead of losing the transition.
 SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
-# Liveness recovery dispatches only obligations whose mechanism request it can
-# fully specify. Implementation continuations carry the admission claim and the
-# complete task payload; every other PR transition belongs to the driver or the
-# sweep's reconcile handlers.
-LIVENESS_DISPATCH_KINDS = frozenset(("implementation", "issue"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
@@ -1116,7 +1119,10 @@ def driver_dispatch(request, routes, repository, base):
     inputs = driver_inputs(request)
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
-    review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    try:
+        review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
     return {"workflow": workflow, "inputs": inputs}
 
 
@@ -1170,6 +1176,35 @@ def recovery_failures(report):
     return failures
 
 
+def failure_detail(exc):
+    """Bounded, actionable failure text for a recovery row.
+
+    ``diagnostic`` deliberately reduces an API failure to a category. The last
+    stderr line of a failed gh call names the HTTP status or validation error,
+    which is what makes the recorded failure correctable; keep it short and
+    never echo a request body. A local validation error keeps its own message.
+    """
+    detail = review.diagnostic(exc)
+    if isinstance(exc, review.subprocess.CalledProcessError):
+        stderr = exc.stderr or b""
+        if isinstance(stderr, str):
+            stderr = stderr.encode()
+        lines = [line.strip() for line in
+                 stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        if lines:
+            detail += " (" + lines[-1][:200] + ")"
+    elif str(exc).strip():
+        text = str(exc).strip().splitlines()[0]
+        if text != detail:
+            detail += " (" + text[:200] + ")"
+    return detail
+
+
+def operation_failure(label, exc):
+    """A ValueError naming the operation that failed, for the recovery row."""
+    return ValueError(f"{label} failed: {failure_detail(exc)}")
+
+
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                exclude=frozenset()):
     """Execute the driver inside this recovery pass.
@@ -1191,8 +1226,12 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
 
     def read_comments(number):
         if number not in cache:
-            cache[number] = [c for page in review.pages(
-                f"repos/{repository}/issues/{number}/comments?per_page=100") for c in page]
+            try:
+                cache[number] = [c for page in review.pages(
+                    f"repos/{repository}/issues/{number}/comments?per_page=100") for c in page]
+            except (ValueError, KeyError, TypeError, OSError,
+                    review.subprocess.SubprocessError) as exc:
+                raise operation_failure(f"Read comments on #{number}", exc) from exc
         return cache[number]
 
     for item in plan:
@@ -1222,8 +1261,11 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
             # Count before the call: a failed or ambiguous POST may still have
             # written, so it is never treated as free.
             writes += 1
-            review.gh(f"repos/{repository}/issues/{number}/comments",
-                      "-X", "POST", "-f", "body=" + body)
+            try:
+                review.gh(f"repos/{repository}/issues/{number}/comments",
+                          "-X", "POST", "-f", "body=" + body)
+            except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+                raise operation_failure(f"Write comment on #{number}", exc) from exc
 
         def dispatch(request, number=number):
             nonlocal writes
@@ -1236,7 +1278,7 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 lambda number=number: read_comments(number), write, dispatch)
         except (ValueError, KeyError, TypeError, OSError,
                 review.subprocess.SubprocessError) as exc:
-            result = {"dispatched": False, "reason": "failed: " + review.diagnostic(exc)}
+            result = {"dispatched": False, "reason": "failed: " + failure_detail(exc)}
         results.append({"number": number, "class": item["class"],
                         "reason": item["reason"], **result, "writes": writes})
     return results

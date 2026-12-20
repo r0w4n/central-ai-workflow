@@ -214,6 +214,10 @@ or unvalidated lifecycle transition.
 Public-repository callers must not rely on `pull_request_target` under
 GitHub's default event policy. Policy publication uses trusted event wakeups
 and reconciliation, without an opt-in or candidate-code `pull_request`.
+A privileged caller must run default-branch code only: never trigger it from
+`pull_request_review` (GitHub executes that event from the pull request
+revision), and bind `workflow_dispatch` to the default branch because a manual
+dispatch runs the revision the dispatcher selects.
 Keep policy callers thin; privileged publication may only execute trusted
 immutable automation, never PR checkout, fork code, untrusted run artifacts
 or writable caches.

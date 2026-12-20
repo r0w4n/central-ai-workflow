@@ -12,6 +12,7 @@
 
 # Self-hosted callers and the reusable delivery stack that wires authority.
 /.github/workflows/central-ai-*.yml @r0w4n
+/.github/workflows/ai-policy.yml @r0w4n
 /.github/workflows/opencode-ai-task.yml @r0w4n
 /.github/workflows/project-intelligence.yml @r0w4n
 /.github/workflows/adversarial-review.yml @r0w4n
@@ -33,6 +34,8 @@
 /scripts/opencode-ai-task/publish-pr.sh @r0w4n
 /scripts/opencode-ai-task/lib.sh @r0w4n
 /scripts/adversarial-review/merge.py @r0w4n
+/scripts/adversarial-review/auto_merge.py @r0w4n
+/scripts/adversarial-review/policy_status.py @r0w4n
 /scripts/adversarial-review/handover.py @r0w4n
 /scripts/adversarial-review/issue_contract.py @r0w4n
 /scripts/adversarial-review/recovery_policy.py @r0w4n
