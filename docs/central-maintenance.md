@@ -350,11 +350,13 @@ the limit from `--max-concurrent-admissions`, then the
 `CENTRAL_MAX_CONCURRENT_ADMISSIONS` environment variable, then the repository
 variable of the same name read through the GitHub API, and finally the default.
 The decision output records `max_concurrent_source` (`argument`, `environment`,
-`repository-variable` or `default`), so a dry run shows whether an owner-set
-repository variable was effective or whether the finite default applied. Only a
-confirmed 404 is reported as `default` (genuinely unset); a permission or
-transport failure fails the run visibly instead of silently applying the
-default WIP limit of one.
+`repository-variable`, `repository-variable-unreadable` or `default`), so a dry
+run shows whether an owner-set repository variable was effective or whether the
+finite default applied. A confirmed 404 is reported as `default` (genuinely
+unset); a permission or transport failure is reported as
+`repository-variable-unreadable`. In both cases the finite default of one
+applies and the source is recorded, so admission never fails because of the
+variable and the cap is never silently assumed.
 There is no daily admission cap, so as soon as an item merges, closes or
 otherwise leaves the active lifecycle, the next admission may proceed the same
 day.
