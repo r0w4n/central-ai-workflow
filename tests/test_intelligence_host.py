@@ -153,7 +153,8 @@ class Fixture:
 
     def assess(self, item, value):
         directory = (self.root / "assessments" /
-                     f"intelligence-assessment-{item['project']}-{item['event_key']}")
+                     f"intelligence-assessment-{item['project']}-{item['event_key']}" /
+                     f"{item['project']}-{item['event_key']}")
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "assessment.json").write_text(
             json.dumps(value), encoding="utf-8")
@@ -268,7 +269,8 @@ class PrepareContract(unittest.TestCase):
                              {"alpha", "beta"})
             for item in result["items"]:
                 directory = (root / "assessments" /
-                             f"intelligence-assessment-{item['project']}-{item['event_key']}")
+                             f"intelligence-assessment-{item['project']}-{item['event_key']}" /
+                             f"{item['project']}-{item['event_key']}")
                 directory.mkdir(parents=True)
                 (directory / "assessment.json").write_text(json.dumps({
                     "schema": 1, "project": item["project"],
@@ -316,6 +318,25 @@ class PrepareContract(unittest.TestCase):
 
 
 class PublishContract(unittest.TestCase):
+    def test_assessment_path_accepts_both_download_layouts(self):
+        key = "a" * 64
+        for relative in (f"intelligence-assessment-alpha-{key}/alpha-{key}",
+                         f"alpha-{key}"):
+            with tempfile.TemporaryDirectory() as root:
+                directory = Path(root) / relative
+                directory.mkdir(parents=True)
+                path = directory / "assessment.json"
+                path.write_text("{}", encoding="utf-8")
+                self.assertEqual(
+                    host.assessment_path(root, "alpha", key), path)
+        with tempfile.TemporaryDirectory() as root:
+            for index in (1, 2):
+                directory = Path(root) / str(index) / f"alpha-{key}"
+                directory.mkdir(parents=True)
+                (directory / "assessment.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                host.assessment_path(root, "alpha", key)
+
     def test_accepted_proposal_creates_one_backlog_issue_without_ai_task(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = Fixture(root)
