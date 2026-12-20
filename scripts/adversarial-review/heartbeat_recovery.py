@@ -48,6 +48,8 @@ AUTHORITY = re.compile(r"403|401|forbidden|permission|not accessible|"
 # defaults it to a report-only run), so recovery requests an applying run.
 RECOVERY_INPUTS = {"dry_run": "false"}
 WRITE_ERRORS = (ValueError, OSError, review.subprocess.SubprocessError)
+READ_ERRORS = (ValueError, KeyError, TypeError, OSError,
+               review.subprocess.SubprocessError)
 
 
 class _BudgetExhausted(Exception):
@@ -213,10 +215,24 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
     del api  # heartbeat evidence and run lists are paginated reads
     now = now or datetime.now(timezone.utc)
     heartbeat = report.get("heartbeat") or {}
-    alert = find_alert(pages, repository)
-    number = alert.get("number") if isinstance(alert, dict) else None
-    comments = ([c for c in alert_comments(pages, repository, number)
-                 if liveness.trusted(c, repository, number)] if number else [])
+    # Alert discovery and comment reads are ordinary GitHub reads. A transient
+    # or rate-limited failure must not raise out of the recovery pass and lose
+    # every later action: without the durable records no dispatch is safe, so
+    # report the unreadable alert per component and let the pass continue.
+    try:
+        alert = find_alert(pages, repository)
+        number = alert.get("number") if isinstance(alert, dict) else None
+        comments = ([c for c in alert_comments(pages, repository, number)
+                     if liveness.trusted(c, repository, number)] if number else [])
+    except READ_ERRORS as exc:
+        detail = review.diagnostic(exc)
+        return [{"component": component,
+                 "workflow": (workflows or {}).get(component) or "",
+                 "heartbeat": ((heartbeat or {}).get(component) or {}).get("state")
+                 or "unknown",
+                 "record": "", "action": "none", "result": "alert-unavailable",
+                 "detail": detail, "writes": 0}
+                for component in COMPONENTS]
     records = parse_records(comments)
     decisions = plan(heartbeat, records, now, workflows, max_attempts, retry_after)
     results = []

@@ -265,6 +265,62 @@ class RecoveryClears(unittest.TestCase):
         self.assertEqual(boundary.dispatches, [])
 
 
+class AlertUnavailable(unittest.TestCase):
+    """An unreadable alert is reported, never raised out of the pass."""
+
+    def test_unreadable_alert_listing_reports_without_dispatching(self):
+        boundary = Boundary()
+
+        def pages(endpoint):
+            boundary.calls.append(("read", endpoint))
+            raise OSError("gh: rate limit exceeded")
+
+        result = heartbeat_recovery.recover(
+            report("missed"), REPO, None, pages, boundary.gh,
+            workflows={"watchdog": WF, "reconciler": WF}, now=NOW)
+        self.assertEqual({row["result"] for row in result},
+                         {"alert-unavailable"})
+        self.assertEqual(boundary.dispatches, [])
+        self.assertEqual(boundary.written(), [])
+
+    def test_unreadable_alert_comments_report_without_dispatching(self):
+        boundary = Boundary(comments=[bot_comment(1, "unrelated")])
+
+        def pages(endpoint):
+            if endpoint.endswith(f"/issues/{ALERT}/comments?per_page=100"):
+                boundary.calls.append(("read", endpoint))
+                raise ValueError("Expecting value: line 1 column 1")
+            return boundary.pages(endpoint)
+
+        result = heartbeat_recovery.recover(
+            report("missed"), REPO, None, pages, boundary.gh,
+            workflows={"watchdog": WF, "reconciler": WF}, now=NOW)
+        self.assertEqual({row["result"] for row in result},
+                         {"alert-unavailable"})
+        self.assertEqual(boundary.dispatches, [])
+        self.assertEqual(boundary.written(), [])
+
+    def test_confirmed_recovery_survives_an_unreadable_alert(self):
+        boundary = Boundary()
+        live = {**report("missed"), "repository": REPO, "now": at(0),
+                "pull_requests": [], "issues": [], "obligations": [],
+                "advisories": [], "unknowns": []}
+
+        def pages(endpoint):
+            raise OSError("gh: rate limit exceeded")
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "APPROVED_BASE": "main",
+                                     "WATCHDOG_WORKFLOW": WF,
+                                     "RECONCILER_WORKFLOW": WF}), \
+             patch.object(watchdog.review, "pages", side_effect=pages), \
+             patch.object(watchdog.review, "gh", side_effect=boundary.gh):
+            result = watchdog.recover_live(live, "", max_actions=3)
+        self.assertTrue(any(row.get("result") == "alert-unavailable"
+                            for row in result))
+        self.assertEqual(boundary.dispatches, [])
+
+
 class RecoveryPassWiring(unittest.TestCase):
     def test_confirmed_recovery_runs_the_heartbeat_handler_on_a_miss(self):
         boundary = Boundary()
