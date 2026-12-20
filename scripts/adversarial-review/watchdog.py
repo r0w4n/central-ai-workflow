@@ -597,6 +597,13 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
     ``read_comments``, ``write`` and ``dispatch`` are injected: the audit path
     has no writer, and a duplicate scan is provably a no-op. The caller owns
     repository scoping and trusted credentials.
+
+    Every executed row reports the GitHub writes it can spend, so the shared
+    pass budget is counted in writes rather than rows. A dispatch posts the
+    durable intent comment and the workflow dispatch, and an implement dispatch
+    also mints one admission claim; a plain outcome is one comment. The full
+    cost is charged even on failure: a failed or ambiguous POST may still have
+    written.
     """
     max_actions = min(max_actions, 10)
     done = []
@@ -606,6 +613,9 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
                  else "escalated")
         dispatchable = row["action"] in RECOVERY_DISPATCH_ACTIONS
+        dispatched = dispatchable and dispatch is not None
+        writes = ((2 + (1 if row.get("requires_admission") else 0))
+                  if dispatched else 1)
         intended = None if dispatchable else state
         try:
             if existing_outcome(read_comments(row), row["obligation"], intended):
@@ -625,7 +635,7 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
             outcome = "failed: " + failure_detail(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
-                     "result": outcome})
+                     "result": outcome, "writes": writes})
     return done
 
 
@@ -1141,8 +1151,9 @@ def driver_budget(recovery_result, max_writes):
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None
              and not str(row.get("result") or "").startswith("failed:")}
-    # A row reports its actual GitHub writes when it knows them (heartbeat
-    # recovery); an ordinary obligation row is one write. A definitely failed
+    # A row reports the GitHub writes it can spend: heartbeat recovery and a
+    # dispatch row (intent comment, dispatch POST, optional admission claim)
+    # know theirs; a plain obligation row is one write. A definitely failed
     # pre-dispatch action still spends its write but is not in ``acted``.
     spent = sum(int(row.get("writes", 1)) for row in rows)
     return max(int(max_writes) - spent, 0), acted

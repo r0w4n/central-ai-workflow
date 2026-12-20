@@ -609,6 +609,32 @@ class Recovery(unittest.TestCase):
         self.assertEqual(execute(), "deduplicated-active")
         self.assertEqual(len(dispatched), 1)
 
+    def test_recovery_dispatch_reports_its_writes_for_the_shared_budget(self):
+        # A dispatch posts the durable intent comment and the dispatch itself;
+        # an implement dispatch also mints one admission claim. The shared pass
+        # budget must count those writes, not one per row.
+        row = plan_row(260, action="implement-existing-recovery",
+                       mechanism="implement")
+        row["requires_admission"] = True
+        done = watchdog.execute_recovery(
+            [row], lambda item: [], lambda item, body: None,
+            lambda item: "dispatched-verified:1")
+        self.assertEqual(done[0]["writes"], 3)
+        self.assertEqual(watchdog.driver_budget(done, 3), (0, {(REPO, 260)}))
+
+        row["requires_admission"] = False
+        done = watchdog.execute_recovery(
+            [row], lambda item: [], lambda item, body: None,
+            lambda item: "dispatched-verified:1")
+        self.assertEqual(done[0]["writes"], 2)
+        self.assertEqual(watchdog.driver_budget(done, 3), (1, {(REPO, 260)}))
+
+        # A plain outcome is the one comment it writes.
+        done = watchdog.execute_recovery(
+            [outcome_row(261)], lambda item: [], lambda item, body: None)
+        self.assertEqual(done[0]["writes"], 1)
+        self.assertEqual(watchdog.driver_budget(done, 3), (2, {(REPO, 261)}))
+
     def test_recover_requires_live_observations_and_confirmation(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "obs.json")
