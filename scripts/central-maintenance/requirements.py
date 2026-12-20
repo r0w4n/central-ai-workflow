@@ -32,11 +32,15 @@ Authority rules
   ``scripts/central-maintenance/requirements.py`` can print criterion identities
   and render a directive, so the owner never computes a digest by hand.
 - Requirement lines in an authenticated owner comment are owner amendments and
-  join the contract. A comment on an explicitly linked issue (``#529`` in owner
-  text, at most three issues) that begins ``Owner requirement <date>:`` is an
-  owner decision for the mechanism it names (a code span or snake_case
-  identifier). It never applies to unrelated requirements, and the linked
-  issue's body is provenance, not authority.
+  join the contract. Checkbox lines always count; other list items count only
+  in an explicitly labelled requirement/acceptance section, so ``Findings:``
+  bullets never become criteria. A comment on an explicitly linked issue
+  (``#529`` in owner text, at most three issues) that begins
+  ``Owner requirement <date>:`` is an owner decision for the mechanism it names
+  (a code span or snake_case identifier). It never applies to unrelated
+  requirements, and the linked issue's body is provenance, not authority. A
+  linked pull request or non-owner issue is context, not a block; an unreadable
+  linked issue blocks that one item instead of aborting the sweep.
 - A decision can ``keep``, ``replace`` or ``withdraw``. It never invents scope:
   a replacement is exactly the owner's text and a withdrawn requirement is
   removed, not silently weakened.
@@ -73,6 +77,15 @@ SOURCE_REF = re.compile(r"^Source:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
 AUTHORISED_BY = re.compile(r"^Authorised-by:\s*(?P<text>(?:issue|comment):[1-9][0-9]*)$")
 CRITERION = re.compile(
     r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(?P<text>\S.*)$")
+CHECKBOX = re.compile(r"^(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s*(?P<text>\S.*)$")
+# An owner amendment is a requirement only in an explicitly labelled
+# requirement/acceptance section (or as a checkbox). An ordinary "Findings:"
+# discussion bullet is context, not a criterion.
+SECTION_HEADING = re.compile(r"^#{1,6}\s+(?P<text>.+?)\s*#*$")
+SECTION_LABEL = re.compile(r"^(?P<text>[A-Za-z][^:\n]{0,80}):$")
+REQUIREMENT_SECTION = re.compile(
+    r"\b(?:acceptance\s+criteria|requirements?|required\s+changes?|criteria)\b",
+    re.IGNORECASE)
 # An owner amendment is ordinary prose plus requirement lines. Only the
 # authenticated owner can add one, and it is a requirement (not a decision):
 # it extends the contract until an authoritative decision reconciles it.
@@ -109,6 +122,7 @@ REASONS = {
     "empty-requirements": "The issue has no readable requirement text.",
     "unknown-source": "An owner decision cites a source comment that does not exist.",
     "untrusted-source": "An owner decision cites a source comment that is not an authenticated owner comment.",
+    "unreadable-linked-evidence": "A linked issue referenced by owner text could not be read.",
 }
 
 
@@ -305,12 +319,57 @@ def _mechanisms(text):
     return found
 
 
+def owner_texts(issue_author, body, comments, owner):
+    """Text that can carry owner authority: the owner's issue and comments.
+
+    A reference found in bot, third-party or pull-request text is context, not
+    an owner decision, so it must not trigger a linked-evidence lookup or a
+    block.
+    """
+    expected = (owner or issue_author or "").lower()
+    texts = []
+    if expected and (issue_author or "").lower() == expected:
+        texts.append(body or "")
+    for comment in comments or []:
+        author, author_type = _author(comment)
+        if author and author_type == OWNER_TYPE and author.lower() == expected:
+            texts.append(comment.get("body") or "")
+    return texts
+
+
+def _amendment_lines(body):
+    """Requirement lines in one owner comment, scoped by its sections.
+
+    Checkbox lines are explicit requirements anywhere. Other list items count
+    only under a heading or label that names requirements or acceptance
+    criteria, so owner findings and discussion bullets never become contract
+    criteria.
+    """
+    section = ""
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        heading = SECTION_HEADING.match(stripped) or SECTION_LABEL.match(stripped)
+        if heading:
+            section = normalise(heading.group("text"))
+            continue
+        match = CRITERION.match(stripped)
+        if not match:
+            continue
+        if not CHECKBOX.match(stripped) and not REQUIREMENT_SECTION.search(section):
+            continue
+        text = normalise(match.group("text"))
+        if text:
+            yield text
+
+
 def _amendments(comments, issue_number, owner, expected_owner, decision_ids):
     """Requirement lines added by authenticated owner comments.
 
     The incident's 18 Dec amendment added acceptance criteria in a comment, not
     in the issue body. Those lines are part of the contract, so they participate
-    in reconciliation instead of being invisible to it.
+    in reconciliation instead of being invisible to it. Only explicit
+    requirement sections and checkbox lines are amendments; the same comment's
+    findings bullets are discussion.
     """
     rows = []
     for comment in comments or []:
@@ -321,18 +380,13 @@ def _amendments(comments, issue_number, owner, expected_owner, decision_ids):
             continue
         if owner is not None and author.lower() != expected_owner:
             continue
-        for line in (comment.get("body") or "").splitlines():
-            match = CRITERION.match(line.strip())
-            if not match:
-                continue
-            text = normalise(match.group("text"))
-            if text:
-                rows.append({
-                    "id": digest({"text": text}), "text": text,
-                    "source": f"issue:{issue_number}:comment:{comment.get('id')}",
-                    "comment_id": comment.get("id"),
-                    "created_at": comment.get("created_at"),
-                })
+        for text in _amendment_lines(comment.get("body")):
+            rows.append({
+                "id": digest({"text": text}), "text": text,
+                "source": f"issue:{issue_number}:comment:{comment.get('id')}",
+                "comment_id": comment.get("id"),
+                "created_at": comment.get("created_at"),
+            })
     return rows
 
 
@@ -347,16 +401,20 @@ def _linked_decisions(linked, issue_number, owner, expected_owner):
     """
     rows = []
     for entry in linked or []:
+        if entry.get("error"):
+            return None, {"reason_code": "unreadable-linked-evidence",
+                          "reason": normalise(str(entry["error"]))}
         document = entry.get("issue") or {}
         number = document.get("number")
-        require(type(number) is int and number > 0 and number != issue_number,
-                "Invalid linked issue")
-        author, author_type = _author(document)
-        if author_type != OWNER_TYPE or not author or (
-                owner is not None and author.lower() != expected_owner):
-            return None, {"reason_code": "untrusted-decision",
-                          "reason": (f"linked issue #{number} is not authored by the "
-                                     "authorised owner")}
+        if type(number) is not int or number <= 0 or number == issue_number:
+            return None, {"reason_code": "unreadable-linked-evidence",
+                          "reason": "linked requirement evidence is malformed"}
+        # A pull request is not an owner requirement record, and a linked
+        # issue authored by someone else is ordinary context: inspect neither
+        # as authority and do not block on them. Owner requirement comments on
+        # an otherwise non-owner issue are still authenticated by their author.
+        if document.get("pull_request"):
+            continue
         for comment in entry.get("comments") or []:
             body = comment.get("body") or ""
             lines = body.splitlines()
@@ -617,6 +675,43 @@ def identity(record):
             re.fullmatch(r"[0-9a-f]{64}", record["digest"]),
             "Requirement record has no digest")
     return record["digest"]
+
+
+def validate_record(record):
+    """Validate one durable effective record carried by a frozen claim.
+
+    The record is self-describing and digest-bound: a claim, review, handover
+    or policy read rejects a record whose rows or digest were changed instead
+    of trusting an edited copy.
+    """
+    require(isinstance(record, dict), "Requirement record is not an object")
+    require(record.get("schema") == SCHEMA, "Requirement record schema changed")
+    require(record.get("state") == STATE_EFFECTIVE,
+            "Requirement record is not effective")
+    policy_revision(record.get("policy_revision"))
+    require(isinstance(record.get("source_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", record["source_digest"]),
+            "Requirement record source digest is invalid")
+    require(isinstance(record.get("reason"), str)
+            and isinstance(record.get("reason_code"), str),
+            "Requirement record reason is invalid")
+    rows = record.get("requirements")
+    require(isinstance(rows, list), "Requirement record has no requirement list")
+    for row in rows:
+        require(isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", row["id"])
+                and isinstance(row.get("text"), str) and bool(row["text"].strip())
+                and isinstance(row.get("source"), str) and bool(row["source"])
+                and row.get("state") in ("active", "replaced"),
+                "Requirement record row is invalid")
+    require(isinstance(record.get("decisions"), list)
+            and isinstance(record.get("superseded"), list),
+            "Requirement record history is invalid")
+    body = {key: value for key, value in record.items() if key != "digest"}
+    require(record.get("digest") == digest(body),
+            "Requirement record changed")
+    return record
 
 
 def require_effective(record):

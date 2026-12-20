@@ -56,11 +56,13 @@ def evidence_issue(created="2026-12-14T11:30:00Z"):
 class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
                  dispatch_error=False, always_more=False, runs=None,
-                 pulls_state="open", task_runs=(), run_total=None):
+                 pulls_state="open", task_runs=(), run_total=None,
+                 linked_unreadable=()):
         self.issues = issues
         self.runs = runs or {}
         self.task_runs = list(task_runs)
         self.run_total = len(self.task_runs) if run_total is None else run_total
+        self.linked_unreadable = set(linked_unreadable)
         self.pulls_state = pulls_state
         self.branches = list(branches)
         self.prs = list(prs)
@@ -107,6 +109,9 @@ class FakeRunner:
             return json.dumps(self.runs.get(number, {}))
         if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/[0-9]+", args[1]):
             number = int(args[1].rsplit("/", 1)[1])
+            if number in self.linked_unreadable:
+                raise RuntimeError(
+                    f"gh api failed after 4 attempts: Not Found (HTTP 404)")
             source = next(entry for entry in self.issues if entry["number"] == number)
             names = [label["name"] for label in source["labels"]["nodes"]]
             if self.label_applied and "ai-task" not in names:
@@ -737,6 +742,28 @@ class RequirementAdmission(unittest.TestCase):
         self.assertEqual(decision["items"][0]["state"], "blocked")
         self.assertIn("owner decision required", decision["items"][0]["reason"])
         self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+
+    def test_dangling_linked_reference_blocks_one_item_and_sweep_continues(self):
+        runner = FakeRunner([
+            node(1, "[P1] reconcile", body=REQUIREMENT_BODY + "\nSee #99"),
+            node(2, "[P2] unrelated")], linked_unreadable={99})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        item = next(row for row in decision["items"] if row["number"] == 1)
+        self.assertEqual(item["state"], "blocked")
+        self.assertIn("unreadable-linked-evidence", item["reason"])
+        self.assertIn("#99", item["reason"])
+
+    def test_bot_reference_is_not_read_as_linked_evidence(self):
+        bot = {"id": 504, "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "created_at": "2026-12-14T10:00:00Z",
+               "updated_at": "2026-12-14T10:00:00Z",
+               "body": "See #99 for the automation discussion."}
+        runner = FakeRunner([node(1, "[P1] reconcile", body=REQUIREMENT_BODY)],
+                            comments={1: [bot]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(decision["items"][0]["requirements_state"], "effective")
 
 
 if __name__ == "__main__":

@@ -327,7 +327,9 @@ def linked_evidence(repository, number, texts, runner):
 
     This is the bounded lookup for cross-issue owner decisions: only issues the
     owner named (``#529``) are read, never the whole backlog, and the result is
-    passed to the pure reconciler as evidence.
+    passed to the pure reconciler as evidence. An unreadable reference is
+    recorded as blocked evidence for that one item: a dangling ``#n`` must
+    never abort the whole sweep.
     """
     found = []
     for text in texts:
@@ -337,10 +339,17 @@ def linked_evidence(repository, number, texts, runner):
                 found.append(linked)
     evidence = []
     for linked in found[:requirements.MAX_LINKED_ISSUES]:
-        document = gh_json(["api", f"repos/{repository}/issues/{linked}"],
-                           runner=runner)
-        comments = api_pages(
-            f"repos/{repository}/issues/{linked}/comments?per_page=100", runner)
+        try:
+            document = gh_json(["api", f"repos/{repository}/issues/{linked}"],
+                               runner=runner)
+            comments = api_pages(
+                f"repos/{repository}/issues/{linked}/comments?per_page=100", runner)
+        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+            evidence.append({
+                "issue": {"number": linked}, "comments": [],
+                "error": (f"linked issue #{linked} could not be read: "
+                          f"{' '.join(str(exc).split())[:300]}")})
+            continue
         evidence.append({"issue": document, "comments": comments})
     return evidence
 
@@ -385,7 +394,8 @@ def collect(repository, now, runner=gh,
             comments, POLICY_REVISION, owner,
             linked=linked_evidence(
                 repository, node["number"],
-                [node["body"]] + [comment.get("body") for comment in comments],
+                requirements.owner_texts(
+                    node_author, node["body"], comments, owner),
                 runner))
         snapshot = admission.snapshot_sha256({**node, "labels": node_labels})
         branch = f"ai/issue-{node['number']}"
@@ -456,22 +466,23 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # changed issue, a removed decision or a different policy revision changes
     # the identity and fails this admission closed instead of freezing stale
     # requirements.
-    requirement_identity = None
-    if issue.get("requirements") is not None:
-        requirement_identity = requirements.require_effective(issue["requirements"])
-        live = gh_json(["api", f"repos/{repository}/issues/{issue['number']}"],
-                       runner=runner)
-        live_comments = api_pages(
-            f"repos/{repository}/issues/{issue['number']}/comments?per_page=100",
-            runner)
-        requirements.verify(
-            requirement_identity, live, live_comments,
-            POLICY_REVISION, owner,
-            linked=linked_evidence(
-                repository, issue["number"],
-                [live.get("body")] + [comment.get("body")
-                                      for comment in live_comments],
-                runner))
+    if issue.get("requirements") is None:
+        raise ValueError("Issue requirements were not reconciled")
+    requirement_identity = requirements.require_effective(issue["requirements"])
+    live = gh_json(["api", f"repos/{repository}/issues/{issue['number']}"],
+                   runner=runner)
+    live_comments = api_pages(
+        f"repos/{repository}/issues/{issue['number']}/comments?per_page=100",
+        runner)
+    requirements.verify(
+        requirement_identity, live, live_comments,
+        POLICY_REVISION, owner,
+        linked=linked_evidence(
+            repository, issue["number"],
+            requirements.owner_texts(
+                (live.get("user") or {}).get("login"), live.get("body"),
+                live_comments, owner),
+            runner))
     if not issue.get("ai_label"):
         # The marker is bookkeeping for the rest of the stack. The dispatched
         # run is authorised by the admission claim, not by this label event: a

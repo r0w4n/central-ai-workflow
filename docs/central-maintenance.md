@@ -274,18 +274,26 @@ comment (a missing or foreign source blocks). `Authorised-by` is provenance
 recorded in the effective record; it does not confer authority, which always
 comes from the authenticated owner comment.
 
-Requirement lines in any authenticated owner comment are owner amendments and
-extend the contract, so an amendment that adds acceptance criteria is not
-invisible to reconciliation. A cross-issue decision is read through a bounded
-lookup: only issues named as `#<n>` in owner text are fetched (at most three),
-never the whole backlog. An unedited owner comment there that begins
+Requirement lines in an authenticated owner comment extend the contract, so an
+amendment that adds acceptance criteria is not invisible to reconciliation.
+Checkbox lines always count; other list items count only under an explicitly
+labelled requirement or acceptance-criteria section. An owner comment's
+`Findings:` or discussion bullets are context, not criteria, and do not change
+the contract identity. A cross-issue decision is read through a bounded lookup:
+only issues named as `#<n>` in authenticated owner text are fetched (at most
+three), never the whole backlog, and a reference in bot or pull-request text is
+ignored. An unedited owner comment there that begins
 `Owner requirement <date>:` is authoritative only for the requirement naming
 the same mechanism (an explicit code span or snake_case identifier such as
 `pull_request_target`). It records the linked issue as provenance, replaces
 that one requirement with the owner's exact text, and leaves unrelated
-requirements untouched. The linked issue body is not authority by itself, and a
-bot, foreign or edited comment, or a requirement that matches more than one
-criterion, fails closed. Any first line beginning `<!-- central-ai-owner-decision`
+requirements untouched. The linked issue body is not authority by itself; a
+linked issue authored by someone else is ordinary context unless it carries an
+authenticated owner requirement comment, a linked pull request is not
+requirement evidence, and a bot, foreign or edited requirement comment, or a
+requirement that matches more than one criterion, fails closed. A linked issue
+that cannot be read becomes one blocked reason for that item; it never aborts
+the sweep or prevents unrelated eligible work from being selected. Any first line beginning `<!-- central-ai-owner-decision`
 or `Owner decision:` that does not fully parse is unreadable evidence and blocks
 instead of being ignored as ordinary prose.
 
@@ -296,15 +304,21 @@ revision. The owner decision comments and frozen issue history remain the
 durable source; the record is recomputable from them. Its digest is carried in
 the admission payload (`requirements_sha256`, `requirements_policy`). The claim boundary recomputes it from the live issue and
 comments and refuses a stale, missing, tampered or superseded record, so the
-admission-to-claim race cannot freeze an unchecked contract. The same check
+admission-to-claim race cannot freeze an unchecked contract. A legacy admission
+without requirement evidence is reconciled at that boundary too, and a known
+policy advance invalidates the admission. The same check
 runs for owner-label, status-change and recovery-dispatch claims that have no
 admission payload: they have no bound policy revision and reconcile as
 `unversioned`, but still refuse a blocked, contradictory or unreadable decision.
-The frozen claim still preserves the original issue history and owner comments: a decision that
-arrives after a claim never rewrites it and must use the existing clarification
-or a linked follow-up under the same governance. Unchanged input is idempotent;
-changing the issue, the decision set or the policy revision invalidates the
-record and requires a new admission.
+The frozen claim carries the effective record (not only the original issue
+text). Independent review, handover, required policy and the merge gate load
+that one record, validate its digest and include it in the shared context
+digest, so a superseded criterion is history rather than scope to re-litigate.
+The frozen claim still preserves the original issue history and owner comments:
+a decision that arrives after a claim never rewrites it and must use the
+existing clarification or a linked follow-up under the same governance.
+Unchanged input is idempotent; changing the issue, the decision set or the
+policy revision invalidates the record and requires a new admission.
 
 Admission without a per-item owner label:
 

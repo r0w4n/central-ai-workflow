@@ -10,10 +10,12 @@ They fail against pre-fix logic: without reconciliation the item is admitted
 with the obsolete criterion, an untrusted or contradictory decision is silently
 ignored, and changed evidence does not invalidate the earlier record.
 """
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/central-maintenance"))
@@ -21,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import admission  # noqa: E402
 import issue_contract  # noqa: E402
 import requirements  # noqa: E402
+import review  # noqa: E402
 import schedule  # noqa: E402
 
 REPO = "r0w4n/central-ai-workflow"
@@ -255,6 +258,27 @@ class SupersessionTests(unittest.TestCase):
         self.assertTrue(any(row["text"] == "Second text"
                             for row in record["requirements"]))
 
+    def test_findings_bullets_are_discussion_not_contract_criteria(self):
+        amendment = {
+            "id": 30, "user": dict(OWNER_USER), "created_at": TS,
+            "updated_at": TS,
+            "body": ("Findings:\n"
+                     "- Publisher job is keyed per exact head.\n"
+                     "- Policy caller has no direct trigger.\n\n"
+                     "Additional acceptance criteria:\n"
+                     "- [ ] Real acceptance criterion.\n"
+                     "- Ordinary requirement bullet without a checkbox.")}
+        record = reconcile(issue(body=INCIDENT_BODY), [amendment])
+        texts = [row["text"] for row in record["requirements"]]
+        self.assertIn("Real acceptance criterion.", texts)
+        self.assertIn("Ordinary requirement bullet without a checkbox.", texts)
+        self.assertFalse(any("Publisher job" in text or "Policy caller" in text
+                             for text in texts))
+        findings_only = {**amendment, "body": "Findings:\n- Just a finding."}
+        self.assertEqual(
+            reconcile(issue(body=INCIDENT_BODY), [findings_only])["source_digest"],
+            reconcile(issue(body=INCIDENT_BODY), [])["source_digest"])
+
 
 class FailClosedTests(unittest.TestCase):
     def assert_blocked(self, record, code):
@@ -356,6 +380,30 @@ class FailClosedTests(unittest.TestCase):
             "Policy caller wakes directly on pull_request_target")
             for row in record["requirements"]))
 
+    def test_non_owner_linked_issue_is_context_not_a_block(self):
+        # An ordinary cross-reference to a bot-authored issue must not block,
+        # while an authenticated owner requirement comment on it still counts.
+        linked = {"issue": {**LINKED_529["issue"], "user": dict(BOT)},
+                  "comments": [DECISION_529]}
+        record = reconcile(incident_issue(), [AMENDMENT], linked=[linked])
+        self.assertEqual(record["state"], "effective")
+        self.assertTrue(record["superseded"])
+
+    def test_pull_request_linked_document_is_not_requirement_evidence(self):
+        linked = {"issue": {**LINKED_529["issue"],
+                            "pull_request": {"url": "https://api.github.com/pulls/529"}},
+                  "comments": [DECISION_529]}
+        record = reconcile(incident_issue(), [AMENDMENT], linked=[linked])
+        self.assertEqual(record["state"], "effective")
+        self.assertEqual(record["superseded"], [])
+
+    def test_unreadable_linked_evidence_blocks_with_one_reason(self):
+        record = reconcile(incident_issue(), [AMENDMENT], linked=[{
+            "issue": {"number": 999}, "comments": [],
+            "error": "linked issue #999 could not be read: HTTP 404"}])
+        self.assert_blocked(record, "unreadable-linked-evidence")
+        self.assertIn("#999", record["reason"])
+
 
 class NoHashDirectiveTests(unittest.TestCase):
     def test_owner_directive_uses_exact_text_and_records_provenance(self):
@@ -436,15 +484,16 @@ class ClaimBoundaryTests(unittest.TestCase):
                 requirements_policy=POLICY)),
         }
 
-    def current(self, comments=None):
+    def current(self, comments=None, issue_document=None):
         return issue_contract.current_admission(
             99, comments if comments is not None
             else [self.comment, self.admission_comment],
-            issue(), REPO, NUMBER, NOW, OWNER)
+            issue_document or issue(), REPO, NUMBER, NOW, OWNER)
 
     def test_admission_binds_the_effective_requirement_identity(self):
-        identity = self.current()
+        identity, record = self.current()
         self.assertEqual(identity["id"], 99)
+        self.assertEqual(record["digest"], self.record["digest"])
 
     def test_changed_decision_between_validation_and_claim_fails_closed(self):
         later = owner_comment(2, "decision:dec-1", replacement="Later owner text")
@@ -457,6 +506,67 @@ class ClaimBoundaryTests(unittest.TestCase):
         tampered = dict(self.admission_comment, body=admission.render(payload))
         with self.assertRaisesRegex(ValueError, "Requirements changed"):
             self.current([tampered])
+
+    def test_policy_advance_after_admission_fails_closed(self):
+        with patch.object(issue_contract, "claim_policy", return_value="d" * 40):
+            with self.assertRaisesRegex(ValueError, "policy advanced"):
+                self.current()
+
+    def test_unbound_legacy_admission_cannot_freeze_a_superseded_contract(self):
+        # An admission from before requirement binding carries no digest. The
+        # claim boundary reconciles live owner decisions anyway, so the frozen
+        # contract is the effective one and not the obsolete original.
+        legacy = dict(self.admission_comment)
+        payload = admission.decode(legacy, REPO, NUMBER)
+        payload.pop("requirements_sha256")
+        payload.pop("requirements_policy")
+        legacy["body"] = admission.render(payload)
+        identity, record = self.current([self.comment, legacy])
+        self.assertEqual(identity["id"], 99)
+        texts = [row["text"] for row in record["requirements"]]
+        self.assertIn("Trusted text", texts)
+        self.assertNotIn("Wire pull_request_target lifecycle publication", texts)
+
+    def test_unbound_legacy_admission_with_a_blocked_decision_fails_closed(self):
+        legacy = dict(self.admission_comment)
+        payload = admission.decode(legacy, REPO, NUMBER)
+        payload.pop("requirements_sha256")
+        payload.pop("requirements_policy")
+        legacy["body"] = admission.render(payload)
+        blocked = owner_comment(3, "criterion:" + "0" * 64, replacement="Unknown")
+        with self.assertRaisesRegex(ValueError, "unknown-target"):
+            self.current([blocked, legacy])
+
+    def test_unreadable_linked_reference_is_blocked_not_raised(self):
+        issue_document = issue(body=BODY + "\nSee #42")
+        failure = subprocess.CalledProcessError(
+            1, ["gh", "api"], stderr=b"gh: Not Found (HTTP 404)")
+        with patch.object(issue_contract, "api", side_effect=failure):
+            evidence = issue_contract._linked_evidence(
+                REPO, issue_document, [], OWNER)
+        record = reconcile(issue_document, [], linked=evidence)
+        self.assertEqual(record["state"], "blocked")
+        self.assertEqual(record["reason_code"], "unreadable-linked-evidence")
+        self.assertIn("#42", record["reason"])
+
+    def test_linked_evidence_ignores_bot_and_pull_request_text(self):
+        bot_comment = {"id": 1, "user": dict(BOT), "body": "See #42"}
+        with patch.object(issue_contract, "api") as api:
+            evidence = issue_contract._linked_evidence(
+                REPO, issue(body="No references"), [bot_comment], OWNER)
+        self.assertEqual(evidence, [])
+        api.assert_not_called()
+
+    def test_superseded_manual_criterion_no_longer_authorizes_acceptance(self):
+        document = issue(body="- [ ] [manual] Listen and approve the change")
+        row = requirements.criteria(document)[0]
+        record = reconcile(document, [owner_comment(
+            40, f"criterion:{row['id']}", replacement="Automated verification")])
+        self.assertEqual(review.manual_acceptance_criteria(
+            {**document, "_requirements": record}), set())
+        self.assertEqual(review.manual_acceptance_criteria(
+            {**document, "_requirements": reconcile(document, [])}),
+            {"Listen and approve the change"})
 
 
 class NonAdmissionClaimTests(unittest.TestCase):
@@ -515,6 +625,9 @@ class NonAdmissionClaimTests(unittest.TestCase):
         self.assertEqual(claim_id, 500)
         self.assertEqual([row["body"] for row in value["comments"]],
                          [comment["body"]])
+        self.assertEqual(value["requirements"]["state"], "effective")
+        self.assertIn("Publish from trusted event-driven callers.",
+                      [row["text"] for row in value["requirements"]["requirements"]])
 
 
 if __name__ == "__main__":
