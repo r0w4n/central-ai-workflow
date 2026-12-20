@@ -57,6 +57,13 @@ event-policy opt-in is required. Do not replace it with candidate-controlled
 the hourly reconciliation sweep. The policy context remains required and
 fail-closed until published.
 
+The earlier suggestion in #471 to wake the caller directly on
+`pull_request_target` is superseded by the #529 security decision: the trusted
+event mechanisms above remain the intended path and the restriction is not
+relaxed. Discovery still tolerates a lifecycle event if an environment delivers
+one (for example a private repository), but no caller relies on it, and the
+exact-head publisher re-reads live state either way.
+
 The reusable publisher and sweep check out only the immutable trusted
 `job.workflow_sha` in `job.workflow_repository`, with persisted credentials
 disabled. They read live PR state from the API; no PR code or preceding run
