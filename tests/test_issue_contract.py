@@ -159,11 +159,27 @@ class ClaimTests(unittest.TestCase):
                 context = review.review_context(pr, frozen, "99")
                 self.assertEqual(context["issue"], value["body"])
                 self.assertEqual(context["issue_comments"], value["comments"])
+                self.assertEqual(context["effective_requirements"], value["requirements"])
+                self.assertEqual(context["effective_requirements"]["state"], "effective")
                 self.assertEqual(merge.delivery_body_digest(pr, self.live), merge.issue_body_digest(value["body"]))
                 self.assertNotIn("Later request", context["issue"])
                 self.assertEqual(frozen["labels"], self.live["labels"])
                 # PR conversation remains live; issue comments are frozen.
                 self.assertEqual(discussion.call_count, 3)
+
+    def test_tampered_effective_requirements_fail_closed(self):
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            _, _, value = issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+        changed = copy.deepcopy(value)
+        changed["requirements"]["requirements"][0]["text"] = "Rewritten by hand"
+        checksum = issue_contract.digest(changed)
+        payload = base64.b64encode(zlib.compress(
+            issue_contract.canonical(changed), level=9)).decode()
+        forged = {**self.created, "body": (
+            f"<!-- central-ai-issue-claim v=1 issue={NUMBER} sha256={checksum} -->\n"
+            f"<!-- payload={payload} -->\n{issue_contract.NOTICE}")}
+        with self.assertRaisesRegex(ValueError, "Requirement record changed"):
+            issue_contract.decode(forged, REPO, NUMBER)
 
     def test_owner_draft_hold_survives_bot_ready_until_owner_releases_it(self):
         owner = {"login": "r0w4n", "type": "User"}
@@ -366,6 +382,10 @@ class AdmissionBoundClaimTests(unittest.TestCase):
             "sha256": admission.digest(admission.decode(
                 self.admission_a, ADMISSION_REPO, ADMISSION_NUMBER)),
         })
+        self.assertEqual(value["requirements"]["state"], "effective")
+        frozen = issue_contract.frozen_issue(
+            self.gh.issue, value, claim_id)
+        self.assertEqual(frozen["_requirements"], value["requirements"])
         self.assertEqual(len(self.claims()), 1)
         self.assertEqual(self.load_claim(claim_id, checksum)[0], value)
 

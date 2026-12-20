@@ -227,6 +227,99 @@ contract. A legacy claim without an admission identity is associated with an
 admission by its frozen issue snapshot and that admission's time window; an
 ambiguous association fails closed.
 
+### Superseded owner requirements
+
+An issue contract is not re-litigated when the owner has already decided. Before
+selection, `scripts/central-maintenance/requirements.py` reconciles the issue's
+requirement lines with authenticated owner decision comments and the trusted
+policy revision. A decision is explicit and machine-readable:
+
+```text
+<!-- central-ai-owner-decision v=1 id=<id> supersedes=<target> outcome=<outcome> -->
+Replacement: <one-line requirement>
+Rationale: <why the earlier requirement is superseded>
+```
+
+`<target>` is `criterion:<sha256>` (a requirement line in the issue) or
+`decision:<id>` (another decision, resolved transitively); `<outcome>` is
+`keep`, `replace` or `withdraw`. Only an unedited comment authored by the
+authorised owner (`User`) confers authority. Bot or foreign authors, edited
+comments, malformed markers, unknown or reworded targets, a missing replacement
+and two decisions that target one criterion without an explicit supersession
+chain all fail closed. The item is reported as blocked with one reason-coded
+message, stays unclaimed, and unrelated eligible work continues.
+
+The owner does not have to compute a digest. A plain directive names the exact
+criterion text (or `criterion:<sha256>` / `decision:<id>`) and optionally records
+the issue or comment that authorised it:
+
+```text
+Owner decision: replace
+Supersedes: <exact criterion text>
+Replacement: <one-line requirement>
+Rationale: <why the earlier requirement is superseded>
+Source: comment:<n>
+Authorised-by: issue:<n>
+```
+
+`python3 scripts/central-maintenance/requirements.py criteria ISSUE.json` prints
+the numbered criterion identities, and
+`python3 scripts/central-maintenance/requirements.py directive ISSUE.json
+--criterion N --outcome replace --replacement ... --rationale ...
+--authorised-by issue:529` renders a pasteable directive. A `Supersedes` text
+must match one criterion exactly: rewording is a different, non-matching target.
+`Source` records the owner amendment comment the decision resolves; it is
+verified to exist in the live comment set and to be an authenticated owner
+comment (a missing or foreign source blocks). `Authorised-by` is provenance
+recorded in the effective record; it does not confer authority, which always
+comes from the authenticated owner comment.
+
+Requirement lines in an authenticated owner comment extend the contract, so an
+amendment that adds acceptance criteria is not invisible to reconciliation.
+Checkbox lines always count; other list items count only under an explicitly
+labelled requirement or acceptance-criteria section. An owner comment's
+`Findings:` or discussion bullets are context, not criteria, and do not change
+the contract identity. A cross-issue decision is read through a bounded lookup:
+only issues named as `#<n>` in authenticated owner text are fetched (at most
+three), never the whole backlog, and a reference in bot or pull-request text is
+ignored. An unedited owner comment there that begins
+`Owner requirement <date>:` is authoritative only for the requirement naming
+the same mechanism (an explicit code span or snake_case identifier such as
+`pull_request_target`). It records the linked issue as provenance, replaces
+that one requirement with the owner's exact text, and leaves unrelated
+requirements untouched. The linked issue body is not authority by itself; a
+linked issue authored by someone else is ordinary context unless it carries an
+authenticated owner requirement comment, a linked pull request is not
+requirement evidence, and a bot, foreign or edited requirement comment, or a
+requirement that matches more than one criterion, fails closed. A linked issue
+that cannot be read becomes one blocked reason for that item; it never aborts
+the sweep or prevents unrelated eligible work from being selected. Any first line beginning `<!-- central-ai-owner-decision`
+or `Owner decision:` that does not fully parse is unreadable evidence and blocks
+instead of being ignored as ordinary prose.
+
+The reconciliation result is a deterministic effective record containing the
+exact source issue/comment/criterion, decision identity, actor and provenance,
+rationale, effective requirement text, superseded originals and the policy
+revision. The owner decision comments and frozen issue history remain the
+durable source; the record is recomputable from them. Its digest is carried in
+the admission payload (`requirements_sha256`, `requirements_policy`). The claim boundary recomputes it from the live issue and
+comments and refuses a stale, missing, tampered or superseded record, so the
+admission-to-claim race cannot freeze an unchecked contract. A legacy admission
+without requirement evidence is reconciled at that boundary too, and a known
+policy advance invalidates the admission. The same check
+runs for owner-label, status-change and recovery-dispatch claims that have no
+admission payload: they have no bound policy revision and reconcile as
+`unversioned`, but still refuse a blocked, contradictory or unreadable decision.
+The frozen claim carries the effective record (not only the original issue
+text). Independent review, handover, required policy and the merge gate load
+that one record, validate its digest and include it in the shared context
+digest, so a superseded criterion is history rather than scope to re-litigate.
+The frozen claim still preserves the original issue history and owner comments:
+a decision that arrives after a claim never rewrites it and must use the
+existing clarification or a linked follow-up under the same governance.
+Unchanged input is idempotent; changing the issue, the decision set or the
+policy revision invalidates the record and requires a new admission.
+
 Admission without a per-item owner label:
 
 - An open issue authored by the authorised owner with an explicit P0-P3 marker

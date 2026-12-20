@@ -14,6 +14,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -49,6 +50,22 @@ def admission_module():
         sys.path.insert(0, str(path))
     import admission
     return admission
+
+
+def requirements_module():
+    """Load the shared effective-requirements contract on first use.
+
+    The reviewer and trusted read jobs may stage this file alone. Look beside
+    it first, then in the central-maintenance directory of a full checkout.
+    """
+    here = Path(__file__).resolve().parent
+    for path in (here, here.parent / "central-maintenance"):
+        if (path / "requirements.py").is_file():
+            if str(path) not in sys.path:
+                sys.path.insert(0, str(path))
+            break
+    import requirements
+    return requirements
 
 
 def api(path, *args):
@@ -105,8 +122,8 @@ def decode(comment, repo, number, expected_digest=None):
     except (ValueError, binascii.Error, zlib.error, json.JSONDecodeError) as exc:
         raise ValueError("Invalid issue claim payload") from exc
     require(digest(value) == match[2], "Issue claim content changed")
-    require(type(value) is dict and frozenset(value) in (
-                BASE_FIELDS, BASE_FIELDS | {"admission"}),
+    require(type(value) is dict and BASE_FIELDS <= frozenset(value)
+            and frozenset(value) <= BASE_FIELDS | {"admission", "requirements"},
             "Invalid issue claim fields")
     require(value["issue"] == number and value["repository"] == repo
             and isinstance(value["title"], str) and bool(value["title"].strip())
@@ -122,6 +139,8 @@ def decode(comment, repo, number, expected_digest=None):
                 and isinstance(identity["sha256"], str)
                 and re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]),
                 "Invalid issue claim admission")
+    if "requirements" in value:
+        requirements_module().validate_record(value["requirements"])
     require(all(type(c) is dict and set(c) == {"id", "body", "html_url", "created_at", "author", "author_type"}
                 and type(c["id"]) is int and isinstance(c["body"], str)
                 and isinstance(c["author"], str) for c in value["comments"]),
@@ -150,8 +169,12 @@ def frozen_issue(issue, value, claim_id):
     reading the live issue for holds, labels and lifecycle state; only the
     owner-controlled requirements snapshot is frozen.
     """
+    record = value.get("requirements")
+    if record is not None:
+        requirements_module().validate_record(record)
     return {**issue, "title": value["title"], "body": value["body"],
-            "_claim_comments": value["comments"], "_claim_id": claim_id}
+            "_claim_comments": value["comments"], "_claim_id": claim_id,
+            "_requirements": record}
 
 
 def owner_comments(author, comments):
@@ -248,8 +271,59 @@ def delivery_present(repo, number, cache):
     return cache["present"]
 
 
-def current_admission(admission_id, comments, issue, repo, number, now):
-    """Revalidate one admission and return its immutable claim identity."""
+def _linked_evidence(repo, issue, comments, owner=None):
+    """Bounded evidence for owner decisions on issues referenced by owner text."""
+    module = requirements_module()
+    found = []
+    for text in module.owner_texts(
+            (issue.get("user") or {}).get("login"), issue.get("body"),
+            comments, owner):
+        for match in module.ISSUE_REFERENCE.finditer(text):
+            linked = int(match.group(1))
+            if linked != issue.get("number") and linked not in found:
+                found.append(linked)
+    evidence = []
+    for linked in found[:module.MAX_LINKED_ISSUES]:
+        try:
+            evidence.append({
+                "issue": api(f"repos/{repo}/issues/{linked}"),
+                "comments": comment_pages(
+                    f"repos/{repo}/issues/{linked}/comments?per_page=100")})
+        except (subprocess.CalledProcessError, OSError, ValueError,
+                KeyError, TypeError) as exc:
+            detail = getattr(exc, "stderr", None) or str(exc)
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            evidence.append({
+                "issue": {"number": linked}, "comments": [],
+                "error": (f"linked issue #{linked} could not be read: "
+                          f"{' '.join(str(detail).split())[:300]}")})
+    return evidence
+
+
+def claim_policy():
+    """Policy revision for a claim that has no trusted admission.
+
+    An admission-bound claim carries the exact revision in its payload. An
+    owner-label, status or recovery dispatch has no such evidence, so the
+    revision is explicitly ``unversioned``; the effective decision set is still
+    reconciled from the live owner comments before the claim is frozen.
+    """
+    value = os.environ.get("CENTRAL_SHA", "")
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else "unversioned"
+
+
+def current_admission(admission_id, comments, issue, repo, number, now,
+                      owner=None):
+    """Revalidate one admission and return its identity and effective record.
+
+    An admission produced by the trusted scheduler binds the effective
+    requirements identity and policy revision. Recomputing it from this exact
+    live issue and comment set is the admission-to-claim revalidation: stale,
+    missing, tampered or superseded evidence fails closed before a claim is
+    frozen. A legacy admission without requirement evidence is reconciled at
+    this boundary too, so it cannot freeze an already-superseded contract.
+    """
     matches = [comment for comment in comments if comment.get("id") == admission_id]
     require(len(matches) == 1, "Admission comment was not found")
     module = admission_module()
@@ -261,7 +335,24 @@ def current_admission(admission_id, comments, issue, repo, number, now):
     require(created <= now < expires, "Admission is not current")
     require(payload["snapshot_sha256"] == module.snapshot_sha256(issue),
             "Issue changed after admission")
-    return {"id": admission_id, "sha256": module.digest(payload)}
+    expected = payload.get("requirements_sha256")
+    policy = payload.get("requirements_policy")
+    module = requirements_module()
+    linked = _linked_evidence(repo, issue, comments, owner)
+    if expected is not None or policy is not None:
+        require(isinstance(expected, str) and isinstance(policy, str),
+                "Admission has incomplete requirement evidence")
+        current = claim_policy()
+        if current != "unversioned" and current != policy:
+            raise ValueError(
+                "Central policy advanced after admission; request a fresh admission")
+        record = module.verify(expected, issue, comments, policy, owner,
+                               linked=linked)
+    else:
+        record = module.reconcile(issue, comments, claim_policy(), owner,
+                                  linked=linked)
+        module.require_effective(record)
+    return {"id": admission_id, "sha256": module.digest(payload)}, record
 
 
 def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
@@ -330,7 +421,8 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
 
     identity = None
     if admission_id is not None:
-        identity = current_admission(admission_id, comments, issue, repo, number, now)
+        identity, _ = current_admission(admission_id, comments, issue, repo, number,
+                                       now, expected_author)
         require(not any(not retired(record) for record in records),
                 "Another active issue claim is bound to a different admission")
     elif records:
@@ -358,13 +450,47 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
             return reuse(bound[0], admitted=True)
     require({record["id"] for record in latest} == known,
             "Concurrent issue claim needs owner attention")
+    # This matching read is the claim boundary. The comment durably records
+    # that snapshot. A later issue edit is follow-up work, even if it arrives
+    # while GitHub is processing the comment write.
+    before = api(path)
+    require((before.get("title"), before.get("body")) ==
+            (issue.get("title") or "", issue.get("body") or ""),
+            "Issue changed while claiming; retry authorization")
+    require(before.get("state") == "open"
+            and (before.get("status") or {}).get("category") == status
+            and [x if isinstance(x, str) else x["name"] for x in before.get("labels", [])] == labels
+            and (not issue.get("updated_at") or issue.get("updated_at") == before.get("updated_at")),
+            "Issue metadata changed while claiming; retry authorization")
     if admission_id is not None:
-        identity = current_admission(
-            admission_id, snapshot_comments, issue, repo, number, now)
+        identity, requirement_record = current_admission(
+            admission_id, snapshot_comments, issue, repo, number, now,
+            expected_author)
+        frozen_comments = snapshot_comments
+    else:
+        # Owner-label, status-change and recovery-dispatch claims have no
+        # trusted admission to revalidate, so the same effective-requirements
+        # contract is enforced here against a fresh read at the claim boundary.
+        # A blocked, contradictory or newly superseded decision must not freeze
+        # an obsolete contract merely because the trigger was not "admitted".
+        frozen_comments = comment_pages(path + "/comments?per_page=100")
+        require({comment.get("id") for comment in frozen_comments}
+                == {comment.get("id") for comment in snapshot_comments},
+                "Issue comments changed while claiming; retry authorization")
+        module = requirements_module()
+        requirement_record = module.reconcile(
+            issue, frozen_comments, claim_policy(), expected_author,
+            linked=_linked_evidence(repo, issue, frozen_comments, expected_author))
+        module.require_effective(requirement_record)
+        identity = None
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
-             "comments": owner_comments(expected_author, snapshot_comments),
-             "labels": [{"name": x} for x in labels]}
+             "comments": owner_comments(expected_author, frozen_comments),
+             "labels": [{"name": x} for x in labels],
+             # The frozen claim carries the reconciled effective record so
+             # review, handover and required policy share one contract instead
+             # of re-litigating the superseded original.
+             "requirements": requirement_record}
     if identity is not None:
         value["admission"] = identity
     require(value["title"].strip() and value["body"].strip(), "Issue requirements are empty")
@@ -374,17 +500,6 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
     body = (f"<!-- central-ai-issue-claim v=1 issue={number} sha256={checksum} -->\n"
             f"<!-- payload={payload} -->\n{NOTICE}")
     require(len(body.encode()) <= MAX_COMMENT, "Issue contract exceeds the claim comment limit")
-    # This matching read is the claim boundary. The comment durably records
-    # that snapshot. A later issue edit is follow-up work, even if it arrives
-    # while GitHub is processing the comment write.
-    before = api(path)
-    require((before.get("title"), before.get("body")) == (value["title"], value["body"]),
-            "Issue changed while claiming; retry authorization")
-    require(before.get("state") == "open"
-            and (before.get("status") or {}).get("category") == status
-            and [x if isinstance(x, str) else x["name"] for x in before.get("labels", [])] == labels
-            and (not issue.get("updated_at") or issue.get("updated_at") == before.get("updated_at")),
-            "Issue metadata changed while claiming; retry authorization")
     result = api(path + "/comments", "-X", "POST", "-f", "body=" + body)
     decoded, recorded = decode(result, repo, number, checksum)
     require(decoded == value and recorded == checksum, "Claim write was not verified")
