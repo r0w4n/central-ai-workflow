@@ -42,6 +42,27 @@ POLICY_CONFIGS = (
     Path(__file__).resolve().parent / POLICY_FILENAME,
     Path(__file__).resolve().parents[2] / "config" / POLICY_FILENAME,
 )
+# The complete review-policy closure. A Central deployment that changes none of
+# these inputs cannot change how a review is judged, so existing evidence may be
+# rebound instead of spending a fresh review. Directories are hashed
+# recursively: a new engine module is material without editing this list.
+# Reviewer model selection is a review input even though it lives in the task
+# scripts, and the entry workflows own the triggers, required checks and policy
+# publication that decide when a review is valid.
+POLICY_CLOSURE = (
+    "scripts/adversarial-review",
+    "scripts/opencode-ai-task/select-review-model.sh",
+    ".github/actions/delivery-status",
+    ".github/workflows/central-ai-review.yml",
+    ".github/workflows/bounded-review.yml",
+    ".github/workflows/adversarial-review.yml",
+    ".github/workflows/reconcile-review.yml",
+    ".github/workflows/central-ai-policy.yml",
+    ".github/workflows/ai-policy.yml",
+    "config/release-policy.conf",
+    "config/review-models.conf",
+)
+IDENTITY = re.compile(r"[0-9a-f]{64}")
 
 
 def policy_config():
@@ -50,6 +71,38 @@ def policy_config():
         if path.is_file():
             return path
     return POLICY_CONFIGS[-1]
+
+
+def review_policy_identity(root=None):
+    """Content identity of the review-policy closure, or None if unprovable.
+
+    The immutable Central SHA is provenance, not policy: an unrelated
+    deployment (documentation, another subsystem) moves it without changing any
+    review input. Hashing the closure lets a caller distinguish that
+    non-material move from a real policy change. Any missing or unreadable
+    input returns None so the caller falls back to exact-SHA comparison (fail
+    closed) instead of partial evidence.
+    """
+    root = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256(b"central-review-policy-v1\0")
+    for entry in POLICY_CLOSURE:
+        path = root / entry
+        if not path.exists():
+            return None
+        files = sorted((item for item in path.rglob("*") if item.is_file()
+                        and "__pycache__" not in item.parts
+                        and item.suffix not in (".pyc", ".pyo"))
+                       if path.is_dir() else [path])
+        if not files:
+            return None
+        for item in files:
+            try:
+                data = item.read_bytes()
+            except OSError:
+                return None
+            relative = item.relative_to(root).as_posix().encode()
+            digest.update(relative + b"\0" + str(len(data)).encode() + b"\0" + data + b"\0")
+    return digest.hexdigest()
 
 
 def central_repository(path=None):
@@ -156,7 +209,11 @@ def record(obj, claim, head, base, context, policy, tree, fingerprints,
                  "verdict_change_reasons": [r["evidence"][:1000] for r in rows
                                             if "Assessment changed:" in r["evidence"]],
                  "model_invocations": 0 if mode == "incremental" else None,
-                 "observed_tokens": None, "reported_cost_usd": None}
+                 "observed_tokens": None, "reported_cost_usd": None,
+                 # Policy provenance separate from the execution SHA above:
+                 # the same identity means this deployment changed no review
+                 # input, so a later reader may safely rebind the evidence.
+                 "review_policy_identity": review_policy_identity()}
     return marker + "\n" + json.dumps({"criteria": rows, "tree": tree,
         "verdict": obj["verdict"], "coverage": obj["coverage"], "findings": findings,
         "limitations": obj["limitations"], "changed_files": fingerprints,
@@ -243,7 +300,25 @@ def latest(comments, issue_url, claim=None):
     return max(records, key=lambda r: r["id"], default=None)
 
 
-def passing_state(latest, record, current_policy, mode=None):
+def policy_compatible(latest, current_policy, current_identity=None):
+    """Whether recorded policy evidence covers the current review policy.
+
+    A verified matching policy identity proves the deployment changed no
+    review input, so the exact provenance SHA may differ. Anything unprovable
+    (no identity on either side, a malformed value or a different identity)
+    falls back to exact-SHA comparison: unknown never authorises reuse.
+    """
+    recorded = ((latest or {}).get("telemetry") or {}).get("review_policy_identity")
+    if recorded not in (None, "") and current_identity not in (None, ""):
+        if not (isinstance(recorded, str) and IDENTITY.fullmatch(recorded)
+                and isinstance(current_identity, str)
+                and IDENTITY.fullmatch(current_identity)):
+            return False
+        return recorded == current_identity
+    return (latest or {}).get("policy") == current_policy
+
+
+def passing_state(latest, record, current_policy, mode=None, current_identity=None):
     """Classify parsed, immutable acceptance evidence bound to a passing claim.
 
     A Central SHA is deliberately the conservative compatibility identity.
@@ -266,7 +341,8 @@ def passing_state(latest, record, current_policy, mode=None):
             or blocking_findings(latest.get("findings") or [], mode)
             or undisposed_findings(latest.get("findings") or [], mode)):
         return "invalid"
-    return "current" if latest["policy"] == current_policy else "stale-policy"
+    return ("current" if policy_compatible(latest, current_policy, current_identity)
+            else "stale-policy")
 
 
 def _changed_text(old, new):

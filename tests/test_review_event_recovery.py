@@ -273,6 +273,15 @@ class EventRecovery(unittest.TestCase):
         # one bounded fresh review instead of a permanent terminal verdict.
         self.assertEqual(reconcile.decide(hub.p, hub.comments, [], hub.now,
                                          current_policy=new_policy)[0], "dispatch")
+        # A verified unchanged policy closure rebinds the same evidence: no
+        # redundant review is spent on an unrelated deployment.
+        self.assertEqual(reconcile.decide(
+            hub.p, hub.comments, [], hub.now, current_policy=new_policy,
+            current_identity=assessments.review_policy_identity())[0], "verdict")
+        # A material policy change still re-opens exactly one bounded review.
+        self.assertEqual(reconcile.decide(
+            hub.p, hub.comments, [], hub.now, current_policy=new_policy,
+            current_identity="f" * 64)[0], "dispatch")
 
     def test_lost_dispatch_and_worker_failure_are_bounded_across_wakeups(self):
         for mode in ("lost", "error", "worker-failed"):

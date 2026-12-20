@@ -869,7 +869,7 @@ SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
-                exclude=frozenset()):
+                exclude=frozenset(), policy_identity=None):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
@@ -882,7 +882,8 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     """
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
-        review_mode=assessments.review_policy(), base_contains=review.base_contains)
+        review_mode=assessments.review_policy(), base_contains=review.base_contains,
+        policy_identity=policy_identity)
     repository = observation.get("repository")
     excluded = set(exclude)
     plan, spent = [], 0
@@ -989,7 +990,8 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
-                       max_actions, exclude)
+                       max_actions, exclude,
+                       policy_identity=assessments.review_policy_identity())
     results = []
     cache = {}
 

@@ -696,6 +696,7 @@ class Lifecycle(unittest.TestCase):
                 handover.handover()
             ready.assert_not_called()
         with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40}), \
+                patch.object(handover.assessments, "review_policy_identity", return_value=None), \
                 patch.object(handover.review, "pr", return_value=draft), \
                 patch.object(handover.review, "check_pr", return_value={"body": "issue"}), \
                 patch.object(handover.review, "pages", return_value=[rows]), \
@@ -709,10 +710,12 @@ class Lifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
             with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40, "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(handover.assessments, "review_policy_identity", return_value=None), \
                     patch.object(handover.review, "pages", side_effect=[[[draft]], [rows]]):
                 handover.candidates()
             self.assertEqual(output.read_text(), "prs=[]\nmerge_prs=[]\n")
         with patch.dict(os.environ, {**env, "CENTRAL_SHA": "e" * 40}), \
+                patch.object(handover.assessments, "review_policy_identity", return_value=None), \
                 patch.object(handover.review, "pr", return_value=draft), \
                 patch.object(handover.review, "pages", return_value=[rows]), \
                 patch.object(handover, "handover") as retry:

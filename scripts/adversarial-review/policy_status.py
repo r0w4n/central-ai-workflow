@@ -194,7 +194,8 @@ def review_pass(p, comments, issue):
     record = review.rebind_context(record, context)
     latest = assessments.latest(comments, endpoint, claim=record["claim"])
     state = assessments.passing_state(latest, record, os.environ.get("CENTRAL_SHA", ""),
-                                      assessments.review_policy())
+                                      assessments.review_policy(),
+                                      current_identity=assessments.review_policy_identity())
     if state == "current":
         return "pass", "Independent bounded review passed on this head", record
     if state == "stale-policy":
