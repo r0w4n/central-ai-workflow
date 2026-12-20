@@ -281,11 +281,15 @@ class StateStore:
         return bounded
 
 
-def _write_json(path, value):
+def _write_json(path, value, compact=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8")
+    if compact:
+        document = json.dumps(value, sort_keys=True,
+                              separators=(",", ":")) + "\n"
+    else:
+        document = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    path.write_text(document, encoding="utf-8")
 
 
 def render_prompt(config, event, prompt_text, plan, backlog_text):
@@ -445,7 +449,7 @@ def prepare(root, client, event, now, revision, input_dir, matrix_out):
     _write_json(input_dir / "items.json", result["items"])
     _write_json(matrix_out, [
         {"project": item["project"], "event_key": item["event_key"]}
-        for item in result["items"]])
+        for item in result["items"]], compact=True)
     return result
 
 

@@ -163,6 +163,9 @@ class PrepareContract(unittest.TestCase):
             result = fixture.prepare()
             self.assertEqual(len(result["items"]), 1)
             self.assertEqual(len(fixture.client.created), 1)  # state issue
+            # The workflow writes this value into GITHUB_OUTPUT, which requires
+            # one line; a pretty-printed matrix would fail the job.
+            self.assertEqual(len(fixture.matrix.read_text().strip().splitlines()), 1)
             replay = fixture.prepare(now=NOW + timedelta(minutes=1))
             self.assertEqual(replay["items"], [])
             self.assertEqual(json.loads(fixture.matrix.read_text()), [])
