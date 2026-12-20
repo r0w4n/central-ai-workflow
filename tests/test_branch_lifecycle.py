@@ -854,6 +854,22 @@ class Lifecycle(unittest.TestCase):
                 handover.recover()
             retry.assert_not_called()
 
+    def test_review_completion_title_narrows_to_its_pull_request(self):
+        # The real Central review run name must scope the sync, not fan out.
+        for title, expected in (("Central AI review PR #42", {"prs": {42}, "issues": set()}),
+                                ("AI review PR #7", {"prs": {7}, "issues": set()}),
+                                ("AI task issue #9 claim 3", {"prs": set(), "issues": {9}}),
+                                ("Central AI task", None)):
+            with self.subTest(title=title), tempfile.NamedTemporaryFile(
+                    "w", suffix=".json", delete=False) as handle:
+                json.dump({"workflow_run": {"display_title": title}}, handle)
+                path = handle.name
+            try:
+                with patch.dict(os.environ, {"GITHUB_EVENT_PATH": path}):
+                    self.assertEqual(sync.completion_target(), expected)
+            finally:
+                os.unlink(path)
+
     def test_final_review_records_recoverable_handover_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
