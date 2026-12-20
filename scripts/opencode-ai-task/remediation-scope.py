@@ -82,11 +82,26 @@ def enforce_scope(contract, original_paths, candidate_paths, qa=None):
     allowed = set(original_paths) | extra
     outside = set(candidate_paths) - allowed
     if qa:
-        registrations = outside & qa["paths"]
+        # Validate every changed declared manifest, including one that is
+        # already inside the original path scope: path membership alone must
+        # never permit weakening registered QA coverage.
+        registrations = set(candidate_paths) & qa["paths"]
         if registrations:
             enforce_registrations(qa["root"], registrations, qa["candidate"],
                                   qa["registration_base"], qa["associated"])
             outside -= registrations
+        # A conflict reconstruction is based on the target, not the pull
+        # request head, so the correction check alone cannot see a reverted
+        # registration. Keep the pull-request snapshot as an additional floor.
+        preserved = qa.get("preserved_base") or qa["registration_base"]
+        # Both the target and the pull-request snapshot can own runnable
+        # registrations; a conflict candidate must not leave either stale.
+        for snapshot in sorted({qa["registration_base"], preserved}):
+            require_runnable_registrations(qa["root"], qa["paths"],
+                                           qa["candidate"], snapshot)
+        if preserved != qa["registration_base"]:
+            preserve_registrations(qa["root"], qa["paths"], qa["candidate"], preserved,
+                                   qa["registration_base"], qa["introduced_base"])
     if docs_only:
         outside |= {p for p in candidate_paths if not documentation_path(p)}
     if outside:
@@ -124,8 +139,9 @@ def object_bytes(root, sha, path):
 
 def registration(root, sha, path):
     """The ordered test list of a declarative v1 QA manifest."""
+    raw = object_bytes(root, sha, path)
     try:
-        value = json.loads(object_bytes(root, sha, path))
+        value = json.loads(raw)
     except ValueError as exc:
         raise ScopeViolation(f"QA registration {path} is not valid JSON") from exc
     if (not isinstance(value, dict) or set(value) != {"version", "tests"}
@@ -138,38 +154,131 @@ def registration(root, sha, path):
 
 
 def tracked_file(root, sha, path):
+    """Whether path is a regular file blob in the exact tree at sha.
+
+    Symlinks and submodules are blobs/commits in Git too, so the mode is
+    checked rather than only the object type.
+    """
     try:
-        return git(root, "cat-file", "-t", f"{sha}:{path}").decode().strip() == "blob"
+        entry = git(root, "ls-tree", "-z", sha, "--", path)
     except subprocess.CalledProcessError:
         return False
+    record = entry.split(b"\0", 1)[0]
+    if not record:
+        return False
+    fields = record.split(b"\t", 1)[0].split(b" ")
+    return (len(fields) == 3 and fields[0] in (b"100644", b"100755")
+            and fields[1] == b"blob")
 
 
 def enforce_registrations(root, paths, candidate, registration_base, associated):
-    """Permit only ordered, task-associated additions to declared manifests.
+    """Permit coverage-preserving corrections and task-associated additions.
 
-    Existing entries are immutable and may not be reordered or removed. Every
-    addition must be an existing file in the exact candidate tree and a path
-    the task already touched or was authorised to touch.
+    Both manifests are read from exact Git objects, never the working tree. An
+    existing entry that is still a regular file in the candidate is runnable
+    coverage: it may not be removed, and retained entries may not be
+    reordered. A stale entry (no longer a file in the candidate) may be
+    corrected, but the registration count may not decrease, so it must be
+    replaced rather than merely dropped. Every added entry must be a path the
+    task already touched or was authorised to touch and a regular file in the
+    exact candidate tree.
     """
     for path in sorted(paths):
         before = registration(root, registration_base, path)
         after = registration(root, candidate, path)
-        if after[:len(before)] != before:
+        before_set, after_set = set(before), set(after)
+        retained_before = [test for test in before if test in after_set]
+        retained_after = [test for test in after if test in before_set]
+        if retained_after != retained_before:
+            raise ScopeViolation(f"QA registration {path} reorders retained tests")
+        removed = [test for test in before if test not in after_set]
+        for test in removed:
+            if tracked_file(root, candidate, test):
+                raise ScopeViolation(
+                    f"QA registration {path} removes a test that still exists in the candidate")
+        added = [test for test in after if test not in before_set]
+        if len(added) < len(removed):
             raise ScopeViolation(
-                f"QA registration {path} did not preserve every existing entry in order")
-        added = after[len(before):]
-        if not added:
-            raise ScopeViolation(f"QA registration {path} changed without adding a test")
+                f"QA registration {path} removes more registrations than it adds")
+        if not added and not removed:
+            raise ScopeViolation(
+                f"QA registration {path} changed without correcting or adding a test")
         for test in added:
             if test not in associated:
                 raise ScopeViolation(f"QA registration {path} adds an unassociated test")
             if not tracked_file(root, candidate, test):
-                raise ScopeViolation(f"QA registration {path} adds a path that is not a file in the candidate")
+                raise ScopeViolation(
+                    f"QA registration {path} adds a path that is not a file in the candidate")
 
+
+def require_runnable_registrations(root, paths, candidate, snapshot):
+    """A runnable registration may not silently become a stale entry.
+
+    Deleting a registered test file without correcting its manifest leaves a
+    registration that no longer runs. The manifest path need not change for
+    this check, so it is evaluated for every declared manifest.
+    """
+    for path in sorted(paths):
+        if not tracked_file(root, snapshot, path):
+            continue
+        before = registration(root, snapshot, path)
+        after = set(registration(root, candidate, path))
+        for test in before:
+            if (test in after and tracked_file(root, snapshot, test)
+                    and not tracked_file(root, candidate, test)):
+                raise ScopeViolation(
+                    f"QA registration {path} keeps a test that is no longer "
+                    "a file in the candidate")
+
+
+def preserve_registrations(root, paths, candidate, preserved_base,
+                           registration_base, introduced_base):
+    """A conflict reconstruction may not silently drop PR-introduced coverage.
+
+    The correction check compares the candidate with the target branch it was
+    reconstructed on. Entries that already existed at the pull request's branch
+    point are target-owned: the target may legitimately remove them. Entries the
+    pull request introduced must either survive, or a still-runnable one must
+    stay registered, or the registration must be replaced by an added entry
+    (validated by the correction check).
+    """
+    for path in sorted(paths):
+        if not tracked_file(root, preserved_base, path):
+            continue
+        before = registration(root, preserved_base, path)
+        start = (registration(root, introduced_base, path)
+                 if tracked_file(root, introduced_base, path) else [])
+        after = registration(root, candidate, path)
+        after_set = set(after)
+        introduced = [test for test in before if test not in set(start)]
+        missing = [test for test in introduced if test not in after_set]
+        for test in missing:
+            if tracked_file(root, candidate, test):
+                raise ScopeViolation(
+                    f"QA registration {path} drops a still-runnable test "
+                    "from the pull-request snapshot")
+        if not missing:
+            continue
+        base = (registration(root, registration_base, path)
+                if tracked_file(root, registration_base, path) else [])
+        # A surviving PR registration is not a replacement for another one.
+        # Only entries new relative to both snapshots can replace a missing
+        # registration; the correction check validates their association and
+        # file existence.
+        before_set, base_set = set(before), set(base)
+        replacements = [test for test in after
+                        if test not in before_set and test not in base_set]
+        if len(replacements) < len(missing):
+            raise ScopeViolation(
+                f"QA registration {path} drops {len(missing)} pull-request "
+                "registration(s) without replacement")
 
 
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", root, *args], timeout=40)
+    # Manifest entries are untrusted path strings. Never let Git interpret
+    # them as pathspec magic such as ":(top)" or ":(exclude)".
+    return subprocess.check_output(
+        ["git", "--literal-pathspecs", "-C", root, *args], timeout=40)
 
 
 def merge_base(root, left, right):
@@ -291,6 +400,8 @@ def check(root, repo, pr_number, issue, original, target):
     if configured:
         qa = {"paths": configured, "root": root, "candidate": candidate,
               "registration_base": registration_base,
+              "preserved_base": original,
+              "introduced_base": original_base,
               "associated": set(allowed) | changed(root, registration_base, candidate)}
     enforce_scope(contract, allowed, changed(root, candidate_base, candidate), qa)
 
