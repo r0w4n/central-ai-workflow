@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/opencode-ai-task.yml"
@@ -141,8 +142,24 @@ class SnapshotCompositionTests(unittest.TestCase):
             dest = snapshot(tmp, omit={"review"})
             proc = run_snapshot(dest, p, c, event, env)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("review", proc.stderr)
+            self.assertIn("REVIEW_HANDOFF_REJECTED check=trusted_dependency_import", proc.stderr)
+            self.assertIn('"missing_module": "review"', proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
+
+    def test_unexpected_exception_is_named_not_opaque(self):
+        p, c, event, env = handoff()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = snapshot(tmp)
+            event_path = Path(dest) / "event.json"
+            event_path.write_text(json.dumps(event))
+            proc = subprocess.run(
+                [sys.executable, str(Path(dest) / GATE.name)],
+                env={**os.environ, **env, "GITHUB_EVENT_PATH": str(event_path),
+                     "PR_DATA": "{}", "COMMENT_DATA": json.dumps(c)},
+                capture_output=True, text=True, cwd=dest)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("REVIEW_HANDOFF_REJECTED check=unexpected_exception", proc.stderr)
+            self.assertIn("KeyError", proc.stderr)
 
 
 class NamedDiagnosticsTests(unittest.TestCase):
@@ -170,6 +187,38 @@ class NamedDiagnosticsTests(unittest.TestCase):
     def test_untrusted_event_names_the_check(self):
         p, c, event, env = handoff()
         self.assert_rejected("trusted_event", p, c, event, {**env, "GITHUB_EVENT_NAME": "push"})
+
+    def test_provenance_mismatch_names_the_check(self):
+        p, c, event, env = handoff()
+        error = self.assert_rejected("pull_request_provenance", p, c, event,
+                                     {**env, "EXPECTED_PR_AUTHOR": "someone-else"})
+        self.assertEqual(error.expected["author"], "someone-else")
+        self.assertEqual(error.actual["author"], p["user"]["login"])
+
+    def test_stale_reservation_names_the_check(self):
+        p, c, event, env = handoff()
+        owner = {"login": "r0w4n", "type": "User"}
+        origin = {"id": 99, "user": owner, "body": "/ai review",
+                  "issue_url": c["issue_url"], "created_at": "a", "updated_at": "a"}
+        command_event = {"action": "created",
+                         "issue": {"number": 42, "pull_request": {"url": "pr"}},
+                         "sender": owner, "comment": origin}
+        command_env = {**env, "GITHUB_EVENT_NAME": "issue_comment"}
+        gate.verify(p, c, command_event, command_env, origin)
+        error = self.assert_rejected("live_review_command_origin", p, c, command_event,
+                                     command_env, {**origin, "id": 100})
+        self.assertEqual(error.expected["id"], 99)
+        self.assertEqual(error.actual["id"], 100)
+
+    def test_base_containment_names_the_check(self):
+        p, c, event, env = handoff()
+        advanced = {**p, "base": {**p["base"], "sha": "c" * 40}}
+        with patch.object(gate.review, "base_contains", return_value=True):
+            gate.verify(advanced, c, event, env)
+        with patch.object(gate.review, "base_contains", return_value=False):
+            error = self.assert_rejected("handoff_base_containment", advanced, c, event, env)
+        self.assertEqual(error.expected["live_base"], advanced["base"]["sha"])
+        self.assertFalse(error.actual["contained"])
 
     def test_finding_record_names_the_offending_index(self):
         p, c, event, env = handoff()

@@ -91,7 +91,13 @@ if [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
       python3 "$(dirname "$0")/verify-review-handoff.py" 2>&1 >/dev/null)"; then
     printf '%s\n' "${handoff_error}" >&2
     reason="$(sed -n 's/^REVIEW_HANDOFF_REJECTED check=\([^ ]*\).*/\1/p' <<<"${handoff_error}" | tail -n 1)"
-    fail "automatic review handoff failed provenance or scope validation: ${reason:-unnamed validation error}"
+    if [ -z "${reason}" ]; then
+      reason="$(grep -o '::error::.*' <<<"${handoff_error}" | tail -n 1 | sed 's/^::error:://')"
+    fi
+    reason="${reason:-unnamed validation error}"
+    # Durable, machine-readable reason for the failed-revision status comment.
+    printf 'failure_reason=review handoff rejected: %s\n' "${reason}"
+    fail "automatic review handoff failed provenance or scope validation: ${reason}"
   fi
   GATE_AUTO_HANDOFF_VERIFIED=true
 fi

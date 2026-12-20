@@ -21,11 +21,16 @@ try:
     from recovery_policy import verify_origin
     import review
 except ImportError as exc:  # fail with the missing module, never an opaque traceback
+    _expected = "every module imported by verify-review-handoff.py present beside it"
+    _actual = {"missing_module": exc.name or str(exc),
+               "searched": [str(d) for d in _MODULE_DIRS]}
     print(
         "::error::Review handoff validator cannot import its trusted dependency "
         f"{exc.name or exc}: searched {', '.join(str(d) for d in _MODULE_DIRS)}. "
         "The trusted snapshot must contain this script and every module it imports.",
         file=sys.stderr)
+    print(f"REVIEW_HANDOFF_REJECTED check=trusted_dependency_import "
+          f"expected={_expected} actual={json.dumps(_actual, sort_keys=True)}", file=sys.stderr)
     raise SystemExit(2)
 
 
@@ -311,5 +316,9 @@ if __name__ == "__main__":
               f"expected={brief(exc.expected, 1000)} actual={brief(exc.actual, 1000)}", file=sys.stderr)
         sys.exit(1)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        actual = {"exception": type(exc).__name__, "detail": str(exc)}
         print(f"::error::Automatic review handoff refused: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("REVIEW_HANDOFF_REJECTED check=unexpected_exception "
+              f"expected=a valid trusted handoff payload and environment actual={brief(actual, 1000)}",
+              file=sys.stderr)
         sys.exit(1)
