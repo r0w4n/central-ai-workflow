@@ -694,12 +694,19 @@ class RecoveryHardening(unittest.TestCase):
                 if row["action"] in watchdog.RECOVERY_DISPATCH_ACTIONS]
         self.assertTrue(plan)
 
-        def dispatch(row):
-            raise watchdog.review.subprocess.SubprocessError("timed out")
+        def uncertain(row):
+            raise watchdog.DispatchUncertain("POST timed out")
+
+        def rejected(row):
+            raise watchdog.review.subprocess.SubprocessError("pre-POST read failed")
 
         done = watchdog.execute_recovery([plan[0]], lambda row: [],
-                                         lambda row, body: None, dispatch)
+                                         lambda row, body: None, uncertain)
         self.assertTrue(done[0]["result"].startswith("uncertain:"))
+        # A failure outside the POST is definite: no worker was requested.
+        done = watchdog.execute_recovery([plan[0]], lambda row: [],
+                                         lambda row, body: None, rejected)
+        self.assertTrue(done[0]["result"].startswith("failed:"))
 
     def test_only_actionable_failures_make_the_conclusion_non_green(self):
         report = {
@@ -712,8 +719,9 @@ class RecoveryHardening(unittest.TestCase):
             "driver_result": [
                 {"number": 6, "reason": "dispatch-exhausted"},
                 {"number": 7, "reason": "dispatch-ambiguous"},
-                {"number": 8, "reason": "deduplicated-active"},
-                {"number": 9, "reason": "waiting", "skip": "waiting"}]}
+                {"number": 8, "reason": "deduplicated-durable"},
+                {"number": 9, "reason": "dispatch-rejected"},
+                {"number": 10, "reason": "waiting", "skip": "waiting"}]}
         self.assertEqual([n for n, _ in watchdog.recovery_failures(report)],
                          [1, 2, 6, 7])
 

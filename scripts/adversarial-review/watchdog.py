@@ -315,6 +315,10 @@ DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
 
 
+class DispatchUncertain(RuntimeError):
+    """The dispatch POST failed ambiguously: a worker may have started."""
+
+
 def detection_body(obligation, detected):
     """Durable first-detection evidence, separate from the dispatch intent."""
     if "-->" in obligation or "\n" in obligation:
@@ -586,25 +590,22 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
                  else "escalated")
         dispatchable = row["action"] in RECOVERY_DISPATCH_ACTIONS
         intended = None if dispatchable else state
-        dispatched = False
         try:
             if existing_outcome(read_comments(row), row["obligation"], intended):
                 continue
             if dispatchable and dispatch is not None:
-                dispatched = True
                 outcome = dispatch(row)
             else:
                 write(row, outcome_body(row, state))
                 outcome = f"wrote-{state}"
-        except ValueError as exc:
-            # A definite rejection: the request was not accepted.
+        except DispatchUncertain as exc:
+            # The dispatch POST may have reached GitHub. Record it as unknown
+            # so the driver never duplicates a possibly-started worker.
+            outcome = "uncertain: " + str(exc)
+        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            # Everything before the POST is a definite failure: no worker was
+            # requested, so the driver may still recover this pull request.
             outcome = "failed: " + review.diagnostic(exc)
-        except (OSError, review.subprocess.SubprocessError) as exc:
-            # Only an attempted dispatch can have reached GitHub. A transport
-            # failure after the POST is ambiguous, so it must keep suppressing
-            # a second driver transition for the same pull request.
-            outcome = ("uncertain: " if dispatched else "failed: ") \
-                + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
                      "result": outcome})
@@ -787,8 +788,13 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             write(row, dispatch_body(row["obligation"], workflow, "requested",
                                      liveness.iso(detected or now), attempt + 1))
             dispatched[workflow] = "requested"
-            review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
-                      *args)
+            try:
+                review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
+                          *args)
+            except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+                # The POST itself failed. It may still have been accepted, so
+                # raise the one ambiguity signal the caller must never replay.
+                raise DispatchUncertain(review.diagnostic(exc)) from exc
             for poll in range(DISPATCH_VERIFY_ATTEMPTS):
                 if poll and DISPATCH_VERIFY_DELAY_SECONDS:
                     time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
@@ -998,7 +1004,9 @@ def recovery_failures(report):
     reporting success. An ambiguous dispatch stays a distinct recorded state
     and is included because it needs reconciliation, never a blind replay. A
     definite rejection with retry budget remaining is recorded in the episode
-    ledger and retried by the next sweep, so it is not a final failure here.
+    ledger and retried by the next sweep, so it is not a final failure here;
+    ``dispatch-attempts-exhausted`` is a wait state because a fresh admission
+    claim exists and the next audit escalates if no worker starts.
     """
     failures = []
     for row in report.get("recovery_result") or ():
