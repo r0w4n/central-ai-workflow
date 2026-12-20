@@ -263,17 +263,23 @@ The rolling `Delivery watchdog heartbeat missed or unknown` alert is the
 durable record. Trusted `central-ai-heartbeat-recovery` markers on it record the
 first request, each attempt and the terminal outcome, and only an issue authored
 by the automation identity is adopted. Before a dispatch the pass writes the
-requested record, then calls `workflow_dispatch` for the registered workflow.
-A repeated sweep is a no-op: an in-flight run, a recent request or an existing
-escalation is deduplicated per episode. Retries are bounded by an attempt cap
-and a growing backoff; only budget exhaustion or an authority/permission
-rejection writes a terminal escalation, and it names the blocker. When the
-heartbeat returns, the episode is recorded as recovered and the existing
-delivery observer closes the rolling alert on its healthy-heartbeat pass, so
-admission proceeds without owner labels, comments or a manual dispatch. Alert
-closure keeps its single owner; recovery never closes an issue itself. Unknown
-heartbeat evidence never dispatches: unknown is not proof that the scheduler
-died.
+requested record, then calls `workflow_dispatch` for the registered workflow
+with `dry_run=false`, so the recovered run applies the scheduler instead of
+stopping at its report-only default; the registered heartbeat workflow must
+declare that standard dispatch input. Every POST outcome is recorded too: a
+failed or not-yet-visible run leaves its reason on the alert rather than only in
+the run log. A repeated sweep is a no-op: an in-flight run, a recent request or
+an existing escalation is deduplicated per episode. Retries are bounded by an
+attempt cap and a growing backoff; only budget exhaustion or an
+authority/permission rejection writes a terminal escalation, and it names the
+blocker. Heartbeat writes (alert creation, records and dispatches) share the one
+recovery-pass write budget with obligation recovery and the driver, so the
+documented `max_writes` cap covers the whole pass. When the heartbeat returns,
+the episode is recorded as recovered and the existing delivery observer closes
+the rolling alert on its healthy-heartbeat pass, so admission proceeds without
+owner labels, comments or a manual dispatch. Alert closure keeps its single
+owner; recovery never closes an issue itself. Unknown heartbeat evidence never
+dispatches: unknown is not proof that the scheduler died.
 
 The deterministic behaviour (stale, fresh, failure/backoff, dedupe, permission
 failure, recovery clearing) is covered by mocked-API regression tests. The

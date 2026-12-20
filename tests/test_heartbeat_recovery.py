@@ -49,15 +49,18 @@ class Boundary:
     """Minimal GitHub API double with an ordered call log."""
 
     def __init__(self, comments=(), runs=(), dispatch_error=None,
-                 create=False):
+                 create=False, write_failures=0, dispatch_visible=True):
         self.comments = list(comments)
         self.runs = list(runs)
         self.dispatch_error = dispatch_error
+        self.write_failures = write_failures
+        self.dispatch_visible = dispatch_visible
         self.issues = ([{"number": ALERT, "title": heartbeat_recovery.ALERT_TITLE,
                          "user": {"login": "github-actions[bot]"}}]
                        if create or comments else [])
         self.calls = []
         self.dispatches = []
+        self.dispatch_args = []
         self.closed = False
         self.next_id = 1000
 
@@ -79,6 +82,9 @@ class Boundary:
                                 "user": {"login": "github-actions[bot]"}})
             return json.dumps({"number": ALERT}).encode()
         if endpoint == f"repos/{REPO}/issues/{ALERT}/comments":
+            if self.write_failures:
+                self.write_failures -= 1
+                raise OSError("secondary rate limit")
             body = next(str(arg)[len("body="):] for arg in args
                         if str(arg).startswith("body="))
             self.comments.append(bot_comment(self.next_id, body))
@@ -87,11 +93,14 @@ class Boundary:
         if endpoint == f"repos/{REPO}/issues/{ALERT}":
             self.closed = True
             return b"{}"
-        if endpoint.endswith(f"/actions/workflows/{WF}/dispatches"):
+        if endpoint.endswith("/dispatches"):
             if self.dispatch_error:
                 raise self.dispatch_error
             self.dispatches.append(endpoint)
-            self.runs.append({"id": 900 + len(self.dispatches), "status": "queued"})
+            self.dispatch_args.append(args)
+            if self.dispatch_visible:
+                self.runs.append({"id": 900 + len(self.dispatches),
+                                  "status": "queued"})
             return b""
         raise AssertionError((endpoint, args))
 
@@ -118,6 +127,10 @@ class StaleHeartbeat(unittest.TestCase):
         self.assertLess(kinds.index(f"repos/{REPO}/issues/{ALERT}/comments"),
                         kinds.index(f"repos/{REPO}/actions/workflows/{WF}/dispatches"))
         self.assertTrue(any("state=requested" in str(row[2]) for row in writes))
+        self.assertIn("ref=main", boundary.dispatch_args[0])
+        # The registered sweep defaults workflow_dispatch to a report-only run;
+        # recovery must request the applying run or nothing is admitted.
+        self.assertIn("inputs[dry_run]=false", boundary.dispatch_args[0])
 
     def test_repeat_sweep_while_the_dispatch_is_in_flight_is_a_no_op(self):
         boundary = Boundary()
@@ -186,6 +199,39 @@ class BackoffAndBudget(unittest.TestCase):
                             for row in boundary.written()))
         repeated = recover(boundary, now=now + timedelta(hours=5))
         self.assertEqual(repeated[0]["result"], "deduplicated-escalated")
+
+    def test_failed_dispatch_leaves_a_durable_outcome_on_the_alert(self):
+        boundary = Boundary(dispatch_error=OSError("connection reset"))
+        result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatch-failed")
+        record = heartbeat_recovery.parse_records(boundary.comments)["watchdog"]
+        self.assertEqual(record["state"], "requested")
+        self.assertIn("dispatch failed", record["detail"])
+
+    def test_unverified_dispatch_leaves_a_durable_outcome_on_the_alert(self):
+        boundary = Boundary(dispatch_visible=False)
+        result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatched-unverified")
+        record = heartbeat_recovery.parse_records(boundary.comments)["watchdog"]
+        self.assertIn("dispatch unverified", record["detail"])
+
+    def test_heartbeat_writes_share_the_pass_budget(self):
+        boundary = Boundary(comments=[bot_comment(1, "unrelated")])
+        result = recover(boundary, max_writes=2)
+        self.assertEqual(len(boundary.dispatches), 1)
+        self.assertEqual(sum(row.get("writes") or 0 for row in result), 2)
+        self.assertEqual(watchdog.driver_budget(result, 3), (1, set()))
+
+    def test_a_failed_record_write_does_not_abort_the_pass(self):
+        boundary = Boundary(comments=[bot_comment(1, "unrelated")],
+                            write_failures=1)
+        result = heartbeat_recovery.recover(
+            report("missed", "missed"), REPO, None, boundary.pages, boundary.gh,
+            workflows={"watchdog": WF, "reconciler": "other.yml"}, now=NOW,
+            verify_attempts=1, verify_delay=0)
+        self.assertEqual(result[0]["result"], "write-failed")
+        self.assertEqual(len(boundary.dispatches), 1)
+        self.assertIn("other.yml", boundary.dispatches[0])
 
 
 class PermissionFailure(unittest.TestCase):

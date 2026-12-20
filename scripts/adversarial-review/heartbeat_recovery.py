@@ -43,6 +43,15 @@ RUN_PAGE_SIZE = 20
 OPEN_STATES = frozenset(("requested", "escalated"))
 AUTHORITY = re.compile(r"403|401|forbidden|permission|not accessible|"
                        r"resource not accessible|404|422", re.I)
+# A recovered scheduler must actually apply. The registered heartbeat workflow
+# declares the standard dispatch switch (Central's own reconciliation sweep
+# defaults it to a report-only run), so recovery requests an applying run.
+RECOVERY_INPUTS = {"dry_run": "false"}
+WRITE_ERRORS = (ValueError, OSError, review.subprocess.SubprocessError)
+
+
+class _BudgetExhausted(Exception):
+    """The pass write budget is spent; nothing further is written."""
 
 RECORD = re.compile(
     r"<!-- central-ai-heartbeat-recovery component=([a-z]+) "
@@ -89,6 +98,14 @@ def parse_records(comments):
     for row in records.values():
         row.pop("_key", None)
     return records
+
+
+def dispatch_args(base):
+    """workflow_dispatch arguments for an applying recovery run."""
+    args = ["-X", "POST", "-f", f"ref={base}"]
+    for key, value in sorted(RECOVERY_INPUTS.items()):
+        args += ["-f", f"inputs[{key}]={value}"]
+    return args
 
 
 def plan(heartbeat, records, now, workflows=None, max_attempts=MAX_ATTEMPTS,
@@ -183,11 +200,15 @@ def alert_comments(pages, repository, number):
 def recover(report, repository, api, pages, gh, base="main", workflows=None,
             max_attempts=MAX_ATTEMPTS, retry_after=RETRY_AFTER_SECONDS,
             verify_attempts=VERIFY_ATTEMPTS, verify_delay=VERIFY_DELAY_SECONDS,
-            now=None):
+            max_writes=None, now=None):
     """Execute the bounded heartbeat recovery plan. All I/O is injected.
 
-    Returns one row per component decision. ``api`` is unused by the current
-    evidence reads but kept so the call site matches the other handlers.
+    Returns one row per component decision, each with the number of GitHub
+    writes it performed. ``max_writes`` shares the recovery pass budget across
+    alert creation, durable records and dispatch requests; ``None`` keeps the
+    historical unbounded behaviour for direct callers. ``api`` is unused by the
+    current evidence reads but kept so the call site matches the other
+    handlers.
     """
     del api  # heartbeat evidence and run lists are paginated reads
     now = now or datetime.now(timezone.utc)
@@ -199,110 +220,164 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
     records = parse_records(comments)
     decisions = plan(heartbeat, records, now, workflows, max_attempts, retry_after)
     results = []
+    spent = 0
+
+    def charge():
+        if max_writes is not None and spent >= max_writes:
+            raise _BudgetExhausted()
 
     def write(body):
+        nonlocal spent
+        charge()
         gh(f"repos/{repository}/issues/{number}/comments",
            "-X", "POST", "-f", "body=" + body)
+        spent += 1
 
     def ensure_alert():
-        nonlocal number
+        nonlocal number, spent
         if number:
             return
+        charge()
         raw = gh(f"repos/{repository}/issues", "-X", "POST",
                  "-f", f"title={ALERT_TITLE}",
                  "-f", "body=" + ALERT_MARKER + "\nThe delivery heartbeat "
                  "stopped and recovery is requesting its workflow.")
+        spent += 1
         created = json.loads(raw or b"{}")
         number = created.get("number")
         if not number:
             raise ValueError("Heartbeat alert issue was not created")
 
+    def record(result, body):
+        """Write one durable record; a failed write is reported, not raised."""
+        try:
+            write(body)
+        except _BudgetExhausted:
+            result["result"] += ":unrecorded-budget"
+        except WRITE_ERRORS as exc:
+            result["result"] += ":unrecorded"
+            result["detail"] = review.diagnostic(exc)
+
     dispatched = {}
     for row in decisions:
         result = dict(row)
-        if row["action"] == "none":
-            results.append(result)
-            continue
-        ensure_alert()
-        if row["action"] == "clear":
-            write(record_body(row["component"], row["workflow"], "recovered",
-                              liveness.iso(now), row.get("attempt") or 0))
-            result["result"] = "recovered"
-            results.append(result)
-            continue
-        if row["action"] == "escalate":
-            write(record_body(row["component"], row["workflow"] or "unknown.yml",
-                              "escalated", liveness.iso(now),
-                              row.get("attempt") or 0,
-                              detail=row.get("detail") or "heartbeat recovery "
-                              "budget exhausted"))
-            result["result"] = row.get("result") or "escalated-budget"
-            results.append(result)
-            continue
-        workflow = row["workflow"]
-        if workflow in dispatched:
-            result["result"] = "deduplicated-this-run"
-            results.append(result)
-            continue
+        before = spent
         try:
-            runs = workflow_runs(pages(
-                f"repos/{repository}/actions/workflows/{workflow}"
-                f"/runs?per_page={RUN_PAGE_SIZE}"))
-        except (ValueError, KeyError, TypeError, OSError,
-                review.subprocess.SubprocessError):
-            runs = []
-        if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
-            result["result"] = "deduplicated-active"
-            results.append(result)
-            continue
-        seen = {str(run.get("id")) for run in runs if run.get("id") is not None}
-        attempt = int(row.get("attempt") or 1)
-        # The durable intent is written before the POST: a lost response must
-        # consume the attempt rather than replay it on the next sweep.
-        write(record_body(row["component"], workflow, "requested",
-                          liveness.iso(now), attempt))
-        try:
-            gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
-               "-X", "POST", "-f", f"ref={base}")
-        except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
-            detail = review.diagnostic(exc)
-            raw = str(exc)
-            if AUTHORITY.search(raw):
-                write(record_body(row["component"], workflow, "escalated",
-                                  liveness.iso(now), attempt,
-                                  detail="dispatch rejected: " + (raw or detail)))
-                result["result"] = "escalated-permission"
-                result["detail"] = raw or detail
-            else:
-                result["result"] = "dispatch-failed"
-                result["detail"] = detail
-            results.append(result)
-            continue
-        dispatched[workflow] = True
-        verified = ""
-        for poll in range(verify_attempts):
-            if poll and verify_delay:
-                time.sleep(verify_delay)
+            if row["action"] == "none":
+                continue
             try:
-                after = workflow_runs(pages(
+                ensure_alert()
+            except _BudgetExhausted:
+                result["result"] = "budget-exhausted"
+                continue
+            except WRITE_ERRORS as exc:
+                result["result"] = "alert-unavailable"
+                result["detail"] = review.diagnostic(exc)
+                continue
+            if row["action"] == "clear":
+                result["result"] = "recovered"
+                record(result, record_body(
+                    row["component"], row["workflow"], "recovered",
+                    liveness.iso(now), row.get("attempt") or 0))
+                continue
+            if row["action"] == "escalate":
+                result["result"] = row.get("result") or "escalated-budget"
+                record(result, record_body(
+                    row["component"], row["workflow"] or "unknown.yml",
+                    "escalated", liveness.iso(now), row.get("attempt") or 0,
+                    detail=row.get("detail") or "heartbeat recovery "
+                    "budget exhausted"))
+                continue
+            workflow = row["workflow"]
+            if workflow in dispatched:
+                result["result"] = "deduplicated-this-run"
+                continue
+            try:
+                runs = workflow_runs(pages(
                     f"repos/{repository}/actions/workflows/{workflow}"
                     f"/runs?per_page={RUN_PAGE_SIZE}"))
             except (ValueError, KeyError, TypeError, OSError,
                     review.subprocess.SubprocessError):
-                break
-            fresh = [run for run in after if str(run.get("id")) not in seen]
-            if fresh:
-                verified = str(fresh[0].get("id"))
-                break
-        if verified:
-            write(record_body(row["component"], workflow, "requested",
-                              liveness.iso(now), attempt, run=verified))
-            result["result"] = "dispatched-verified:" + verified
-        else:
-            # The POST succeeded but no run is visible yet. The next sweep
-            # decides; this is not a verified recovery.
-            result["result"] = "dispatched-unverified"
-        results.append(result)
+                runs = []
+            if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+                result["result"] = "deduplicated-active"
+                continue
+            seen = {str(run.get("id")) for run in runs
+                    if run.get("id") is not None}
+            attempt = int(row.get("attempt") or 1)
+            # A dispatch needs room for the durable intent and the request
+            # itself; without both, keep the budget for the rest of the pass.
+            if max_writes is not None and spent + 2 > max_writes:
+                result["result"] = "budget-exhausted"
+                continue
+            # The durable intent is written before the POST: a lost response
+            # must consume the attempt rather than replay it on the next sweep.
+            try:
+                write(record_body(row["component"], workflow, "requested",
+                                  liveness.iso(now), attempt))
+            except _BudgetExhausted:
+                result["result"] = "budget-exhausted"
+                continue
+            except WRITE_ERRORS as exc:
+                result["result"] = "write-failed"
+                result["detail"] = review.diagnostic(exc)
+                continue
+            dispatched[workflow] = True
+            try:
+                gh(f"repos/{repository}/actions/workflows/{workflow}"
+                   f"/dispatches", *dispatch_args(base))
+                spent += 1
+            except WRITE_ERRORS as exc:
+                detail = review.diagnostic(exc)
+                raw = str(exc)
+                if AUTHORITY.search(raw):
+                    result["result"] = "escalated-permission"
+                    result["detail"] = raw or detail
+                    record(result, record_body(
+                        row["component"], workflow, "escalated",
+                        liveness.iso(now), attempt,
+                        detail="dispatch rejected: " + (raw or detail)))
+                else:
+                    # Keep a durable outcome so the alert distinguishes a
+                    # failed attempt from one still in flight.
+                    result["result"] = "dispatch-failed"
+                    result["detail"] = detail
+                    record(result, record_body(
+                        row["component"], workflow, "requested",
+                        liveness.iso(now), attempt,
+                        detail="dispatch failed: " + detail))
+                continue
+            verified = ""
+            for poll in range(verify_attempts):
+                if poll and verify_delay:
+                    time.sleep(verify_delay)
+                try:
+                    after = workflow_runs(pages(
+                        f"repos/{repository}/actions/workflows/{workflow}"
+                        f"/runs?per_page={RUN_PAGE_SIZE}"))
+                except (ValueError, KeyError, TypeError, OSError,
+                        review.subprocess.SubprocessError):
+                    break
+                fresh = [run for run in after if str(run.get("id")) not in seen]
+                if fresh:
+                    verified = str(fresh[0].get("id"))
+                    break
+            if verified:
+                result["result"] = "dispatched-verified:" + verified
+                record(result, record_body(
+                    row["component"], workflow, "requested",
+                    liveness.iso(now), attempt, run=verified))
+            else:
+                # The POST succeeded but no run is visible yet. The next sweep
+                # decides; this is not a verified recovery.
+                result["result"] = "dispatched-unverified"
+                record(result, record_body(
+                    row["component"], workflow, "requested",
+                    liveness.iso(now), attempt,
+                    detail="dispatch unverified: no run visible yet"))
+        finally:
+            result["writes"] = spent - before
+            results.append(result)
     # Alert closure stays with the delivery observer, which already closes the
     # rolling alert when the heartbeat is healthy. Recording recovery here ends
     # the episode without creating a second issue-closure authority.

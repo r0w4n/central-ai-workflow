@@ -821,9 +821,15 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
         heartbeat_result = heartbeat_recovery.recover(
             report, repository, review.api, review.pages, review.gh,
             base=os.environ.get("APPROVED_BASE", "main"),
-            workflows=heartbeat_recovery.target_workflows())
+            workflows=heartbeat_recovery.target_workflows(),
+            max_writes=max_actions)
+    # One pass has one write budget: heartbeat recovery runs first, so only
+    # what it left is available to the obligation recovery below.
+    heartbeat_writes = sum(int(row.get("writes") or 0)
+                           for row in heartbeat_result)
     return (heartbeat_result
-            + execute_recovery(plan, read_comments, write, dispatch, max_actions)
+            + execute_recovery(plan, read_comments, write, dispatch,
+                               max(max_actions - heartbeat_writes, 0))
             + deferred)
 
 
@@ -988,7 +994,10 @@ def driver_budget(recovery_result, max_writes):
             if row.get("result") != "scheduler-owned"]
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None}
-    return max(int(max_writes) - len(rows), 0), acted
+    # A row reports its actual GitHub writes when it knows them (heartbeat
+    # recovery); an ordinary obligation row is one write.
+    spent = sum(int(row.get("writes", 1)) for row in rows)
+    return max(int(max_writes) - spent, 0), acted
 
 
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
