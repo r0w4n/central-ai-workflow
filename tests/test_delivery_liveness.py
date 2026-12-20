@@ -1648,6 +1648,14 @@ class MergedClosureAdvisories(unittest.TestCase):
         self.assertEqual(liveness.audit(observation(
             merged_pull_requests=[self.merged("closed")]))["advisories"], [])
 
+    def test_a_follow_up_open_pr_excludes_the_merged_issue_advisory(self):
+        # The issue is still being delivered by a continuation PR: not abandoned.
+        follow = pr(number=101, login="central-ai-publisher[bot]", user_type="Bot",
+                    head_ref="ai/issue-86")
+        report = liveness.audit(observation(
+            merged_pull_requests=[self.merged("open")], prs=[follow]))
+        self.assertEqual(report["advisories"], [])
+
 
 class SettingsAdvisories(unittest.TestCase):
     """Repository settings negatives are owner-visible and clear on correction."""
