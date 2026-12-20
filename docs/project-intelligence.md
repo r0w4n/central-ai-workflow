@@ -15,8 +15,8 @@ and the hosted caller in
 with its orchestration in
 [`scripts/central-maintenance/intelligence_host.py`](../scripts/central-maintenance/intelligence_host.py).
 Hosted proof for a registered consumer is recorded separately in
-[central-maintenance-evidence.md](central-maintenance-evidence.md) when it
-exists. Local tests are fixtures, not hosted proof.
+[central-maintenance-evidence.md](central-maintenance-evidence.md#project-intelligence-hosted-proof-562)
+when it exists. Local tests are fixtures, not hosted proof.
 
 ## Hosted caller and opt-in
 

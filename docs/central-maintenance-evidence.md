@@ -107,3 +107,35 @@ complete: #341 #371 #375 #377 #379 #404 #406. Stage 6 (#363) requires the owner'
 The advisory `central-ai/ai-policy` shadow context is now published hosted on
 pull-request heads (verified on #304's head) after its publisher was wired behind
 an opt-in; it is not a required check.
+
+## Project intelligence hosted proof (#562)
+
+This section records hosted evidence for the project-intelligence capability
+from #251, wired in #562. It is not a #237 acceptance criterion.
+
+Hosted runs in `r0w4n/Rudiment` (the first registered consumer, caller PR
+[#512](https://github.com/r0w4n/Rudiment/pull/512)):
+
+| Run | Evidence |
+| --- | --- |
+| [50628406633](https://github.com/r0w4n/Rudiment/actions/runs/50628406633) | First real invocation. `prepare` reserved the run and staged the assessment, then failed writing the multi-line matrix to `GITHUB_OUTPUT`; fixed in Central #568. |
+| [50631487626](https://github.com/r0w4n/Rudiment/actions/runs/50631487626) | Read-only analysis completed in 6m9s and uploaded a valid evidence-backed P1 assessment. Trusted publication looked for the wrong artifact path and recorded `assessment was not produced`; fixed in Central #571. |
+| [50632945228](https://github.com/r0w4n/Rudiment/actions/runs/50632945228) | Read-only analysis completed in 4m23s. Publication still missed the assessment because uploading the key directory as the artifact root strips it from the artifact's internal path; fixed in Central #572. |
+| [50633930306](https://github.com/r0w4n/Rudiment/actions/runs/50633930306) | **Hosted proof:** `prepare`, read-only analysis (7m1s) and trusted publication all succeeded. Publication recorded a clean **no-op** with no proposal issue; the closed-issue event had no issue content in the pinned checkout, and the documentation drift found is already tracked by Rudiment #462. |
+
+Durable invocation state in Rudiment
+[#518](https://github.com/r0w4n/Rudiment/issues/518) records the three failed
+harness attempts followed by the no-op, demonstrating cross-invocation state,
+bounded attempts and terminal replay protection. No proposal issue was created
+in the final run, so no `ai-task` label or delivery worker was involved. The
+safe-trigger follow-up is Rudiment
+[#519](https://github.com/r0w4n/Rudiment/pull/519) (merged), which removed the
+`pull_request` wake-up because a same-repository PR runs the caller file from
+the PR ref while it holds the model secret and an issue-write token.
+
+Residual: this proof is a no-op run. A hosted published-proposal run remains
+useful evidence but is not claimed here; the deterministic proposal,
+deduplication, budget and malformed-input paths are covered by
+`tests/test_intelligence_host.py` and
+`tests/test_central_maintenance_intelligence.py`.
+
