@@ -263,10 +263,11 @@ The rolling `Delivery watchdog heartbeat missed or unknown` alert is the
 durable record. Trusted `central-ai-heartbeat-recovery` markers on it record the
 first request, each attempt and the terminal outcome, and only an issue authored
 by the automation identity is adopted. Before a dispatch the pass writes the
-requested record, then calls `workflow_dispatch` for the registered workflow
-with `dry_run=false`, so the recovered run applies the scheduler instead of
-stopping at its report-only default; the registered heartbeat workflow must
-declare that standard dispatch input. Every POST outcome is recorded too: a
+requested record, then calls `workflow_dispatch` for the registered workflow.
+The pass reads the workflow's own declaration and sends `dry_run=false` only
+when that input exists, so the recovered run applies the scheduler instead of
+stopping at its report-only default; a workflow without the input receives a
+plain `ref` dispatch. Every POST outcome is recorded too: a
 failed or not-yet-visible run leaves its reason on the alert rather than only in
 the run log. A repeated sweep is a no-op: an in-flight run, a recent request or
 an existing escalation is deduplicated per episode. Retries are bounded by an

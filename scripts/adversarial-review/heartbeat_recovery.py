@@ -16,6 +16,8 @@ authority/permission rejection escalates, and the escalation names the blocker.
 When the heartbeat returns, the episode is recorded as recovered; the existing
 delivery observer owns closing the rolling alert on a healthy heartbeat.
 """
+import base64
+import binascii
 import json
 import os
 import re
@@ -102,12 +104,66 @@ def parse_records(comments):
     return records
 
 
-def dispatch_args(base):
-    """workflow_dispatch arguments for an applying recovery run."""
+def dispatch_args(base, inputs=None):
+    """workflow_dispatch arguments for a recovery run.
+
+    GitHub rejects a dispatch that carries an input the target workflow does
+    not declare, so only positively declared inputs are sent. ``inputs=None``
+    keeps the historical full recovery payload for direct callers.
+    """
+    if inputs is None:
+        inputs = RECOVERY_INPUTS
     args = ["-X", "POST", "-f", f"ref={base}"]
-    for key, value in sorted(RECOVERY_INPUTS.items()):
+    for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
     return args
+
+
+def workflow_source(api, repository, workflow):
+    """The registered workflow's file text, or None when it cannot be read."""
+    if api is None:
+        return None
+    try:
+        meta = api(f"repos/{repository}/actions/workflows/{workflow}") or {}
+        path = meta.get("path") or ""
+        if not path:
+            return None
+        row = api(f"repos/{repository}/contents/{path}") or {}
+        content = row.get("content") or ""
+        if not content:
+            return None
+        return base64.b64decode(content).decode("utf-8", "replace")
+    except READ_ERRORS + (binascii.Error,):
+        return None
+
+
+def declared_inputs(source, names):
+    """Dispatch inputs the workflow declares under ``workflow_dispatch``.
+
+    This is a narrow textual check of the trigger block, not a YAML parser:
+    an input that is not declared in that block is never sent.
+    """
+    if not source:
+        return {}
+    lines = source.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\s*)workflow_dispatch\s*:\s*(?:#.*)?$", line)
+        if not match:
+            continue
+        base = len(match.group(1))
+        declared = set()
+        for following in lines[index + 1:]:
+            stripped = following.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(following) - len(following.lstrip())
+            if indent <= base:
+                break
+            key = re.match(r"^([A-Za-z0-9_-]+)\s*:", stripped)
+            if key:
+                declared.add(key.group(1))
+        return {name: value for name, value in names.items() if name in declared}
+    return {}
 
 
 def plan(heartbeat, records, now, workflows=None, max_attempts=MAX_ATTEMPTS,
@@ -202,18 +258,22 @@ def alert_comments(pages, repository, number):
 def recover(report, repository, api, pages, gh, base="main", workflows=None,
             max_attempts=MAX_ATTEMPTS, retry_after=RETRY_AFTER_SECONDS,
             verify_attempts=VERIFY_ATTEMPTS, verify_delay=VERIFY_DELAY_SECONDS,
-            max_writes=None, now=None):
+            max_writes=None, now=None, current_run=None):
     """Execute the bounded heartbeat recovery plan. All I/O is injected.
 
     Returns one row per component decision, each with the number of GitHub
     writes it performed. ``max_writes`` shares the recovery pass budget across
     alert creation, durable records and dispatch requests; ``None`` keeps the
-    historical unbounded behaviour for direct callers. ``api`` is unused by the
-    current evidence reads but kept so the call site matches the other
-    handlers.
+    historical unbounded behaviour for direct callers. ``api`` reads the
+    registered workflow declaration so only supported dispatch inputs are
+    sent. ``current_run`` is the recovery pass's own run id (``GITHUB_RUN_ID``
+    by default): it is never mistaken for an in-flight dispatched worker.
     """
-    del api  # heartbeat evidence and run lists are paginated reads
     now = now or datetime.now(timezone.utc)
+    current_run = str(current_run or os.environ.get("GITHUB_RUN_ID") or "")
+
+    def is_current(run):
+        return bool(current_run) and str(run.get("id")) == current_run
     heartbeat = report.get("heartbeat") or {}
     # Alert discovery and comment reads are ordinary GitHub reads. A transient
     # or rate-limited failure must not raise out of the recovery pass and lose
@@ -275,6 +335,7 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
             result["detail"] = review.diagnostic(exc)
 
     dispatched = {}
+    inputs_by_workflow = {}
     for row in decisions:
         result = dict(row)
         before = spent
@@ -315,11 +376,16 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
             except (ValueError, KeyError, TypeError, OSError,
                     review.subprocess.SubprocessError):
                 runs = []
-            if any(run.get("status") in liveness.ACTIVE_RUN for run in runs):
+            # The recovery pass runs inside the workflow it may be recovering
+            # (Central's reconciliation sweep registers itself as both
+            # heartbeat targets). Its own in-progress run is not an in-flight
+            # dispatched worker, so it must never make the dispatch unreachable.
+            if any(run.get("status") in liveness.ACTIVE_RUN and not is_current(run)
+                   for run in runs):
                 result["result"] = "deduplicated-active"
                 continue
             seen = {str(run.get("id")) for run in runs
-                    if run.get("id") is not None}
+                    if run.get("id") is not None and not is_current(run)}
             attempt = int(row.get("attempt") or 1)
             # A dispatch needs room for the durable intent and the request
             # itself; without both, keep the budget for the rest of the pass.
@@ -339,9 +405,15 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
                 result["detail"] = review.diagnostic(exc)
                 continue
             dispatched[workflow] = True
+            if workflow not in inputs_by_workflow:
+                # Only inputs the target declares are accepted by GitHub; a
+                # workflow without the standard switch gets a plain dispatch.
+                inputs_by_workflow[workflow] = declared_inputs(
+                    workflow_source(api, repository, workflow), RECOVERY_INPUTS)
             try:
                 gh(f"repos/{repository}/actions/workflows/{workflow}"
-                   f"/dispatches", *dispatch_args(base))
+                   f"/dispatches", *dispatch_args(
+                       base, inputs_by_workflow[workflow]))
                 spent += 1
             except WRITE_ERRORS as exc:
                 detail = review.diagnostic(exc)
@@ -374,7 +446,8 @@ def recover(report, repository, api, pages, gh, base="main", workflows=None,
                 except (ValueError, KeyError, TypeError, OSError,
                         review.subprocess.SubprocessError):
                     break
-                fresh = [run for run in after if str(run.get("id")) not in seen]
+                fresh = [run for run in after
+                         if str(run.get("id")) not in seen and not is_current(run)]
                 if fresh:
                     verified = str(fresh[0].get("id"))
                     break

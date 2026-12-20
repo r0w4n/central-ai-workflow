@@ -4,6 +4,7 @@ Every GitHub boundary (issue lookup, comment reads/writes and workflow
 dispatch) is injected, so these tests exercise the real decision and dedupe
 logic without a network.
 """
+import base64
 import json
 import os
 import sys
@@ -49,12 +50,19 @@ class Boundary:
     """Minimal GitHub API double with an ordered call log."""
 
     def __init__(self, comments=(), runs=(), dispatch_error=None,
-                 create=False, write_failures=0, dispatch_visible=True):
+                 create=False, write_failures=0, dispatch_visible=True,
+                 workflow_sources=None, api_error=None):
         self.comments = list(comments)
         self.runs = list(runs)
         self.dispatch_error = dispatch_error
         self.write_failures = write_failures
         self.dispatch_visible = dispatch_visible
+        self.api_error = api_error
+        self.workflow_sources = {
+            WF: "on:\n  workflow_dispatch:\n    inputs:\n      dry_run:\n"
+                "        type: boolean\n"}
+        if workflow_sources is not None:
+            self.workflow_sources = dict(workflow_sources)
         self.issues = ([{"number": ALERT, "title": heartbeat_recovery.ALERT_TITLE,
                          "user": {"login": "github-actions[bot]"}}]
                        if create or comments else [])
@@ -72,6 +80,21 @@ class Boundary:
             return [list(self.comments)]
         if "/actions/workflows/" in endpoint and endpoint.endswith("/runs?per_page=20"):
             return [{"total_count": len(self.runs), "workflow_runs": list(self.runs)}]
+        raise AssertionError(endpoint)
+
+    def api(self, endpoint):
+        self.calls.append(("read", endpoint))
+        if self.api_error:
+            raise self.api_error
+        prefix = f"repos/{REPO}/actions/workflows/"
+        if endpoint.startswith(prefix):
+            return {"path": ".github/workflows/" + endpoint[len(prefix):]}
+        prefix = f"repos/{REPO}/contents/"
+        if endpoint.startswith(prefix):
+            workflow = endpoint[len(prefix):].rsplit("/", 1)[-1]
+            source = self.workflow_sources.get(
+                workflow, "on:\n  workflow_dispatch:\n")
+            return {"content": base64.b64encode(source.encode()).decode()}
         raise AssertionError(endpoint)
 
     def gh(self, endpoint, *args):
@@ -110,8 +133,8 @@ class Boundary:
 
 def recover(boundary, state="missed", now=NOW, **kwargs):
     return heartbeat_recovery.recover(
-        report(watchdog_state=state), REPO, None, boundary.pages, boundary.gh,
-        workflows={"watchdog": WF, "reconciler": WF}, now=now,
+        report(watchdog_state=state), REPO, boundary.api, boundary.pages,
+        boundary.gh, workflows={"watchdog": WF, "reconciler": WF}, now=now,
         verify_attempts=1, verify_delay=0, **kwargs)
 
 
@@ -143,20 +166,61 @@ class StaleHeartbeat(unittest.TestCase):
     def test_two_components_on_one_workflow_dispatch_once(self):
         boundary = Boundary()
         result = heartbeat_recovery.recover(
-            report("missed", "missed"), REPO, None, boundary.pages, boundary.gh,
+            report("missed", "missed"), REPO, boundary.api, boundary.pages, boundary.gh,
             workflows={"watchdog": WF, "reconciler": WF}, now=NOW,
             verify_attempts=1, verify_delay=0)
         self.assertEqual(len(boundary.dispatches), 1)
         self.assertEqual([row["result"] for row in result],
                          ["dispatched-verified:901", "deduplicated-this-run"])
 
+    def test_the_recovery_pass_own_run_is_not_an_in_flight_worker(self):
+        # In production the recovery pass runs inside the workflow registered
+        # as the heartbeat target, so its own in-progress run is always listed.
+        boundary = Boundary(runs=[{"id": 555, "status": "in_progress"}])
+        result = recover(boundary, current_run="555")
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+        self.assertEqual(len(boundary.dispatches), 1)
+
+    def test_another_active_run_still_deduplicates(self):
+        boundary = Boundary(runs=[{"id": 555, "status": "in_progress"},
+                                  {"id": 556, "status": "queued"}])
+        result = recover(boundary, current_run="555")
+        self.assertEqual(result[0]["result"], "deduplicated-active")
+        self.assertEqual(boundary.dispatches, [])
+
+    def test_current_run_defaults_to_the_environment(self):
+        boundary = Boundary(runs=[{"id": 555, "status": "in_progress"}])
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "555"}):
+            result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+
     def test_no_registered_workflow_escalates_with_the_blocker(self):
         boundary = Boundary(create=True)
         result = heartbeat_recovery.recover(
-            report("missed"), REPO, None, boundary.pages, boundary.gh,
+            report("missed"), REPO, boundary.api, boundary.pages, boundary.gh,
             workflows={}, now=NOW)
         self.assertEqual(result[0]["result"], "escalated-no-workflow")
         self.assertIn("no heartbeat workflow", str(boundary.written()[-1][2]))
+
+
+class DispatchInputs(unittest.TestCase):
+    def test_a_target_without_the_input_gets_a_plain_ref_dispatch(self):
+        boundary = Boundary(workflow_sources={
+            "other.yml": "on:\n  workflow_dispatch:\n"})
+        result = heartbeat_recovery.recover(
+            report("missed"), REPO, boundary.api, boundary.pages, boundary.gh,
+            workflows={"watchdog": "other.yml", "reconciler": "other.yml"},
+            now=NOW, verify_attempts=1, verify_delay=0)
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+        self.assertEqual(boundary.dispatch_args[0],
+                         ("-X", "POST", "-f", "ref=main"))
+
+    def test_an_unreadable_declaration_falls_back_to_a_plain_dispatch(self):
+        boundary = Boundary(api_error=OSError("gh: rate limit exceeded"))
+        result = recover(boundary)
+        self.assertEqual(result[0]["result"], "dispatched-verified:901")
+        self.assertEqual(boundary.dispatch_args[0],
+                         ("-X", "POST", "-f", "ref=main"))
 
 
 class FreshHeartbeat(unittest.TestCase):
@@ -226,7 +290,7 @@ class BackoffAndBudget(unittest.TestCase):
         boundary = Boundary(comments=[bot_comment(1, "unrelated")],
                             write_failures=1)
         result = heartbeat_recovery.recover(
-            report("missed", "missed"), REPO, None, boundary.pages, boundary.gh,
+            report("missed", "missed"), REPO, boundary.api, boundary.pages, boundary.gh,
             workflows={"watchdog": WF, "reconciler": "other.yml"}, now=NOW,
             verify_attempts=1, verify_delay=0)
         self.assertEqual(result[0]["result"], "write-failed")
@@ -276,7 +340,7 @@ class AlertUnavailable(unittest.TestCase):
             raise OSError("gh: rate limit exceeded")
 
         result = heartbeat_recovery.recover(
-            report("missed"), REPO, None, pages, boundary.gh,
+            report("missed"), REPO, boundary.api, pages, boundary.gh,
             workflows={"watchdog": WF, "reconciler": WF}, now=NOW)
         self.assertEqual({row["result"] for row in result},
                          {"alert-unavailable"})
@@ -293,7 +357,7 @@ class AlertUnavailable(unittest.TestCase):
             return boundary.pages(endpoint)
 
         result = heartbeat_recovery.recover(
-            report("missed"), REPO, None, pages, boundary.gh,
+            report("missed"), REPO, boundary.api, pages, boundary.gh,
             workflows={"watchdog": WF, "reconciler": WF}, now=NOW)
         self.assertEqual({row["result"] for row in result},
                          {"alert-unavailable"})
@@ -331,6 +395,7 @@ class RecoveryPassWiring(unittest.TestCase):
                                      "APPROVED_BASE": "main",
                                      "WATCHDOG_WORKFLOW": WF,
                                      "RECONCILER_WORKFLOW": WF}), \
+             patch.object(watchdog.review, "api", side_effect=boundary.api), \
              patch.object(watchdog.review, "pages", side_effect=boundary.pages), \
              patch.object(watchdog.review, "gh", side_effect=boundary.gh):
             result = watchdog.recover_live(live, "", max_actions=3)
