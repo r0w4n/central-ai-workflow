@@ -338,6 +338,23 @@ def same_repo(pr, observation):
     return ((pr.get("head") or {}).get("repo") or {}).get("full_name") == observation.get("repository")
 
 
+def linked_open_prs(prs, observation, number):
+    """Open pull requests that carry an issue's delivery.
+
+    Any open PR that names the issue, not only the canonical ai/ branch, is
+    evidence of work in progress. A reference is not an execution
+    authorisation; it only keeps ordinary in-flight work out of alerts. A
+    merged PR is not the end of an issue while a follow-up PR is open.
+    """
+    reference = re.compile(rf"(?<![0-9])#{number}(?![0-9])")
+    return [p for p in prs if is_open(p) and same_repo(p, observation)
+            and ((is_automation_pr(p, observation)
+                  and (p.get("head") or {}).get("ref") == f"ai/issue-{number}")
+                 or (user_login(p.get("user")) in (observation.get("owner"),
+                                                   observation.get("automation_author"))
+                     and reference.search(p.get("body") or "")))]
+
+
 def review_eligibility(pr, observation):
     if is_automation_pr(pr, observation):
         return True, ""
@@ -891,16 +908,7 @@ def project_issues(observation, now, thresholds, prs):
         if owner and owner in assignees:
             continue
         obligation_id = f"issue:{observation['repository']}:{number}"
-        # Any open PR that names the issue, not only the canonical ai/ branch,
-        # is evidence of work in progress. A reference is not an execution
-        # authorisation; it only keeps ordinary in-flight work out of alerts.
-        reference = re.compile(rf"(?<![0-9])#{number}(?![0-9])")
-        linked = [p for p in prs if is_open(p) and same_repo(p, observation)
-                  and ((is_automation_pr(p, observation)
-                        and (p.get("head") or {}).get("ref") == f"ai/issue-{number}")
-                       or (user_login(p.get("user")) in (observation.get("owner"),
-                                                         observation.get("automation_author"))
-                           and reference.search(p.get("body") or "")))]
+        linked = linked_open_prs(prs, observation, number)
         created = parse_time(issue.get("created_at")) or parse_time(issue.get("updated_at")) or now
         progress = parse_time(issue.get("updated_at")) or created
         if linked:
@@ -1271,6 +1279,13 @@ def advisories(observation, now, thresholds):
             evidence=[url], detail="post-merge-main-failure"))
     for row in observation.get("merged_pull_requests") or []:
         if not isinstance(row, dict) or row.get("issue_state") != "open":
+            continue
+        issue = row.get("issue")
+        # A follow-up PR for the same issue is active delivery, not an
+        # abandoned merged-but-open issue (for example a continuation after a
+        # partial fix). Re-admitting or nagging would duplicate the open work.
+        if type(issue) is int and linked_open_prs(
+                observation.get("pull_requests") or [], observation, issue):
             continue
         number = row.get("number") or 0
         at = parse_time(row.get("merged_at")) or now
