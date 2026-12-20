@@ -186,6 +186,10 @@ def enforce_registrations(root, paths, candidate, registration_base, associated)
     for path in sorted(paths):
         before = registration(root, registration_base, path)
         after = registration(root, candidate, path)
+        # A manifest already changed by the original implementation (or an
+        # earlier checkpoint) need not change again during remediation.
+        if before == after:
+            continue
         before_set, after_set = set(before), set(after)
         retained_before = [test for test in before if test in after_set]
         retained_after = [test for test in after if test in before_set]
@@ -200,9 +204,6 @@ def enforce_registrations(root, paths, candidate, registration_base, associated)
         if len(added) < len(removed):
             raise ScopeViolation(
                 f"QA registration {path} removes more registrations than it adds")
-        if not added and not removed:
-            raise ScopeViolation(
-                f"QA registration {path} changed without correcting or adding a test")
         for test in added:
             if test not in associated:
                 raise ScopeViolation(f"QA registration {path} adds an unassociated test")

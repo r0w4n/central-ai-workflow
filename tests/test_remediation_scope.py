@@ -610,6 +610,56 @@ class RemediationScopeTests(unittest.TestCase):
                 commit("keep the pull-request registration")
                 scope.check(root, repo, pr, issue, original, target)
 
+    def test_pr_changed_manifest_left_unchanged_by_remediation_is_accepted(self):
+        repo, issue, pr_number = "r0w4n/example", 7, 8
+        with tempfile.TemporaryDirectory() as root:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+            def write(path, value):
+                file = Path(root) / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(value)
+
+            def commit(message):
+                git("add", "-A")
+                git("commit", "-m", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "test")
+            write("app.py", "base")
+            write("qa/tests.json", json.dumps(
+                {"version": 1, "tests": ["tests/a.spec.ts"]}))
+            write("tests/a.spec.ts", "a")
+            base = commit("base")
+            git("checkout", "-b", f"ai/issue-{issue}")
+            git("commit", "--allow-empty", "-m",
+                f"chore: start AI implementation for issue #{issue}")
+            write("tests/e2e/new.spec.ts", "new")
+            write("app.py", "original")
+            write("qa/tests.json", json.dumps(
+                {"version": 1, "tests": ["tests/a.spec.ts", "tests/e2e/new.spec.ts"]}))
+            original = commit("original implementation")
+            write("app.py", "remediated")
+            commit("remediation without touching the manifest")
+
+            pull = {"state": "open", "merged": False,
+                    "head": {"sha": original, "ref": f"ai/issue-{issue}",
+                             "repo": {"full_name": repo}},
+                    "base": {"sha": base, "repo": {"full_name": repo}}}
+            status = {"id": 100, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                      "issue_url": f"https://api.github.com/repos/{repo}/issues/{pr_number}",
+                      "body": f"<!-- central-ai-implementation issue={issue} phase=completed "
+                              f"attempt=1 max=3 head={original} checkpoint=none run=42 -->"}
+            with patch.dict(os.environ, {"QA_REGISTRATION_PATHS": '["qa/tests.json"]'}), \
+                 patch.object(scope, "comments", return_value=[status]), \
+                 patch.object(scope, "load_contract",
+                              return_value={"body": "Repair application behaviour"}), \
+                 patch.object(scope.issue_contract, "api", return_value=pull):
+                scope.check(root, repo, pr_number, issue, original, "")
+
     def test_conflict_reconstruction_preserves_target_registrations(self):
         with tempfile.TemporaryDirectory() as root:
             git, write, commit, original, target, pull, status, repo, issue, pr = \
@@ -665,8 +715,6 @@ class RemediationScopeTests(unittest.TestCase):
                 return git("rev-parse", "HEAD")
 
             cases = [
-                ({"version": 1, "tests": ["tests/a.spec.ts"]},
-                 {"tests/e2e/new.spec.ts"}, "without correcting"),
                 ({"version": 1, "tests": []},
                  {"tests/e2e/new.spec.ts"}, "still exists"),
                 ({"version": 1, "tests": ["tests/e2e/new.spec.ts"]},
