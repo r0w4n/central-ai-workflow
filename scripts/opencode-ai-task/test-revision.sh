@@ -104,6 +104,21 @@ OUT="$(FAKE_EDITED=true PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER
   bash "${here}/revision-gate.sh")"
 check "edited feedback is refused before execution" "grep -q '^proceed=false reason=edited' <<<\"$OUT\""
 
+# A rejected automatic review handoff must name its sub-check on the durable
+# stdout protocol the workflow records on the pull request, not only in a log.
+EVENT_FILE="$tmp/handoff-event.json"
+printf '%s' '{"action":"opened","number":42,"pull_request":{"user":{"login":"central-ai-publisher[bot]"}}}' >"$EVENT_FILE"
+RC=0
+OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=9001 \
+  REQUIRED_AUTHOR=r0w4n EXPECTED_PR_AUTHOR='central-ai-publisher[bot]' \
+  APPROVED_BASE_BRANCH=main TRIGGER_ACTOR=r0w4n AUTO_REVIEW_ROUND=1 \
+  GITHUB_RUN_ID=10 GITHUB_RUN_ATTEMPT=1 GITHUB_EVENT_NAME=pull_request_target \
+  GITHUB_EVENT_PATH="$EVENT_FILE" \
+  bash "${here}/revision-gate.sh" 2>/dev/null)" || RC=$?
+check "rejected handoff is not authorised" "[ \"$RC\" -ne 0 ]"
+check "rejected handoff names the sub-check durably" \
+  "grep -q '^failure_reason=review handoff rejected: handoff_comment_identity$' <<<\"\$OUT\""
+
 # --- Regression: Rudiment PR #44 comment 7241527578 (workflow run 46160288333) --
 # That valid multiline comment was rejected with "revision feedback is empty"
 # because the historical line-based protocol between feedback-classify.sh and

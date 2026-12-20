@@ -976,6 +976,7 @@ jobs:
       agent_exit_code: ${{ steps.agent.outputs.agent_exit_code }}
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
+      handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       PROPOSAL: ${{ needs.authorise.outputs.proposal }}
@@ -1038,6 +1039,7 @@ jobs:
           cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/assessments.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/issue_contract.py "${TRUSTED_SCRIPTS}/"
+          cp automation/scripts/adversarial-review/review.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/central-maintenance/requirements.py "${TRUSTED_SCRIPTS}/"
           mkdir -p "${RUNNER_TEMP}/trusted-config"
           cp automation/config/models.conf "${RUNNER_TEMP}/trusted-config/models.conf"
@@ -1061,6 +1063,7 @@ jobs:
           git config user.email "opencode-ai-task[bot]@users.noreply.github.com"
 
       - name: Re-check authorisation and pinned PR head
+        id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1085,10 +1088,16 @@ jobs:
             exit 0
           fi
           if [ "${TASK_MODE}" = revision ]; then
+            rc=0
             GATE_OUT="$(REPOSITORY="${GITHUB_REPOSITORY}" PR_NUMBER="${PR_NUMBER}" COMMENT_ID="${COMMENT_ID}" \
               REQUIRED_AUTHOR="${AUTHORISED_USER}" EXPECTED_PR_AUTHOR="${EXPECTED_PR_AUTHOR}" \
               APPROVED_BASE_BRANCH="${DEFAULT_BRANCH}" TRIGGER_ACTOR="${GITHUB_ACTOR}" \
-              bash "${TRUSTED_SCRIPTS}/revision-gate.sh")"
+              bash "${TRUSTED_SCRIPTS}/revision-gate.sh")" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              reason="$(sed -n 's/^failure_reason=//p' <<<"${GATE_OUT}" | tail -n 1)"
+              echo "handoff_failure=${reason:-revision gate failed without a named reason}" >>"${GITHUB_OUTPUT}"
+              exit "$rc"
+            fi
             grep -q '^proceed=true' <<<"${GATE_OUT}" || { echo "::error::Revision authorisation no longer holds."; exit 1; }
             [ "$(sed -n 's/^comment_sha256=//p' <<<"${GATE_OUT}")" = "${COMMENT_SHA256}" ] || exit 1
             [ "$(sed -n 's/^base_sha=//p' <<<"${GATE_OUT}")" = "${BASE_SHA}" ] || {
@@ -2436,6 +2445,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           STATUS: failed
+          FAILURE_REASON: ${{ needs.implement.outputs.handoff_failure }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh

@@ -133,6 +133,10 @@ assert_in "$workflow" "all PR comments reach the classifier gate" \
   "github\.event_name == 'issue_comment' &&"
 assert_in "$workflow" "revision authorisation stays script-side" \
   'TRUSTED_SCRIPTS\}/revision-gate\.sh'
+assert_in "$workflow" "a rejected handoff reason is exported from the recheck step" \
+  'handoff_failure: \$\{\{ steps\.recheck\.outputs\.handoff_failure \}\}'
+assert_in "$workflow" "a rejected handoff reason reaches the durable revision status" \
+  'FAILURE_REASON: \$\{\{ needs\.implement\.outputs\.handoff_failure \}\}'
 assert_in "$workflow" "silently ignored feedback is never answered" \
   '"\$\{ACK\}" = public \]'
 assert_in "$workflow" "remediation mode is gated to router events" \

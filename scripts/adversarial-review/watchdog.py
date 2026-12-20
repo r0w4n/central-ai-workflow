@@ -316,6 +316,10 @@ DISPATCH_RETRY_AFTER_SECONDS = 30 * 60
 RECOVERY_DISPATCH_ACTIONS = frozenset(liveness.DISPATCH_ACTIONS.values())
 
 
+class DispatchUncertain(RuntimeError):
+    """The dispatch POST failed ambiguously: a worker may have started."""
+
+
 def detection_body(obligation, detected):
     """Durable first-detection evidence, separate from the dispatch intent."""
     if "-->" in obligation or "\n" in obligation:
@@ -595,7 +599,13 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
             else:
                 write(row, outcome_body(row, state))
                 outcome = f"wrote-{state}"
+        except DispatchUncertain as exc:
+            # The dispatch POST may have reached GitHub. Record it as unknown
+            # so the driver never duplicates a possibly-started worker.
+            outcome = "uncertain: " + str(exc)
         except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+            # Everything before the POST is a definite failure: no worker was
+            # requested, so the driver may still recover this pull request.
             outcome = "failed: " + review.diagnostic(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
@@ -779,8 +789,13 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP):
             write(row, dispatch_body(row["obligation"], workflow, "requested",
                                      liveness.iso(detected or now), attempt + 1))
             dispatched[workflow] = "requested"
-            review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
-                      *args)
+            try:
+                review.gh(f"repos/{row['repository']}/actions/workflows/{workflow}/dispatches",
+                          *args)
+            except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+                # The POST itself failed. It may still have been accepted, so
+                # raise the one ambiguity signal the caller must never replay.
+                raise DispatchUncertain(review.diagnostic(exc)) from exc
             for poll in range(DISPATCH_VERIFY_ATTEMPTS):
                 if poll and DISPATCH_VERIFY_DELAY_SECONDS:
                     time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
@@ -988,16 +1003,47 @@ def driver_budget(recovery_result, max_writes):
     """Remaining driver actions and targets the liveness recovery acted on.
 
     One pass has one write budget: a pull request that already received a
-    liveness action must not also receive a driver transition.
+    liveness action must not also receive a driver transition. A definitely
+    failed pre-dispatch action did not act on the pull request, so it must not
+    suppress the driver's fallback recovery; it still spends its write. An
+    ambiguous dispatch (``uncertain:``) may have started a worker and keeps
+    suppressing the driver.
     """
     rows = [row for row in recovery_result or ()
             if row.get("result") != "scheduler-owned"]
     acted = {(row.get("repository"), row.get("number")) for row in rows
-             if row.get("number") is not None}
+             if row.get("number") is not None
+             and not str(row.get("result") or "").startswith("failed:")}
     # A row reports its actual GitHub writes when it knows them (heartbeat
-    # recovery); an ordinary obligation row is one write.
+    # recovery); an ordinary obligation row is one write. A definitely failed
+    # pre-dispatch action still spends its write but is not in ``acted``.
     spent = sum(int(row.get("writes", 1)) for row in rows)
     return max(int(max_writes) - spent, 0), acted
+
+
+def recovery_failures(report):
+    """Actionable recovery rows that ended in a definite failure or exhaustion.
+
+    A green workflow conclusion must not conceal these: ``main`` exits non-zero
+    after the evidence is written, so the pass is visibly incomplete instead of
+    reporting success. An ambiguous dispatch stays a distinct recorded state
+    and is included because it needs reconciliation, never a blind replay. A
+    definite rejection with retry budget remaining is recorded in the episode
+    ledger and retried by the next sweep, so it is not a final failure here;
+    ``dispatch-attempts-exhausted`` is a wait state because a fresh admission
+    claim exists and the next audit escalates if no worker starts.
+    """
+    failures = []
+    for row in report.get("recovery_result") or ():
+        result = str(row.get("result") or "")
+        if result.startswith(("failed:", "uncertain:")):
+            failures.append((row.get("number"), result))
+    for row in report.get("driver_result") or ():
+        reason = str(row.get("reason") or "")
+        if reason.startswith("failed:") or reason in ("dispatch-exhausted",
+                                                     "dispatch-ambiguous"):
+            failures.append((row.get("number"), reason))
+    return failures
 
 
 def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
@@ -1205,6 +1251,15 @@ def main(argv=None):
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
+    if args.mode == "recover" and args.confirm:
+        failures = recovery_failures(report)
+        if failures:
+            # The evidence above is already written; make the incomplete pass
+            # visible instead of ending with a successful conclusion.
+            print("Delivery recovery was incomplete: " + ", ".join(
+                f"#{number} {reason}" for number, reason in failures),
+                file=sys.stderr)
+            return 1
     if args.mode == "self-check":
         states = {name: beat["state"] for name, beat in report["heartbeat"].items()}
         if "missed" in states.values():
