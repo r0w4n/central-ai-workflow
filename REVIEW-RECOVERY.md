@@ -162,8 +162,11 @@ obligation: losing a separate registration event cannot erase that work.
   `scripts/opencode-ai-task/revision-gate.sh` and
   `scripts/opencode-ai-task/verify-review-handoff.py`). It never invents
   revision inputs the workflow does not declare, and it does not burn a
-  generation on a dispatch the revision gate must reject. The automatic
-  handoff remains the active work in #575/#578.
+  generation on a dispatch the revision gate must reject: a planned (never
+  dispatched) continuation record is excluded from the generation count, so
+  the blocked gate is written exactly once and every later sweep is an
+  idempotent no-op until a material input changes. The automatic handoff
+  remains the active work in #575/#578.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation

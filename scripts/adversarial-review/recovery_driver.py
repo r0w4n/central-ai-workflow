@@ -818,8 +818,11 @@ def continuation_generation(comments, pr, contract=None, anchor_id=0):
     review and the post-escalation driver disagree). Without a contract the
     legacy anchor behaviour is preserved for callers that have none.
     """
+    # A planned record was never dispatched: it is a durable owner gate, not a
+    # spent generation. Counting it would mint a new episode on every sweep and
+    # silently shorten the continuation budget (#574).
     rows = [row for row in episode_records(comments, pr)
-            if row["class"] == "revision"
+            if row["class"] == "revision" and row["outcome"] != "planned"
             and (contract is not None or row["id"] > anchor_id)]
     if contract is not None:
         identity = contract_identity(contract)
@@ -1465,7 +1468,12 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     if decision["key"] in ledger and ledger[decision["key"]]["id"] > previous_id:
         return {"dispatched": False, "reason": "concurrent-episode"}
     request = dispatch_request(classification)
-    if request is None and classification["class"] != "escalated":
+    # A continuation that the shared budget authorised but that cannot be
+    # dispatched yet still carries an owner-actionable handoff record. Write it
+    # once (the episode key makes a later sweep a no-op) instead of discarding
+    # the decision silently (#574).
+    handoff = classification.get("handoff")
+    if request is None and classification["class"] != "escalated" and not handoff:
         return {"dispatched": False, "reason": "no-transition"}
     record = write(decision["body"])
     mine = record.get("id") if isinstance(record, dict) else record
@@ -1479,8 +1487,8 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
                 "winner": winner["id"]}
     if request is None:
         return {"dispatched": False,
-                "reason": "escalated" if classification["class"] == "escalated"
-                          else "no-transition",
+                "reason": ("escalated" if classification["class"] == "escalated"
+                           else "handoff-blocked" if handoff else "no-transition"),
                 "record": record}
     attempt = decision.get("attempt") or 1
     changed = decision.get("changed") or []

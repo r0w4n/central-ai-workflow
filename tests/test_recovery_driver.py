@@ -434,6 +434,53 @@ class Classification(unittest.TestCase):
         self.assertEqual(narrowed["handoff"]["scope"]["requirements"],
                          narrowed["blocker"]["snapshot"]["criteria"])
 
+    def test_blocked_continuation_is_recorded_once_not_discarded(self):
+        # #574: a continuation the shared budget authorised but that cannot be
+        # dispatched yet must leave one durable, owner-actionable record. It
+        # must not vanish, and it must not mint a new episode on every sweep.
+        rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
+                            status="escalated", kind="ci", identity="9" * 64, cid=500),
+                review_claim(600),
+                assessment(claim=600, cid=901, findings=(finding(),),
+                           statuses=(("unmet", "Correct the failing contract"),))]
+        pull = pr(checks=[check("review-policy", "failure"),
+                          check("OpenCode AI task security regression tests")])
+        classification = self.classify((pull, rows, observation()))
+        self.assertIsNone(driver.dispatch_request(classification))
+        decision = driver.episode_decision(classification, rows, pull)
+        store, calls = [], []
+
+        def read():
+            return rows + list(store)
+
+        def write(body):
+            row = comment(body, 2000 + len(store), number=pull["number"])
+            store.append(row)
+            return row
+
+        def dispatch(request):
+            calls.append(request)
+            return {}
+
+        first = driver.execute_episode(pull, classification, decision,
+                                       read, write, dispatch)
+        self.assertFalse(first["dispatched"])
+        self.assertEqual(first["reason"], "handoff-blocked")
+        self.assertEqual(len(store), 1)
+        self.assertEqual(calls, [])
+        body = store[0]["body"]
+        self.assertIn("Owner decision needed:", body)
+        self.assertIn("Automatic handoff: blocked by #575/#578", body)
+
+        again = driver.episode_decision(
+            driver.classify(pull, rows + store, observation(), NOW,
+                            policy_revision=POLICY), rows + store, pull)
+        second = driver.execute_episode(pull, classification, again,
+                                        read, write, dispatch)
+        self.assertFalse(second["dispatched"])
+        self.assertEqual(second["reason"], "no-op")
+        self.assertEqual(len(store), 1)
+
     def test_handoff_and_scope_escalations_remain_owner_gates(self):
         # Replaying a coding handoff that may have pushed is unsafe, and a scope
         # escalation needs an owner decision: neither is converted into a
