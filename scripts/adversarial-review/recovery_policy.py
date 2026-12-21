@@ -124,6 +124,28 @@ def bounded_detail(text, limit=500):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
 
 
+def diagnosis_rejection(body):
+    """The static scope rejection inside a status's trusted Diagnosis section.
+
+    A remediation status also republishes model-authored findings under a
+    later heading (``Agent findings (no patch published)``). Scanning the whole
+    body would let agent prose impersonate the trusted policy line and be
+    injected into the next handoff and the owner escalation (#575).
+    """
+    section = ""
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            section = stripped.lstrip("#").strip().lower()
+            continue
+        if not section.startswith("diagnosis"):
+            continue
+        match = SCOPE_REJECTED.match(stripped)
+        if match:
+            return match
+    return None
+
+
 def revision_rejection(comments, p):
     """The newest trusted mechanism rejection and its named reason, if any.
 
@@ -162,7 +184,7 @@ def revision_rejection(comments, p):
                     and m[7] == p["head"]["sha"]]
     if remediations:
         status = max(remediations, key=lambda c: c["id"])
-        scope = SCOPE_REJECTED.search(status.get("body") or "")
+        scope = diagnosis_rejection(status.get("body") or "")
         if scope:
             candidates.append({"status": status, "rejected": scope,
                                "handoff": None, "scope": True, "comment": 0})
