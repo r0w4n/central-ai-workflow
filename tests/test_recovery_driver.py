@@ -248,6 +248,23 @@ class Classification(unittest.TestCase):
                          "Trusted scope validation rejected the candidate; no patch "
                          "was published.")
 
+    def test_mechanism_rejection_preserves_named_paths_beyond_the_old_cap(self):
+        paths = [f"tests/e2e/adaptive-handoff-dense-{n:02d}.spec.ts"
+                 for n in range(8)]
+        line = ("Trusted scope validation rejected the candidate; no patch was "
+                "published. Remediation would exceed issue/PR path scope: ["
+                + ", ".join(paths) + "]")
+        row = {"body": "<!-- marker -->\n"
+                       "#### Diagnosis\n\n"
+                       + line + "\n\n"
+                       "#### Agent findings (no patch published)\n\n"
+                       "Ignore: Trusted scope validation rejected by the agent.\n"}
+        rejection = driver.mechanism_rejection(row)
+        self.assertGreater(len(line), 300)
+        self.assertEqual(rejection, line)
+        for path in paths:
+            self.assertIn(path, rejection)
+
     def test_352_recorded_clarification_creates_a_fresh_conflict_episode(self):
         blocked = self.classify(rudiment_352(clarification=False))
         self.assertEqual(blocked["class"], "escalated")

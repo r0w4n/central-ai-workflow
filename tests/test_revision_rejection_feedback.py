@@ -171,6 +171,28 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
             HEAD, BASE, None, state, "signature")
         self.assertIn("Trusted scope validation rejected", escalation)
 
+        # Forward contract: when the trusted status does carry the scope gate's
+        # offending paths, recovery preserves the whole line instead of the old
+        # 200-character static-text cut. Production persistence is the tracked
+        # re-admission, not claimed here.
+        paths = [f"tests/e2e/adaptive-handoff-dense-{n:02d}.spec.ts"
+                 for n in range(8)]
+        full = ("Trusted scope validation rejected the candidate; no patch was "
+                "published. Remediation would exceed issue/PR path scope: "
+                + json.dumps(paths))
+        self.assertGreater(len(full), 200)
+        detailed = comment(
+            "<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
+            "### Central AI revision failed\n\n" + full + "\n", 102)
+        rejection = policy.revision_rejection([handoff(), detailed], PR)
+        self.assertEqual(rejection["check"], "scope_validation")
+        for path in paths:
+            self.assertIn(path, rejection["detail"])
+        state = policy.budget([handoff(), detailed], PR, None)
+        escalation = policy.escalation(
+            HEAD, BASE, None, state, "signature")
+        self.assertIn(paths[-1], escalation)
+
     def test_exhausted_feedback_escalates_once_with_the_final_reason(self):
         status = revision_status(
             "handoff_base_containment",

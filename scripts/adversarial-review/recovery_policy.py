@@ -148,14 +148,20 @@ def revision_rejection(comments, p):
            and HANDOFF.fullmatch(first(c)) for c in comments or []):
         return None
     body = status.get("body") or ""
-    rejected = HANDOFF_REJECTED.search(body) or SCOPE_REJECTED.search(body)
+    handoff = HANDOFF_REJECTED.search(body)
+    scope = SCOPE_REJECTED.search(body)
+    rejected = handoff or scope
     if not rejected:
         return None
-    reason = clean(rejected[1]) or "unnamed rejection"
-    detail = HANDOFF_REJECTED_DETAIL.search(body)
+    # Preserve the complete trusted rejection instead of clean()'s 200-char
+    # static-text bound: a scope rejection can enumerate the offending paths
+    # and expected/actual values, and that exact text is the only feedback the
+    # next candidate receives (#575).
+    reason = bounded_detail(rejected[1], 700) or "unnamed rejection"
+    detail = HANDOFF_REJECTED_DETAIL.search(body) if handoff else None
     check = re.match(r"[A-Za-z0-9_.:-]+", reason)
     check = check[0] if check else "unnamed"
-    if check == "Trusted":
+    if scope and not handoff:
         check = "scope_validation"
     expected = bounded_detail(detail["expected"]) if detail and detail["expected"] else ""
     actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""

@@ -143,6 +143,17 @@ def clean(text, limit=200):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:limit].strip()
 
 
+def bounded_line(text, limit=1000):
+    """One bounded trusted line, keeping path punctuation and quotes intact.
+
+    A scope rejection names offending repository paths (and may name expected
+    and actual scope values). clean()'s static-text filter and short cap would
+    drop or truncate them, so the already-trusted Diagnosis line is preserved
+    as written, with only control characters removed (#575).
+    """
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
+
+
 # Rejection reasons written by the trusted workflow, never by an agent. The
 # status body also carries model-authored findings and failing-check names, so
 # only these exact static lines may become owner-facing policy evidence.
@@ -169,7 +180,7 @@ def mechanism_rejection(row):
         if not section.startswith("diagnosis"):
             continue
         if stripped.startswith(STATIC_REJECTION_PREFIXES):
-            return clean(stripped, 300)
+            return bounded_line(stripped)
     return ""
 
 

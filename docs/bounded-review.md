@@ -309,10 +309,19 @@ revision status names the sub-check and remains in the PR
 conversation the next review reads. Recovery preserves the full structured
 diagnostic (sub-check plus expected and actual values) in the retry and
 escalation text whenever the trusted status carries it, and maps the static
-scope-rejection line to the named `scope_validation` sub-check. Persisting that structured line and
-the scope gate's offending paths from `revision-gate.sh`/`revision-status.sh`
-requires changes to protected workflow paths, so it is carried into
-re-admission rather than dropped. The durable recovery reservation budget bounds the
+scope-rejection line to the named `scope_validation` sub-check. Recovery keeps
+the whole trusted rejection line, including any offending paths and
+expected/actual values, rather than truncating it to a short static prefix.
+
+The durable scope-rejection record still carries only the static line:
+`remediation-scope.py`'s offending paths stay in its job log because the scope
+step and the escalation reason live in `.github/workflows/opencode-ai-task.yml`
+and `scripts/opencode-ai-task/`, which this revision may not change. Criterion
+`AC-1233d38a0cda` is therefore not complete, and #575 must be re-admitted rather
+than closed. The follow-up must capture the scope gate's stderr (offending paths
+and expected/actual scope) in the trusted revision/remediation status and inject
+that exact text into the next revision context; once the text is durable,
+recovery already preserves it. The durable recovery reservation budget bounds the
 retries; once it is exhausted the one escalation names the final rejection. A
 revision failure without a named rejection keeps the existing ambiguous-handoff
 escalation.
@@ -321,7 +330,7 @@ For an exhausted remediation, the escalation republishes only a known static
 rejection line from the trusted status Diagnosis section (for example the scope
 gate's rejection). Failing-check names and agent-authored findings are never
 treated as policy evidence, and the scope gate's offending paths remain in its
-job log rather than the durable status.
+job log rather than the durable status until the re-admission above lands.
 
 The Rudiment PR #517 investigation resolves to the same remediation scope gate,
 not the handoff provenance gate: its durable status comment (issue comment
