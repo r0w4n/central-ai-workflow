@@ -230,6 +230,18 @@ Apply this architectural test before adding functionality:
 12. Revision pushes must preserve the existing PR history and trigger the
     consumer's own checks and previews. Central must not implement or interpret
     consumer-specific validation or preview behavior.
+13. Every defect correction requires a regression test that would have failed
+    against the previous implementation. Exercise the production decision code
+    and the actual attempted transition; mock only external services, GitHub
+    APIs, CLI boundaries and model responses - never the policy being tested.
+    Normal implementation tickets must be completable from the checkout: do
+    not require the agent to mutate live consumer repositories, produce future
+    hosted run receipts, deploy its own unmerged code or request manual owner
+    validation as acceptance. Put operational scenarios in the executable
+    integration coverage (#520), run by isolated authorised automation, and
+    report hosted results only when they exist. Preserve genuine mandatory CI,
+    security/protected promotion and explicit owner-authority gates, and never
+    present a mocked test as live proof.
 
 Do not weaken protected-path validation, allow untrusted Git metadata or setup
 outputs to cross trust boundaries, let an agent merge, bypass the trusted merge
