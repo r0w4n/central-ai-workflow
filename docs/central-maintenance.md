@@ -203,8 +203,10 @@ hierarchy is organisational only.
 
 An open dependency makes the issue ineligible: the sweep does not apply
 `ai-task`, create a claim, branch or pull request, and selects the next eligible
-issue for a free slot. A manually applied `ai-task` does not bypass the hold.
-Only a dependency closed as **completed** unblocks admission on the next sweep.
+issue for a free slot. A manually applied `ai-task` does not bypass the hold:
+the trusted claim boundary re-resolves the marker before writing a new claim, so
+a label event or recovery dispatch is held too. Only a dependency closed as
+**completed** unblocks admission on the next sweep.
 A dependency closed as not planned, duplicate or without a completed outcome
 leaves the dependent issue held with a visible reason, because the work it
 depended on was not delivered. Invalid markers fail visibly and never admit:
