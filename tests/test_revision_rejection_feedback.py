@@ -231,6 +231,61 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
             "#### Diagnosis\n\n" + line + "\n", 111)
         self.assertIsNone(policy.revision_rejection([handoff(), stale], PR))
 
+    def test_reused_status_comment_is_ordered_by_update_not_creation_id(self):
+        # remediation-status.sh keeps one status comment per kind and PATCHes
+        # it in place, so its id is creation order. A scope rejection written
+        # after a later-created handoff must still be feedback, not discarded.
+        path = "tests/e2e/adaptive-handoff-dense.spec.ts"
+        line = ("Trusted scope validation rejected the candidate: Remediation "
+                "would exceed issue/PR path scope: " + json.dumps([path]) + ".")
+        reused = comment(
+            f"<!-- central-ai-remediation pr=42 episode={'d' * 40} attempt=1 "
+            f"max=3 status=escalated run=500 head={HEAD} -->\n"
+            "#### Diagnosis\n\n" + line + "\n", 50)
+        reused["created_at"] = "2025-12-31T22:00:00Z"
+        reused["updated_at"] = "2025-12-31T23:30:00Z"
+        older_id_handoff = handoff(id=84, run=12)
+        older_id_handoff["created_at"] = older_id_handoff["updated_at"] = "2025-12-31T23:00:00Z"
+
+        rejection = policy.revision_rejection([older_id_handoff, reused], PR)
+        self.assertIsNotNone(rejection)
+        self.assertEqual(rejection["check"], "scope_validation")
+        self.assertIn(path, rejection["detail"])
+        info = policy.failure([older_id_handoff, reused], PR)
+        self.assertEqual(info["check"], "scope_validation")
+        state = policy.budget([older_id_handoff, reused], PR, None)
+        self.assertIn(path, policy.escalation(HEAD, BASE, None, state, "signature"))
+
+        # A handoff published after the last status update is genuinely newer
+        # and supersedes the rejection it already consumed as feedback.
+        newer_handoff = handoff(id=90, run=13)
+        newer_handoff["created_at"] = newer_handoff["updated_at"] = "2025-12-31T23:40:00Z"
+        self.assertIsNone(policy.revision_rejection(
+            [older_id_handoff, reused, newer_handoff], PR))
+
+    def test_failure_orders_a_reused_status_update_against_a_review_claim(self):
+        status = revision_status("handoff_base_containment", id=50)
+        status["created_at"] = "2025-12-31T22:00:00Z"
+        status["updated_at"] = "2025-12-31T23:30:00Z"
+        h = handoff(id=84, run=12)
+        h["created_at"] = h["updated_at"] = "2025-12-31T23:00:00Z"
+
+        def verdict(id, stamp):
+            row = comment(
+                f"<!-- central-ai-advisory-review comment=84 -->\n"
+                f"### Independent AI review: pass\nReviewed commit: `{HEAD}`\n\n"
+                "```text\nCoverage: 1 file\n```", id)
+            row["created_at"] = row["updated_at"] = stamp
+            return row
+
+        # The claim predates the PATCHed rejection, so the rejection is newer
+        # even though its comment id is older.
+        info = policy.failure([h, status, verdict(70, "2025-12-31T23:10:00Z")], PR)
+        self.assertEqual(info["check"], "handoff_base_containment")
+        # A claim published after the rejection supersedes it.
+        self.assertIsNone(policy.failure(
+            [h, status, verdict(71, "2025-12-31T23:40:00Z")], PR))
+
     def test_remediation_agent_findings_cannot_impersonate_the_trusted_rejection(self):
         trusted = ("Trusted scope validation rejected the candidate: Remediation "
                    "would exceed issue/PR path scope: [\"src/allowed.py\"].")

@@ -124,6 +124,25 @@ def bounded_detail(text, limit=500):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
 
 
+def order(c):
+    """Durable order of a comment's current state, not of its creation.
+
+    Status comments are reused and PATCHed in place (``revision-status.sh``,
+    ``remediation-status.sh``), so an immutable comment id records only when
+    the comment was first created. The latest ``updated_at`` is the order of
+    the state it now carries; the id breaks exact ties deterministically.
+    """
+    stamp = c.get("updated_at") or c.get("created_at")
+    when = 0.0
+    if isinstance(stamp, str) and stamp:
+        try:
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            when = 0.0
+    cid = c.get("id")
+    return (when, cid if type(cid) is int else 0)
+
+
 def diagnosis_rejection(body):
     """The static scope rejection inside a status's trusted Diagnosis section.
 
@@ -165,7 +184,7 @@ def revision_rejection(comments, p):
     candidates = []
     revisions = [c for c in rows if REVISION_STATUS.fullmatch(first(c))]
     if revisions:
-        status = max(revisions, key=lambda c: c["id"])
+        status = max(revisions, key=order)
         match = REVISION_STATUS.fullmatch(first(status))
         if match[2] == "failed":
             body = status.get("body") or ""
@@ -183,18 +202,20 @@ def revision_rejection(comments, p):
                     and m[5] in ("escalated", "failed")
                     and m[7] == p["head"]["sha"]]
     if remediations:
-        status = max(remediations, key=lambda c: c["id"])
+        status = max(remediations, key=order)
         scope = diagnosis_rejection(status.get("body") or "")
         if scope:
             candidates.append({"status": status, "rejected": scope,
                                "handoff": None, "scope": True, "comment": 0})
     if not candidates:
         return None
-    chosen = max(candidates, key=lambda row: row["status"]["id"])
+    chosen = max(candidates, key=lambda row: order(row["status"]))
     status = chosen["status"]
     # A newer handoff is a fresh, narrower candidate: the old rejection has
-    # already served as feedback and must not keep tainting the retry.
-    if any(c["id"] > status["id"] and HANDOFF.fullmatch(first(c)) for c in rows):
+    # already served as feedback and must not keep tainting the retry. The
+    # reused status is ordered by its latest update, not by the id it was
+    # created with, so a rejection PATCHed after the handoff still counts.
+    if any(order(c) > order(status) and HANDOFF.fullmatch(first(c)) for c in rows):
         return None
     # Preserve the complete trusted rejection instead of clean()'s 200-char
     # static-text bound: a scope rejection can enumerate the offending paths
@@ -211,7 +232,8 @@ def revision_rejection(comments, p):
     actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""
     structured = (f" (expected={expected}; actual={actual})"
                   if expected or actual else "")
-    return {"status": status["id"], "comment": chosen["comment"],
+    return {"status": status["id"], "order": order(status),
+            "comment": chosen["comment"],
             "reason": reason, "check": check,
             "expected": expected, "actual": actual,
             "detail": bounded_detail(reason + structured, 700),
@@ -322,7 +344,7 @@ def failure(comments, p, base_contains=None):
     # A failed revision is newer evidence than the review that produced its
     # handoff. Only a later review claim supersedes it.
     rejected = revision_rejection(comments, p)
-    if rejected and (not claims or rejected["status"] > max(c["id"] for c in claims)):
+    if rejected and (not claims or rejected["order"] > max(order(c) for c in claims)):
         return {"class": "deterministic", "stage": "revision handoff",
                 "detail": rejected["detail"], "evidence": rejected["evidence"],
                 "check": rejected["check"]}

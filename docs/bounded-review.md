@@ -322,7 +322,10 @@ static expected/actual wording it emits) is now durable in the
 `central-ai-remediation` status Diagnosis section, and recovery reads that
 record too, not only `central-ai-revision` statuses. The offending paths
 therefore survive into the retry/escalation text and into the next revision
-handoff's first actionable correction. What remains is that the workflow still
+handoff's first actionable correction. Both status comments are reused and
+updated in place, so supersession is ordered by the status's latest update
+time, not by its immutable creation id: a rejection written after a
+later-created handoff or review claim is still current feedback. What remains is that the workflow still
 escalates an out-of-scope remediation instead of driving a narrower candidate
 from that feedback inside the same bounded episode; that automatic retry needs
 `.github/workflows/opencode-ai-task.yml` and `scripts/opencode-ai-task/`, which
