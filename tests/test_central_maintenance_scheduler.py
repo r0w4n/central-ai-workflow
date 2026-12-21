@@ -236,6 +236,26 @@ class BacklogSelection(unittest.TestCase):
         branch["last_claim_at"] = stale
         self.assertFalse(schedule.wip_active(branch, now))
 
+    def test_escalation_paths_keep_the_slot_worked_or_release_it(self):
+        # #574: a continued/split escalation is actively worked (the re-drive
+        # comments or pushes, so the draft's observable activity is fresh),
+        # while an explicit owner gate stops automatic activity and the idle
+        # lease releases the slot instead of holding it indefinitely.
+        now = schedule.parse_time(NOW)
+        fresh = "2026-12-14T11:00:00Z"
+        stale = "2026-12-13T00:00:00Z"
+        for path in ("escalation-continuation", "escalation-split"):
+            worked = item(1, pr=9)
+            worked.update({"open_pr_draft": True, "open_pr_updated_at": fresh})
+            self.assertTrue(schedule.wip_active(worked, now), path)
+        owner_gated = item(2, pr=9)
+        owner_gated.update({"open_pr_draft": True, "open_pr_updated_at": stale})
+        self.assertFalse(schedule.wip_active(owner_gated, now))
+        # The released slot admits the next authorised item.
+        decision = schedule.decide(backlog([
+            item(1, pr=9, wip_active=False), item(2)]))
+        self.assertEqual(decision["selected"], [2])
+
     def test_invalid_wip_limit_fails_closed(self):
         for limit in (0, 6, "1"):
             document = backlog([item(1)])

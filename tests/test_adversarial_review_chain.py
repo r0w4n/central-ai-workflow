@@ -88,6 +88,54 @@ class ChainTests(unittest.TestCase):
             recovery_policy.actionable_contract(owner_only, ["a.py"]), 0)["action"],
             "owner")
 
+    def test_production_generation_inputs_agree_across_authorities(self):
+        # #574: the generation must be counted from the same contract identity
+        # in review and recovery. An unrelated earlier continuation record must
+        # not push the review chain to "owner" while the driver still continues.
+        import recovery_driver
+        import recovery_policy
+        obj = {**RESULT, "verdict": "changes_required",
+               "findings": [{**FINDING, "severity": "high"}],
+               "requirements": [{**CRITERION, "status": "unmet",
+                                 "correction": "implement it"}]}
+        accepted = review.result(json.dumps(obj), ["a.py"])
+        contract = recovery_policy.actionable_contract(accepted, ["a.py"])
+        identity = recovery_policy.contract_identity(contract)
+        p = {"number": 42,
+             "base": {"repo": {"full_name": "r0w4n/example"}}}
+
+        def episode(contract_id, continuation, cid):
+            body = (
+                "<!-- central-ai-recovery-episode pr=42 "
+                f"key={'0' * 64} class=revision outcome=failed policy=none "
+                f"head={HEAD} base={BASE} blocker={'1' * 64} "
+                f"owner={'2' * 16} clarification={'3' * 16} "
+                f"claim={'4' * 16} work={'5' * 16} "
+                f"repo=r0w4n/example contract={contract_id} "
+                f"continuation={continuation} attempt=1 -->")
+            return {"id": cid, "body": body,
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "issue_url": ISSUE_URL, "created_at": "2026-12-21T00:00:00Z",
+                    "updated_at": "2026-12-21T00:00:00Z"}
+
+        comments = [episode(identity, 2, 901), episode("f" * 64, 6, 902)]
+        generation = recovery_driver.continuation_generation(comments, p, contract)
+        self.assertEqual(generation, 2)
+        action = recovery_policy.continuation_action(contract, generation)
+        decision, work = review.chain_decision(accepted, ["a.py"], 3,
+                                               generation=generation, contract=contract)
+        self.assertEqual(action["action"], "continue")
+        self.assertEqual(decision, "revise")
+        self.assertEqual(work.get("split"), False)
+        # The next generation is decided from the same durable count.
+        comments.append(episode(identity, 3, 903))
+        generation = recovery_driver.continuation_generation(comments, p, contract)
+        self.assertEqual(recovery_policy.continuation_action(
+            contract, generation)["action"], "split")
+        self.assertEqual(review.chain_decision(
+            accepted, ["a.py"], 3, generation=generation, contract=contract)[0],
+            "revise")
+
     def test_central_release_policy_blocks_p2_but_keeps_p3_advisory(self):
         central = review.assessments.CENTRAL_RELEASE_POLICY
         consumer = review.assessments.CONSUMER_POLICY

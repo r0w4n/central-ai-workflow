@@ -254,6 +254,14 @@ class Classification(unittest.TestCase):
         self.assertEqual(continued["reason"], "escalation-split")
         self.assertTrue(continued["split"])
         self.assertTrue(continued["dispatchable"])
+        # A newer escalation for the same contract must not reset the durable
+        # generation: the pre-escalation review and the post-escalation driver
+        # still count the same history and reach the same decision.
+        reescalated = (pull, rows + recorded((1, 2)) + [chain_escalated(cid=1200)],
+                       observation())
+        after = self.classify(reescalated)
+        self.assertEqual(after["reason"], "escalation-continuation")
+        self.assertEqual(after["continuation"], 3)
         owner = self.classify((pull, rows + recorded((1, 2, 3, 4, 5, 6)), observation()))
         self.assertEqual(owner["class"], "escalated")
         self.assertFalse(owner["dispatchable"])

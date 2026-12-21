@@ -147,6 +147,25 @@ def actionable_contract(obj, expected_paths=(), mode=None):
             "coverage_complete": coverage == set(expected_paths)}
 
 
+def contract_identity(contract):
+    """Stable identity of one actionable contract, independent of its budget.
+
+    Both authorities derive it from the same assessment snapshot, so a
+    continuation generation is counted against the contract it actually
+    belongs to instead of against every revision episode in PR history.
+    """
+    material = {
+        "findings": sorted(
+            f"{f.get('priority')}:{f.get('path')}:"
+            f"{' '.join((f.get('impact') or '').split()).casefold()}"
+            for f in contract.get("findings") or []),
+        "requirements": sorted(
+            r.get("criterion_id") or "" for r in contract.get("requirements") or []),
+    }
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def continuation_action(contract, generation, cap=MAX_CONTINUATIONS):
     """The one bounded decision for an exhausted chain with a live contract.
 

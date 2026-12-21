@@ -2094,12 +2094,13 @@ def publish():
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     generation = 0
+    contract = actionable_contract(obj, expected, mode)
     try:
         import recovery_driver
-        generation = recovery_driver.continuation_generation(comments, p)
+        generation = recovery_driver.continuation_generation(comments, p, contract)
     except Exception:  # pragma: no cover - durable ledger is optional context
         generation = 0
-    decision, work = (chain_decision(obj, expected, auto_round(), mode, generation)
+    decision, work = (chain_decision(obj, expected, auto_round(), mode, generation, contract)
                       if auto_round() else ("", {}))
     if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
             previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], mode):
@@ -2234,12 +2235,12 @@ def publish_revalidated(p, cid, claim_id, sha, base):
         output.write("decision=ready\n")
 
 
-def chain_decision(obj, expected_paths, round_number, mode=None, generation=0):
+def chain_decision(obj, expected_paths, round_number, mode=None, generation=0, contract=None):
     require(round_number in (1, 2, 3), "Invalid round")
     # The blocking contract and the exhausted-budget decision are owned by the
     # shared recovery policy so the review chain and the recovery driver cannot
     # disagree about one snapshot (#574).
-    contract = actionable_contract(obj, expected_paths, mode)
+    contract = contract or actionable_contract(obj, expected_paths, mode)
     findings, unmet = contract["findings"], contract["requirements"]
     if findings or unmet:
         if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):

@@ -29,7 +29,7 @@ from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              pending_handover, remediation_active,
                              review_claim_active, trusted, arm_policy_escalation,
                              actionable_contract, continuation_action,
-                             MAX_CONTINUATIONS)
+                             contract_identity, MAX_CONTINUATIONS)
 
 # Exactly one of these describes an open AI pull request.
 CLASSES = (
@@ -87,8 +87,8 @@ EPISODE = re.compile(
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) blocker=([0-9a-f]{64}) "
     r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16})"
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
-    r"(?: repo=([\w.-]+/[\w.-]+))?(?: continuation=([1-9][0-9]*))?"
-    r"(?: attempt=([1-9][0-9]*))? -->")
+    r"(?: repo=([\w.-]+/[\w.-]+))?(?: contract=([0-9a-f]{64}))?"
+    r"(?: continuation=([1-9][0-9]*))?(?: attempt=([1-9][0-9]*))? -->")
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
             "ambiguous")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
@@ -794,15 +794,26 @@ def _armed_record(comments, pr):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
-def continuation_generation(comments, pr, anchor_id=0):
-    """Continuation generations already spent for this work after an anchor.
+def continuation_generation(comments, pr, contract=None, anchor_id=0):
+    """Continuation generations already spent for this contract.
 
     The generation is persisted in the durable episode record, so retries of
     one generation (the same record key written again) never advance it and
-    cannot shorten the continuation budget.
+    cannot shorten the continuation budget. When the contract is supplied the
+    count is keyed by that contract's identity across the whole PR history:
+    review and recovery derive the same identity from the same assessment
+    snapshot, so neither can count a different history than the other (an
+    escalation anchor would make the pre-escalation review and the
+    post-escalation driver disagree). Without a contract the legacy anchor
+    behaviour is preserved for callers that have none.
     """
-    return max([row["continuation"] for row in episode_records(comments, pr)
-                if row["class"] == "revision" and row["id"] > anchor_id] + [0])
+    rows = [row for row in episode_records(comments, pr)
+            if row["class"] == "revision"
+            and (contract is not None or row["id"] > anchor_id)]
+    if contract is not None:
+        identity = contract_identity(contract)
+        rows = [row for row in rows if row.get("contract") == identity]
+    return max([row["continuation"] for row in rows] + [0])
 
 
 def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
@@ -831,7 +842,7 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
          "coverage": assessment.get("coverage") or [],
          "verdict": assessment.get("verdict")},
         expected, review_mode)
-    generation = continuation_generation(comments, pr, anchor_id)
+    generation = continuation_generation(comments, pr, contract, anchor_id)
     action = continuation_action(contract, generation)
     if action["action"] == "owner":
         # The bound is spent. Do not fall through to an ordinary revision: the
@@ -869,6 +880,7 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
                   "findings": sorted(f"{row.get('priority')}:{row.get('path')}"
                                      for row in (narrowed.get("findings") or []))[:20]})
     row["continuation"] = action["generation"]
+    row["contract"] = contract_identity(contract)
     row["split"] = split
     row["attempt_budget"] = MAX_CONTINUATIONS
     row["episode"] = episode(pr, comments, observation, row, policy_revision, work,
@@ -971,6 +983,7 @@ def episode(pr, comments, observation, classification, policy_revision="", work=
                       "reason": classification.get("reason"),
                       "blocker": classification.get("blocker"),
                       "conflict_identity": classification.get("conflict_identity"),
+                      "contract": classification.get("contract"),
                       "continuation": classification.get("continuation")})
     anchor = owner_anchor(comments, pr)
     owners = [row for row in owner_inputs(comments or [], pr, observation)
@@ -1021,8 +1034,9 @@ def episode_records(comments, p):
                      "clarification": match[10],
                      "claim": match[11] or "none", "work": match[12] or "none",
                      "repo": match[13] or "",
-                     "continuation": int(match[14]) if match[14] else 0,
-                     "attempt": int(match[15]) if match[15] else 1})
+                     "contract": match[14] or "",
+                     "continuation": int(match[15]) if match[15] else 0,
+                     "attempt": int(match[16]) if match[16] else 1})
     return sorted(rows, key=lambda row: row["id"])
 
 
@@ -1086,6 +1100,8 @@ def episode_body(classification, changed, outcome=None, attempt=1,
               f"clarification={short(material['clarification'])} "
               f"claim={short(material['claim'])} work={short(material['work'])} "
               f"repo={material['repository']}"
+              + (f" contract={classification['contract']}"
+                 if classification.get("contract") else "")
               + (f" continuation={classification['continuation']}"
                  if classification.get("continuation") else "")
               + f" attempt={attempt} -->")
