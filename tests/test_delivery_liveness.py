@@ -609,6 +609,32 @@ class Recovery(unittest.TestCase):
         self.assertEqual(execute(), "deduplicated-active")
         self.assertEqual(len(dispatched), 1)
 
+    def test_recovery_dispatch_reports_its_writes_for_the_shared_budget(self):
+        # A dispatch posts the durable intent comment and the dispatch itself;
+        # an implement dispatch also mints one admission claim. The shared pass
+        # budget must count those writes, not one per row.
+        row = plan_row(260, action="implement-existing-recovery",
+                       mechanism="implement")
+        row["requires_admission"] = True
+        done = watchdog.execute_recovery(
+            [row], lambda item: [], lambda item, body: None,
+            lambda item: "dispatched-verified:1")
+        self.assertEqual(done[0]["writes"], 3)
+        self.assertEqual(watchdog.driver_budget(done, 3), (0, {(REPO, 260)}))
+
+        row["requires_admission"] = False
+        done = watchdog.execute_recovery(
+            [row], lambda item: [], lambda item, body: None,
+            lambda item: "dispatched-verified:1")
+        self.assertEqual(done[0]["writes"], 2)
+        self.assertEqual(watchdog.driver_budget(done, 3), (1, {(REPO, 260)}))
+
+        # A plain outcome is the one comment it writes.
+        done = watchdog.execute_recovery(
+            [outcome_row(261)], lambda item: [], lambda item, body: None)
+        self.assertEqual(done[0]["writes"], 1)
+        self.assertEqual(watchdog.driver_budget(done, 3), (2, {(REPO, 261)}))
+
     def test_recover_requires_live_observations_and_confirmation(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "obs.json")
@@ -626,6 +652,51 @@ class Recovery(unittest.TestCase):
                 recover.assert_called_once()
                 # Recovery is not opt-in (#496): the same confirmed pass drives.
                 drive.assert_called_once()
+
+    def test_consumer_recovery_defers_issue_intake_to_backlog_admission(self):
+        decision = {"ok": True, "selected": [2], "active_admissions": 0,
+                    "max_concurrent_admissions": 1,
+                    "max_concurrent_source": "default", "admission_errors": []}
+        with patch.object(watchdog, "collect", return_value=observation()), \
+             patch.object(watchdog, "recover_live", return_value=[]) as recover, \
+             patch.object(watchdog, "drive_live", return_value=[]) as drive, \
+             patch.object(watchdog, "backlog_admission", return_value=decision) as backlog, \
+             contextlib.redirect_stdout(io.StringIO()):
+            watchdog.main(["recover", "--confirm",
+                           "--dispatch-workflow", "implement=opencode-ai-task.yml"])
+        self.assertTrue(recover.call_args.kwargs["defer_issues"])
+        drive.assert_called_once()
+        backlog.assert_called_once()
+        # The whole pass shares one write budget; the driver spent none here,
+        # so admission gets all of the default cap.
+        self.assertEqual(backlog.call_args.kwargs["max_writes"], watchdog.WRITE_CAP)
+
+    def test_backlog_admission_gets_only_the_budget_the_driver_left(self):
+        decision = {"ok": True, "selected": [], "active_admissions": 0,
+                    "max_concurrent_admissions": 1,
+                    "max_concurrent_source": "default", "admission_errors": []}
+        driver_rows = [{"number": 7, "reason": "dispatch", "dispatched": True,
+                        "writes": 2}]
+        with patch.object(watchdog, "collect", return_value=observation()), \
+             patch.object(watchdog, "recover_live", return_value=[]), \
+             patch.object(watchdog, "drive_live", return_value=driver_rows), \
+             patch.object(watchdog, "backlog_admission", return_value=decision) as backlog, \
+             contextlib.redirect_stdout(io.StringIO()):
+            watchdog.main(["recover", "--confirm", "--max-writes", "5",
+                           "--dispatch-workflow", "implement=opencode-ai-task.yml"])
+        self.assertEqual(backlog.call_args.kwargs["max_writes"], 3)
+
+    def test_central_sweep_does_not_run_backlog_admission(self):
+        with patch.object(watchdog, "collect", return_value=observation()), \
+             patch.dict(os.environ, {"WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml"}), \
+             patch.object(watchdog, "recover_live", return_value=[]) as recover, \
+             patch.object(watchdog, "drive_live", return_value=[]) as drive, \
+             patch.object(watchdog, "backlog_admission") as backlog, \
+             contextlib.redirect_stdout(io.StringIO()):
+            watchdog.main(["recover", "--confirm",
+                           "--dispatch-workflow", "implement=central-ai-task.yml"])
+        self.assertFalse(recover.call_args.kwargs["defer_issues"])
+        backlog.assert_not_called()
 
     def test_audit_has_no_write_path(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1205,6 +1276,17 @@ class IssueAdmissionDispatch(unittest.TestCase):
         gh.assert_not_called()
         self.assertEqual(result[0]["result"], "scheduler-owned")
         self.assertEqual(watchdog.driver_budget(result, 3), (3, set()))
+
+    def test_consumer_issue_intake_can_be_deferred_to_the_scheduler(self):
+        issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],
+                 "created_at": at(120), "updated_at": at(60)}
+        report = liveness.audit(observation(issues=[issue]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+             patch.object(watchdog.review, "gh") as gh:
+            result = watchdog.recover_live(
+                report, "implement=opencode-ai-task.yml", defer_issues=True)
+        gh.assert_not_called()
+        self.assertEqual(result[0]["result"], "scheduler-owned")
 
     def test_issue_dispatch_mints_an_admission_claim(self):
         issue = {"number": 303, "state": "open", "labels": [{"name": "ai-task"}],

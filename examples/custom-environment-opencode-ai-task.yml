@@ -3,6 +3,9 @@ run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
       inputs.remediation_event == 'checks-passed' && !inputs.dry_run &&
       format('Close AI CI remediation for PR #{0}', inputs.pr_number) ||
+      (github.event_name == 'workflow_dispatch' && inputs.task_mode == 'implementation' &&
+       inputs.admission_comment_id &&
+       format('AI task issue #{0} claim {1}', inputs.issue_number, inputs.admission_comment_id)) ||
       (github.event_name == 'issues' && format('AI task issue #{0}', github.event.issue.number)) ||
       (github.event_name == 'issue_comment' && format('AI task PR #{0}', github.event.issue.number)) ||
       'OpenCode AI task' }}
@@ -57,6 +60,10 @@ on:
         description: Exact target head for a confirmed sync conflict
         required: false
         type: string
+      admission_comment_id:
+        description: Trusted admission comment ID from Central's backlog scheduler
+        required: false
+        type: string
       dry_run:
         description: Run authorisation checks only
         required: false
@@ -96,6 +103,7 @@ jobs:
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       conflict_head: ${{ inputs.conflict_head || '' }}
       conflict_base: ${{ inputs.conflict_base || '' }}
+      admission_comment_id: ${{ inputs.admission_comment_id || '' }}
       # Used to dispatch bounded automatic retries after a failed attempt.
       caller_workflow: opencode-ai-task.yml
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

@@ -30,6 +30,7 @@ import requirements  # noqa: E402
 import schedule  # noqa: E402
 
 TASK_WORKFLOW = "central-ai-task.yml"
+TASK_WORKFLOW_VARIABLE = "CENTRAL_TASK_WORKFLOW"
 # The trusted Central revision whose policy an owner decision was reconciled
 # against. The hosted scheduler runs from the protected default branch, so its
 # exact commit is authoritative when available.
@@ -214,10 +215,13 @@ def concurrent_limit(repository, runner=gh, environ=None):
 
     An explicit environment value (or CLI argument, resolved by the caller)
     wins. Otherwise the owner-set repository variable is read through the
-    GitHub API. A confirmed 404 means the variable is unset and the finite
-    default applies; any other failure (for example a token permission error)
-    is reported as unreadable instead of being silently called unset, and the
-    same finite default still bounds admission.
+    GitHub API. A confirmed 404 means the variable is genuinely unset (source
+    ``default``). Any other failure - a token permission error or a transport
+    failure - is *not* proof of the owner's intent either: apply the finite
+    default and report ``repository-variable-unreadable``. The source is always
+    in the decision output, so the cap is never silently assumed; failing the
+    sweep instead would make the repository variable mandatory, which the
+    no-variable-gating contract forbids.
     """
     environ = os.environ if environ is None else environ
     value = environ.get(MAX_CONCURRENT_VARIABLE)
@@ -232,14 +236,11 @@ def concurrent_limit(repository, runner=gh, environ=None):
             except (subprocess.CalledProcessError, RuntimeError) as exc:
                 detail = _error_detail(exc)
                 if "404" not in detail:
-                    print(f"::warning::{MAX_CONCURRENT_VARIABLE} could not be "
-                          f"read ({detail or 'no diagnostic'}); using the "
-                          f"finite default", file=sys.stderr)
-                    return (schedule.DEFAULT_MAX_CONCURRENT,
-                            "repository-variable-unreadable")
+                    source = "repository-variable-unreadable"
                 value = None
         if not value:
-            return schedule.DEFAULT_MAX_CONCURRENT, "default"
+            return schedule.DEFAULT_MAX_CONCURRENT, (
+                "default" if source == "repository-variable" else source)
     try:
         limit = int(value)
     except (TypeError, ValueError) as exc:
@@ -251,11 +252,11 @@ def concurrent_limit(repository, runner=gh, environ=None):
     return limit, source
 
 
-def task_runs(repository, runner):
+def task_runs(repository, runner, task_workflow=TASK_WORKFLOW):
     """One bounded Actions read; unknown coverage cannot prove a dead claim."""
     try:
         page = gh_json(["api", f"repos/{repository}/actions/workflows/"
-                        f"{TASK_WORKFLOW}/runs?event=workflow_dispatch&per_page=100"],
+                        f"{task_workflow}/runs?event=workflow_dispatch&per_page=100"],
                        runner=runner)
         return page["workflow_runs"], page["total_count"]
     except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError,
@@ -356,9 +357,12 @@ def linked_evidence(repository, number, texts, runner):
 
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
-            max_concurrent_source="default", owner=OWNER, apply=False):
+            max_concurrent_source="default", owner=OWNER, apply=False,
+            task_workflow=TASK_WORKFLOW, write_budget=None):
     nodes = issue_nodes(repository, runner)
-    run_index = task_runs(repository, runner)
+    # Read the task runs of the workflow this scheduler actually dispatches:
+    # a consumer's caller is not Central's own ``central-ai-task.yml``.
+    run_index = task_runs(repository, runner, task_workflow)
     branches = {entry["name"] for entry in
                 api_pages(f"repos/{repository}/branches?per_page=100", runner)}
     pull_requests = {entry["headRefName"]: entry for entry in
@@ -367,6 +371,11 @@ def collect(repository, now, runner=gh,
                               "--json", "number,headRefName,isDraft,labels,updatedAt"],
                              runner=runner)}
     issues = []
+    # Release receipts reconcile dead claims during collection, before any
+    # admission is selected. They are writes too, so a shared pass budget must
+    # bound them here rather than only bounding the admissions that follow.
+    writes = 0
+    release_deferred = []
     for node in nodes:
         node_labels = [label["name"] for label in node["labels"]["nodes"]]
         node_author = node["author"]["login"]
@@ -413,14 +422,25 @@ def collect(repository, now, runner=gh,
                     continue
                 active, reason = claim_outcome(claim, node["number"], now, run_index)
                 if reason and not claim["released"]:
-                    if apply:
+                    if not apply:
+                        # A dry run simulates the reconciliation without writes.
+                        claim["released"] = True
+                    elif write_budget is None or writes < write_budget:
                         gh_json(["api", "--method", "POST",
                                  f"repos/{repository}/issues/{node['number']}/comments",
                                  "--input", "-"],
                                 input_text=json.dumps({"body": release_body(
                                     claim, reason, claim is claims[-1] and branch in branches,
                                     claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS)}), runner=runner)
-                    claim["released"] = True
+                        writes += 1
+                        claim["released"] = True
+                    else:
+                        # The claim stays unreleased so a later pass with budget
+                        # can reconcile it; the issue is reported, not admitted
+                        # twice.
+                        release_deferred.append(
+                            {"number": node["number"], "claim": claim["id"],
+                             "reason": "write-budget-exhausted"})
                 claim["active"] = active
         entry = {
             "number": node["number"],
@@ -455,11 +475,13 @@ def collect(repository, now, runner=gh,
                        "max_attempts": admission.MAX_ATTEMPTS,
                        "max_concurrent_admissions": max_concurrent_admissions,
                        "max_concurrent_source": max_concurrent_source},
+            "writes_used": writes,
+            "release_deferred": release_deferred,
             "issues": issues}
 
 
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
-          delivery_ref="main", owner=OWNER):
+          delivery_ref="main", owner=OWNER, task_workflow=TASK_WORKFLOW):
     attempts = issue["attempts"]
     # Claim boundary: revalidate the effective requirements against live
     # evidence before any write. A decision that arrived after selection, a
@@ -506,7 +528,7 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # A failed response may follow a successful dispatch. Keep the grant and
     # attempt history; reconciliation releases it only with terminal evidence
     # or after expiry. Never delete the attempt or blindly replay the write.
-    runner(["workflow", "run", TASK_WORKFLOW, "--repo", repository,
+    runner(["workflow", "run", task_workflow, "--repo", repository,
             "--ref", delivery_ref, "-f", "task_mode=implementation",
             "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
             "-f", f"admission_comment_id={comment_id}"], None)
@@ -516,11 +538,17 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
 def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
         max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
-        max_concurrent_source="default", owner=OWNER):
+        max_concurrent_source="default", owner=OWNER,
+        task_workflow=TASK_WORKFLOW, max_writes=None):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
+        raise ValueError("Invalid task workflow")
+    write_budget = None if max_writes is None else max(int(max_writes), 0)
     backlog = collect(repository, now, runner, max_concurrent_admissions,
-                      max_concurrent_source, owner, apply=apply)
+                      max_concurrent_source, owner, apply=apply,
+                      task_workflow=task_workflow,
+                      write_budget=write_budget)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}
@@ -530,10 +558,31 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         # failed admission must not abandon the remaining free slots, so record
         # it visibly and keep filling the queue.
         failures, admitted = [], 0
+        # Release receipts written during collection already spent part of the
+        # shared budget, so admission only gets what is left.
+        remaining = (None if write_budget is None
+                     else max(write_budget - int(backlog.get("writes_used") or 0), 0))
+        if backlog.get("release_deferred"):
+            decision["release_deferred"] = backlog["release_deferred"]
+        decision["writes_used"] = int(backlog.get("writes_used") or 0)
         for number in decision["selected"]:
+            # One admission writes a claim comment and a dispatch, plus the
+            # marker label when the issue does not carry it yet. A shared write
+            # budget (the recovery pass) must bound admissions too, so a
+            # selected issue that cannot fit is reported, never half-admitted.
+            cost = 2 + (0 if by_number[number].get("ai_label") else 1)
+            if remaining is not None and cost > remaining:
+                decision.setdefault("budget_skipped", []).append(
+                    {"number": number, "reason": "write-budget-exhausted",
+                     "writes_required": cost, "writes_remaining": remaining})
+                continue
+            if remaining is not None:
+                # Spend the budget before the writes: a failed or ambiguous
+                # admission may still have written, so it is never refunded.
+                remaining -= cost
             try:
                 admit(by_number[number], repository, now, run_id, run_url,
-                      ttl_minutes, runner, delivery_ref, owner)
+                      ttl_minutes, runner, delivery_ref, owner, task_workflow)
                 admitted += 1
             except (RuntimeError, ValueError, KeyError, OSError,
                     subprocess.CalledProcessError) as exc:
@@ -565,6 +614,8 @@ def main(argv=None):
     command.add_argument("--now")
     command.add_argument("--ttl-minutes", type=int, default=admission.DEFAULT_TTL_MINUTES)
     command.add_argument("--max-concurrent-admissions", type=int)
+    command.add_argument("--task-workflow",
+                         default=os.environ.get(TASK_WORKFLOW_VARIABLE, TASK_WORKFLOW))
     command.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     now = (admission.parse_time(args.now) if args.now
@@ -578,7 +629,8 @@ def main(argv=None):
                        args.run_url, args.ttl_minutes,
                        delivery_ref=os.environ.get("GITHUB_REF_NAME", "main"),
                        max_concurrent_admissions=limit,
-                       max_concurrent_source=source)
+                       max_concurrent_source=source,
+                       task_workflow=args.task_workflow)
     except (subprocess.CalledProcessError, RuntimeError, KeyError, ValueError) as exc:
         print(f"::error::Central maintenance scheduling failed: {exc}",
               file=sys.stderr)

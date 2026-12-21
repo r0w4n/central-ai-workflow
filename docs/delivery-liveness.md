@@ -276,8 +276,13 @@ an existing escalation is deduplicated per episode. Retries are bounded by an
 attempt cap and a growing backoff; only budget exhaustion or an
 authority/permission rejection writes a terminal escalation, and it names the
 blocker. Heartbeat writes (alert creation, records and dispatches) share the one
-recovery-pass write budget with obligation recovery and the driver, so the
-documented `max_writes` cap covers the whole pass. When the heartbeat returns,
+recovery-pass write budget with obligation recovery, the driver and backlog
+admission, so the documented `max_writes` cap covers the whole pass; release
+receipts for dead claims are charged during collection too, and backlog
+admission stops filling slots once the remaining budget cannot cover an
+admission's claim, dispatch and any marker label, and reports the skipped
+issue. A release that cannot fit the remaining budget is deferred and reported
+instead of written. When the heartbeat returns,
 the episode is recorded as recovered and the existing delivery observer closes
 the rolling alert on its healthy-heartbeat pass, so admission proceeds without
 owner labels, comments or a manual dispatch. Alert closure keeps its single
@@ -398,7 +403,7 @@ Three independent reusable workflows, each with a caller in `examples/`:
 | --- | --- | --- |
 | `delivery-watchdog.yml` | Schedule (default every 30 minutes) | Read-only audit |
 | `delivery-watchdog-observer.yml` | Separate hourly schedule | `issues: write` for one alert issue |
-| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs after the audit in the hourly sweep and on owner dispatch | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
+| `delivery-watchdog-recovery.yml` | Caller-defined; this repository's caller runs after the audit in the hourly sweep and on owner dispatch, and a consumer caller may add default-branch pushes and workflow completions so a freed admission slot is backfilled | `issues`/`actions` write, `pull-requests`/`checks` read, serialised |
 
 The audit caller never receives write permission. The recovery caller in this
 repository runs after the audit in the same sweep and on owner dispatch; the

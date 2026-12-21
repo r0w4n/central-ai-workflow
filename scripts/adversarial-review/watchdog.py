@@ -26,6 +26,7 @@ import heartbeat_recovery  # noqa: E402
 import liveness  # noqa: E402
 import recovery_driver  # noqa: E402
 import review  # noqa: E402
+import scheduler  # noqa: E402
 
 
 def flatten_pages(pages):
@@ -596,6 +597,13 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
     ``read_comments``, ``write`` and ``dispatch`` are injected: the audit path
     has no writer, and a duplicate scan is provably a no-op. The caller owns
     repository scoping and trusted credentials.
+
+    Every executed row reports the GitHub writes it can spend, so the shared
+    pass budget is counted in writes rather than rows. A dispatch posts the
+    durable intent comment and the workflow dispatch, and an implement dispatch
+    also mints one admission claim; a plain outcome is one comment. The full
+    cost is charged even on failure: a failed or ambiguous POST may still have
+    written.
     """
     max_actions = min(max_actions, 10)
     done = []
@@ -605,6 +613,9 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
         state = ("rejected" if row["action"] == "acknowledge-terminal-outcome"
                  else "escalated")
         dispatchable = row["action"] in RECOVERY_DISPATCH_ACTIONS
+        dispatched = dispatchable and dispatch is not None
+        writes = ((2 + (1 if row.get("requires_admission") else 0))
+                  if dispatched else 1)
         intended = None if dispatchable else state
         try:
             if existing_outcome(read_comments(row), row["obligation"], intended):
@@ -624,7 +635,7 @@ def execute_recovery(plan, read_comments, write, dispatch=None, max_actions=WRIT
             outcome = "failed: " + failure_detail(exc)
         done.append({"obligation": row["obligation"], "action": row["action"],
                      "repository": row.get("repository"), "number": row.get("number"),
-                     "result": outcome})
+                     "result": outcome, "writes": writes})
     return done
 
 
@@ -660,11 +671,111 @@ def mint_continuation_admission(repository, issue_number, attempt=None):
     return claim_id
 
 
-def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None):
+def admission_task_workflow(dispatch_workflow="", routes=""):
+    """The consumer task caller backlog admission may dispatch, if installed.
+
+    The installed recovery caller already declares its task workflow for
+    continuation dispatches. Reusing that declaration keeps the consumer
+    footprint thin: there is no new input, variable or switch, and a repository
+    without a task route simply has no backlog admission to run.
+    """
+    try:
+        targets = parse_dispatch_targets(dispatch_workflow) if dispatch_workflow else {}
+    except ValueError:
+        targets = {}
+    workflow = targets.get("implement") or targets.get("*") or ""
+    if not workflow and routes:
+        try:
+            resolved = driver_routes(routes)
+        except ValueError:
+            resolved = {}
+        workflow = resolved.get("remediate") or resolved.get("revise") or ""
+    return workflow if re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow or "") else ""
+
+
+def backlog_admission(repository, task_workflow, owner="r0w4n", now=None,
+                      max_concurrent=None, max_concurrent_source=None,
+                      run_id=None, run_url=None, delivery_ref=None,
+                      runner=None, thresholds=None, max_writes=None):
+    """Fill every free admission slot from the severity-ordered backlog.
+
+    This is the same deterministic scheduler Central runs for itself, reused by
+    a consumer's recovery sweep so a slot freed by a merge is backfilled
+    without waiting for a new issue event. The effective WIP limit and its
+    source are returned with the decision; an unreadable cap applies the finite
+    default and is reported by source, never silently assumed.
+    """
+    now = now or datetime.now(timezone.utc)
+    runner = runner or scheduler.gh
+    thresholds = thresholds or {}
+    try:
+        if max_concurrent is None:
+            configured = thresholds.get("max_concurrent_admissions")
+            if configured not in (None, "", 0, "0"):
+                max_concurrent = int(configured)
+                max_concurrent_source = "argument"
+            else:
+                max_concurrent, max_concurrent_source = scheduler.concurrent_limit(
+                    repository, runner)
+        run_id = run_id or int(os.environ.get("GITHUB_RUN_ID") or 0)
+        server = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+        run_url = run_url or f"{server}/{repository}/actions/runs/{run_id}"
+        delivery_ref = delivery_ref or os.environ.get("GITHUB_REF_NAME") or "main"
+        decision = scheduler.run(
+            repository, now, apply=True, run_id=run_id, run_url=run_url,
+            runner=runner, delivery_ref=delivery_ref,
+            max_concurrent_admissions=max_concurrent,
+            max_concurrent_source=max_concurrent_source, owner=owner,
+            task_workflow=task_workflow, max_writes=max_writes)
+    except (ValueError, RuntimeError, KeyError, OSError,
+            scheduler.subprocess.SubprocessError) as exc:
+        # A ValueError here is our own static policy text (an unreadable cap or
+        # an invalid limit); anything else is reduced to a safe diagnostic.
+        detail = str(exc) if isinstance(exc, ValueError) else review.diagnostic(exc)
+        return {"ok": False, "error": detail,
+                "max_concurrent_source": max_concurrent_source}
+    return {"ok": True, "selected": decision["selected"],
+            "active_admissions": decision["active_admissions"],
+            "max_concurrent_admissions": decision["max_concurrent_admissions"],
+            "max_concurrent_source": decision.get("max_concurrent_source"),
+            "admission_errors": decision.get("admission_errors") or [],
+            "budget_skipped": decision.get("budget_skipped") or [],
+            "writes_used": decision.get("writes_used") or 0,
+            "release_deferred": decision.get("release_deferred") or []}
+
+
+def render_backlog_markdown(result):
+    lines = ["", "### Backlog admission", ""]
+    if not result.get("ok"):
+        lines.append(f"- Failed: {result.get('error') or 'unknown error'}")
+        if result.get("max_concurrent_source"):
+            lines.append(f"- Limit source: {result['max_concurrent_source']}")
+        return "\n".join(lines) + "\n"
+    lines.append(f"- Work in progress: {result['active_admissions']}/"
+                 f"{result['max_concurrent_admissions']} active admission(s) "
+                 f"(limit source: {result.get('max_concurrent_source') or 'unknown'})")
+    lines.append("- Selected: " + (", ".join(
+        f"#{number}" for number in result.get("selected") or []) or "nothing eligible"))
+    for entry in result.get("release_deferred") or []:
+        lines.append(f"- Deferred release for #{entry['number']} claim "
+                     f"{entry['claim']}: {entry['reason']}")
+    for entry in result.get("admission_errors") or []:
+        lines.append(f"- Admission failed for #{entry['number']}: {entry['error']}")
+    for entry in result.get("budget_skipped") or []:
+        lines.append(f"- Not admitted #{entry['number']}: {entry['reason']} "
+                     f"({entry['writes_required']} write(s) required, "
+                     f"{entry['writes_remaining']} left)")
+    return "\n".join(lines) + "\n"
+
+
+def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None,
+                 defer_issues=False):
     """Perform the bounded plan against this repository with trusted credentials.
 
     ``plan`` is injectable for exercising the dispatch closure on one obligation;
     production callers always use the plan derived from the live report.
+    ``defer_issues`` hands fresh issue intake to the backlog scheduler instead of
+    minting an independent admission here.
     """
     repository = os.environ["GITHUB_REPOSITORY"]
     cache = {}
@@ -838,9 +949,10 @@ def recover_live(report, dispatch_workflow="", max_actions=WRITE_CAP, plan=None)
     plan = recovery_plan(report) if plan is None else list(plan)
     # Central's own reconciliation sweep has a serialized, severity-ordered
     # admission scheduler. Its issue intake must not mint independent claims
-    # here (including retries of a released/exhausted claim). Consumer sweeps
-    # without that scheduler and existing-PR continuations keep their routes.
-    if os.environ.get("WATCHDOG_WORKFLOW") == "central-ai-reconciliation.yml":
+    # here (including retries of a released/exhausted claim). A consumer sweep
+    # that runs the same scheduler for this repository defers its issue intake
+    # too; existing-PR continuations keep their routes either way.
+    if defer_issues or os.environ.get("WATCHDOG_WORKFLOW") == "central-ai-reconciliation.yml":
         deferred = [{"obligation": row["obligation"], "action": row["action"],
                      "repository": row["repository"], "number": row["number"],
                      "result": "scheduler-owned"} for row in plan if row["kind"] == "issue"]
@@ -1039,8 +1151,9 @@ def driver_budget(recovery_result, max_writes):
     acted = {(row.get("repository"), row.get("number")) for row in rows
              if row.get("number") is not None
              and not str(row.get("result") or "").startswith("failed:")}
-    # A row reports its actual GitHub writes when it knows them (heartbeat
-    # recovery); an ordinary obligation row is one write. A definitely failed
+    # A row reports the GitHub writes it can spend: heartbeat recovery and a
+    # dispatch row (intent comment, dispatch POST, optional admission claim)
+    # know theirs; a plain obligation row is one write. A definitely failed
     # pre-dispatch action still spends its write but is not in ``acted``.
     spent = sum(int(row.get("writes", 1)) for row in rows)
     return max(int(max_writes) - spent, 0), acted
@@ -1068,6 +1181,9 @@ def recovery_failures(report):
         if reason.startswith("failed:") or reason in ("dispatch-exhausted",
                                                      "dispatch-ambiguous"):
             failures.append((row.get("number"), reason))
+    backlog = report.get("backlog_admission") or {}
+    if backlog and not backlog.get("ok"):
+        failures.append(("backlog", f"admission failed: {backlog.get('error') or 'unknown'}"))
     return failures
 
 
@@ -1133,21 +1249,29 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
         number = item["number"]
         if item.get("action") == "skip":
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"],
+                            "reason": item["reason"], "writes": 0,
                             "skip": item.get("skip") or "none"})
             continue
         if item.get("action") == "sweep":
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"], "sweep_owned": True})
+                            "reason": item["reason"], "writes": 0,
+                            "sweep_owned": True})
             continue
         if item.get("action") == "disarm":
             # The sweep's armer owns the actual disarm: it invalidates a hold,
             # manual acceptance or a trusted escalation before arming.
             results.append({"number": number, "class": item["class"],
-                            "reason": item["reason"], "disarm_required": True})
+                            "reason": item["reason"], "writes": 0,
+                            "disarm_required": True})
             continue
 
+        writes = 0
+
         def write(body, number=number):
+            nonlocal writes
+            # Count before the call: a failed or ambiguous POST may still have
+            # written, so it is never treated as free.
+            writes += 1
             try:
                 review.gh(f"repos/{repository}/issues/{number}/comments",
                           "-X", "POST", "-f", "body=" + body)
@@ -1155,6 +1279,8 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 raise operation_failure(f"Write comment on #{number}", exc) from exc
 
         def dispatch(request, number=number):
+            nonlocal writes
+            writes += 1
             return driver_dispatch(request, routes, repository, base)
 
         try:
@@ -1165,7 +1291,7 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                 review.subprocess.SubprocessError) as exc:
             result = {"dispatched": False, "reason": "failed: " + failure_detail(exc)}
         results.append({"number": number, "class": item["class"],
-                        "reason": item["reason"], **result})
+                        "reason": item["reason"], **result, "writes": writes})
     return results
 
 
@@ -1288,17 +1414,37 @@ def main(argv=None):
     report = liveness.audit(observation, thresholds, mode=mode)
     if args.mode in ("recover-plan", "recover"):
         report["recovery_plan"] = recovery_plan(report)
+    backlog_workflow = ""
+    if args.mode == "recover" and args.confirm \
+            and os.environ.get("WATCHDOG_WORKFLOW") != "central-ai-reconciliation.yml":
+        backlog_workflow = admission_task_workflow(
+            args.dispatch_workflow, args.driver_routes)
     if args.mode == "recover" and args.confirm:
         if not 0 < args.max_writes <= 10:
             raise ValueError("max-writes must be between 1 and 10")
         report["recovery_result"] = recover_live(
-            report, args.dispatch_workflow, args.max_writes)
+            report, args.dispatch_workflow, args.max_writes,
+            defer_issues=bool(backlog_workflow))
         # Recovery is not opt-in (#496): a confirmed recovery pass always runs
         # the bounded driver, sharing the one write budget.
         budget, acted = driver_budget(report["recovery_result"], args.max_writes)
         report["driver_result"] = drive_live(
             observation, driver_routes(args.driver_routes),
             min(budget, DRIVER_MAX_ACTIONS), exclude=acted)
+        # Backlog admission is the issue-intake owner for this repository: a
+        # merge that freed a slot is backfilled on this wake-up instead of
+        # waiting for a new issue event. It shares the one recovery-pass write
+        # budget with obligation, heartbeat and driver recovery (documented as
+        # covering the whole pass), so it only gets what they left.
+        if backlog_workflow:
+            driver_writes = sum(int(row.get("writes", 0))
+                                for row in report["driver_result"])
+            report["backlog_admission"] = backlog_admission(
+                os.environ.get("GITHUB_REPOSITORY", ""), backlog_workflow,
+                owner=(os.environ.get("OWNER")
+                       or os.environ.get("AUTHORISED_USER") or "r0w4n"),
+                thresholds=thresholds,
+                max_writes=max(budget - driver_writes, 0))
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.output:
@@ -1311,6 +1457,8 @@ def main(argv=None):
             markdown += heartbeat_recovery.render_markdown(heartbeat_rows)
         if report.get("driver_result") is not None:
             markdown += render_driver_markdown(report["driver_result"])
+        if report.get("backlog_admission") is not None:
+            markdown += render_backlog_markdown(report["backlog_admission"])
         Path(args.markdown).write_text(markdown, encoding="utf-8")
     if args.mode == "recover" and args.confirm:
         failures = recovery_failures(report)

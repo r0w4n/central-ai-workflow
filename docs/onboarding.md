@@ -119,8 +119,10 @@ the `central-ai/ai-policy` context when the consumer's ruleset requires it (the
 reconciliation caller remains the missed-event sweep). Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
 is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is
 the separately scheduled heartbeat observer (it opens one alert issue), and
-`examples/delivery-watchdog-recovery.yml` is the owner-dispatched bounded
-recovery pass. See [delivery-liveness.md](delivery-liveness.md).
+`examples/delivery-watchdog-recovery.yml` is the bounded recovery pass (hourly,
+on default-branch pushes, on workflow completion and on owner dispatch), which
+also backfills free admission slots from the authorised backlog. See
+[delivery-liveness.md](delivery-liveness.md).
 
 ```sh
 base=https://raw.githubusercontent.com/r0w4n/central-ai-workflow/main/examples

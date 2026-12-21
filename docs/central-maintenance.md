@@ -351,13 +351,29 @@ the limit from `--max-concurrent-admissions`, then the
 variable of the same name read through the GitHub API, and finally the default.
 The decision output records `max_concurrent_source` (`argument`, `environment`,
 `repository-variable`, `repository-variable-unreadable` or `default`), so a dry
-run shows whether an owner-set repository variable was effective, could not be
-read, or whether the finite default applied. Only a confirmed 404 is reported as
-`default` (unset); a permission or transport failure is reported as
-`repository-variable-unreadable` and still falls back to the finite default.
+run shows whether an owner-set repository variable was effective or whether the
+finite default applied. A confirmed 404 is reported as `default` (genuinely
+unset); a permission or transport failure is reported as
+`repository-variable-unreadable`. In both cases the finite default of one
+applies and the source is recorded, so admission never fails because of the
+variable and the cap is never silently assumed.
 There is no daily admission cap, so as soon as an item merges, closes or
 otherwise leaves the active lifecycle, the next admission may proceed the same
 day.
+
+The same scheduler serves consumer repositories. The installed recovery caller
+already names the repository's task workflow, so a confirmed recovery pass hands
+fresh issue intake to the scheduler (one severity-ordered queue, native
+`blockedBy` respected, every free WIP slot filled) instead of minting an
+independent admission per issue. Installing that caller is the opt-in: there is
+no separate switch, workflow input or repository variable gating admission. The
+cap is read from the repository variable (or an explicit
+`max_concurrent_admissions` value in the caller's `thresholds`); if it cannot be
+read the finite default applies and the decision records
+`max_concurrent_source=repository-variable-unreadable` (or `default` when the
+variable is genuinely unset), so the effective cap is always visible and never
+silently assumed. A consumer caller with no
+task route keeps its previous recovery behaviour.
 
 The hosted scheduler exports `GH_TOKEN` but not the `vars` context, so the
 repository variable reaches it only through the API read above. Whether the

@@ -2,11 +2,14 @@
 import importlib.util
 import json
 import re
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
+import watchdog  # noqa: E402
 SPEC = importlib.util.spec_from_file_location(
     "scheduler", ROOT / "scripts/central-maintenance/scheduler.py")
 scheduler = importlib.util.module_from_spec(SPEC)
@@ -72,6 +75,7 @@ class FakeRunner:
         self.label_applied = False
         self.label_posts = []
         self.calls = []
+        self.task_run_workflows = []
 
     def __call__(self, args, input_text=None):
         self.calls.append((list(args), input_text))
@@ -86,7 +90,10 @@ class FakeRunner:
             match = re.search(r"/issues/(\d+)/comments", path)
             assert match, path
             return json.dumps([self.comments.get(int(match[1]), [])])
-        if args[0] == "api" and "/actions/workflows/central-ai-task.yml/runs?" in args[-1]:
+        task_runs = (re.search(r"/actions/workflows/([^/]+)/runs\?", args[-1])
+                     if args[0] == "api" else None)
+        if task_runs:
+            self.task_run_workflows.append(task_runs[1])
             return json.dumps({"workflow_runs": self.task_runs, "total_count": self.run_total})
         if args[:2] == ["pr", "list"]:
             return json.dumps(self.prs)
@@ -525,8 +532,8 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(scheduler.concurrent_limit("", unset, {}),
                          (1, "default"))
         # A permission or transport failure is not proof that the variable is
-        # unset, so it is reported distinctly while still using the finite
-        # default.
+        # unset: apply the finite default but report the unreadable source, so
+        # the cap is visible rather than silently assumed.
         self.assertEqual(scheduler.concurrent_limit(REPO, forbidden, {}),
                          (1, "repository-variable-unreadable"))
         with self.assertRaisesRegex(ValueError, "integer"):
@@ -626,14 +633,14 @@ class Scheduler(unittest.TestCase):
                 scheduler.gh(["variable", "get", "X", "--repo", "r"])
             self.assertEqual(run.call_count, 1)
 
-    def test_unreadable_wip_limit_falls_back_to_the_finite_default(self):
+    def test_unreadable_wip_limit_reports_its_source(self):
         def runner(args, _):
             raise RuntimeError("gh variable get failed: HTTP 403: Resource not accessible")
 
-        self.assertEqual(scheduler.concurrent_limit("r0w4n/central-ai-workflow",
-                                                    runner=runner, environ={}),
-                         (scheduler.schedule.DEFAULT_MAX_CONCURRENT,
-                          "repository-variable-unreadable"))
+        self.assertEqual(
+            scheduler.concurrent_limit("r0w4n/central-ai-workflow",
+                                       runner=runner, environ={}),
+            (1, "repository-variable-unreadable"))
 
     def test_evidence_issue_is_admitted_from_verified_runs(self):
         runner = FakeRunner([evidence_issue()], runs=EVIDENCE_RUNS)
@@ -764,6 +771,190 @@ class RequirementAdmission(unittest.TestCase):
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["selected"], [1])
         self.assertEqual(decision["items"][0]["requirements_state"], "effective")
+
+
+class ConsumerBacklogAdmission(unittest.TestCase):
+    """A consumer recovery sweep fills free slots from the same scheduler."""
+
+    def test_the_installed_task_route_is_the_admission_target(self):
+        self.assertEqual(
+            watchdog.admission_task_workflow(
+                "implement=opencode-ai-task.yml,reconcile=adversarial-review.yml", ""),
+            "opencode-ai-task.yml")
+        self.assertEqual(
+            watchdog.admission_task_workflow(
+                "", "remediate=opencode-ai-task.yml,revise=opencode-ai-task.yml"),
+            "opencode-ai-task.yml")
+        self.assertEqual(watchdog.admission_task_workflow("", ""), "")
+        self.assertEqual(watchdog.admission_task_workflow("reconcile=review.yml", ""), "")
+
+    def test_task_workflow_is_configurable_for_a_consumer(self):
+        runner = FakeRunner([node(1, "[P0] owner work", labels=())])
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner, task_workflow="opencode-ai-task.yml")
+        dispatch = [args for args, _ in runner.calls if args[0] == "workflow"][0]
+        self.assertEqual(dispatch[2], "opencode-ai-task.yml")
+
+    def test_consumer_run_index_reads_the_effective_task_workflow(self):
+        # A still-running consumer dispatch must retain its expired admission
+        # claim. The run index has to come from the caller the scheduler
+        # actually dispatches, not from Central's own central-ai-task.yml.
+        issue = node(1, "[P1] consumer work")
+        claim = claim_comment(issue, created=NOW - timedelta(hours=3))
+        task = {"id": 7001, "display_title": "AI task issue #1 claim 901",
+                "status": "in_progress", "created_at": "2026-12-14T09:01:00Z",
+                "updated_at": "2026-12-14T09:02:00Z"}
+        runner = FakeRunner([issue], comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner,
+                                 max_concurrent_admissions=2,
+                                 task_workflow="opencode-ai-task.yml")
+        self.assertEqual(runner.task_run_workflows, ["opencode-ai-task.yml"])
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+
+    def test_a_freed_slot_is_backfilled_and_all_free_slots_fill_in_order(self):
+        # Issue #1 already occupies one slot through its open pull request, so
+        # a cap of three leaves two slots. Severity order picks P0 then P1,
+        # not the oldest or the issue number order.
+        runner = FakeRunner(
+            [node(1, "[P2] active"), node(2, "[P1] next", labels=()),
+             node(3, "[P0] urgent", labels=()),
+             node(4, "[P0] blocked", labels=(), blocked=[(10, "OPEN")])],
+            prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": False,
+                  "labels": [], "updatedAt": "2026-12-14T11:00:00Z"}])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=3,
+            max_concurrent_source="repository-variable", run_id=99,
+            run_url=RUN_URL, runner=runner)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["active_admissions"], 1)
+        self.assertEqual(result["selected"], [3, 2])
+        self.assertEqual(result["max_concurrent_admissions"], 3)
+        self.assertEqual(result["max_concurrent_source"], "repository-variable")
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(
+            [next(value for value in args if value.startswith("issue_number="))
+             for args in dispatched],
+            ["issue_number=3", "issue_number=2"])
+
+    def test_write_budget_bounds_admission_and_reports_the_skipped_issue(self):
+        # Each admission writes a claim comment and a dispatch, plus the marker
+        # label when absent: three writes here. A budget of five admits one and
+        # stops instead of overspending on the second.
+        runner = FakeRunner([node(1, "[P0] first", labels=()),
+                             node(2, "[P1] second", labels=())])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=5,
+            max_concurrent_source="argument", run_id=99, run_url=RUN_URL,
+            runner=runner, max_writes=5)
+        self.assertTrue(result["ok"], result)
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(
+            [next(value for value in args if value.startswith("issue_number="))
+             for args in dispatched], ["issue_number=1"])
+        self.assertEqual(result["budget_skipped"],
+                         [{"number": 2, "reason": "write-budget-exhausted",
+                           "writes_required": 3, "writes_remaining": 2}])
+
+    def test_write_budget_admits_every_slot_it_can_afford(self):
+        # An issue already carrying the marker costs two writes, so a budget of
+        # four still fills both free slots.
+        runner = FakeRunner([node(1, "[P0] first"), node(2, "[P1] second")])
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, max_concurrent=5,
+            max_concurrent_source="argument", run_id=99, run_url=RUN_URL,
+            runner=runner, max_writes=4)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["budget_skipped"], [])
+        dispatched = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatched), 2)
+
+    def test_write_budget_also_bounds_claim_release_receipts(self):
+        # A dead claim is reconciled during collection, before selection. Its
+        # release receipt is a write, so it must come out of the same budget
+        # instead of letting the pass exceed max_writes.
+        claimed = node(1, "[P1] stale obligation")
+        claim = claim_comment(claimed)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([claimed, node(2, "[P0] urgent")],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=1)
+        posts = [json.loads(body)["body"] for args, body in runner.calls
+                 if args[:3] == ["api", "--method", "POST"]]
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(posts), 1)
+        self.assertIn("central-ai-admission-released claim=901", posts[0])
+        self.assertEqual(dispatches, [])
+        self.assertEqual(decision["writes_used"], 1)
+        self.assertEqual(decision["budget_skipped"],
+                         [{"number": 2, "reason": "write-budget-exhausted",
+                           "writes_required": 2, "writes_remaining": 0}])
+
+    def test_write_budget_left_after_release_still_admits(self):
+        claimed = node(1, "[P1] stale obligation")
+        claim = claim_comment(claimed)
+        task = {"id": 4321, "display_title": "AI task issue #1 claim 901",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-14T11:01:00Z",
+                "updated_at": "2026-12-14T11:02:00Z"}
+        runner = FakeRunner([claimed, node(2, "[P0] urgent")],
+                            branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]}, task_runs=[task])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=3)
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("issue_number=2", dispatches[0])
+        self.assertEqual(decision["writes_used"], 1)
+        self.assertEqual(decision.get("budget_skipped", []), [])
+
+    def test_release_deferred_when_the_budget_is_already_spent(self):
+        first, second = node(1, "[P1] first"), node(2, "[P1] second")
+        claims = {1: [claim_comment(first)], 2: [claim_comment(second)]}
+        task_runs = [{"id": 4321 + number,
+                      "display_title": f"AI task issue #{number} claim {900 + number}",
+                      "status": "completed", "conclusion": "success",
+                      "created_at": f"2026-12-14T11:0{number}:00Z",
+                      "updated_at": f"2026-12-14T11:1{number}:00Z"}
+                     for number in (1, 2)]
+        runner = FakeRunner([first, second], comments=claims,
+                            task_runs=task_runs)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, max_writes=1)
+        posts = [args for args, _ in runner.calls
+                 if args[:3] == ["api", "--method", "POST"]]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(decision["release_deferred"],
+                         [{"number": 2, "claim": 902,
+                           "reason": "write-budget-exhausted"}])
+
+    def test_unreadable_cap_reports_its_source_without_over_admitting(self):
+        runner = FakeRunner([node(1, "[P0] owner", labels=())])
+
+        def unreadable(args, input_text=None):
+            if args[:2] == ["variable", "get"]:
+                raise RuntimeError(
+                    "gh variable get failed: HTTP 403: Resource not accessible")
+            return runner(args, input_text)
+
+        result = watchdog.backlog_admission(
+            REPO, "opencode-ai-task.yml", now=NOW, run_id=99, run_url=RUN_URL,
+            runner=unreadable)
+        # The finite default applies, its source is visible, and the single
+        # slot is never exceeded.
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["max_concurrent_source"],
+                         "repository-variable-unreadable")
+        self.assertEqual(result["max_concurrent_admissions"], 1)
+        self.assertEqual(
+            len([args for args, _ in runner.calls if args[0] == "workflow"]), 1)
 
 
 if __name__ == "__main__":
