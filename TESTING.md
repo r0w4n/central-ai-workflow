@@ -65,6 +65,12 @@ Hosted validation still requires a real successful unchanged-checkpoint run.
 `test-checkpoint.sh` simulates a timed-out agent on a detached checkout with
 tracked and new files. It verifies that a checkpoint commit exports as a patch
 artifact, passes the fresh-base validator, and refuses an unexpected branch.
+`tests/test_checkpoint_validation.py` covers the pre-escalation validation of a
+preserved checkpoint in a disposable worktree: a passing checkpoint is reported
+for resume, a failing checkpoint names the failing test and reason, and an
+unrunnable checkpoint is reported as unverified rather than passed. It also
+covers base ancestry, worktree cleanup, credential stripping and the CLI exit
+statuses documented in [docs/checkpoint-validation.md](docs/checkpoint-validation.md).
 `test-implementation-lifecycle.sh` exercises the early draft PR state machine
 offline: fresh/resume/duplicate/blocked decisions, checkpoint-branch ancestry,
 attempt exhaustion, owner-only retry of a blocked task, revision ownership,
