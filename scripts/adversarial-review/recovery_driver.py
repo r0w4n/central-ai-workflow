@@ -882,6 +882,20 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
     row["continuation"] = action["generation"]
     row["contract"] = contract_identity(contract)
     row["split"] = split
+    # The decision is complete, but the actual round-3 re-drive is not
+    # dispatchable from here: revision mode only accepts authenticated
+    # review-handoff provenance and the bounded review workflow has no
+    # round-3 revise consumer. Record the exact blocked handoff instead of
+    # claiming a re-admission that cannot be delivered (#574, #575/#578).
+    row["handoff"] = {
+        "assessment": assessment.get("id"),
+        "contract": contract_identity(contract),
+        "narrowed": split,
+        "blocked_by": "#575/#578",
+        "reason": ("revision mode requires an authenticated review-handoff "
+                   "comment and a round-3 revise consumer; the automatic "
+                   "handoff is owned by #575/#578"),
+    }
     row["attempt_budget"] = MAX_CONTINUATIONS
     row["episode"] = episode(pr, comments, observation, row, policy_revision, work,
                              policy_identity)
@@ -1266,24 +1280,29 @@ def dispatch_request(classification):
         # before dispatch; the caller adds it to these exact-head inputs.
         inputs.update({"expected_head": material["head"],
                        "expected_base": material["base"]})
-    return {"episode": classification["episode"]["key"],
-            "class": classification["class"],
-            "transition": classification["transition"],
-            "mechanism": template["mechanism"],
-            "workflow": template["workflow"],
-            "entrypoint": template["entrypoint"],
-            "followup": template.get("followup", ""),
-            # reconcile-review.yml supplies these through the step env, not
-            # workflow_dispatch inputs; the episode record is written before
-            # any revision dispatch.
-            "env": ["PR_NUMBER"] if template["workflow"] == "reconcile-review.yml" else [],
-            "episode_before_dispatch": True,
-            "requires_reservation": bool(template.get("requires_reservation")),
-            # Inputs the caller must add after its trusted reservation step.
-            "deferred_inputs": ({"reservation_id":
-                                 "minted from a durable reservation immediately before dispatch"}
-                                if template.get("requires_reservation") else {}),
-            "inputs": inputs}
+    request = {"episode": classification["episode"]["key"],
+               "class": classification["class"],
+               "transition": classification["transition"],
+               "mechanism": template["mechanism"],
+               "workflow": template["workflow"],
+               "entrypoint": template["entrypoint"],
+               "followup": template.get("followup", ""),
+               # reconcile-review.yml supplies these through the step env, not
+               # workflow_dispatch inputs; the episode record is written before
+               # any revision dispatch.
+               "env": ["PR_NUMBER"] if template["workflow"] == "reconcile-review.yml" else [],
+               "episode_before_dispatch": True,
+               "requires_reservation": bool(template.get("requires_reservation")),
+               # Inputs the caller must add after its trusted reservation step.
+               "deferred_inputs": ({"reservation_id":
+                                    "minted from a durable reservation immediately before dispatch"}
+                                   if template.get("requires_reservation") else {}),
+               "inputs": inputs}
+    if classification.get("handoff"):
+        # Delivered only by the trusted automatic handoff (#575/#578). The
+        # caller must not invent revision inputs the workflow does not declare.
+        request["trusted_handoff"] = classification["handoff"]
+    return request
 
 
 def terminal_decision(classification, comments, p):

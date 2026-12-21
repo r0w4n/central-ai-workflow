@@ -1022,5 +1022,9 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
                     and m[3] == signature for c in rows)):
         return "escalated", 0
     if exhausted:
+        # This is the review-attempt bound, not an absorbing owner gate: the
+        # escalation reconcile publishes is re-classified by the recovery
+        # driver, which continues or narrows a live actionable contract under
+        # the shared continuation budget (#574).
         return "exhausted", state["used"]
     return "dispatch", state["used"] + 1

@@ -146,6 +146,13 @@ obligation: losing a separate registration event cannot erase that work.
   contract, so one path cannot call a snapshot dispatchable while the other
   absorbs it. A genuine product decision (owner clarification, manual
   acceptance, ambiguity) has no code contract and stays an explicit owner gate.
+  The decision layer does not by itself deliver the round-3 re-drive: revision
+  mode accepts only authenticated review-handoff provenance and the bounded
+  review workflow has no round-3 revise consumer. A continuation therefore
+  records `trusted_handoff` (assessment, contract identity, narrowed flag,
+  `blocked_by: #575/#578`) on its dispatch request and never invents revision
+  inputs the workflow does not declare. The automatic handoff is the active
+  work in #575/#578.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation

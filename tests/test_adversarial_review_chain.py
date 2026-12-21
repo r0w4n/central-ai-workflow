@@ -88,6 +88,37 @@ class ChainTests(unittest.TestCase):
             recovery_policy.actionable_contract(owner_only, ["a.py"]), 0)["action"],
             "owner")
 
+    def test_no_progress_guard_keeps_shared_continuation_decision(self):
+        # #574: a stalled snapshot must not let the published review path
+        # escalate while the recovery driver still calls it dispatchable. The
+        # no-progress guard consults the same bounded continuation authority.
+        import recovery_policy
+        obj = {**RESULT, "verdict": "changes_required",
+               "findings": [{**FINDING, "severity": "high"}],
+               "requirements": [{**CRITERION, "status": "unmet",
+                                 "correction": "implement it"}]}
+        accepted = review.result(json.dumps(obj), ["a.py"])
+        previous = {
+            "context": CTX, "policy": POLICY,
+            "criteria": [{"id": review.assessments.criterion_id(c),
+                          "status": c["status"], "correction": c["correction"]}
+                         for c in accepted["requirements"]],
+            "findings": [{"id": review.assessments.finding_id(f),
+                          "severity": f["severity"]}
+                         for f in accepted["findings"]]}
+        contract = recovery_policy.actionable_contract(accepted, ["a.py"])
+        for generation in range(0, recovery_policy.MAX_CONTINUATIONS * 2 + 1):
+            decision, work = review.chain_decision_with_progress(
+                accepted, ["a.py"], 3, generation=generation, contract=contract,
+                previous=previous, context=CTX, policy=POLICY)
+            action = recovery_policy.continuation_action(contract, generation)
+            self.assertEqual(decision,
+                             "escalate" if action["action"] == "owner" else "revise",
+                             f"disagreement at generation {generation}")
+            if decision == "revise":
+                self.assertTrue(work.get("no_progress"))
+                self.assertEqual(work["split"], action["action"] == "split")
+
     def test_production_generation_inputs_agree_across_authorities(self):
         # #574: the generation must be counted from the same contract identity
         # in review and recovery. An unrelated earlier continuation record must

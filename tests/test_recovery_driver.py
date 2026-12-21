@@ -237,6 +237,8 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["reason"], "escalation-continuation")
         self.assertEqual(row["transition"], "revision")
         self.assertEqual(row["continuation"], 1)
+        self.assertFalse(row["handoff"]["narrowed"])
+        self.assertEqual(row["handoff"]["blocked_by"], "#575/#578")
 
         # Each recorded continuation generation spends one generation; retries
         # of one generation share its durable continuation value and do not.
@@ -254,6 +256,9 @@ class Classification(unittest.TestCase):
         self.assertEqual(continued["reason"], "escalation-split")
         self.assertTrue(continued["split"])
         self.assertTrue(continued["dispatchable"])
+        # The split re-admits exactly the narrowed, highest-priority scope.
+        self.assertTrue(continued["handoff"]["narrowed"])
+        self.assertEqual(len(continued["blocker"]["snapshot"]["criteria"]), 1)
         # A newer escalation for the same contract must not reset the durable
         # generation: the pre-escalation review and the post-escalation driver
         # still count the same history and reach the same decision.
@@ -310,6 +315,17 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["class"], "revision")
         self.assertTrue(row["dispatchable"])
         self.assertIn(row["reason"], ("escalation-continuation", "escalation-split"))
+        # The corrected/narrowed contract is carried by the decision, and the
+        # one remaining handoff is recorded exactly instead of being claimed as
+        # a delivered dispatch: revision mode needs authenticated provenance
+        # and a round-3 consumer, both owned by #575/#578.
+        request = driver.dispatch_request(row)
+        handoff = request["trusted_handoff"]
+        self.assertEqual(handoff["assessment"], 901)
+        self.assertEqual(handoff["contract"], row["contract"])
+        self.assertEqual(handoff["narrowed"], row["split"])
+        self.assertEqual(handoff["blocked_by"], "#575/#578")
+        self.assertNotIn("comment_id", request["inputs"])
 
     def test_handoff_and_scope_escalations_remain_owner_gates(self):
         # Replaying a coding handoff that may have pushed is unsafe, and a scope

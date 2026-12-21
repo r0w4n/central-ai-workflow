@@ -2100,12 +2100,13 @@ def publish():
         generation = recovery_driver.continuation_generation(comments, p, contract)
     except Exception:  # pragma: no cover - durable ledger is optional context
         generation = 0
-    decision, work = (chain_decision(obj, expected, auto_round(), mode, generation, contract)
-                      if auto_round() else ("", {}))
-    if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
-            previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], mode):
-        decision, work = "escalate", {}
-        rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
+    decision, work = (chain_decision_with_progress(
+        obj, expected, auto_round(), mode, generation, contract, previous,
+        os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"])
+        if auto_round() else ("", {}))
+    if work.get("no_progress"):
+        rendered += ("\n\nNo actionable progress on unchanged evidence: the shared "
+                     "continuation budget decides the next bounded step.")
     if decision == "revise" and previous:
         work["prior_attempts"] = handoff_history(previous, work)
     # This immutable, bot-authored record is the durable assessment source.
@@ -2233,6 +2234,41 @@ def publish_revalidated(p, cid, claim_id, sha, base):
            + manual_record + ready)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("decision=ready\n")
+
+
+def chain_decision_with_progress(obj, expected_paths, round_number, mode=None,
+                                 generation=0, contract=None, previous=None,
+                                 context="", policy=""):
+    """The published chain decision, including the no-progress guard (#574).
+
+    The no-progress guard exists to stop paying for the same unchanged
+    revision forever, not to absorb a snapshot the shared continuation budget
+    still authorises. When the contract is unchanged but the bounded authority
+    says ``continue`` or ``split``, the review path keeps that decision so it
+    can never escalate while the recovery driver calls the same snapshot
+    dispatchable. Only an exhausted authority (``owner``) escalates.
+    """
+    contract = contract or actionable_contract(obj, expected_paths, mode)
+    decision, work = chain_decision(obj, expected_paths, round_number, mode,
+                                    generation, contract)
+    if not (round_number > 1 and decision == "revise" and previous is not None
+            and assessments.no_actionable_progress(previous, obj, context, policy, mode)):
+        return decision, work
+    action = continuation_action(contract, generation)
+    if action["action"] == "owner":
+        return "escalate", {
+            "no_progress": True,
+            "owner_decision": ("No actionable progress was made on unchanged "
+                               "evidence and the bounded continuation budget is "
+                               "exhausted; decide whether to retry, decompose or "
+                               "accept the remaining review work manually.")}
+    narrowed = action["contract"]
+    return "revise", {**work,
+                      "findings": narrowed["findings"],
+                      "requirements": narrowed["requirements"],
+                      "continuation": action["generation"],
+                      "split": action["action"] == "split",
+                      "no_progress": True}
 
 
 def chain_decision(obj, expected_paths, round_number, mode=None, generation=0, contract=None):
