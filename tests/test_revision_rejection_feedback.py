@@ -16,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import recovery_policy as policy  # noqa: E402
+import review  # noqa: E402
 
 
 def load(name, path):
@@ -192,6 +193,53 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
         escalation = policy.escalation(
             HEAD, BASE, None, state, "signature")
         self.assertIn(paths[-1], escalation)
+
+    def test_named_rejection_is_injected_into_the_next_handoff_payload(self):
+        status = revision_status(
+            "handoff_base_containment",
+            json.dumps({"reviewed_base": BASE, "live_base": ADVANCED}),
+            json.dumps({"contained": False}))
+        rejection = policy.revision_rejection([handoff(), status], PR)
+        self.assertEqual(rejection["check"], "handoff_base_containment")
+
+        unmet = {"requirement": "Synchronise with the approved base",
+                 "source": "issue #3", "status": "unmet",
+                 "evidence": "reviewed base is not contained",
+                 "correction": "Update the branch with the native base update",
+                 "priority": "P1"}
+        unverified = {"requirement": "Prove base containment",
+                      "source": "issue #3", "status": "unverified",
+                      "evidence": "no containment evidence",
+                      "correction": "Record the containment check",
+                      "priority": "P1"}
+        unverified.update(evidence_gap=unverified["evidence"],
+                          proposed_correction=unverified["correction"],
+                          criterion_id=review.criterion_id(unverified))
+        work = {"findings": [], "requirements": [dict(unverified), dict(unmet)]}
+
+        fed = review.revision_feedback(work, rejection)
+        first = fed["requirements"][0]
+        self.assertIn("handoff_base_containment", first["correction"])
+        self.assertIn(ADVANCED, first["correction"])
+        self.assertEqual(first["proposed_correction"], first["correction"])
+        self.assertEqual(fed["requirements"][1], work["requirements"][1])
+        # The input payload is not mutated.
+        self.assertNotIn("Prior revision rejection",
+                         work["requirements"][0]["correction"])
+
+        # The injected handoff still satisfies the trusted validator.
+        p, c, event, env = handoff_input()
+        marker = (f"<!-- central-ai-chain-handoff run=10 attempt=1 round=1 "
+                  f"head={HEAD} base={BASE} -->")
+        gate.verify(p, {**c, "body": marker + "\n" + json.dumps(fed)}, event, env)
+
+    def test_revision_feedback_without_a_rejection_or_requirements_is_unchanged(self):
+        work = {"findings": [], "requirements": []}
+        self.assertIs(review.revision_feedback(work, None), work)
+        self.assertEqual(
+            review.revision_feedback({"findings": [], "requirements": []},
+                                     {"detail": "handoff_base_containment"}),
+            {"findings": [], "requirements": []})
 
     def test_exhausted_feedback_escalates_once_with_the_final_reason(self):
         status = revision_status(

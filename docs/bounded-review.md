@@ -312,19 +312,26 @@ escalation text whenever the trusted status carries it, and maps the static
 scope-rejection line to the named `scope_validation` sub-check. Recovery keeps
 the whole trusted rejection line, including any offending paths and
 expected/actual values, rather than truncating it to a short static prefix.
+The next handoff's first actionable correction also carries that exact named
+rejection (bounded and clearly delimited), so the revision agent receives the
+diagnostic directly instead of having to rediscover the failed status in the
+conversation; the trusted handoff validator still accepts the payload.
 
 The durable scope-rejection record still carries only the static line:
 `remediation-scope.py`'s offending paths stay in its job log because the scope
 step and the escalation reason live in `.github/workflows/opencode-ai-task.yml`
 and `scripts/opencode-ai-task/`, which this revision may not change. Criterion
-`AC-1233d38a0cda` is therefore not complete, and #575 must be re-admitted rather
-than closed. The follow-up must capture the scope gate's stderr (offending paths
-and expected/actual scope) in the trusted revision/remediation status and inject
-that exact text into the next revision context; once the text is durable,
-recovery already preserves it. The durable recovery reservation budget bounds the
-retries; once it is exhausted the one escalation names the final rejection. A
-revision failure without a named rejection keeps the existing ambiguous-handoff
-escalation.
+`AC-1233d38a0cda` is therefore not complete, and #575 must be re-admitted
+rather than closed. The pull request body still ends with `Closes #575`, which
+the agent cannot edit; trusted publication or the owner must correct that footer
+(or reopen the issue) so merging this pull request cannot silently close the
+re-admission. The follow-up must capture the scope gate's stderr (offending
+paths and expected/actual scope) in the trusted revision/remediation status and
+inject that exact text into the next revision context; once the text is durable,
+recovery already preserves it. The durable recovery reservation budget bounds
+the retries; once it is exhausted the one escalation names the final rejection.
+A revision failure without a named rejection keeps the existing
+ambiguous-handoff escalation.
 
 For an exhausted remediation, the escalation republishes only a known static
 rejection line from the trusted status Diagnosis section (for example the scope
