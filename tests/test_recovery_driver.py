@@ -1470,6 +1470,18 @@ class SweepIntegration(unittest.TestCase):
         self.assertIsNone(re.search(r"--drive\b", recovery))
         self.assertIsNone(re.search(r"(?m)^\s*DRIVE:", recovery))
 
+    def test_recovery_pass_may_write_pull_request_records(self):
+        # The recover job posts durable episode/outcome comments on pull
+        # requests. A callee can only narrow the caller's grant, so both the
+        # reusable workflow and its callers must allow Pull requests: write;
+        # otherwise GitHub answers 403 Resource not accessible by integration.
+        recovery = (ROOT / ".github/workflows/delivery-watchdog-recovery.yml").read_text()
+        self.assertIn("  pull-requests: write", recovery)
+        self.assertIn("pull-requests: write",
+                      (ROOT / ".github/workflows/central-ai-reconciliation.yml").read_text())
+        self.assertIn("pull-requests: write",
+                      (ROOT / "examples/delivery-watchdog-recovery.yml").read_text())
+
     def test_recovery_is_not_opt_in_anywhere(self):
         paths = (list((ROOT / ".github/workflows").glob("*.yml"))
                  + list((ROOT / "examples").glob("*.yml"))

@@ -212,7 +212,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
       checks: read
       actions: write
     uses: ./.github/workflows/delivery-watchdog-recovery.yml

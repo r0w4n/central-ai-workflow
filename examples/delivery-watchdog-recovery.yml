@@ -32,7 +32,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
       checks: read
       actions: write
     uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-recovery.yml@main
