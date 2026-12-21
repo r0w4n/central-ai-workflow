@@ -870,14 +870,35 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
         return row
     split = action["action"] == "split"
     narrowed = action["contract"]
+    # The shared budget decision authorises another revision or a narrowed
+    # re-admission, but the automatic handoff itself is not deliverable in this
+    # revision: revision mode requires authenticated review-handoff provenance
+    # and the bounded review workflow has no round-3 revise consumer. Record
+    # the decision as an explicit owner-actionable episode instead of
+    # dispatching a revision the gate must reject (#574, #575/#578).
+    scope = sorted(
+        [f"{f.get('priority')}:{clean(f.get('path'), 120)}"
+         for f in narrowed.get("findings") or []]
+        + [r.get("criterion_id") or "" for r in narrowed.get("requirements") or []])
+    owner_decision = (
+        "The bounded review budget is spent"
+        + (" and the contract is narrowed to " if split else " with valid blockers ")
+        + (", ".join(scope) if scope else "the recorded review contract")
+        + ". Exact next step: comment `/ai revise` followed by that scope to "
+        "re-drive it through the authenticated revision path, or split the "
+        "linked issue to that scope and re-admit it, or accept the remaining "
+        "review work manually. The automatic round-3 handoff is owned by "
+        "#575/#578.")
     row = _base(
         pr, observation, "revision",
         "escalation-split" if split else "escalation-continuation",
-        dispatchable=True,
+        dispatchable=False,
         detail=("The review round budget is spent; the contract is narrowed to its "
-                "highest-priority work for re-admission." if split else
-                "The review round budget is spent but valid blockers remain; a fresh "
-                "bounded revision continues the same contract."),
+                "highest-priority work, but automatic delivery needs #575/#578." if split else
+                "The review round budget is spent but valid blockers remain; the "
+                "bounded decision continues the contract, but automatic delivery "
+                "needs #575/#578."),
+        owner_decision=owner_decision,
         evidence=[_comment_url(assessment)],
         blocker_class="deterministic",
         snapshot={"assessment": assessment.get("id"),
@@ -885,6 +906,9 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
                                      for row in (narrowed.get("requirements") or []))[:20],
                   "findings": sorted(f"{row.get('priority')}:{row.get('path')}"
                                      for row in (narrowed.get("findings") or []))[:20]})
+    # No revision dispatch without an authenticated handoff: the request would
+    # be rejected by the revision gate and would burn a continuation generation.
+    row["transition"] = "none"
     row["continuation"] = action["generation"]
     row["contract"] = contract_identity(contract)
     row["split"] = split
@@ -1281,7 +1305,11 @@ def episode_decision(classification, comments, p, now=None):
 
 
 def _episode_intent(classification):
-    return "escalated" if classification["class"] == "escalated" else "dispatched"
+    if classification["class"] == "escalated":
+        return "escalated"
+    # A decision that is recorded but cannot be dispatched must never claim a
+    # dispatch it did not perform.
+    return "dispatched" if classification.get("dispatchable", True) else "planned"
 
 
 def dispatch_request(classification):

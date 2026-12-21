@@ -151,17 +151,19 @@ obligation: losing a separate registration event cannot erase that work.
   acceptance, ambiguity) has no code contract and stays an explicit owner gate.
   The decision layer does not by itself deliver the round-3 re-drive: revision
   mode accepts only authenticated review-handoff provenance and the bounded
-  review workflow has no round-3 revise consumer. A continuation therefore
-  records `trusted_handoff` (assessment, contract identity, narrowed flag and
-  the identity-only narrowed scope, `missing_inputs: comment_id,
+  review workflow has no round-3 revise consumer. A continuation is therefore
+  **not dispatched**. The recovery driver records it as a planned episode with
+  an explicit owner decision (the exact narrowed scope and the next step) and a
+  `handoff` record (assessment, contract identity, narrowed flag, the
+  identity-only narrowed scope, `missing_inputs: comment_id,
   round3_revise_consumer`, `blocked_by: #575/#578`, and the exact protected
   paths `.github/workflows/bounded-review.yml`,
   `.github/workflows/opencode-ai-task.yml`,
   `scripts/opencode-ai-task/revision-gate.sh` and
-  `scripts/opencode-ai-task/verify-review-handoff.py`) on its dispatch request
-  and in its durable episode record. It never invents revision inputs the
-  workflow does not declare. The automatic handoff is the active work in
-  #575/#578.
+  `scripts/opencode-ai-task/verify-review-handoff.py`). It never invents
+  revision inputs the workflow does not declare, and it does not burn a
+  generation on a dispatch the revision gate must reject. The automatic
+  handoff remains the active work in #575/#578.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation

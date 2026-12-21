@@ -233,9 +233,13 @@ class Classification(unittest.TestCase):
                 chain_escalated(cid=950)]
         row = self.classify((pull, rows, observation()))
         self.assertEqual(row["class"], "revision")
-        self.assertTrue(row["dispatchable"])
+        # The bounded decision is authorised, but the automatic handoff is not
+        # deliverable until #575/#578 provides the authenticated round-3 path:
+        # the episode is recorded as an owner-actionable gate, never dispatched.
+        self.assertFalse(row["dispatchable"])
         self.assertEqual(row["reason"], "escalation-continuation")
-        self.assertEqual(row["transition"], "revision")
+        self.assertEqual(row["transition"], "none")
+        self.assertIn("Exact next step", row["owner_decision"])
         self.assertEqual(row["continuation"], 1)
         self.assertFalse(row["handoff"]["narrowed"])
         self.assertEqual(row["handoff"]["blocked_by"], "#575/#578")
@@ -255,8 +259,10 @@ class Classification(unittest.TestCase):
         self.assertEqual(continued["class"], "revision")
         self.assertEqual(continued["reason"], "escalation-split")
         self.assertTrue(continued["split"])
-        self.assertTrue(continued["dispatchable"])
-        # The split re-admits exactly the narrowed, highest-priority scope.
+        self.assertFalse(continued["dispatchable"])
+        self.assertEqual(continued["transition"], "none")
+        self.assertIn("narrowed", continued["owner_decision"])
+        # The split records exactly the narrowed, highest-priority scope.
         self.assertTrue(continued["handoff"]["narrowed"])
         self.assertEqual(len(continued["blocker"]["snapshot"]["criteria"]), 1)
         # A newer escalation for the same contract must not reset the durable
@@ -335,7 +341,10 @@ class Classification(unittest.TestCase):
         row = driver._continuation(pull, rows + [terminal], observation(), 950, latest,
                                    assessments.CONSUMER_POLICY, POLICY)
         self.assertEqual(row["class"], "revision")
-        self.assertTrue(row["dispatchable"])
+        # The decision is shared; only delivery is blocked on the protected
+        # round-3 handoff, so no revision is dispatched without it.
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["transition"], "none")
         # Publish's chain decision, the recovery decision and the driver all
         # agree on the same snapshot for every generation: continue while the
         # bound allows it, then the explicit owner decision.
@@ -371,7 +380,7 @@ class Classification(unittest.TestCase):
         self.assertEqual(policy.decide(pull, owner_rows + [terminal], [], NOW, work=work),
                          ("escalated", 0))
 
-    def test_scope_rejected_remediation_readmits_before_owner_gate(self):
+    def test_scope_rejected_remediation_records_narrowed_contract_before_owner_gate(self):
         rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
                             status="escalated", kind="ci", identity="9" * 64, cid=500),
                 review_claim(600),
@@ -382,14 +391,14 @@ class Classification(unittest.TestCase):
                           check("OpenCode AI task security regression tests")])
         row = self.classify((pull, rows, observation()))
         self.assertEqual(row["class"], "revision")
-        self.assertTrue(row["dispatchable"])
+        self.assertFalse(row["dispatchable"])
         self.assertIn(row["reason"], ("escalation-continuation", "escalation-split"))
         # The corrected/narrowed contract is carried by the decision, and the
         # one remaining handoff is recorded exactly instead of being claimed as
         # a delivered dispatch: revision mode needs authenticated provenance
         # and a round-3 consumer, both owned by #575/#578.
-        request = driver.dispatch_request(row)
-        handoff = request["trusted_handoff"]
+        self.assertIsNone(driver.dispatch_request(row))
+        handoff = row["handoff"]
         self.assertEqual(handoff["assessment"], 901)
         self.assertEqual(handoff["contract"], row["contract"])
         self.assertEqual(handoff["narrowed"], row["split"])
@@ -403,9 +412,10 @@ class Classification(unittest.TestCase):
                       handoff["protected_paths"])
         self.assertIn("scripts/opencode-ai-task/revision-gate.sh",
                       handoff["protected_paths"])
-        self.assertNotIn("comment_id", request["inputs"])
-        # The gap is durable, not just an in-memory request field.
-        body = driver.episode_body(row, ["initial"], outcome="dispatched")
+        # The gap is durable, not just an in-memory classification field.
+        body = driver.episode_body(row, ["initial"], outcome="planned")
+        self.assertIn("Outcome: planned", body)
+        self.assertIn("Owner decision needed:", body)
         self.assertIn("Automatic handoff: blocked by #575/#578", body)
         self.assertIn("Missing trusted inputs: comment_id, round3_revise_consumer", body)
         for path in driver.HANDOFF_PROTECTED_PATHS:
