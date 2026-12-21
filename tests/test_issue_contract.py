@@ -35,6 +35,7 @@ class ClaimTests(unittest.TestCase):
         self.comments = [OWNER_COMMENT]
         self.live = dict(ISSUE)
         self.created = None
+        self.dependencies = {}
 
     def admit(self, comment_id=99):
         payload = admission.make_payload(
@@ -63,6 +64,13 @@ class ClaimTests(unittest.TestCase):
             return dict(self.created)
         if path == f"repos/{REPO}/issues/comments/11" and not args:
             return dict(self.created)
+        prefix = f"repos/{REPO}/issues/"
+        if path.startswith(prefix) and not args:
+            number = int(path[len(prefix):])
+            if number in self.dependencies:
+                return copy.deepcopy(self.dependencies[number])
+            raise subprocess.CalledProcessError(
+                1, ["gh", "api", path], stderr=b"gh: Not Found (HTTP 404)")
         raise AssertionError((path, args))
 
     def test_claim_is_reused_and_later_edits_do_not_change_contract(self):
@@ -108,6 +116,59 @@ class ClaimTests(unittest.TestCase):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             with self.assertRaisesRegex(ValueError, "status is no longer valid"):
                 issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+
+    def dependency(self, number, state, title="Blocker", reason=None):
+        return {"number": number, "state": state, "title": title,
+                "state_reason": reason, "user": {"login": "r0w4n"}}
+
+    def test_open_title_dependency_holds_a_manually_labelled_claim(self):
+        self.live["title"] = "[P1][#9] Dependent slice"
+        self.dependencies[9] = self.dependency(9, "open")
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, r"title dependency #9 is open"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")
+        self.assertIsNone(self.created)
+
+    def test_completed_title_dependency_unblocks_the_next_claim(self):
+        self.live["title"] = "[P1][#9] Dependent slice"
+        self.dependencies[9] = self.dependency(9, "closed", reason="completed")
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            self.assertEqual(issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")[0], 11)
+
+    def test_unfinished_or_missing_title_dependencies_stay_held(self):
+        self.live["title"] = "[P1][#9] Dependent slice"
+        self.dependencies[9] = self.dependency(9, "closed", reason="not_planned")
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, r"closed as not_planned"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")
+            del self.dependencies[9]
+            with self.assertRaisesRegex(ValueError, r"issue #9 does not exist"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")
+
+    def test_invalid_title_dependency_markers_never_admit(self):
+        cases = {
+            "[P1][#7] Self reference": "cannot depend on itself",
+            "[P1][other/repo#9] Cross repository": "cross-repository",
+            "[P1][#abc] Malformed": "expected exactly",
+        }
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            for title, reason in cases.items():
+                self.live["title"] = title
+                with self.assertRaisesRegex(ValueError, reason):
+                    issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")
+
+    def test_title_dependency_cycles_report_every_member(self):
+        self.live["title"] = "[P1][#9] First"
+        self.dependencies[9] = self.dependency(9, "open", title="[P1][#10] Second")
+        self.dependencies[10] = self.dependency(10, "open", title="[P1][#9] Back")
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, r"cycle #9 -> #10 -> #9"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "labeled")
+
+    def test_public_author_title_marker_confers_no_hold(self):
+        issue = {"number": NUMBER, "title": "[P1][#9] Public proposal",
+                 "user": {"login": "someone-else"}}
+        self.assertIsNone(issue_contract.title_dependency_hold(issue, REPO, "r0w4n"))
 
     def test_verified_admission_replaces_the_owner_status_gate(self):
         self.live["status"] = {"category": "backlog"}

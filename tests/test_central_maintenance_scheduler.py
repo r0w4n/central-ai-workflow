@@ -16,7 +16,8 @@ NOW = "2026-12-14T12:00:00Z"
 
 def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z",
          state="OPEN", blocked_by=(), branch=False, pr=0, claim=False, attempts=0,
-         assignees=(), policy=None, wip_active=None):
+         assignees=(), policy=None, wip_active=None, author=None,
+         marker_authorised=None, title_dependency=None):
     entry = {"number": number, "title": title or f"Issue {number}", "labels": list(labels),
              "assignees": list(assignees),
              "createdAt": created, "state": state, "blocked_by": list(blocked_by),
@@ -26,14 +27,37 @@ def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z"
         entry["policy_authorised"] = policy
     if wip_active is not None:
         entry["wip_active"] = wip_active
+    if author is not None:
+        entry["author"] = author
+    if marker_authorised is not None:
+        entry["marker_authorised"] = marker_authorised
+    if title_dependency is not None:
+        entry["title_dependency"] = title_dependency
     return entry
 
 
-def backlog(issues, max_dispatch=1, max_attempts=3, max_concurrent=None):
+def dependency(number, state="open", state_reason=None, cycle=None, error=None,
+               marker=None, chain_error=None):
+    record = {"marker": marker or f"[#{number}]", "number": number,
+              "state": state, "state_reason": state_reason}
+    if cycle is not None:
+        record["cycle"] = cycle
+    if chain_error is not None:
+        record["chain_error"] = chain_error
+    if error is not None:
+        record = {"marker": marker or f"[#{number}]", "error": error}
+    return record
+
+
+def backlog(issues, max_dispatch=1, max_attempts=3, max_concurrent=None,
+            owner=None):
     limits = {"max_dispatch": max_dispatch, "max_attempts": max_attempts}
     if max_concurrent is not None:
         limits["max_concurrent_admissions"] = max_concurrent
-    return {"repository": REPO, "now": NOW, "limits": limits, "issues": issues}
+    document = {"repository": REPO, "now": NOW, "limits": limits, "issues": issues}
+    if owner is not None:
+        document["owner"] = owner
+    return document
 
 
 def states(decision):
@@ -242,6 +266,114 @@ class BacklogSelection(unittest.TestCase):
             document["limits"]["max_concurrent_admissions"] = limit
             with self.assertRaises(ValueError):
                 schedule.decide(document)
+
+    def test_priority_only_titles_keep_their_existing_behaviour(self):
+        for title in ("[P1] Limb independence 1/3: parser",
+                      "[P0] Fix [docs] navigation",
+                      "[P2][Bug] second bracket is descriptive"):
+            self.assertIsNone(schedule.dependency_marker(
+                {"number": 10, "title": title}))
+            self.assertEqual(schedule.priority({"title": title}), int(title[2]))
+
+    def test_second_bracket_dependency_marker_is_parsed(self):
+        self.assertEqual(
+            schedule.dependency_marker(
+                {"number": 10, "title": "[P1][#475] Limb independence 2/3"}),
+            {"marker": "[#475]", "number": 475})
+        self.assertEqual(
+            schedule.dependency_marker({"number": 10, "title": "[P0][#569] follow-up"}),
+            {"marker": "[#569]", "number": 569})
+        # A bracket later in descriptive text is not a second-bracket marker.
+        self.assertIsNone(schedule.dependency_marker(
+            {"number": 10, "title": "[P1] Document [#475] in the guide"}))
+
+    def test_invalid_dependency_markers_are_named_and_never_parse(self):
+        cases = {
+            "[P1][#abc]": "expected exactly",
+            "[P1][#]": "expected exactly",
+            "[P1][#475, #476]": "exactly one",
+            "[P1][#475][#476]": "exactly one",
+            "[P1][r0w4n/other#475]": "cross-repository",
+            "[P1][https://github.com/r0w4n/other/issues/475]": "cross-repository",
+            "[P1][#0]": "expected exactly",
+            "[P1] [#475]": "immediately follow",
+        }
+        for title, reason in cases.items():
+            parsed = schedule.dependency_marker({"number": 10, "title": title})
+            self.assertIn(reason, parsed["error"], title)
+            self.assertIn(parsed["marker"], parsed["error"] + parsed["marker"])
+        self.assertIn("cannot depend on itself", schedule.dependency_marker(
+            {"number": 475, "title": "[P1][#475] self"})["error"])
+
+    def test_open_title_dependency_holds_and_backfills_the_next_issue(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P0][#9] blocked head", title_dependency=dependency(9)),
+            item(2, "[P2] next eligible"),
+        ]))
+        self.assertEqual(decision["selected"], [2])
+        first = {entry["number"]: entry for entry in decision["items"]}[1]
+        self.assertEqual(first["state"], "blocked")
+        self.assertIn("#9 is open", first["reason"])
+
+    def test_completed_dependency_unblocks_but_other_closures_stay_held(self):
+        completed = schedule.decide(backlog([
+            item(1, "[P1][#9] ready",
+                 title_dependency=dependency(9, "closed", "completed"))]))
+        self.assertEqual(completed["selected"], [1])
+        for outcome in ("not_planned", "duplicate", None):
+            decision = schedule.decide(backlog([
+                item(1, "[P1][#9] held",
+                     title_dependency=dependency(9, "closed", outcome))]))
+            self.assertEqual(decision["selected"], [])
+            entry = decision["items"][0]
+            self.assertEqual(entry["state"], "blocked")
+            self.assertIn("#9 closed as", entry["reason"])
+            self.assertIn(outcome or "unknown", entry["reason"])
+
+    def test_manual_ai_task_does_not_bypass_the_dependency_hold(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P1][#9] manually labelled",
+                 labels=("ai-task",), title_dependency=dependency(9))]))
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "blocked")
+
+    def test_public_authored_markers_have_no_priority_or_dependency_effect(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P0][#9] public", labels=("ai-task",), author="stranger",
+                 title_dependency=dependency(9)),
+            item(2, "[P2] owner"),
+        ], owner="r0w4n"))
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(decision["items"][0]["priority"], "P2")
+        self.assertEqual(decision["items"][0]["state"], "selected")
+
+    def test_cycle_and_invalid_records_block_with_a_visible_reason(self):
+        cycle = schedule.decide(backlog([
+            item(1, "[P1][#2] first", title_dependency=dependency(
+                2, cycle=[2, 1, 2])),
+            item(2, "[P1][#1] second", title_dependency=dependency(
+                1, cycle=[1, 2, 1])),
+        ], max_dispatch=2, max_concurrent=2))
+        self.assertEqual(cycle["selected"], [])
+        for entry in cycle["items"]:
+            self.assertEqual(entry["state"], "blocked")
+            self.assertIn("cycle", entry["reason"])
+        invalid = schedule.decide(backlog([
+            item(3, "[P1][#abc] broken",
+                 title_dependency=dependency(
+                     0, error="expected exactly [#<issue>]", marker="[#abc]"))]))
+        self.assertEqual(invalid["selected"], [])
+        self.assertIn("[#abc]", invalid["items"][0]["reason"])
+
+    def test_invalid_marker_deeper_in_the_chain_is_visible_in_the_reason(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P1][#9] chain head", title_dependency=dependency(
+                9, chain_error="#9: expected exactly [#<issue>]"))]))
+        self.assertEqual(decision["selected"], [])
+        entry = decision["items"][0]
+        self.assertEqual(entry["state"], "blocked")
+        self.assertIn("#9 is open", entry["reason"])
+        self.assertIn("#9: expected exactly [#<issue>]", entry["reason"])
 
     def test_markdown_names_the_selected_work(self):
         decision = schedule.decide(backlog([

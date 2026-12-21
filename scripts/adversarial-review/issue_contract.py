@@ -68,6 +68,55 @@ def requirements_module():
     return requirements
 
 
+def scheduler_module():
+    """Load the title-dependency policy shared with Central maintenance.
+
+    The claim boundary is the last trusted check before an implementation
+    starts, so it honours the same owner-authored title dependency as the
+    scheduler even when ``ai-task`` was applied manually. The module is loaded
+    on first use: most claims never touch a dependency.
+    """
+    path = Path(__file__).resolve().parents[1] / "central-maintenance"
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+    import scheduler
+    return scheduler
+
+
+def title_dependency_hold(issue, repo, owner):
+    """Visible hold reason for an unsatisfied owner-authored title dependency.
+
+    A dependency marker is owner-authored authority, so a public author gains
+    nothing from it. The chain is resolved exactly as the scheduler resolves
+    it, including cycle detection, and an invalid marker is a hold rather than
+    an implicit absence.
+    """
+    module = scheduler_module()
+    policy = module.schedule
+    if not policy.marker_authorised(
+            {"author": (issue.get("user") or {}).get("login")}, owner):
+        return None
+    marker = policy.dependency_marker(issue)
+    if marker is None:
+        return None
+    if marker.get("error"):
+        record = marker
+    else:
+        def runner(args, input_text=None):
+            require(args[:1] == ["api"] and len(args) == 2 and input_text is None,
+                    "Unexpected dependency read")
+            try:
+                return json.dumps(api(args[1]))
+            except subprocess.CalledProcessError as exc:
+                detail = exc.stderr or b""
+                if isinstance(detail, bytes):
+                    detail = detail.decode(errors="replace")
+                raise RuntimeError(detail or str(exc)) from exc
+        record = module.resolve_title_dependency(
+            issue["number"], marker, repo, {}, {}, runner, owner)
+    return policy.dependency_reason(record)
+
+
 def api(path, *args):
     # Branch existence checks must distinguish a real HTTP 404 from other
     # failures. Without stderr=PIPE, CalledProcessError.stderr is always None.
@@ -432,6 +481,14 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
                   max(records, key=lambda record: (record["comment"]["created_at"],
                                                   record["id"])))
         return reuse(chosen, admitted=False)
+
+    # A new claim is a new start, so the owner-authored title dependency holds
+    # it here even for a manual ``ai-task`` label or a recovery dispatch. Active
+    # work reuses its existing claim above and is never stranded by this check;
+    # the scheduler applies the same in-progress precedence.
+    hold = title_dependency_hold(issue, repo, expected_author)
+    if hold:
+        raise ValueError(f"Title dependency holds this issue: {hold}")
 
     snapshot_comments = comment_pages(path + "/comments?per_page=100")
     latest = claim_records(snapshot_comments, repo, number)
