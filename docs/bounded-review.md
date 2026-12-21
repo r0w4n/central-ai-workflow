@@ -317,27 +317,30 @@ rejection (bounded and clearly delimited), so the revision agent receives the
 diagnostic directly instead of having to rediscover the failed status in the
 conversation; the trusted handoff validator still accepts the payload.
 
-The durable scope-rejection record still carries only the static line:
-`remediation-scope.py`'s offending paths stay in its job log because the scope
-step and the escalation reason live in `.github/workflows/opencode-ai-task.yml`
-and `scripts/opencode-ai-task/`, which this revision may not change. Criterion
-`AC-1233d38a0cda` is therefore not complete, and #575 must be re-admitted
-rather than closed. The pull request body still ends with `Closes #575`, which
-the agent cannot edit; trusted publication or the owner must correct that footer
-(or reopen the issue) so merging this pull request cannot silently close the
-re-admission. The follow-up must capture the scope gate's stderr (offending
-paths and expected/actual scope) in the trusted revision/remediation status and
-inject that exact text into the next revision context; once the text is durable,
-recovery already preserves it. The durable recovery reservation budget bounds
-the retries; once it is exhausted the one escalation names the final rejection.
-A revision failure without a named rejection keeps the existing
+The remediation scope gate's bounded rejection (offending paths, with the
+static expected/actual wording it emits) is now durable in the
+`central-ai-remediation` status Diagnosis section, and recovery reads that
+record too, not only `central-ai-revision` statuses. The offending paths
+therefore survive into the retry/escalation text and into the next revision
+handoff's first actionable correction. What remains is that the workflow still
+escalates an out-of-scope remediation instead of driving a narrower candidate
+from that feedback inside the same bounded episode; that automatic retry needs
+`.github/workflows/opencode-ai-task.yml` and `scripts/opencode-ai-task/`, which
+this revision may not change. Criterion `AC-1233d38a0cda` is therefore not
+complete, the remainder is the explicit #596 re-admission, and #575 must stay
+open until #596 is verified. The pull request body still ends with
+`Closes #575`, which the agent cannot edit; trusted publication or the owner
+must correct that footer (or reopen the issue) so merging this pull request
+cannot silently close the re-admission. The durable recovery reservation budget
+bounds the retries; once it is exhausted the one escalation names the final
+rejection. A revision failure without a named rejection keeps the existing
 ambiguous-handoff escalation.
 
 For an exhausted remediation, the escalation republishes only a known static
 rejection line from the trusted status Diagnosis section (for example the scope
 gate's rejection). Failing-check names and agent-authored findings are never
-treated as policy evidence, and the scope gate's offending paths remain in its
-job log rather than the durable status until the re-admission above lands.
+treated as policy evidence. The scope gate's offending paths are part of that
+trusted Diagnosis line, so they are preserved rather than truncated.
 
 The Rudiment PR #517 investigation resolves to the same remediation scope gate,
 not the handoff provenance gate: its durable status comment (issue comment

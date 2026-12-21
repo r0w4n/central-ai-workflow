@@ -155,10 +155,9 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
         # The narrower candidate drops the offending path and passes.
         scope.enforce_scope(contract, {doc}, {doc})
 
-        # Production persists only this static trusted line for a remediation
-        # scope rejection (opencode-ai-task.yml); the offending paths remain in
-        # the job log. Path feedback to the next revision is therefore
-        # unverified here rather than asserted from a synthesized status.
+        # A revision status that carries only the static trusted line yields
+        # exactly that line. The durable remediation status, which does carry
+        # the offending paths, is covered below.
         static = comment(
             "<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
             "### Central AI revision failed\n\n"
@@ -172,10 +171,9 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
             HEAD, BASE, None, state, "signature")
         self.assertIn("Trusted scope validation rejected", escalation)
 
-        # Forward contract: when the trusted status does carry the scope gate's
-        # offending paths, recovery preserves the whole line instead of the old
-        # 200-character static-text cut. Production persistence is the tracked
-        # re-admission, not claimed here.
+        # When the trusted status does carry the scope gate's offending paths,
+        # recovery preserves the whole line instead of the old 200-character
+        # static-text cut.
         paths = [f"tests/e2e/adaptive-handoff-dense-{n:02d}.spec.ts"
                  for n in range(8)]
         full = ("Trusted scope validation rejected the candidate; no patch was "
@@ -193,6 +191,45 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
         escalation = policy.escalation(
             HEAD, BASE, None, state, "signature")
         self.assertIn(paths[-1], escalation)
+
+    def test_remediation_scope_rejection_reaches_the_next_revision_context(self):
+        paths = [f"tests/e2e/adaptive-handoff-dense-{n:02d}.spec.ts"
+                 for n in range(8)]
+        line = ("Trusted scope validation rejected the candidate: Remediation "
+                "would exceed issue/PR path scope: " + json.dumps(paths)
+                + ". Inspect the scope gate log and file separate follow-up work "
+                "if needed.")
+        # The durable record the trusted workflow writes for an out-of-scope
+        # remediation: the scope gate's bounded stderr in the Diagnosis
+        # section of the central-ai-remediation status.
+        remediation = comment(
+            f"<!-- central-ai-remediation pr=42 episode={'d' * 40} attempt=1 "
+            f"max=3 status=escalated run=500 head={HEAD} -->\n"
+            "### Automatic remediation paused - human intervention required\n\n"
+            "#### Diagnosis\n\n" + line + "\n", 110)
+        rejection = policy.revision_rejection([handoff(), remediation], PR)
+        self.assertEqual(rejection["check"], "scope_validation")
+        for path in paths:
+            self.assertIn(path, rejection["detail"])
+        # The same text is injected into the next handoff's first correction.
+        work = {"findings": [], "requirements": [
+            {"requirement": "Narrow the candidate", "source": "issue #3",
+             "status": "unmet", "evidence": "scope rejected",
+             "correction": "Stay within the claimed paths", "priority": "P1"}]}
+        fed = review.revision_feedback(work, rejection)
+        self.assertIn(paths[-1], fed["requirements"][0]["correction"])
+        # The budget escalation names the final rejection, not an aggregate.
+        state = policy.budget([handoff(), remediation], PR, None)
+        self.assertIn(paths[-1], policy.escalation(HEAD, BASE, None, state, "signature"))
+        # A newer handoff supersedes the old rejection; an older-head
+        # remediation is not feedback for the live candidate.
+        self.assertIsNone(policy.revision_rejection(
+            [handoff(), remediation, handoff(id=120, run=13)], PR))
+        stale = comment(
+            f"<!-- central-ai-remediation pr=42 episode={'d' * 40} attempt=1 "
+            f"max=3 status=escalated run=500 head={'e' * 40} -->\n"
+            "#### Diagnosis\n\n" + line + "\n", 111)
+        self.assertIsNone(policy.revision_rejection([handoff(), stale], PR))
 
     def test_named_rejection_is_injected_into_the_next_handoff_payload(self):
         status = revision_status(

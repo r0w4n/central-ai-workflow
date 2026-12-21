@@ -125,49 +125,71 @@ def bounded_detail(text, limit=500):
 
 
 def revision_rejection(comments, p):
-    """The newest trusted revision failure and its named rejection, if any.
+    """The newest trusted mechanism rejection and its named reason, if any.
 
     A revision can fail after a perfectly well-formed handoff was published:
     the handoff gate then names the exact sub-check (provenance, reservation,
     base containment, ...) and the revision status records that reason. That
     named rejection is feedback for the next bounded review, not a terminal
     owner gate (#575).
+
+    The remediation scope gate records its rejection in the separate
+    ``central-ai-remediation`` status, not in a revision status. It is consumed
+    here as well so the offending paths reach the next revision context
+    instead of dying with the escalated remediation (#575).
     """
     rows = [c for c in comments or []
-            if trusted(c, p) and type(c.get("id")) is int
-            and (m := REVISION_STATUS.fullmatch(first(c)))]
-    if not rows:
+            if trusted(c, p) and type(c.get("id")) is int]
+    candidates = []
+    revisions = [c for c in rows if REVISION_STATUS.fullmatch(first(c))]
+    if revisions:
+        status = max(revisions, key=lambda c: c["id"])
+        match = REVISION_STATUS.fullmatch(first(status))
+        if match[2] == "failed":
+            body = status.get("body") or ""
+            handoff = HANDOFF_REJECTED.search(body)
+            scope = SCOPE_REJECTED.search(body)
+            if handoff or scope:
+                candidates.append({"status": status, "rejected": handoff or scope,
+                                   "handoff": handoff, "scope": not handoff,
+                                   "comment": int(match[1])})
+    # Only the current head's remediation describes this candidate; an older
+    # escalation on a superseded head is not feedback for the live retry.
+    remediations = [c for c in rows
+                    if (m := REMEDIATION.fullmatch(first(c)))
+                    and m[1] == str(p["number"])
+                    and m[5] in ("escalated", "failed")
+                    and m[7] == p["head"]["sha"]]
+    if remediations:
+        status = max(remediations, key=lambda c: c["id"])
+        scope = SCOPE_REJECTED.search(status.get("body") or "")
+        if scope:
+            candidates.append({"status": status, "rejected": scope,
+                               "handoff": None, "scope": True, "comment": 0})
+    if not candidates:
         return None
-    status = max(rows, key=lambda c: c["id"])
-    match = REVISION_STATUS.fullmatch(first(status))
-    if match[2] != "failed":
-        return None
+    chosen = max(candidates, key=lambda row: row["status"]["id"])
+    status = chosen["status"]
     # A newer handoff is a fresh, narrower candidate: the old rejection has
     # already served as feedback and must not keep tainting the retry.
-    if any(trusted(c, p) and type(c.get("id")) is int and c["id"] > status["id"]
-           and HANDOFF.fullmatch(first(c)) for c in comments or []):
-        return None
-    body = status.get("body") or ""
-    handoff = HANDOFF_REJECTED.search(body)
-    scope = SCOPE_REJECTED.search(body)
-    rejected = handoff or scope
-    if not rejected:
+    if any(c["id"] > status["id"] and HANDOFF.fullmatch(first(c)) for c in rows):
         return None
     # Preserve the complete trusted rejection instead of clean()'s 200-char
     # static-text bound: a scope rejection can enumerate the offending paths
     # and expected/actual values, and that exact text is the only feedback the
     # next candidate receives (#575).
-    reason = bounded_detail(rejected[1], 700) or "unnamed rejection"
-    detail = HANDOFF_REJECTED_DETAIL.search(body) if handoff else None
+    reason = bounded_detail(chosen["rejected"][1], 700) or "unnamed rejection"
+    detail = (HANDOFF_REJECTED_DETAIL.search(status.get("body") or "")
+              if chosen["handoff"] else None)
     check = re.match(r"[A-Za-z0-9_.:-]+", reason)
     check = check[0] if check else "unnamed"
-    if scope and not handoff:
+    if chosen["scope"]:
         check = "scope_validation"
     expected = bounded_detail(detail["expected"]) if detail and detail["expected"] else ""
     actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""
     structured = (f" (expected={expected}; actual={actual})"
                   if expected or actual else "")
-    return {"status": status["id"], "comment": int(match[1]),
+    return {"status": status["id"], "comment": chosen["comment"],
             "reason": reason, "check": check,
             "expected": expected, "actual": actual,
             "detail": bounded_detail(reason + structured, 700),
