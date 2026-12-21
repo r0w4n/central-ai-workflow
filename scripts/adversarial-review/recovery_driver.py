@@ -139,6 +139,16 @@ ACTIVE_RUN = liveness.ACTIVE_RUN
 REVISION_ACTIVE = frozenset(("accepted",))
 # Owner commands are material input, but they are requests, not clarifications.
 OWNER_COMMAND = re.compile(r"^/ai(?:\s+[a-z][a-z-]*)?(?:\s|$)")
+# Delivering a round-3 continuation needs a trusted review handoff and a
+# round-3 revise consumer. Both live on protected trust-boundary paths owned by
+# #575/#578, so #574 records the exact gap instead of widening its own scope.
+HANDOFF_MISSING_INPUTS = ("comment_id", "round3_revise_consumer")
+HANDOFF_PROTECTED_PATHS = (
+    ".github/workflows/bounded-review.yml",
+    ".github/workflows/opencode-ai-task.yml",
+    "scripts/opencode-ai-task/revision-gate.sh",
+    "scripts/opencode-ai-task/verify-review-handoff.py",
+)
 
 
 def clean(text, limit=200):
@@ -799,13 +809,14 @@ def continuation_generation(comments, pr, contract=None, anchor_id=0):
 
     The generation is persisted in the durable episode record, so retries of
     one generation (the same record key written again) never advance it and
-    cannot shorten the continuation budget. When the contract is supplied the
-    count is keyed by that contract's identity across the whole PR history:
-    review and recovery derive the same identity from the same assessment
-    snapshot, so neither can count a different history than the other (an
-    escalation anchor would make the pre-escalation review and the
-    post-escalation driver disagree). Without a contract the legacy anchor
-    behaviour is preserved for callers that have none.
+    cannot shorten the continuation budget. A recorded episode for generation
+    N, including a failed dispatch, is spent: the next decision is N+1. When
+    the contract is supplied the count is keyed by that contract's identity
+    across the whole PR history: review and recovery derive the same identity
+    from the same assessment snapshot, so neither can count a different
+    history than the other (an escalation anchor would make the pre-escalation
+    review and the post-escalation driver disagree). Without a contract the
+    legacy anchor behaviour is preserved for callers that have none.
     """
     rows = [row for row in episode_records(comments, pr)
             if row["class"] == "revision"
@@ -886,7 +897,18 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
         "assessment": assessment.get("id"),
         "contract": contract_identity(contract),
         "narrowed": split,
+        # Identity-only scope of the contract that would be re-admitted. No
+        # model prose is copied into the durable record.
+        "scope": {
+            "findings": [f"{f.get('priority')}:{f.get('path')}:{f.get('line')}"
+                         for f in narrowed.get("findings") or []],
+            "requirements": [r.get("criterion_id") or ""
+                             for r in narrowed.get("requirements") or []],
+        },
+        "delivery": "blocked",
         "blocked_by": "#575/#578",
+        "missing_inputs": list(HANDOFF_MISSING_INPUTS),
+        "protected_paths": list(HANDOFF_PROTECTED_PATHS),
         "reason": ("revision mode requires an authenticated review-handoff "
                    "comment and a round-3 revise consumer; the automatic "
                    "handoff is owned by #575/#578"),
@@ -1140,6 +1162,14 @@ def episode_body(classification, changed, outcome=None, attempt=1,
         lines.append(f"- Detail: {classification['detail']}")
     if classification.get("owner_decision"):
         lines.append(f"- Owner decision needed: {classification['owner_decision']}")
+    if classification.get("handoff"):
+        handoff = classification["handoff"]
+        lines.extend([
+            f"- Automatic handoff: {handoff.get('delivery') or 'blocked'} by "
+            f"{handoff.get('blocked_by') or 'the trusted handoff work'}",
+            f"- Missing trusted inputs: {', '.join(handoff.get('missing_inputs') or [])}",
+            f"- Protected paths: {', '.join(handoff.get('protected_paths') or [])}",
+        ])
     lines += ["",
               "This durable record is idempotent. The same episode key is a no-op; "
               "only a material input change starts a new bounded episode."]

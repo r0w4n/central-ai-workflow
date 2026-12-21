@@ -375,8 +375,9 @@ class Classification(unittest.TestCase):
         rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
                             status="escalated", kind="ci", identity="9" * 64, cid=500),
                 review_claim(600),
-                assessment(claim=600, cid=901,
-                           statuses=(("unmet", "Correct the failing contract"),))]
+                assessment(claim=600, cid=901, findings=(finding(),),
+                           statuses=(("unmet", "Correct the failing contract"),
+                                     ("unmet", "Correct the second contract")))]
         pull = pr(checks=[check("review-policy", "failure"),
                           check("OpenCode AI task security regression tests")])
         row = self.classify((pull, rows, observation()))
@@ -392,8 +393,36 @@ class Classification(unittest.TestCase):
         self.assertEqual(handoff["assessment"], 901)
         self.assertEqual(handoff["contract"], row["contract"])
         self.assertEqual(handoff["narrowed"], row["split"])
+        self.assertEqual(handoff["delivery"], "blocked")
         self.assertEqual(handoff["blocked_by"], "#575/#578")
+        self.assertEqual(handoff["missing_inputs"],
+                         ["comment_id", "round3_revise_consumer"])
+        self.assertIn(".github/workflows/bounded-review.yml",
+                      handoff["protected_paths"])
+        self.assertIn(".github/workflows/opencode-ai-task.yml",
+                      handoff["protected_paths"])
+        self.assertIn("scripts/opencode-ai-task/revision-gate.sh",
+                      handoff["protected_paths"])
         self.assertNotIn("comment_id", request["inputs"])
+        # The gap is durable, not just an in-memory request field.
+        body = driver.episode_body(row, ["initial"], outcome="dispatched")
+        self.assertIn("Automatic handoff: blocked by #575/#578", body)
+        self.assertIn("Missing trusted inputs: comment_id, round3_revise_consumer", body)
+        for path in driver.HANDOFF_PROTECTED_PATHS:
+            self.assertIn(path, body)
+
+        # Once the continuation bound narrows the contract, the recorded scope
+        # is exactly the highest-priority work that a re-admission would carry.
+        spent = [comment(driver.episode_body(
+            {**row, "continuation": value}, ["initial"], outcome="failed",
+            attempt=1), 1000 + value) for value in (1, 2, 3)]
+        narrowed = self.classify((pull, rows + spent, observation()))
+        self.assertTrue(narrowed["split"])
+        self.assertTrue(narrowed["handoff"]["narrowed"])
+        self.assertEqual(len(narrowed["handoff"]["scope"]["requirements"]), 1)
+        self.assertEqual(len(narrowed["handoff"]["scope"]["findings"]), 1)
+        self.assertEqual(narrowed["handoff"]["scope"]["requirements"],
+                         narrowed["blocker"]["snapshot"]["criteria"])
 
     def test_handoff_and_scope_escalations_remain_owner_gates(self):
         # Replaying a coding handoff that may have pushed is unsafe, and a scope
