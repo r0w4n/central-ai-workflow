@@ -303,12 +303,13 @@ A revision that failed at a named handoff validation sub-check (provenance,
 reservation, base containment, ...) never produced a patch. Its handoff is
 retryable feedback rather than an abandoned coding chain: the recovery driver
 dispatches a fresh bounded independent review instead of escalating on the first
-rejection. The failed revision status names the sub-check and remains in the PR
-conversation the next review reads; the validator's expected/actual values are
-still only in the job log. Recovery preserves the full structured diagnostic
-(sub-check plus expected and actual values) in the retry and escalation text
-whenever the trusted status carries it, and maps the static scope-rejection line
-to the named `scope_validation` sub-check. Persisting that structured line and
+rejection. Every superseded rejected handoff stays retryable, not only the
+newest one, so a second rejection cannot silently absorb the PR. The failed
+revision status names the sub-check and remains in the PR
+conversation the next review reads. Recovery preserves the full structured
+diagnostic (sub-check plus expected and actual values) in the retry and
+escalation text whenever the trusted status carries it, and maps the static
+scope-rejection line to the named `scope_validation` sub-check. Persisting that structured line and
 the scope gate's offending paths from `revision-gate.sh`/`revision-status.sh`
 requires changes to protected workflow paths, so it is carried into
 re-admission rather than dropped. The durable recovery reservation budget bounds the

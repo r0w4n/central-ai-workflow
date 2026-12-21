@@ -53,8 +53,8 @@ def handoff(id=84, run=12, base=BASE):
                    f"head={HEAD} base={base} -->", id)
 
 
-def revision_status(check, expected="", actual="", id=100):
-    body = (f"<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
+def revision_status(check, expected="", actual="", id=100, handoff_id=84):
+    body = (f"<!-- central-ai-revision comment={handoff_id} status=failed run=500 -->\n"
             f"### Central AI revision failed\n\nreview handoff rejected: {check}")
     if expected or actual:
         body += f" expected={expected} actual={actual}"
@@ -143,7 +143,7 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
             self.assertIsNone(gate.verify(advanced, c, event, env))
         self.assertIsNone(gate.verify(p, c, event, env))
 
-    def test_scope_rejection_names_offending_paths_and_the_narrower_candidate_passes(self):
+    def test_scope_rejection_enforces_paths_but_durable_feedback_is_static(self):
         doc = "docs/ai-pr-previews.md"
         test = "tests/e2e/adaptive-handoff-dense.spec.ts"
         contract = {"body": "- Change documentation only; do not alter workflows, "
@@ -154,21 +154,18 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
         # The narrower candidate drops the offending path and passes.
         scope.enforce_scope(contract, {doc}, {doc})
 
-        status = revision_status(
-            "scope_validation",
-            "allowed paths ['docs/ai-pr-previews.md']",
-            f"candidate paths ['docs/ai-pr-previews.md', '{test}']")
-        rejection = policy.revision_rejection([handoff(), status], PR)
-        self.assertEqual(rejection["check"], "scope_validation")
-        self.assertIn(test, rejection["detail"])
-
-        # The static trusted scope line is still carried into one escalation.
+        # Production persists only this static trusted line for a remediation
+        # scope rejection (opencode-ai-task.yml); the offending paths remain in
+        # the job log. Path feedback to the next revision is therefore
+        # unverified here rather than asserted from a synthesized status.
         static = comment(
             "<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
             "### Central AI revision failed\n\n"
             "Trusted scope validation rejected the candidate; no patch was published.\n", 101)
         rejection = policy.revision_rejection([handoff(), static], PR)
         self.assertEqual(rejection["check"], "scope_validation")
+        self.assertIn("Trusted scope validation rejected", rejection["detail"])
+        self.assertNotIn(test, rejection["detail"])
         state = policy.budget([handoff(), static], PR, None)
         escalation = policy.escalation(
             HEAD, BASE, None, state, "signature")
@@ -191,6 +188,46 @@ class RevisionRejectionFeedbackTests(unittest.TestCase):
         # Replay of the same durable state is idempotent.
         self.assertEqual(policy.decide(PR, rows, [], now,
                                        {"12": {"status": "completed"}}), ("exhausted", 3))
+        self.assertEqual(body, policy.escalation(
+            HEAD, BASE, None, policy.budget(rows, PR, None), "signature"))
+
+    def test_two_consecutive_rejections_retry_then_escalate_once_with_the_final_reason(self):
+        first = handoff(id=84, run=12)
+        first_status = revision_status(
+            "handoff_base_containment",
+            json.dumps({"reviewed_base": BASE, "live_base": ADVANCED}),
+            json.dumps({"contained": False}), id=100)
+        second = handoff(id=101, run=13)
+        second_status = revision_status(
+            "pull_request_provenance",
+            json.dumps({"expected_author": "central-ai-publisher[bot]"}),
+            json.dumps({"actual_author": "someone-else"}), id=102,
+            handoff_id=101)
+        # Both review runs are already closed, so the old buggy code returned
+        # the terminal handoff state instead of retrying.
+        closed = [comment("<!-- central-ai-chain-status run=12 -->", 300),
+                  comment("<!-- central-ai-chain-status run=13 -->", 301)]
+        rows = [first, first_status, second, second_status] + closed
+        runs = {"12": {"status": "completed"}, "13": {"status": "completed"}}
+        now = policy.datetime(2026, 1, 1, tzinfo=policy.timezone.utc)
+
+        # The older rejected handoff must not absorb the PR after the second
+        # rejection: the bounded feedback loop keeps retrying.
+        self.assertEqual(policy.terminal_evidence(rows, PR, None), "")
+        self.assertEqual(policy.decide(PR, rows, [], now, runs), ("dispatch", 1))
+
+        # Exhausting the durable budget escalates once, naming the final
+        # rejection rather than the first or an opaque aggregate message.
+        rows += [reservation(n, 200 + n) for n in (1, 2, 3)]
+        self.assertEqual(policy.decide(PR, rows, [], now, runs), ("exhausted", 3))
+        state = policy.budget(rows, PR, None)
+        body = policy.escalation(HEAD, BASE, None, state, "signature")
+        self.assertIn("pull_request_provenance", body)
+        self.assertIn("someone-else", body)
+        self.assertNotIn("handoff_base_containment", body)
+        self.assertEqual(body.count("central-ai-chain-recovery-escalated"), 1)
+        # Replay of the same durable state is idempotent.
+        self.assertEqual(policy.decide(PR, rows, [], now, runs), ("exhausted", 3))
         self.assertEqual(body, policy.escalation(
             HEAD, BASE, None, policy.budget(rows, PR, None), "signature"))
 

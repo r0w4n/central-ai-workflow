@@ -713,14 +713,28 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
         r"published-pending-reconciliation) run=([1-9][0-9]*) -->", first(c)))}
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
     # A handoff whose revision failed at a named validation sub-check never
-    # produced a patch: it is retryable feedback, not terminal evidence. The
-    # durable reservation budget still bounds the retries and the escalation
-    # names the final rejection.
-    rejected = revision_rejection(rows, p)
-    rejected_handoff = rejected["comment"] if rejected else None
+    # produced a patch: it is retryable feedback, not terminal evidence. Every
+    # superseded rejection counts, not only the newest one: after a second
+    # rejection the older handoff must not silently absorb the PR. The durable
+    # reservation budget still bounds the retries and the escalation names the
+    # final rejection.
+    statuses = {}
+    for c in rows:
+        m = REVISION_STATUS.fullmatch(first(c))
+        if m and type(c.get("id")) is int:
+            statuses.setdefault(int(m[1]), []).append(c)
+    rejected_handoffs = set()
+    for handoff_id, entries in statuses.items():
+        latest = max(entries, key=lambda row: row["id"])
+        m = REVISION_STATUS.fullmatch(first(latest))
+        body = latest.get("body") or ""
+        # A completed retry for the same handoff supersedes its rejection.
+        if m[2] == "failed" and (HANDOFF_REJECTED.search(body)
+                                or SCOPE_REJECTED.search(body)):
+            rejected_handoffs.add(handoff_id)
 
     def retryable(c):
-        return c.get("id") == rejected_handoff
+        return c.get("id") in rejected_handoffs
 
     if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished
            and not retryable(c) for c in handoffs):
