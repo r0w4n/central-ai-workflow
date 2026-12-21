@@ -206,6 +206,10 @@ class Recovery(unittest.TestCase):
                          f"review handoff rejected: handoff_comment_identity "
                          f"expected={{\"a\": \"b\"}} actual={{\"a\": \"c\"}}", id=90)
         self.assertEqual(policy.terminal_evidence([req, blocked, handoff, failed], PR), "")
+        # A newer claim is fresh evidence and must still count.
+        newer = {**blocked, "id": 95}
+        self.assertEqual(
+            policy.terminal_evidence([req, blocked, handoff, failed, newer], PR), "verdict")
 
     def test_replayed_reservation(self):
         start = comment("<!-- central-ai-chain-recovery-start reservation=5 run=11 -->")

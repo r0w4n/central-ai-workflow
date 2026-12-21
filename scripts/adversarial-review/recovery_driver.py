@@ -166,18 +166,21 @@ def mechanism_rejection(row):
     """The static rejection line from a trusted mechanism status, if any.
 
     The status body mixes trusted policy text with agent findings and check
-    names. Only a known static rejection line inside the Diagnosis section is
-    returned; model prose and failing-check names are never republished as
-    trusted evidence.
+    names. Only a known static rejection line inside the first Diagnosis
+    section is returned; model prose and failing-check names are never
+    republished as trusted evidence, and a later heading cannot re-open the
+    section.
     """
     body = (row or {}).get("body") or ""
-    section = ""
+    in_diagnosis = False
     for line in body.splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
-            section = stripped.lstrip("#").strip().lower()
+            if in_diagnosis:
+                break
+            in_diagnosis = stripped.lstrip("#").strip().lower().startswith("diagnosis")
             continue
-        if not section.startswith("diagnosis"):
+        if not in_diagnosis:
             continue
         if stripped.startswith(STATIC_REJECTION_PREFIXES):
             return bounded_line(stripped)

@@ -149,15 +149,19 @@ def diagnosis_rejection(body):
     A remediation status also republishes model-authored findings under a
     later heading (``Agent findings (no patch published)``). Scanning the whole
     body would let agent prose impersonate the trusted policy line and be
-    injected into the next handoff and the owner escalation (#575).
+    injected into the next handoff and the owner escalation (#575). Only the
+    first Diagnosis section is read: the next heading ends it, so agent text
+    cannot re-open it.
     """
-    section = ""
+    in_diagnosis = False
     for line in (body or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
-            section = stripped.lstrip("#").strip().lower()
+            if in_diagnosis:
+                break
+            in_diagnosis = stripped.lstrip("#").strip().lower().startswith("diagnosis")
             continue
-        if not section.startswith("diagnosis"):
+        if not in_diagnosis:
             continue
         match = SCOPE_REJECTED.match(stripped)
         if match:
@@ -228,15 +232,21 @@ def revision_rejection(comments, p):
     check = check[0] if check else "unnamed"
     if chosen["scope"]:
         check = "scope_validation"
-    expected = bounded_detail(detail["expected"]) if detail and detail["expected"] else ""
-    actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""
-    structured = (f" (expected={expected}; actual={actual})"
+    expected = bounded_detail(detail["expected"], 250) if detail and detail["expected"] else ""
+    actual = bounded_detail(detail["actual"], 250) if detail and detail["actual"] else ""
+    structured = (f"expected={expected}; actual={actual}"
                   if expected or actual else "")
+    # The structured values are what the next attempt and the owner escalation
+    # must see, so they are composed first and the reason takes the remainder.
+    reason_budget = 700 - len(structured) - (2 if structured else 0)
+    detail_text = bounded_detail(
+        "; ".join(part for part in (structured, reason[:max(reason_budget, 0)])
+                  if part), 700)
     return {"status": status["id"], "order": order(status),
             "comment": chosen["comment"],
             "reason": reason, "check": check,
             "expected": expected, "actual": actual,
-            "detail": bounded_detail(reason + structured, 700),
+            "detail": detail_text,
             "evidence": status.get("html_url")
             if isinstance(status.get("html_url"), str) else ""}
 

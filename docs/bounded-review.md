@@ -328,8 +328,9 @@ time, not by its immutable creation id: a rejection written after a
 later-created handoff or review claim is still current feedback. What remains is that the workflow still
 escalates an out-of-scope remediation instead of driving a narrower candidate
 from that feedback inside the same bounded episode; that automatic retry needs
-`.github/workflows/opencode-ai-task.yml` and `scripts/opencode-ai-task/`, which
-this revision may not change. Criterion `AC-1233d38a0cda` is therefore not
+further changes in `.github/workflows/opencode-ai-task.yml` and
+`scripts/opencode-ai-task/` and is not completed here. Criterion
+`AC-1233d38a0cda` is therefore not
 complete, the remainder is the explicit #596 re-admission, and #575 must stay
 open until #596 is verified. The pull request body records `Part of #575` and
 names #596 for the remainder, so merging this pull request cannot silently
