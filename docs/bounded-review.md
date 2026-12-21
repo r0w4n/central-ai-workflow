@@ -328,10 +328,9 @@ from that feedback inside the same bounded episode; that automatic retry needs
 `.github/workflows/opencode-ai-task.yml` and `scripts/opencode-ai-task/`, which
 this revision may not change. Criterion `AC-1233d38a0cda` is therefore not
 complete, the remainder is the explicit #596 re-admission, and #575 must stay
-open until #596 is verified. The pull request body still ends with
-`Closes #575`, which the agent cannot edit; trusted publication or the owner
-must correct that footer (or reopen the issue) so merging this pull request
-cannot silently close the re-admission. The durable recovery reservation budget
+open until #596 is verified. The pull request body records `Part of #575` and
+names #596 for the remainder, so merging this pull request cannot silently
+close the re-admission. The durable recovery reservation budget
 bounds the retries; once it is exhausted the one escalation names the final
 rejection. A revision failure without a named rejection keeps the existing
 ambiguous-handoff escalation.
