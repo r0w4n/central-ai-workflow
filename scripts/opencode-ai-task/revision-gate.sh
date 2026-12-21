@@ -90,12 +90,14 @@ if [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
   if ! handoff_error="$(PR_DATA="$PR_DATA" COMMENT_DATA="$COMMENT_DATA" \
       python3 "$(dirname "$0")/verify-review-handoff.py" 2>&1 >/dev/null)"; then
     printf '%s\n' "${handoff_error}" >&2
-    reason="$(sed -n 's/^REVIEW_HANDOFF_REJECTED check=\([^ ]*\).*/\1/p' <<<"${handoff_error}" | tail -n 1)"
+    reason="$(sed -n 's/^REVIEW_HANDOFF_REJECTED \(.*\)$/\1/p' <<<"${handoff_error}" | tail -n 1 | sed 's/^check=//')"
     if [ -z "${reason}" ]; then
       reason="$(grep -o '::error::.*' <<<"${handoff_error}" | tail -n 1 | sed 's/^::error:://')"
     fi
     reason="${reason:-unnamed validation error}"
     # Durable, machine-readable reason for the failed-revision status comment.
+    # Keep check=... expected=... actual=... intact: that line is the next
+    # bounded attempt's feedback and the final escalation's evidence (#575).
     printf 'failure_reason=review handoff rejected: %s\n' "${reason}"
     fail "automatic review handoff failed provenance or scope validation: ${reason}"
   fi

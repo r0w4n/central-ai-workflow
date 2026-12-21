@@ -117,7 +117,7 @@ OUT="$(PATH="$tmp/bin:$PATH" REPOSITORY=r0w4n/example PR_NUMBER=42 COMMENT_ID=90
   bash "${here}/revision-gate.sh" 2>/dev/null)" || RC=$?
 check "rejected handoff is not authorised" "[ \"$RC\" -ne 0 ]"
 check "rejected handoff names the sub-check durably" \
-  "grep -q '^failure_reason=review handoff rejected: handoff_comment_identity$' <<<\"\$OUT\""
+  "grep -Eq '^failure_reason=review handoff rejected: handoff_comment_identity expected=.+ actual=.+$' <<<\"\$OUT\""
 
 # --- Regression: Rudiment PR #44 comment 7241527578 (workflow run 46160288333) --
 # That valid multiline comment was rejected with "revision feedback is empty"

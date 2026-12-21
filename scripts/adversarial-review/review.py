@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
                              checkpoint_recovered, remediation_active, trusted,
-                             HANDOVER_PENDING)
+                             revision_rejection, HANDOVER_PENDING)
 import assessments
 import issue_contract
 
@@ -2099,6 +2099,10 @@ def publish():
         rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
     if decision == "revise" and previous:
         work["prior_attempts"] = handoff_history(previous, work)
+    if decision == "revise":
+        # Deterministic feedback: the next revision agent receives the exact
+        # named rejection, not only a reviewer's paraphrase of it (#575).
+        work = revision_feedback(work, revision_rejection(comments, p))
     # This immutable, bot-authored record is the durable assessment source.
     # A failed claim publication leaves it orphaned and ignored by latest().
     require(snapshot_valid(pr(), sha, base), "Review changed before acceptance publication")
@@ -2266,6 +2270,36 @@ def chain_decision(obj, expected_paths, round_number, mode=None):
             and all(c["status"] in ("met", "advisory", "manual_required") for c in obj["requirements"]) and not obj["limitations"]):
         return "ready", {}
     return "escalate", {}
+
+
+def revision_feedback(work, rejection):
+    """Carry the exact named revision rejection into the next handoff.
+
+    A revision that failed at a named handoff sub-check produced no patch. The
+    next handoff is the revision agent's context, so the trusted diagnostic
+    (sub-check, expected/actual values and any offending paths) is appended to
+    the first actionable correction instead of being left for the agent to
+    rediscover in the pull-request conversation (#575). The handoff payload
+    schema is fixed, so no new field is introduced.
+    """
+    if not rejection or not isinstance(work, dict):
+        return work
+    detail = rejection.get("detail") or rejection.get("reason") or ""
+    if not detail:
+        return work
+    note = ("\n\nPrior revision rejection (correct before completion): "
+            + detail)[:800]
+    for key in ("requirements", "findings"):
+        rows = [dict(row) for row in work.get(key) or []]
+        if not rows:
+            continue
+        rows[0]["correction"] = (rows[0].get("correction") or "") + note
+        # The handoff schema requires an unverified row's proposed correction to
+        # equal its correction exactly.
+        if rows[0].get("status") == "unverified":
+            rows[0]["proposed_correction"] = rows[0]["correction"]
+        return {**work, key: rows}
+    return work
 
 
 def handoff_history(previous, work):

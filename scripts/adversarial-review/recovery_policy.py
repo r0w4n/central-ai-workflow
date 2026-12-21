@@ -34,6 +34,19 @@ POLICY_RECOVERY = re.compile(
     rf"<!-- central-ai-auto-merge-policy-recovery head=({SHA}) base=({SHA}) "
     rf"claim=({NUM}) attempt=({NUM}) outcome=([a-z-]+) -->")
 HANDOFF = re.compile(rf"<!-- central-ai-chain-handoff run={NUM} attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
+# The revision worker's durable status. A failed status can carry the exact
+# validation sub-check that rejected an otherwise well-formed handoff (#575).
+REVISION_STATUS = re.compile(
+    rf"<!-- central-ai-revision comment=({NUM}) status=([a-z-]+) run=({NUM}) -->")
+HANDOFF_REJECTED = re.compile(r"^review handoff rejected: (.+)$", re.M)
+# The validator's full diagnostic, when the trusted status carries it: the
+# sub-check plus the expected and actual values that disagreed. Keeping them
+# intact is what makes the next attempt and the final escalation specific
+# instead of an opaque aggregate failure (#575).
+HANDOFF_REJECTED_DETAIL = re.compile(
+    r"^review handoff rejected: (?P<check>[A-Za-z0-9_.:-]+)"
+    r"(?: expected=(?P<expected>.*?) actual=(?P<actual>.*))?$", re.M)
+SCOPE_REJECTED = re.compile(r"^(Trusted scope validation rejected[^\n]*)$", re.M)
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
 # The optional trailing fields scope an episode by lifecycle kind and, for a
@@ -104,6 +117,128 @@ def episode(comment_id, accepted):
 def clean(text):
     """Keep only bounded static policy text; never model prose."""
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
+
+
+def bounded_detail(text, limit=500):
+    """One line of trusted diagnostic text, bounded and control-free."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
+
+
+def order(c):
+    """Durable order of a comment's current state, not of its creation.
+
+    Status comments are reused and PATCHed in place (``revision-status.sh``,
+    ``remediation-status.sh``), so an immutable comment id records only when
+    the comment was first created. The latest ``updated_at`` is the order of
+    the state it now carries; the id breaks exact ties deterministically.
+    """
+    stamp = c.get("updated_at") or c.get("created_at")
+    when = 0.0
+    if isinstance(stamp, str) and stamp:
+        try:
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            when = 0.0
+    cid = c.get("id")
+    return (when, cid if type(cid) is int else 0)
+
+
+def diagnosis_rejection(body):
+    """The static scope rejection inside a status's trusted Diagnosis section.
+
+    A remediation status also republishes model-authored findings under a
+    later heading (``Agent findings (no patch published)``). Scanning the whole
+    body would let agent prose impersonate the trusted policy line and be
+    injected into the next handoff and the owner escalation (#575).
+    """
+    section = ""
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            section = stripped.lstrip("#").strip().lower()
+            continue
+        if not section.startswith("diagnosis"):
+            continue
+        match = SCOPE_REJECTED.match(stripped)
+        if match:
+            return match
+    return None
+
+
+def revision_rejection(comments, p):
+    """The newest trusted mechanism rejection and its named reason, if any.
+
+    A revision can fail after a perfectly well-formed handoff was published:
+    the handoff gate then names the exact sub-check (provenance, reservation,
+    base containment, ...) and the revision status records that reason. That
+    named rejection is feedback for the next bounded review, not a terminal
+    owner gate (#575).
+
+    The remediation scope gate records its rejection in the separate
+    ``central-ai-remediation`` status, not in a revision status. It is consumed
+    here as well so the offending paths reach the next revision context
+    instead of dying with the escalated remediation (#575).
+    """
+    rows = [c for c in comments or []
+            if trusted(c, p) and type(c.get("id")) is int]
+    candidates = []
+    revisions = [c for c in rows if REVISION_STATUS.fullmatch(first(c))]
+    if revisions:
+        status = max(revisions, key=order)
+        match = REVISION_STATUS.fullmatch(first(status))
+        if match[2] == "failed":
+            body = status.get("body") or ""
+            handoff = HANDOFF_REJECTED.search(body)
+            scope = SCOPE_REJECTED.search(body)
+            if handoff or scope:
+                candidates.append({"status": status, "rejected": handoff or scope,
+                                   "handoff": handoff, "scope": not handoff,
+                                   "comment": int(match[1])})
+    # Only the current head's remediation describes this candidate; an older
+    # escalation on a superseded head is not feedback for the live retry.
+    remediations = [c for c in rows
+                    if (m := REMEDIATION.fullmatch(first(c)))
+                    and m[1] == str(p["number"])
+                    and m[5] in ("escalated", "failed")
+                    and m[7] == p["head"]["sha"]]
+    if remediations:
+        status = max(remediations, key=order)
+        scope = diagnosis_rejection(status.get("body") or "")
+        if scope:
+            candidates.append({"status": status, "rejected": scope,
+                               "handoff": None, "scope": True, "comment": 0})
+    if not candidates:
+        return None
+    chosen = max(candidates, key=lambda row: order(row["status"]))
+    status = chosen["status"]
+    # A newer handoff is a fresh, narrower candidate: the old rejection has
+    # already served as feedback and must not keep tainting the retry. The
+    # reused status is ordered by its latest update, not by the id it was
+    # created with, so a rejection PATCHed after the handoff still counts.
+    if any(order(c) > order(status) and HANDOFF.fullmatch(first(c)) for c in rows):
+        return None
+    # Preserve the complete trusted rejection instead of clean()'s 200-char
+    # static-text bound: a scope rejection can enumerate the offending paths
+    # and expected/actual values, and that exact text is the only feedback the
+    # next candidate receives (#575).
+    reason = bounded_detail(chosen["rejected"][1], 700) or "unnamed rejection"
+    detail = (HANDOFF_REJECTED_DETAIL.search(status.get("body") or "")
+              if chosen["handoff"] else None)
+    check = re.match(r"[A-Za-z0-9_.:-]+", reason)
+    check = check[0] if check else "unnamed"
+    if chosen["scope"]:
+        check = "scope_validation"
+    expected = bounded_detail(detail["expected"]) if detail and detail["expected"] else ""
+    actual = bounded_detail(detail["actual"]) if detail and detail["actual"] else ""
+    structured = (f" (expected={expected}; actual={actual})"
+                  if expected or actual else "")
+    return {"status": status["id"], "order": order(status),
+            "comment": chosen["comment"],
+            "reason": reason, "check": check,
+            "expected": expected, "actual": actual,
+            "detail": bounded_detail(reason + structured, 700),
+            "evidence": status.get("html_url")
+            if isinstance(status.get("html_url"), str) else ""}
 
 
 def work_identity(tree, context, policy, policy_identity=None):
@@ -206,6 +341,13 @@ def failure(comments, p, base_contains=None):
     """
     claims = [c for c in comments if trusted(c, p) and type(c.get("id")) is int
               and re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
+    # A failed revision is newer evidence than the review that produced its
+    # handoff. Only a later review claim supersedes it.
+    rejected = revision_rejection(comments, p)
+    if rejected and (not claims or rejected["order"] > max(order(c) for c in claims)):
+        return {"class": "deterministic", "stage": "revision handoff",
+                "detail": rejected["detail"], "evidence": rejected["evidence"],
+                "check": rejected["check"]}
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
         prefix = trusted_prefix(body)
@@ -642,11 +784,43 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
         r"status=(?:completed|failed|rejected|checkpoint-pending-ci|"
         r"published-pending-reconciliation) run=([1-9][0-9]*) -->", first(c)))}
     handoffs = [c for c in rows if HANDOFF.fullmatch(first(c))]
-    if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished for c in handoffs):
+    # A handoff whose revision failed at a named validation sub-check never
+    # produced a patch: it is retryable feedback, not terminal evidence. Every
+    # superseded rejection counts, not only the newest one: after a second
+    # rejection the older handoff must not silently absorb the PR. The durable
+    # reservation budget still bounds the retries and the escalation names the
+    # final rejection.
+    statuses = {}
+    for c in rows:
+        m = REVISION_STATUS.fullmatch(first(c))
+        if m and type(c.get("id")) is int:
+            statuses.setdefault(int(m[1]), []).append(c)
+    rejected_handoffs = set()
+    for handoff_id, entries in statuses.items():
+        latest = max(entries, key=lambda row: row["id"])
+        m = REVISION_STATUS.fullmatch(first(latest))
+        body = latest.get("body") or ""
+        # A completed retry for the same handoff supersedes its rejection.
+        if m[2] == "failed" and (HANDOFF_REJECTED.search(body)
+                                or SCOPE_REJECTED.search(body)):
+            rejected_handoffs.add(handoff_id)
+
+    def retryable(c):
+        return c.get("id") in rejected_handoffs
+
+    # A claim at or before a retryable rejection describes the handoff that was
+    # rejected, not a verdict on the current candidate: counting it would
+    # absorb the PR without any re-drive or named escalation. A newer claim is
+    # fresh evidence and still counts.
+    rejected_at = max((order(c) for c in handoffs if retryable(c)), default=None)
+
+    if any(re.search(r"run=([0-9]+)", first(c))[1] not in finished
+           and not retryable(c) for c in handoffs):
         return "revision-handoff"
     if any((m := HANDOFF.fullmatch(first(c))) and m[1] == head
            and compatible(m[2], base)
-           and (not stale_claim or c.get("id", stale_claim) >= stale_claim) for c in handoffs):
+           and (not stale_claim or c.get("id", stale_claim) >= stale_claim)
+           and not retryable(c) for c in handoffs):
         return "revision-handoff"
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head
@@ -656,6 +830,8 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
         if not m or m[1] not in ids:
             continue
         if stale_claim and type(c.get("id")) is int and c["id"] <= stale_claim:
+            continue
+        if rejected_at is not None and order(c) <= rejected_at:
             continue
         body = c.get("body") or ""
         # An incomplete worker result is not a code verdict. A fresh read-only
