@@ -232,21 +232,33 @@ def owner_inputs(comments, p, observation):
         user = c.get("user") or {}
         body = (c.get("body") or "").strip()
         if owner and (user.get("login") or "").lower() == owner and user.get("type") == "User":
+            command = ""
+            if OWNER_COMMAND.match(body):
+                # Keep the command token so one disposition can tell an
+                # explicit review request from an explicit revision request.
+                tokens = body.split()
+                command = tokens[1].lower() if len(tokens) > 1 else ""
             rows.append({"id": c["id"],
                          "kind": "command" if OWNER_COMMAND.match(body) else "clarification",
+                         "command": command,
                          "at": c.get("updated_at") or c.get("created_at") or ""})
         elif trusted(c, p) and CLARIFICATION.fullmatch(first(c)):
-            rows.append({"id": c["id"], "kind": "clarification",
+            rows.append({"id": c["id"], "kind": "clarification", "command": "",
                          "at": c.get("updated_at") or c.get("created_at") or ""})
     return sorted(rows, key=lambda row: row["id"])
 
 
+def latest_input(rows, after=0):
+    """The newest owner input newer than ``after``, or ``None``."""
+    relevant = [row for row in rows if row["id"] > after]
+    return max(relevant, key=lambda item: item["id"]) if relevant else None
+
+
 def input_identity(rows, after=0):
     """Stable identity string for the newest relevant input, or ``none``."""
-    relevant = [row for row in rows if row["id"] > after]
-    if not relevant:
+    row = latest_input(rows, after)
+    if row is None:
         return "none"
-    row = max(relevant, key=lambda item: item["id"])
     return f"{row['kind']}:{row['id']}:{row['at']}"
 
 
@@ -549,6 +561,7 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
     # driver must not absorb.
     anchor = (latest_assessment.get("id") if latest_assessment else 0) or newest_mechanism
     owner_after = input_identity(owners, after=anchor)
+    owner_after_row = latest_input(owners, after=anchor)
     clarification_after = input_identity(
         [row for row in owners if row["kind"] == "clarification"], after=anchor)
 
@@ -712,20 +725,38 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                          hold="Manual acceptance required")
         blocking = review.get("blocking") or []
         findings = review.get("findings") or []
-        if review.get("owner_clarification") and clarification_after == "none":
-            correction = ""
-            for criterion in (assessment or {}).get("criteria") or []:
-                if criterion.get("status") == "owner_clarification_required" \
-                        and criterion.get("correction"):
-                    correction = clean(criterion["correction"], 160)
-                    break
-            return _escalate(
-                pr, comments, observation, policy_revision,
-                "owner-clarification-required",
-                "The assessment requires an owner product decision before revision.",
-                "Answer the assessment's owner clarification"
-                + (f": {correction}" if correction else " and record it on the PR."),
-                evidence=[_comment_url(assessment)])
+        if review.get("owner_clarification"):
+            command = (owner_after_row or {}).get("command") or ""
+            answered = owner_after_row is not None and (
+                owner_after_row.get("kind") == "clarification"
+                or command in ("review", "revise"))
+            if not answered:
+                correction = ""
+                for criterion in (assessment or {}).get("criteria") or []:
+                    if criterion.get("status") == "owner_clarification_required" \
+                            and criterion.get("correction"):
+                        correction = clean(criterion["correction"], 160)
+                        break
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "owner-clarification-required",
+                    "The assessment requires an owner product decision before revision.",
+                    "Answer the assessment's owner clarification"
+                    + (f": {correction}" if correction else " and record it on the PR."),
+                    evidence=[_comment_url(assessment)])
+            # An authorised answer to the outstanding question is new
+            # requirement context, not automatically a coding request. Unless
+            # the owner explicitly asked for a revision or objective blockers
+            # already require one, reassess the exact current snapshot instead
+            # of churning the head. A reassessment that finds a real gap routes
+            # back through the ordinary revision mechanism.
+            if command != "revise" and not blocking and not findings:
+                return _base(
+                    pr, observation, "review",
+                    "review-clarification-reassessment", dispatchable=True,
+                    detail="The owner answered the outstanding clarification on this "
+                           "exact snapshot; reassess it rather than revising blindly.",
+                    evidence=[_comment_url(assessment)], blocker_class="unknown")
         if blocking or findings or review.get("verdict") != "pass":
             reason = ("revision-clarification" if clarification_after != "none"
                       else "assessment-driven-revision")

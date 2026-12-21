@@ -385,6 +385,73 @@ class Classification(unittest.TestCase):
         self.assertFalse(row["dispatchable"])
         self.assertIn("Choose whether offline mode is in scope", row["owner_decision"])
 
+    def test_554_owner_answer_requests_reassessment_not_a_coding_revision(self):
+        # The accepted assessment has no blocking findings or criteria, only an
+        # outstanding owner clarification. The owner's answer is new requirement
+        # context: request one fresh independent review on the same head instead
+        # of an automatic revision that churns the head.
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required",
+                                      "Is the existing security decision acceptable?"),))]
+        question = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(question["class"], "escalated")
+        answer = owner_comment(
+            "Yes. Keep the existing security and merge gates; they still satisfy #529.",
+            950)
+        row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+        self.assertTrue(row["dispatchable"])
+        # The same material inputs stay a no-op instead of dispatching twice.
+        again = driver.classify(pr(), rows + [answer], observation(), NOW,
+                                policy_revision=POLICY, recorded={row["episode"]["key"]})
+        self.assertTrue(again["episode_recorded"])
+        self.assertFalse(again["dispatchable"])
+
+    def test_554_clarification_with_objective_blockers_still_revises(self):
+        # Mixed feedback keeps the genuine requested change: a blocking finding
+        # or unmet criterion invokes the bounded revision, never a review-only
+        # disposition.
+        for extra in ({"statuses": (("owner_clarification_required", "Scope?"),
+                                    ("unmet", "Fix the regression"))},
+                      {"statuses": (("owner_clarification_required", "Scope?"),),
+                       "findings": (finding(),)}):
+            with self.subTest(extra=extra):
+                rows = [review_claim(600),
+                        assessment(claim=600, cid=901,
+                                   verdict="changes_required", **extra)]
+                answer = owner_comment("Keep the old scope but address the failure.", 950)
+                row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                                      policy_revision=POLICY)
+                self.assertEqual(row["class"], "revision")
+                self.assertTrue(row["dispatchable"])
+                self.assertEqual(row["reason"], "revision-clarification")
+
+    def test_554_explicit_commands_choose_the_matching_mechanism(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        review = driver.classify(pr(), rows + [owner_comment("/ai review", 950)],
+                                 observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(review["class"], "review")
+        self.assertEqual(review["reason"], "review-clarification-reassessment")
+        revise = driver.classify(pr(), rows + [owner_comment("/ai revise apply #529", 950)],
+                                 observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(revise["class"], "revision")
+        # An unknown or malformed command never silently clears the question.
+        unknown = driver.classify(pr(), rows + [owner_comment("/ai assist", 950)],
+                                  observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(unknown["class"], "escalated")
+        self.assertFalse(unknown["dispatchable"])
+        # A genuine owner hold still wins over either command.
+        held = driver.classify(pr(labels=("ai-no-merge",)),
+                               rows + [owner_comment("/ai review", 950)],
+                               observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(held["class"], "held")
+        self.assertFalse(held["dispatchable"])
+
     def test_ambiguous_state_escalates_and_never_dispatches(self):
         pull = pr(checks_unavailable=True)
         row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)

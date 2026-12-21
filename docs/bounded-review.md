@@ -299,6 +299,16 @@ does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
 
+When an accepted assessment leaves only an owner clarification - no blocking
+findings and no unmet criteria - an authorised owner answer is new requirement
+context, not automatically a coding request. The recovery driver requests one
+fresh independent review of the exact current snapshot instead of minting a
+revision and churning the head; a reassessment that finds a real gap then routes
+back through the ordinary revision mechanism. An explicit `/ai revise`, or
+mixed feedback that still carries objective blockers, keeps the bounded
+revision. An unanswered clarification remains the owner's terminal decision,
+and a hold or veto always wins over either command.
+
 A revision that failed at a named handoff validation sub-check (provenance,
 reservation, base containment, ...) never produced a patch. Its handoff is
 retryable feedback rather than an abandoned coding chain: the recovery driver
