@@ -37,11 +37,13 @@ def item(number, title=None, labels=("ai-task",), created="2026-12-01T00:00:00Z"
 
 
 def dependency(number, state="open", state_reason=None, cycle=None, error=None,
-               marker=None):
+               marker=None, chain_error=None):
     record = {"marker": marker or f"[#{number}]", "number": number,
               "state": state, "state_reason": state_reason}
     if cycle is not None:
         record["cycle"] = cycle
+    if chain_error is not None:
+        record["chain_error"] = chain_error
     if error is not None:
         record = {"marker": marker or f"[#{number}]", "error": error}
     return record
@@ -362,6 +364,16 @@ class BacklogSelection(unittest.TestCase):
                      0, error="expected exactly [#<issue>]", marker="[#abc]"))]))
         self.assertEqual(invalid["selected"], [])
         self.assertIn("[#abc]", invalid["items"][0]["reason"])
+
+    def test_invalid_marker_deeper_in_the_chain_is_visible_in_the_reason(self):
+        decision = schedule.decide(backlog([
+            item(1, "[P1][#9] chain head", title_dependency=dependency(
+                9, chain_error="#9: expected exactly [#<issue>]"))]))
+        self.assertEqual(decision["selected"], [])
+        entry = decision["items"][0]
+        self.assertEqual(entry["state"], "blocked")
+        self.assertIn("#9 is open", entry["reason"])
+        self.assertIn("#9: expected exactly [#<issue>]", entry["reason"])
 
     def test_markdown_names_the_selected_work(self):
         decision = schedule.decide(backlog([

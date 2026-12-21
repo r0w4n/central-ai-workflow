@@ -169,15 +169,23 @@ def dependency_reason(record):
                 + "; no member is admitted")
     number = record.get("number")
     state = (record.get("state") or "").lower()
+    # A malformed marker deeper in an open dependency chain is a distinct
+    # failure from the direct dependency being open: name it so the owner can
+    # correct the offending issue instead of guessing why admission is held.
+    chain = record.get("chain_error")
+    chain_reason = f"; dependency chain invalid: {chain}" if chain else ""
     if state == "open":
-        return f"title dependency #{number} is open"
+        return f"title dependency #{number} is open{chain_reason}"
     if state == "closed":
         outcome = (record.get("state_reason") or "unknown").lower()
         if outcome == "completed":
+            if chain:
+                return ("title dependency chain invalid even though "
+                        f"#{number} is completed: {chain}")
             return None
         return (f"title dependency #{number} closed as {outcome}; "
-                "only a completed dependency unblocks")
-    return f"title dependency #{number} state is unknown"
+                f"only a completed dependency unblocks{chain_reason}")
+    return f"title dependency #{number} state is unknown{chain_reason}"
 
 
 def priority(issue, owner=None):
@@ -308,6 +316,10 @@ def validate(issue):
                      all(type(number) is int and number > 0
                          for number in record["cycle"])),
                     f"#{issue['number']}: invalid title dependency cycle")
+            if record.get("chain_error") is not None:
+                require(isinstance(record["chain_error"], str)
+                        and record["chain_error"],
+                        f"#{issue['number']}: invalid title dependency chain error")
 
 
 def assess(issue, max_attempts):

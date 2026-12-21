@@ -326,6 +326,16 @@ class Scheduler(unittest.TestCase):
         self.assertIn("#999", entry["reason"])
         self.assertIn("does not exist", entry["reason"])
 
+    def test_invalid_marker_deeper_in_the_chain_is_reported(self):
+        runner = FakeRunner([
+            node(1, "[P1][#2] chain head", labels=()),
+            node(2, "[P2][#abc] malformed dependency", labels=())])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        entry = {item["number"]: item for item in decision["items"]}[1]
+        self.assertEqual(entry["state"], "blocked")
+        self.assertIn("#2: expected exactly [#<issue>]", entry["reason"])
+
     def test_two_issue_and_longer_dependency_cycles_admit_no_member(self):
         cases = {
             "two": [node(1, "[P1][#2] first", labels=()),
