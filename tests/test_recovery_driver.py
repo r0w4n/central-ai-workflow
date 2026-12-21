@@ -267,6 +267,37 @@ class Classification(unittest.TestCase):
         self.assertFalse(owner["dispatchable"])
         self.assertIn("decomposed", owner["owner_decision"])
 
+    def test_review_chain_and_recovery_driver_agree_on_one_snapshot(self):
+        # One exact assessment snapshot through both authorities: the round
+        # budget decision and the continuation generation must agree, so one
+        # path can never call it dispatchable while the other absorbs it (#574).
+        pull = pr()
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("unmet", "Correct criterion"),)),
+                chain_escalated(cid=950)]
+        latest = assessments.latest(rows, driver.issue_url(pull))
+        obj = {"findings": latest["findings"], "requirements": latest["criteria"],
+               "verdict": latest["verdict"], "coverage": latest["coverage"],
+               "limitations": latest["limitations"]}
+        expected = set(latest.get("changed_files") or latest.get("coverage") or ())
+        contract = policy.actionable_contract(obj, expected, assessments.CONSUMER_POLICY)
+        for spent in range(0, policy.MAX_CONTINUATIONS * 2 + 1):
+            generation = driver.continuation_generation(rows, pull, contract)
+            self.assertEqual(generation, spent)
+            chain, _ = watchdog.review.chain_decision(
+                obj, expected, 3, assessments.CONSUMER_POLICY, generation, contract)
+            row = driver._continuation(pull, rows, observation(), 0, latest,
+                                       assessments.CONSUMER_POLICY, POLICY)
+            self.assertEqual(row["class"],
+                             "revision" if chain == "revise" else "escalated",
+                             f"disagreement at generation {generation}")
+            if chain != "revise":
+                break
+            self.assertEqual(row["continuation"], generation + 1)
+            rows = rows + [comment(driver.episode_body(
+                row, ["initial"], outcome="failed", attempt=1), 1000 + spent)]
+
     def test_scope_rejected_remediation_readmits_before_owner_gate(self):
         rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
                             status="escalated", kind="ci", identity="9" * 64, cid=500),
