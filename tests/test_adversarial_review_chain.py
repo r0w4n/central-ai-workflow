@@ -44,6 +44,36 @@ class ChainTests(unittest.TestCase):
         self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1"])
         self.assertEqual(review.chain_decision(RESULT, ["a.py"], 1), ("ready", {}))
 
+    def test_review_and_recovery_share_one_actionable_budget_decision(self):
+        # #574: the review chain and the recovery driver must not reach
+        # different conclusions about the same assessment snapshot. The shared
+        # contract feeds chain_decision and the bounded continuation decision.
+        import recovery_policy
+        obj = {**RESULT, "findings": [{**FINDING, "severity": "high"},
+                                      {**FINDING, "severity": "medium"}],
+               "requirements": [{**CRITERION, "status": "unmet",
+                                 "correction": "implement it"}]}
+        accepted = review.result(json.dumps(obj), ["a.py"])
+        contract = recovery_policy.actionable_contract(accepted, ["a.py"])
+        decision, work = review.chain_decision(accepted, ["a.py"], 1)
+        self.assertEqual(decision, "revise")
+        self.assertEqual(work["findings"], contract["findings"])
+        self.assertEqual(work["requirements"], contract["requirements"])
+        # One bounded authority: continue, then narrow, then owner.
+        self.assertEqual(recovery_policy.continuation_action(contract, 0)["action"],
+                         "continue")
+        self.assertEqual(recovery_policy.continuation_action(contract, 3)["action"],
+                         "split")
+        self.assertEqual(recovery_policy.continuation_action(contract, 6)["action"],
+                         "owner")
+        # No actionable contract (owner/product decision) never continues.
+        owner_only = {**RESULT, "verdict": "incomplete",
+                      "requirements": [{**CRITERION, "status": "owner_clarification_required",
+                                        "correction": "choose a scope"}]}
+        self.assertEqual(recovery_policy.continuation_action(
+            recovery_policy.actionable_contract(owner_only, ["a.py"]), 0)["action"],
+            "owner")
+
     def test_central_release_policy_blocks_p2_but_keeps_p3_advisory(self):
         central = review.assessments.CENTRAL_RELEASE_POLICY
         consumer = review.assessments.CONSUMER_POLICY

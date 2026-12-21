@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
                              checkpoint_recovered, remediation_active, trusted,
-                             HANDOVER_PENDING)
+                             HANDOVER_PENDING, actionable_contract)
 import assessments
 import issue_contract
 
@@ -2228,20 +2228,10 @@ def publish_revalidated(p, cid, claim_id, sha, base):
 
 def chain_decision(obj, expected_paths, round_number, mode=None):
     require(round_number in (1, 2, 3), "Invalid round")
-    priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
-    findings = [{**{key: f[key] for key in FINDING_KEYS}, "priority": priority[f["severity"]]}
-                for f in assessments.blocking_findings(obj["findings"], mode)]
-    findings.sort(key=lambda f: int(f["priority"][1]))
-    unmet = [{**{key: c[key] for key in REQUIREMENT_KEYS}, "criterion_id": criterion_id(c), "priority": "P1"}
-             for c in obj["requirements"] if c["status"] == "unmet"]
-    # An unverified engineering criterion with an implementable correction
-    # belongs in the existing bounded revision loop. Missing infrastructure
-    # evidence has no correction; explicit manual criteria use manual_required.
-    unmet += [{**{key: c[key] for key in REQUIREMENT_KEYS}, "criterion_id": criterion_id(c),
-               "priority": "P1", "evidence_gap": c["evidence"],
-               "proposed_correction": c["correction"]}
-              for c in obj["requirements"]
-              if c["status"] == "unverified" and c["correction"].strip()]
+    # The blocking contract is owned by the shared recovery policy so the
+    # review chain and the recovery driver cannot disagree about one snapshot.
+    contract = actionable_contract(obj, expected_paths, mode)
+    findings, unmet = contract["findings"], contract["requirements"]
     if findings or unmet:
         if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):
             return "revise", {"findings": findings, "requirements": unmet}

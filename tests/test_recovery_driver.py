@@ -147,6 +147,12 @@ def paused(number=42, head=HEAD, cid=501):
                    cid, number=number)
 
 
+def chain_escalated(head=HEAD, base=BASE, cid=950, reason="signature"):
+    return comment(f"<!-- central-ai-chain-recovery-escalated head={head} "
+                   f"base={base} signature={'7' * 64} scope={'8' * 64} "
+                   f"reason={reason} -->", cid)
+
+
 # --- The three live Rudiment patterns -------------------------------------
 
 R466_HEAD, R466_BASE = "1" * 40, "2" * 40
@@ -215,6 +221,58 @@ class Classification(unittest.TestCase):
         self.assertTrue(row["dispatchable"])
         self.assertEqual(row["reason"], "ci-remediation-budget-remaining")
         self.assertEqual(row["transition"], "ci")
+
+    def test_round_budget_exhausted_valid_blockers_continue_then_split(self):
+        # A chain escalation written after an actionable round-3 assessment is
+        # not an absorbing owner gate: the same contract is re-driven, then
+        # deterministically narrowed, then finally handed to the owner.
+        pull = pr()
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, statuses=tuple(
+                    ("unmet", f"Correct criterion {i}") for i in range(2))),
+                chain_escalated(cid=950)]
+        row = self.classify((pull, rows, observation()))
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        self.assertEqual(row["reason"], "escalation-continuation")
+        self.assertEqual(row["transition"], "revision")
+        self.assertEqual(row["continuation"], 1)
+
+        # Each recorded continuation attempt spends one generation.
+        def recorded(count, start=1000):
+            return [comment(driver.episode_body(row, ["initial"], outcome="failed",
+                                                attempt=index + 1), start + index)
+                    for index in range(count)]
+
+        continued = self.classify((pull, rows + recorded(3), observation()))
+        self.assertEqual(continued["class"], "revision")
+        self.assertEqual(continued["reason"], "escalation-split")
+        self.assertTrue(continued["split"])
+        self.assertTrue(continued["dispatchable"])
+        owner = self.classify((pull, rows + recorded(6), observation()))
+        self.assertEqual(owner["class"], "escalated")
+        self.assertFalse(owner["dispatchable"])
+        self.assertIn("decomposed", owner["owner_decision"])
+
+    def test_scope_rejected_remediation_readmits_before_owner_gate(self):
+        rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
+                            status="escalated", kind="ci", identity="9" * 64, cid=500),
+                review_claim(600),
+                assessment(claim=600, cid=901,
+                           statuses=(("unmet", "Correct the failing contract"),))]
+        pull = pr(checks=[check("review-policy", "failure"),
+                          check("OpenCode AI task security regression tests")])
+        row = self.classify((pull, rows, observation()))
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        self.assertIn(row["reason"], ("escalation-continuation", "escalation-split"))
+
+    def test_owner_gated_escalation_has_no_code_continuation(self):
+        # An owner product decision is not a code contract: it stays explicit.
+        pull, rows, seen = rudiment_352(clarification=False)
+        row = self.classify((pull, rows, seen))
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
 
     def test_352_recorded_clarification_creates_a_fresh_conflict_episode(self):
         blocked = self.classify(rudiment_352(clarification=False))

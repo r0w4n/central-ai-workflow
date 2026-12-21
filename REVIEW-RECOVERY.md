@@ -137,6 +137,15 @@ obligation: losing a separate registration event cannot erase that work.
   verdict that closed the episode also clears the stop, while the scope safety
   stop remains terminal. An owner `/ai review` remains an explicit, auditable
   retry path.
+- An exhausted review round or a scope-rejected remediation with a still-valid
+  actionable contract is not an absorbing owner gate. `recovery_policy.py`
+  owns one shared decision: it re-drives the contract for a bounded number of
+  generations, then deterministically narrows (splits) it to its
+  highest-priority work for re-admission, and only then hands an explicit
+  decision to the owner. `review.py` and `recovery_driver.py` consume the same
+  contract, so one path cannot call a snapshot dispatchable while the other
+  absorbs it. A genuine product decision (owner clarification, manual
+  acceptance, ambiguity) has no code contract and stays an explicit owner gate.
 - Active runs are read across all queued/running/waiting states and pages, once
   per scan. Durable completed verdicts suppress duplicate events for their own
   head/base only. Worker preparation also consumes each immutable reservation

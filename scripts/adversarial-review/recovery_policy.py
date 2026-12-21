@@ -106,6 +106,69 @@ def clean(text):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:200].strip()
 
 
+# A review chain that exhausts its round budget with valid actionable blockers
+# is not a terminal owner gate. One bounded decision is shared by the review
+# chain and the recovery driver so neither can call the same snapshot
+# dispatchable while the other absorbs it (#574).
+MAX_CONTINUATIONS = 3
+FINDING_FIELDS = ("severity", "path", "line", "evidence", "impact", "correction")
+REQUIREMENT_FIELDS = ("requirement", "source", "status", "evidence", "correction")
+PRIORITY = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
+
+
+def actionable_contract(obj, expected_paths=(), mode=None):
+    """Valid blocking work from one assessment snapshot, in exactly one place.
+
+    The review chain hands these rows to a reviser; the recovery driver uses
+    the same rows to decide whether an exhausted chain may continue. Neither
+    path may invent a different notion of "actionable" for the same snapshot.
+    """
+    obj = obj or {}
+    findings = [{**{key: f[key] for key in FINDING_FIELDS},
+                 "priority": PRIORITY[f["severity"]]}
+                for f in assessments.blocking_findings(obj.get("findings") or [], mode)]
+    findings.sort(key=lambda f: int(f["priority"][1]))
+    requirements = []
+    for criterion in obj.get("requirements") or []:
+        if criterion.get("status") == "unmet":
+            requirements.append({**{key: criterion[key] for key in REQUIREMENT_FIELDS},
+                                 "criterion_id": assessments.criterion_id(criterion),
+                                 "priority": "P1"})
+    for criterion in obj.get("requirements") or []:
+        if criterion.get("status") == "unverified" \
+                and (criterion.get("correction") or "").strip():
+            requirements.append({**{key: criterion[key] for key in REQUIREMENT_FIELDS},
+                                 "criterion_id": assessments.criterion_id(criterion),
+                                 "priority": "P1", "evidence_gap": criterion["evidence"],
+                                 "proposed_correction": criterion["correction"]})
+    coverage = set(obj.get("coverage") or [])
+    return {"findings": findings, "requirements": requirements,
+            "actionable": bool(findings or requirements),
+            "coverage_complete": coverage == set(expected_paths)}
+
+
+def continuation_action(contract, generation, cap=MAX_CONTINUATIONS):
+    """The one bounded decision for an exhausted chain with a live contract.
+
+    ``continue`` re-drives the actionable contract, ``split`` narrows it to the
+    highest-priority work once the continuation bound is spent, and ``owner`` is
+    reserved for a genuine product decision or an exhausted split. The decision
+    depends only on the snapshot contract and a durable generation count, so
+    the review chain and the recovery driver reach the same answer.
+    """
+    generation = max(0, int(generation or 0))
+    if not contract.get("actionable"):
+        return {"action": "owner", "generation": generation}
+    if generation < cap:
+        return {"action": "continue", "generation": generation + 1,
+                "contract": contract}
+    if generation < cap * 2:
+        return {"action": "split", "generation": generation + 1,
+                "contract": {"findings": contract["findings"][:1],
+                             "requirements": contract["requirements"][:1]}}
+    return {"action": "owner", "generation": generation}
+
+
 def work_identity(tree, context, policy, policy_identity=None):
     """Stable identity of the reviewed work, independent of the base commit.
 

@@ -27,7 +27,9 @@ from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
                              evidence_pending, failure, first, fresh_evidence,
                              pending_handover, remediation_active,
-                             review_claim_active, trusted, arm_policy_escalation)
+                             review_claim_active, trusted, arm_policy_escalation,
+                             actionable_contract, continuation_action,
+                             MAX_CONTINUATIONS)
 
 # Exactly one of these describes an open AI pull request.
 CLASSES = (
@@ -465,7 +467,22 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     candidate["episode"] = episode(pr, comments, observation, candidate,
                                    policy_revision, work, policy_identity)
     escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
-    if escalation is not None and escalation["applies"]:
+    applied = escalation is not None and escalation["applies"]
+    # A scope-rejected remediation or an exhausted review round is not an owner
+    # gate while the same snapshot still carries a valid actionable contract.
+    continuable = (candidate["class"] == "escalated"
+                   and not candidate.get("class_is_ambiguous")
+                   and candidate.get("reason") in (
+                       "conflict-exhausted", "ci-remediation-exhausted"))
+    if applied or continuable:
+        anchor = escalation["id"] if applied else (
+            latest_remediation(comments, pr) or (0,))[0]
+        continuation = _continuation(
+            pr, comments, observation, anchor, latest_assessment, review_mode,
+            policy_revision, work, policy_identity)
+        if continuation is not None:
+            return continuation
+    if applied:
         if recorded is None or candidate["episode"]["key"] in set(recorded):
             return {**candidate, "class": "escalated", "dispatchable": False,
                     "mechanism": "escalate", "transition": "none",
@@ -769,6 +786,61 @@ def _armed_record(comments, pr):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
+def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
+                  policy_revision, work=None, policy_identity=None):
+    """Active continuation of a budget escalation with a live contract (#574).
+
+    A chain escalation is not an owner gate while the same snapshot still has
+    valid actionable blockers. It re-drives the contract for a bounded number of
+    generations and then deterministically narrows (splits) it. A genuine
+    product decision (owner clarification, manual acceptance, ambiguity) has no
+    live code contract and keeps the explicit escalation.
+    """
+    if not assessment:
+        return None
+    if assessment.get("head") != pr["head"]["sha"] \
+            or assessment.get("base") != pr["base"]["sha"]:
+        # A stale assessment describes a different snapshot: it can neither
+        # authorise a continuation nor be narrowed into a new contract.
+        return None
+    changed = assessment.get("changed_files") or {}
+    expected = set(changed) if changed else set(assessment.get("coverage") or [])
+    contract = actionable_contract(
+        {"findings": assessment.get("findings") or [],
+         "requirements": assessment.get("criteria") or [],
+         "coverage": assessment.get("coverage") or [],
+         "verdict": assessment.get("verdict")},
+        expected, review_mode)
+    generation = sum(1 for row in episode_records(comments, pr)
+                     if row["class"] == "revision" and row["id"] > anchor_id)
+    action = continuation_action(contract, generation)
+    if action["action"] == "owner":
+        return None
+    split = action["action"] == "split"
+    narrowed = action["contract"]
+    row = _base(
+        pr, observation, "revision",
+        "escalation-split" if split else "escalation-continuation",
+        dispatchable=True,
+        detail=("The review round budget is spent; the contract is narrowed to its "
+                "highest-priority work for re-admission." if split else
+                "The review round budget is spent but valid blockers remain; a fresh "
+                "bounded revision continues the same contract."),
+        evidence=[_comment_url(assessment)],
+        blocker_class="deterministic",
+        snapshot={"assessment": assessment.get("id"),
+                  "criteria": sorted(row.get("criterion_id") or ""
+                                     for row in (narrowed.get("requirements") or []))[:20],
+                  "findings": sorted(f"{row.get('priority')}:{row.get('path')}"
+                                     for row in (narrowed.get("findings") or []))[:20]})
+    row["continuation"] = action["generation"]
+    row["split"] = split
+    row["attempt_budget"] = MAX_CONTINUATIONS
+    row["episode"] = episode(pr, comments, observation, row, policy_revision, work,
+                             policy_identity)
+    return row
+
+
 def _applicable_escalation(comments, pr, rows, owners, work, base_contains=None):
     """Newest trusted chain escalation, and whether it still covers this state.
 
@@ -863,7 +935,8 @@ def episode(pr, comments, observation, classification, policy_revision="", work=
     blocker = digest({"class": classification.get("class"),
                       "reason": classification.get("reason"),
                       "blocker": classification.get("blocker"),
-                      "conflict_identity": classification.get("conflict_identity")})
+                      "conflict_identity": classification.get("conflict_identity"),
+                      "continuation": classification.get("continuation")})
     anchor = owner_anchor(comments, pr)
     owners = [row for row in owner_inputs(comments or [], pr, observation)
               if row["id"] > anchor]
