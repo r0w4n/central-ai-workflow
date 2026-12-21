@@ -1669,6 +1669,7 @@ jobs:
   validate:
     outputs:
       scope_blocked: ${{ steps.scope.outputs.scope_blocked }}
+      scope_detail: ${{ steps.scope.outputs.scope_detail }}
     name: D. Validate implementation artifact
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1776,9 +1777,13 @@ jobs:
         run: |
           set -euo pipefail
           rc=0
-          python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" || rc=$?
+          detail="$(python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" 2>&1)" || rc=$?
+          printf '%s\n' "${detail}"
           if [ "$rc" -eq 3 ]; then
             echo "scope_blocked=true" >>"${GITHUB_OUTPUT}"
+            # One bounded line so the durable escalation names the offending
+            # paths instead of pointing at a log the owner cannot see.
+            printf 'scope_detail=%s\n' "$(printf '%s' "${detail}" | tr '\n' ' ' | cut -c1-800)" >>"${GITHUB_OUTPUT}"
           fi
           exit "$rc"
       - name: Inspect protected proposal
@@ -1852,6 +1857,7 @@ jobs:
     name: E. Publish initial PR or revision
     outputs:
       scope_blocked: ${{ steps.scope.outputs.scope_blocked }}
+      scope_detail: ${{ steps.scope.outputs.scope_detail }}
       target_conflict: ${{ steps.publish_result.outputs.target_conflict }}
       published_head: ${{ steps.publish_result.outputs.published_head }}
       publication_verified: ${{ steps.publish_result.outputs.publication_verified }}
@@ -1978,9 +1984,11 @@ jobs:
         run: |
           set -euo pipefail
           rc=0
-          python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" || rc=$?
+          detail="$(python3 automation/scripts/opencode-ai-task/remediation-scope.py "${SCOPE_WORK}" 2>&1)" || rc=$?
+          printf '%s\n' "${detail}"
           if [ "$rc" -eq 3 ]; then
             echo "scope_blocked=true" >>"${GITHUB_OUTPUT}"
+            printf 'scope_detail=%s\n' "$(printf '%s' "${detail}" | tr '\n' ' ' | cut -c1-800)" >>"${GITHUB_OUTPUT}"
           fi
           exit "$rc"
       - name: Record agent-reported out-of-scope findings
@@ -2384,9 +2392,10 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCOPE_DETAIL: ${{ needs.validate.outputs.scope_detail || needs.publish.outputs.scope_detail }}
         run: |
           STATUS=escalated MAX_ATTEMPTS="${REMEDIATION_MAX_ATTEMPTS}" HEAD_SHA="${BASE_SHA}" \
-            REASON="Trusted scope validation rejected the candidate; no patch was published. Inspect the scope gate log and file separate follow-up work if needed." \
+            REASON="Trusted scope validation rejected the candidate: ${SCOPE_DETAIL:-no detail available}. Inspect the scope gate log and file separate follow-up work if needed." \
             bash automation/scripts/opencode-ai-task/remediation-status.sh
       - name: Record failed remediation and dispatch a bounded retry
         if: needs.authorise.outputs.task_mode == 'remediation' && needs.implement.outputs.diagnosis_only != 'true' && needs.publish.outputs.isolated_checkpoint_head == '' && needs.publish.outputs.published_head == '' && needs.validate.outputs.scope_blocked != 'true' && needs.publish.outputs.scope_blocked != 'true'

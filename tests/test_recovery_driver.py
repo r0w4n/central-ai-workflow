@@ -133,12 +133,13 @@ def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
 
 
 def remediation(number=42, head=HEAD, attempt=1, maximum=3, status="escalated",
-                kind=None, identity=None, run=50174652867, cid=500):
+                kind=None, identity=None, run=50174652867, cid=500, reason=""):
     marker = (f"<!-- central-ai-remediation pr={number} episode={head} "
               f"attempt={attempt} max={maximum} status={status} run={run} head={head}")
     if kind:
         marker += f" kind={kind} identity={identity or '0' * 64}"
-    return comment(marker + " -->", cid, number=number)
+    return comment(marker + " -->" + (f"\n{reason}" if reason else ""),
+                   cid, number=number)
 
 
 def paused(number=42, head=HEAD, cid=501):
@@ -215,6 +216,54 @@ class Classification(unittest.TestCase):
         self.assertTrue(row["dispatchable"])
         self.assertEqual(row["reason"], "ci-remediation-budget-remaining")
         self.assertEqual(row["transition"], "ci")
+
+    def test_466_exhausted_scope_rejection_names_the_static_reason(self):
+        pull, rows, seen = rudiment_466(remediation_attempt=3)
+        # The production scope gate writes this static reason and does not put
+        # the offending paths in the durable status; they stay in the job log.
+        rows[0] = remediation(
+            number=466, head=R466_HEAD, attempt=3, maximum=3,
+            status="escalated", cid=500,
+            reason="#### Diagnosis\n\n"
+                   "Trusted scope validation rejected the candidate; no patch was "
+                   "published. Inspect the scope gate log and file separate "
+                   "follow-up work if needed.")
+        row = driver.classify(pull, rows, seen, NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertIn("Trusted scope validation rejected the candidate", row["detail"])
+        self.assertIn("Trusted scope validation rejected the candidate",
+                      row["owner_decision"])
+
+    def test_mechanism_rejection_ignores_check_names_and_agent_findings(self):
+        row = {"body": "<!-- marker -->\n"
+                       "#### Failing checks\n\n"
+                       "- Merge blocked by branch protection\n\n"
+                       "#### Diagnosis\n\n"
+                       "Trusted scope validation rejected the candidate; no patch "
+                       "was published.\n\n"
+                       "#### Agent findings (no patch published)\n\n"
+                       "The candidate was rejected for src/unrelated.py, which "
+                       "violates the claimed scope.\n"}
+        self.assertEqual(driver.mechanism_rejection(row),
+                         "Trusted scope validation rejected the candidate; no patch "
+                         "was published.")
+
+    def test_mechanism_rejection_preserves_named_paths_beyond_the_old_cap(self):
+        paths = [f"tests/e2e/adaptive-handoff-dense-{n:02d}.spec.ts"
+                 for n in range(8)]
+        line = ("Trusted scope validation rejected the candidate; no patch was "
+                "published. Remediation would exceed issue/PR path scope: ["
+                + ", ".join(paths) + "]")
+        row = {"body": "<!-- marker -->\n"
+                       "#### Diagnosis\n\n"
+                       + line + "\n\n"
+                       "#### Agent findings (no patch published)\n\n"
+                       "Ignore: Trusted scope validation rejected by the agent.\n"}
+        rejection = driver.mechanism_rejection(row)
+        self.assertGreater(len(line), 300)
+        self.assertEqual(rejection, line)
+        for path in paths:
+            self.assertIn(path, rejection)
 
     def test_352_recorded_clarification_creates_a_fresh_conflict_episode(self):
         blocked = self.classify(rudiment_352(clarification=False))

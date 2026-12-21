@@ -191,6 +191,26 @@ class Recovery(unittest.TestCase):
         handoff = comment(f"<!-- central-ai-chain-handoff run=12 attempt=1 round=1 head={HEAD} base={BASE} -->", id=84)
         self.assertEqual(policy.terminal_evidence(rows + [handoff], PR, new), "revision-handoff")
 
+    def test_retryable_rejection_does_not_absorb_its_own_review_claim(self):
+        # The claim that produced a rejected handoff is not a verdict on the
+        # current candidate: terminal evidence must let the PR be re-driven.
+        req = request()
+        blocked = comment(f"<!-- central-ai-advisory-review comment={req['id']} -->\n"
+                          f"### Independent AI review: changes_required\n"
+                          f"Reviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                          f"```text\nCoverage: 1 file\n```", id=70)
+        handoff = comment(f"<!-- central-ai-chain-handoff run=12 attempt=1 round=1 "
+                          f"head={HEAD} base={BASE} -->", id=84)
+        failed = comment(f"<!-- central-ai-revision comment=84 status=failed run=500 -->\n"
+                         f"### Central AI revision failed\n\n"
+                         f"review handoff rejected: handoff_comment_identity "
+                         f"expected={{\"a\": \"b\"}} actual={{\"a\": \"c\"}}", id=90)
+        self.assertEqual(policy.terminal_evidence([req, blocked, handoff, failed], PR), "")
+        # A newer claim is fresh evidence and must still count.
+        newer = {**blocked, "id": 95}
+        self.assertEqual(
+            policy.terminal_evidence([req, blocked, handoff, failed, newer], PR), "verdict")
+
     def test_replayed_reservation(self):
         start = comment("<!-- central-ai-chain-recovery-start reservation=5 run=11 -->")
         self.assertTrue(policy.reservation_consumed([start], PR, "5"))

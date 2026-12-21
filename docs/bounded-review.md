@@ -299,6 +299,58 @@ does not authorise delivery and is not assumed to be a policy mismatch.
 An unfinished coding handoff, owner clarification and existing safety holds
 retain their authority.
 
+A revision that failed at a named handoff validation sub-check (provenance,
+reservation, base containment, ...) never produced a patch. Its handoff is
+retryable feedback rather than an abandoned coding chain: the recovery driver
+dispatches a fresh bounded independent review instead of escalating on the first
+rejection. Every superseded rejected handoff stays retryable, not only the
+newest one, so a second rejection cannot silently absorb the PR. The failed
+revision status names the sub-check and remains in the PR
+conversation the next review reads. Recovery preserves the full structured
+diagnostic (sub-check plus expected and actual values) in the retry and
+escalation text whenever the trusted status carries it, and maps the static
+scope-rejection line to the named `scope_validation` sub-check. Recovery keeps
+the whole trusted rejection line, including any offending paths and
+expected/actual values, rather than truncating it to a short static prefix.
+The next handoff's first actionable correction also carries that exact named
+rejection (bounded and clearly delimited), so the revision agent receives the
+diagnostic directly instead of having to rediscover the failed status in the
+conversation; the trusted handoff validator still accepts the payload.
+
+The remediation scope gate's bounded rejection (the offending paths; it does
+not emit expected/actual scope values - that remainder is tracked by #596) is
+now durable in the `central-ai-remediation` status Diagnosis section, and
+recovery reads that record too, not only `central-ai-revision` statuses. The offending paths
+therefore survive into the retry/escalation text and into the next revision
+handoff's first actionable correction. Both status comments are reused and
+updated in place, so supersession is ordered by the status's latest update
+time, not by its immutable creation id: a rejection written after a
+later-created handoff or review claim is still current feedback. What remains is that the workflow still
+escalates an out-of-scope remediation instead of driving a narrower candidate
+from that feedback inside the same bounded episode; that automatic retry needs
+further changes in `.github/workflows/opencode-ai-task.yml` and
+`scripts/opencode-ai-task/` and is not completed here. Criterion
+`AC-1233d38a0cda` is therefore not
+complete, the remainder is the explicit #596 re-admission, and #575 must stay
+open until #596 is verified. The pull request body records `Part of #575` and
+names #596 for the remainder, so merging this pull request cannot silently
+close the re-admission. The durable recovery reservation budget
+bounds the retries; once it is exhausted the one escalation names the final
+rejection. A revision failure without a named rejection keeps the existing
+ambiguous-handoff escalation.
+
+For an exhausted remediation, the escalation republishes only a known static
+rejection line from the trusted status Diagnosis section (for example the scope
+gate's rejection). Failing-check names and agent-authored findings are never
+treated as policy evidence. The scope gate's offending paths are part of that
+trusted Diagnosis line, so they are preserved rather than truncated.
+
+The Rudiment PR #517 investigation resolves to the same remediation scope gate,
+not the handoff provenance gate: its durable status comment (issue comment
+7887580595) records "Trusted scope validation rejected the candidate; no patch
+was published." It therefore shares the missing offending-path feedback, while
+the #570 revision failure was a separate handoff validation failure.
+
 A narrower compatibility fingerprint is deliberately deferred: proving all
 review-policy inputs and their transitive trusted dependencies are equivalent
 is necessary before accepting evidence from different workflow revisions.

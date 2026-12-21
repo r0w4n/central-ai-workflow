@@ -143,6 +143,50 @@ def clean(text, limit=200):
     return re.sub(r"[^A-Za-z0-9 _.,:;()\[\]/-]", "", text or "")[:limit].strip()
 
 
+def bounded_line(text, limit=1000):
+    """One bounded trusted line, keeping path punctuation and quotes intact.
+
+    A scope rejection names offending repository paths (and may name expected
+    and actual scope values). clean()'s static-text filter and short cap would
+    drop or truncate them, so the already-trusted Diagnosis line is preserved
+    as written, with only control characters removed (#575).
+    """
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
+
+
+# Rejection reasons written by the trusted workflow, never by an agent. The
+# status body also carries model-authored findings and failing-check names, so
+# only these exact static lines may become owner-facing policy evidence.
+STATIC_REJECTION_PREFIXES = (
+    "Trusted scope validation rejected",
+)
+
+
+def mechanism_rejection(row):
+    """The static rejection line from a trusted mechanism status, if any.
+
+    The status body mixes trusted policy text with agent findings and check
+    names. Only a known static rejection line inside the first Diagnosis
+    section is returned; model prose and failing-check names are never
+    republished as trusted evidence, and a later heading cannot re-open the
+    section.
+    """
+    body = (row or {}).get("body") or ""
+    in_diagnosis = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if in_diagnosis:
+                break
+            in_diagnosis = stripped.lstrip("#").strip().lower().startswith("diagnosis")
+            continue
+        if not in_diagnosis:
+            continue
+        if stripped.startswith(STATIC_REJECTION_PREFIXES):
+            return bounded_line(stripped)
+    return ""
+
+
 def digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -523,14 +567,18 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
             status = conflict_remediation[1][5]
         exhausted = status == "escalated" and bool(maximum) and attempt >= maximum
         if exhausted and owner_after == "none":
+            rejection = mechanism_rejection(conflict_remediation[2]) \
+                if conflict_remediation else ""
             return _escalate(
                 pr, comments, observation, policy_revision,
                 "conflict-exhausted",
                 f"Conflict remediation exhausted {attempt} of {maximum} bounded attempts "
-                f"for conflict identity {identity[:12]}.",
+                f"for conflict identity {identity[:12]}."
+                + (f" Final rejection: {rejection}" if rejection else ""),
                 "Decide how to resolve the remaining conflict with base "
                 f"{base[:12]}: accept a manual resolution, narrow the change, or "
-                "approve a different strategy.",
+                "approve a different strategy."
+                + (f" The rejected candidate named: {rejection}" if rejection else ""),
                 evidence=[conflict_remediation[2].get("html_url")]
                         if conflict_remediation else [])
         reason = ("conflict-owner-input" if exhausted and owner_after != "none"
@@ -565,12 +613,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                                         ci_remediation[1][5])
         if status == "escalated" and maximum and attempt >= maximum \
                 and owner_after == "none":
+            rejection = mechanism_rejection(ci_remediation[2]) if ci_remediation else ""
             return _escalate(
                 pr, comments, observation, policy_revision,
                 "ci-remediation-exhausted",
-                f"CI remediation exhausted {attempt} of {maximum} bounded attempts on this head.",
+                f"CI remediation exhausted {attempt} of {maximum} bounded attempts on this head."
+                + (f" Final rejection: {rejection}" if rejection else ""),
                 "Decompose the failing CI scope, approve a narrower change, or correct "
-                "the consumer test/policy that cannot be satisfied in this pull request.",
+                "the consumer test/policy that cannot be satisfied in this pull request."
+                + (f" The rejected candidate named: {rejection}" if rejection else ""),
                 evidence=[row["url"] for row in checks["failed"]]
                          + ([ci_remediation[2].get("html_url")] if ci_remediation else []))
         reason = ("ci-remediation-budget-remaining" if status == "escalated"
