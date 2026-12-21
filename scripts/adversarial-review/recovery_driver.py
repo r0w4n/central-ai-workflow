@@ -135,7 +135,56 @@ ACTIVE_RUN = liveness.ACTIVE_RUN
 # stable and needs independent review, not another wait.
 REVISION_ACTIVE = frozenset(("accepted",))
 # Owner commands are material input, but they are requests, not clarifications.
-OWNER_COMMAND = re.compile(r"^/ai(?:\s+[a-z][a-z-]*)?(?:\s|$)")
+# A leading "/ai" is a command token: whatever follows it must be an exact
+# recognised command. Case and format variants are malformed commands, never
+# clarification answers, so they fail closed instead of authorising a run.
+OWNER_COMMAND = re.compile(r"^/ai(?=\s|$)", re.IGNORECASE)
+REVIEW_COMMAND = re.compile(r"^/ai review(?:\s|$)")
+REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
+
+# Ordinary-language change requests in an owner answer. The authoritative
+# authorisation classifier (scripts/opencode-ai-task/feedback-classify.sh)
+# decides whether a comment starts a revision run; this narrower mirror only
+# decides whether an answer to an assessment's clarification asks for code to
+# change. It is deliberately conservative: an ambiguous answer is reassessed by
+# independent review (which can still route a real gap to revision) instead of
+# churning the head.
+CHANGE_VERB = re.compile(
+    r"\b(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
+    r"rebase|merge|refactor|revert|improve|revise|rework|implement|support|"
+    r"prevent|restore)\b")
+POLITE = re.compile(r"\b(?:please|can you|could you|would you|will you|kindly)\b")
+IMPERATIVE = re.compile(
+    r"^(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
+    r"rebase|merge|refactor|revert|improve|revise|rework|implement|support|"
+    r"prevent|restore)\b")
+
+
+def requests_change(body):
+    """True when an owner answer plainly asks for a concrete code change."""
+    text = (body or "").strip().lower()
+    return bool(IMPERATIVE.match(text)) or bool(
+        CHANGE_VERB.search(text) and POLITE.search(text))
+
+
+def owner_command(body):
+    """Exact command identity: "review", "revise" or "malformed".
+
+    Returns None when the comment is not a command at all. Only the exact
+    lowercase commands the authoritative classifier recognises are valid; a
+    bare "/ai revise" (no feedback), an unknown command and any case or format
+    variant are malformed and must not clear a clarification or spend a
+    revision episode.
+    """
+    text = (body or "").strip()
+    if not OWNER_COMMAND.match(text):
+        return None
+    if REVIEW_COMMAND.match(text):
+        return "review"
+    match = REVISE_COMMAND.match(text)
+    if match and (match[1] or "").strip():
+        return "revise"
+    return "malformed"
 
 
 def clean(text, limit=200):
@@ -232,18 +281,16 @@ def owner_inputs(comments, p, observation):
         user = c.get("user") or {}
         body = (c.get("body") or "").strip()
         if owner and (user.get("login") or "").lower() == owner and user.get("type") == "User":
-            command = ""
-            if OWNER_COMMAND.match(body):
-                # Keep the command token so one disposition can tell an
-                # explicit review request from an explicit revision request.
-                tokens = body.split()
-                command = tokens[1].lower() if len(tokens) > 1 else ""
+            command = owner_command(body)
             rows.append({"id": c["id"],
-                         "kind": "command" if OWNER_COMMAND.match(body) else "clarification",
-                         "command": command,
+                         "kind": "clarification" if command is None else "command",
+                         "command": command or "",
+                         "requests_change": bool(command is None
+                                                 and requests_change(body)),
                          "at": c.get("updated_at") or c.get("created_at") or ""})
         elif trusted(c, p) and CLARIFICATION.fullmatch(first(c)):
             rows.append({"id": c["id"], "kind": "clarification", "command": "",
+                         "requests_change": False,
                          "at": c.get("updated_at") or c.get("created_at") or ""})
     return sorted(rows, key=lambda row: row["id"])
 
@@ -750,7 +797,8 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
             # already require one, reassess the exact current snapshot instead
             # of churning the head. A reassessment that finds a real gap routes
             # back through the ordinary revision mechanism.
-            if command != "revise" and not blocking and not findings:
+            if command != "revise" and not blocking and not findings \
+                    and not (owner_after_row or {}).get("requests_change"):
                 return _base(
                     pr, observation, "review",
                     "review-clarification-reassessment", dispatchable=True,

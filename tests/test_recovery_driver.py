@@ -452,6 +452,52 @@ class Classification(unittest.TestCase):
         self.assertEqual(held["class"], "held")
         self.assertFalse(held["dispatchable"])
 
+    def test_554_malformed_commands_fail_closed_and_prose_changes_revise(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        # A bare, padded, unknown or case/format variant of a command never
+        # clears the outstanding clarification and never spends a revision.
+        for body in ("/ai revise", "/ai revise   ", "/AI review",
+                     "/ai review/please", "/ai"):
+            with self.subTest(body=body):
+                row = driver.classify(pr(), rows + [owner_comment(body, 950)],
+                                      observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(row["class"], "escalated")
+                self.assertFalse(row["dispatchable"])
+        # A plain-language request for a concrete change invokes the bounded
+        # revision instead of a review-only reassessment.
+        for body in ("Please fix the flaky retry test.",
+                     "Fix the flaky retry test.",
+                     "Could you also handle the null case?"):
+            with self.subTest(body=body):
+                row = driver.classify(pr(), rows + [owner_comment(body, 950)],
+                                      observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(row["class"], "revision")
+                self.assertTrue(row["dispatchable"])
+                self.assertEqual(row["reason"], "revision-clarification")
+        # A question without a change request stays a reassessment.
+        row = driver.classify(
+            pr(), rows + [owner_comment("Could you explain why this retriggers?", 950)],
+            observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+
+    def test_owner_hold_wins_before_during_and_after_feedback(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        worker = comment("<!-- central-ai-revision comment=7 status=accepted run=11 -->", 960)
+        for extra in ([], [owner_comment("/ai review", 950)],
+                      [owner_comment("Please fix the regression.", 950)],
+                      [owner_comment("/ai revise fix it", 950)],
+                      [worker, owner_comment("/ai review", 951)]):
+            with self.subTest(inputs=len(extra)):
+                held = driver.classify(pr(labels=("ai-no-merge",)), rows + extra,
+                                       observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(held["class"], "held")
+                self.assertFalse(held["dispatchable"])
+
     def test_ambiguous_state_escalates_and_never_dispatches(self):
         pull = pr(checks_unavailable=True)
         row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)

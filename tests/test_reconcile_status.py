@@ -68,6 +68,38 @@ class StatusReconciliation(unittest.TestCase):
             write.assert_not_called()
 
 
+    def test_owner_pr_review_moves_the_requirements_digest(self):
+        # #533: an owner APPROVED review is part of the review context, so it
+        # must also move the requirements digest; otherwise a pinned review goes
+        # stale without changing the recovery scope.
+        pull = {"number": 42, "head": {"ref": "ai/issue-3"}}
+        issue = {"title": "Deliver the feature", "body": "Acceptance criteria"}
+        endpoint = "https://api.github.com/repos/example/repo"
+        reviews = [[]]
+        rows = {
+            f"{endpoint}/pulls/42/reviews?per_page=100": reviews,
+            f"{endpoint}/issues/3/comments?per_page=100": [[]],
+        }
+
+        def digest():
+            with patch.object(reconcile.review, "pages",
+                              side_effect=lambda url: rows.get(url, [[]])):
+                return reconcile.requirements_digest(issue, [], endpoint, pull, {})
+
+        baseline = digest()
+        reviews[:] = [[{"user": {"login": "r0w4n", "type": "User"},
+                        "state": "APPROVED", "body": ""}]]
+        approved = digest()
+        self.assertNotEqual(baseline, approved)
+        self.assertEqual(approved, digest())
+        reviews[:] = [[{"user": {"login": "r0w4n", "type": "User"},
+                        "state": "CHANGES_REQUESTED", "body": "Please narrow scope"}]]
+        self.assertNotEqual(approved, digest())
+        # Bot reviews are automation, not owner requirements.
+        reviews[:] = [[{"user": {"login": "github-actions[bot]", "type": "Bot"},
+                        "state": "COMMENTED", "body": "status"}]]
+        self.assertEqual(baseline, digest())
+
     def test_verification_obligation_is_recorded_once(self):
         head, base = "a" * 40, "b" * 40
         pull = {"number": 42, "head": {"sha": head},
