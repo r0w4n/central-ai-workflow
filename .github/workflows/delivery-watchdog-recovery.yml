@@ -47,7 +47,10 @@ on:
 permissions:
   contents: read
   issues: write
-  pull-requests: read
+  # Durable episode and outcome records are comments on pull requests, which
+  # GitHub governs by the Pull requests scope. A callee can only narrow the
+  # caller's grant, so this file must not cap it below write.
+  pull-requests: write
   checks: read
   actions: write
 concurrency:
