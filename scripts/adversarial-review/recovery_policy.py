@@ -147,6 +147,25 @@ def actionable_contract(obj, expected_paths=(), mode=None):
             "coverage_complete": coverage == set(expected_paths)}
 
 
+def assessment_contract(assessment, mode=None):
+    """The actionable contract of one parsed assessment record, in one place.
+
+    Review publication, the recovery driver and the recovery decision all
+    derive the contract from the same durable assessment snapshot through this
+    function, so none of them can form a different opinion about it (#574).
+    """
+    if not assessment:
+        return None
+    changed = assessment.get("changed_files") or {}
+    expected = set(changed) if changed else set(assessment.get("coverage") or [])
+    return actionable_contract(
+        {"findings": assessment.get("findings") or [],
+         "requirements": assessment.get("criteria") or [],
+         "coverage": assessment.get("coverage") or [],
+         "verdict": assessment.get("verdict")},
+        expected, mode)
+
+
 def contract_identity(contract):
     """Stable identity of one actionable contract, independent of its budget.
 
@@ -931,6 +950,38 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
+def _issue_url(p):
+    repo = ((p.get("base") or {}).get("repo") or {}).get("full_name") or ""
+    return f"https://api.github.com/repos/{repo}/issues/{p['number']}"
+
+
+def _review_mode(p):
+    repo = ((p.get("base") or {}).get("repo") or {}).get("full_name") or ""
+    return assessments.review_policy({"GITHUB_REPOSITORY": repo})
+
+
+def live_continuation(p, comments):
+    """The shared continuation action for the exact current snapshot, if any.
+
+    This is the same bounded decision the review chain and the recovery driver
+    use. It is derived only from the durable assessment record for this exact
+    head/base and the durable continuation generation, so an exhausted review
+    budget cannot be published as an absorbing owner gate while the same
+    snapshot is still authorised to continue or narrow (#574).
+    """
+    assessment = assessments.latest(comments, _issue_url(p))
+    if not assessment or assessment.get("head") != (p.get("head") or {}).get("sha") \
+            or assessment.get("base") != (p.get("base") or {}).get("sha"):
+        return None
+    contract = assessment_contract(assessment, _review_mode(p))
+    # Local import: the driver imports this policy module, so the shared
+    # generation ledger cannot be imported at module load without a cycle.
+    import recovery_driver
+    generation = recovery_driver.continuation_generation(comments, p, contract)
+    action = continuation_action(contract, generation)
+    return action if action["action"] in ("continue", "split") else None
+
+
 def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
            base_contains=None, current_identity=None):
     if active_for(runs, p):
@@ -1017,14 +1068,17 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         return "awaiting-verification", 0
     exhausted = ((state["used"] >= state["limit"] or state["total"] >= MAX_SCOPE_ATTEMPTS)
                  if work else state["used"] >= MAX_ATTEMPTS)
-    if (exhausted and work and signature and exhaustion_reason(state) == "signature"
-            and any((m := ESCALATION.fullmatch(first(c))) and m[5] == "signature"
-                    and m[3] == signature for c in rows)):
-        return "escalated", 0
     if exhausted:
-        # This is the review-attempt bound, not an absorbing owner gate: the
-        # escalation reconcile publishes is re-classified by the recovery
-        # driver, which continues or narrows a live actionable contract under
-        # the shared continuation budget (#574).
+        # The review-attempt bound is not an absorbing owner gate while the one
+        # shared continuation authority still authorises a re-drive or a
+        # narrowed re-admission for this exact snapshot. Consulting it here keeps
+        # this decision, the review chain and the recovery driver in agreement
+        # instead of publishing an escalation one of them would call dispatchable.
+        if live_continuation(p, comments) is not None:
+            return "continued", state["used"]
+        if (work and signature and exhaustion_reason(state) == "signature"
+                and any((m := ESCALATION.fullmatch(first(c))) and m[5] == "signature"
+                        and m[3] == signature for c in rows)):
+            return "escalated", 0
         return "exhausted", state["used"]
     return "dispatch", state["used"] + 1

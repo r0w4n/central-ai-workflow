@@ -303,6 +303,74 @@ class Classification(unittest.TestCase):
             rows = rows + [comment(driver.episode_body(
                 row, ["initial"], outcome="failed", attempt=1), 1000 + spent)]
 
+    def test_decide_consults_shared_continuation_instead_of_absorbing(self):
+        # #574: the recovery decision must not publish an absorbing escalation
+        # while the one shared authority still authorises a re-drive or split.
+        pull = pr()
+        work = policy.work_identity("d" * 40, "e" * 64, POLICY)
+        failed = comment("<!-- central-ai-advisory-review comment=70 -->\n"
+                         "### Independent AI review: incomplete\n\nReview validation failed at "
+                         "review result schema: Invalid review schema.", 70)
+        rows = [failed,
+                assessment(claim=70, cid=901,
+                           statuses=(("unmet", "Correct criterion"),)),
+                comment(f"<!-- central-ai-chain-recovery run=10 attempt=1 "
+                        f"head={HEAD} base={BASE} signature={work['signature']} "
+                        f"scope={work['scope']} -->", 10, minutes_ago=30),
+                comment(f"<!-- central-ai-chain-recovery run=10 attempt=2 "
+                        f"head={HEAD} base={BASE} signature={work['signature']} "
+                        f"scope={work['scope']} -->", 11, minutes_ago=30)]
+        state = policy.budget(rows, pull, work)
+        terminal = comment(policy.escalation(
+            HEAD, BASE, work, state, "signature").split("\n", 1)[0], 950)
+        # The review budget is spent, but the exact-head assessment still
+        # carries an actionable contract: the shared authority continues
+        # instead of absorbing the PR, with or without a prior escalation row.
+        self.assertEqual(policy.decide(pull, rows, [], NOW, work=work), ("continued", 2))
+        self.assertEqual(policy.decide(pull, rows + [terminal], [], NOW, work=work),
+                         ("continued", 2))
+        # The same snapshot through the driver still yields a revision.
+        latest = assessments.latest(rows + [terminal], driver.issue_url(pull))
+        contract = policy.assessment_contract(latest, assessments.CONSUMER_POLICY)
+        row = driver._continuation(pull, rows + [terminal], observation(), 950, latest,
+                                   assessments.CONSUMER_POLICY, POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        # Publish's chain decision, the recovery decision and the driver all
+        # agree on the same snapshot for every generation: continue while the
+        # bound allows it, then the explicit owner decision.
+        identity = policy.contract_identity(contract)
+        obj = {"findings": latest["findings"], "requirements": latest["criteria"],
+               "verdict": latest["verdict"], "coverage": latest["coverage"]}
+        expected = set(latest.get("changed_files") or latest.get("coverage") or ())
+        spent = list(rows + [terminal])
+        for generation in range(1, 7):
+            current = driver.continuation_generation(spent, pull, contract)
+            chain, _ = watchdog.review.chain_decision(
+                obj, expected, 3, assessments.CONSUMER_POLICY, current, contract)
+            if current < policy.MAX_CONTINUATIONS * 2:
+                self.assertEqual(chain, "revise", f"generation {current}")
+                self.assertEqual(policy.decide(pull, spent, [], NOW, work=work),
+                                 ("continued", 2), f"generation {current}")
+            spent.append(comment(
+                f"<!-- central-ai-recovery-episode pr=42 key={'0' * 64} "
+                f"class=revision outcome=failed policy=none head={HEAD} base={BASE} "
+                f"blocker={'1' * 64} owner={'2' * 16} clarification={'3' * 16} "
+                f"claim={'4' * 16} work={'5' * 16} repo={REPO} contract={identity} "
+                f"continuation={generation} attempt=1 -->", 1000 + generation))
+        self.assertEqual(policy.continuation_action(contract, 6)["action"], "owner")
+        self.assertEqual(policy.decide(pull, spent, [], NOW, work=work), ("escalated", 0))
+        owner = driver._continuation(pull, spent, observation(), 950, latest,
+                                     assessments.CONSUMER_POLICY, POLICY)
+        self.assertEqual(owner["class"], "escalated")
+        self.assertFalse(owner["dispatchable"])
+        # A genuine product gate has no code continuation: it stays explicit.
+        owner_rows = rows[:2] + [assessment(
+            claim=70, cid=902,
+            statuses=(("owner_clarification_required", "Decide the scope"),))] + rows[2:]
+        self.assertEqual(policy.decide(pull, owner_rows + [terminal], [], NOW, work=work),
+                         ("escalated", 0))
+
     def test_scope_rejected_remediation_readmits_before_owner_gate(self):
         rows = [remediation(number=42, head=HEAD, attempt=3, maximum=3,
                             status="escalated", kind="ci", identity="9" * 64, cid=500),

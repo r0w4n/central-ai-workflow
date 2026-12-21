@@ -28,7 +28,7 @@ from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
                              evidence_pending, failure, first, fresh_evidence,
                              pending_handover, remediation_active,
                              review_claim_active, trusted, arm_policy_escalation,
-                             actionable_contract, continuation_action,
+                             assessment_contract, continuation_action,
                              contract_identity, MAX_CONTINUATIONS)
 
 # Exactly one of these describes an open AI pull request.
@@ -836,12 +836,7 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
         return None
     changed = assessment.get("changed_files") or {}
     expected = set(changed) if changed else set(assessment.get("coverage") or [])
-    contract = actionable_contract(
-        {"findings": assessment.get("findings") or [],
-         "requirements": assessment.get("criteria") or [],
-         "coverage": assessment.get("coverage") or [],
-         "verdict": assessment.get("verdict")},
-        expected, review_mode)
+    contract = assessment_contract(assessment, review_mode)
     generation = continuation_generation(comments, pr, contract, anchor_id)
     action = continuation_action(contract, generation)
     if action["action"] == "owner":

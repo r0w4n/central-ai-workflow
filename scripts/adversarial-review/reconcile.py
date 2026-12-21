@@ -312,6 +312,15 @@ def scan(wait_for_checks=False, cache=None):
                 print(f"PR #{n}: {action}")
                 pending = True
                 continue
+            if action == "continued":
+                # The shared continuation authority still authorises a re-drive
+                # or a narrowed re-admission for this exact snapshot. Do not
+                # publish an absorbing escalation; the recovery pass dispatches
+                # the bounded revision from the same decision.
+                continuation = policy.live_continuation(p, comments)
+                print(f"PR #{n}: continued ({continuation['action']} "
+                      f"generation {continuation['generation']})")
+                continue
             if action in ("abandoned-handoff", "exhausted"):
                 print(f"PR #{n}: {action}")
                 state = policy.budget(comments, p, work, review.base_contains)

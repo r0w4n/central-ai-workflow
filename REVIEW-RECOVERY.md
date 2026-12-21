@@ -142,7 +142,10 @@ obligation: losing a separate registration event cannot erase that work.
   owns one shared decision: it re-drives the contract for a bounded number of
   generations, then deterministically narrows (splits) it to its
   highest-priority work for re-admission, and only then hands an explicit
-  decision to the owner. `review.py` and `recovery_driver.py` consume the same
+  decision to the owner. `recovery_policy.decide()` consults the same decision
+  before it reports an exhausted review budget, so reconciliation never
+  publishes an absorbing escalation that another authority would call
+  dispatchable. `review.py` and `recovery_driver.py` consume the same
   contract, so one path cannot call a snapshot dispatchable while the other
   absorbs it. A genuine product decision (owner clarification, manual
   acceptance, ambiguity) has no code contract and stays an explicit owner gate.
