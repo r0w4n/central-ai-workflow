@@ -60,12 +60,14 @@ class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
                  dispatch_error=False, always_more=False, runs=None,
                  pulls_state="open", task_runs=(), run_total=None,
-                 linked_unreadable=()):
+                 linked_unreadable=(), issue_overrides=None, missing_issues=()):
         self.issues = issues
         self.runs = runs or {}
         self.task_runs = list(task_runs)
         self.run_total = len(self.task_runs) if run_total is None else run_total
         self.linked_unreadable = set(linked_unreadable)
+        self.issue_overrides = dict(issue_overrides or {})
+        self.missing_issues = set(missing_issues)
         self.pulls_state = pulls_state
         self.branches = list(branches)
         self.prs = list(prs)
@@ -116,16 +118,23 @@ class FakeRunner:
             return json.dumps(self.runs.get(number, {}))
         if args[0] == "api" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/[0-9]+", args[1]):
             number = int(args[1].rsplit("/", 1)[1])
-            if number in self.linked_unreadable:
+            if number in self.linked_unreadable or number in self.missing_issues:
                 raise RuntimeError(
                     f"gh api failed after 4 attempts: Not Found (HTTP 404)")
-            source = next(entry for entry in self.issues if entry["number"] == number)
+            override = self.issue_overrides.get(number, {})
+            source = next((entry for entry in self.issues
+                           if entry["number"] == number), {
+                "number": number, "title": f"[P2] Issue {number}", "body": "",
+                "labels": {"nodes": []}, "author": {"login": "r0w4n"}})
             names = [label["name"] for label in source["labels"]["nodes"]]
             if self.label_applied and "ai-task" not in names:
                 names.append("ai-task")
-            return json.dumps({"number": number, "title": source["title"],
-                               "body": source["body"], "state": "open",
-                               "labels": [{"name": name} for name in names]})
+            document = {"number": number, "title": source["title"],
+                        "body": source["body"], "state": "open",
+                        "labels": [{"name": name} for name in names],
+                        "user": {"login": source["author"]["login"]}}
+            document.update(override)
+            return json.dumps(document)
         raise AssertionError(f"unexpected call {args}")
 
 
@@ -215,6 +224,97 @@ class Scheduler(unittest.TestCase):
         self.assertFalse(any(
             args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
             for args, _ in second.calls))
+
+    def test_open_title_dependency_holds_and_backfills_the_next_slot(self):
+        runner = FakeRunner([
+            node(1, "[P0][#2] blocked head", labels=()),
+            node(2, "[P2] dependency", labels=()),
+            node(3, "[P1] next eligible", labels=())])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [3])
+        entry = {item["number"]: item for item in decision["items"]}[1]
+        self.assertEqual(entry["state"], "blocked")
+        self.assertIn("#2 is open", entry["reason"])
+        writes = [args for args, _ in runner.calls
+                  if args[:3] == ["api", "--method", "POST"]]
+        self.assertFalse(any("/issues/1/" in args[3] for args in writes))
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("issue_number=3", dispatches[0])
+
+    def test_completed_dependency_unblocks_on_the_next_sweep(self):
+        dependent = node(1, "[P1][#2] dependent", labels=())
+        held = FakeRunner([dependent], issue_overrides={
+            2: {"state": "open", "state_reason": None}})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=held)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["items"][0]["state"], "blocked")
+
+        completed = FakeRunner([dependent], issue_overrides={
+            2: {"state": "closed", "state_reason": "completed"}})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=completed)
+        self.assertEqual(decision["selected"], [1])
+
+    def test_not_planned_or_duplicate_dependency_stays_held_visibly(self):
+        dependent = node(1, "[P1][#2] dependent", labels=())
+        for outcome in ("not_planned", "duplicate"):
+            with self.subTest(outcome=outcome):
+                runner = FakeRunner([dependent], issue_overrides={
+                    2: {"state": "closed", "state_reason": outcome}})
+                decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+                self.assertEqual(decision["selected"], [])
+                entry = decision["items"][0]
+                self.assertEqual(entry["state"], "blocked")
+                self.assertIn(f"#2 closed as {outcome}", entry["reason"])
+
+    def test_manual_ai_task_does_not_bypass_the_title_dependency(self):
+        runner = FakeRunner(
+            [node(1, "[P1][#2] manually labelled", labels=("ai-task",))],
+            issue_overrides={2: {"state": "open"}})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertFalse(any(
+            args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
+            for args, _ in runner.calls))
+
+    def test_public_authored_title_marker_has_no_effect(self):
+        runner = FakeRunner([
+            node(1, "[P0][#2] public marker", labels=("ai-task",),
+                 author="stranger"),
+            node(2, "[P2] dependency")])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(decision["items"][0]["priority"], "P2")
+
+    def test_missing_title_dependency_is_reported_not_admitted(self):
+        runner = FakeRunner([node(1, "[P1][#999] missing", labels=())],
+                            missing_issues=(999,))
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        entry = decision["items"][0]
+        self.assertEqual(entry["state"], "blocked")
+        self.assertIn("#999", entry["reason"])
+        self.assertIn("does not exist", entry["reason"])
+
+    def test_two_issue_and_longer_dependency_cycles_admit_no_member(self):
+        cases = {
+            "two": [node(1, "[P1][#2] first", labels=()),
+                    node(2, "[P1][#1] second", labels=())],
+            "longer": [node(1, "[P1][#2] first", labels=()),
+                       node(2, "[P1][#3] second", labels=()),
+                       node(3, "[P1][#1] third", labels=())],
+        }
+        for name, issues in cases.items():
+            with self.subTest(cycle=name):
+                decision = scheduler.run(
+                    REPO, NOW, apply=False, runner=FakeRunner(issues),
+                    max_concurrent_admissions=len(issues))
+                self.assertEqual(decision["selected"], [])
+                for entry in decision["items"]:
+                    self.assertEqual(entry["state"], "blocked")
+                    self.assertIn("cycle", entry["reason"])
 
     def test_failed_admission_does_not_abandon_the_remaining_free_slots(self):
         urgent = node(7, "[P0] urgent")

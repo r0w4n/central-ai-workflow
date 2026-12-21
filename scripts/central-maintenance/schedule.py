@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 PRIORITY_TITLE = re.compile(r"\[P([0-3])\]", re.I)
 PRIORITY_LABEL = re.compile(r"^(?:priority:\s*)?p([0-3])$", re.I)
+DEPENDENCY_NUMBER = re.compile(r"#([1-9][0-9]*)")
 DEFAULT_PRIORITY = 2
 SEVERITY = ("P0", "P1", "P2", "P3")
 # Work-in-progress limit for admitted items. One at a time by default; the
@@ -66,8 +67,122 @@ def labels(issue):
                   for label in issue.get("labels") or [])
 
 
-def priority(issue):
-    match = PRIORITY_TITLE.search(issue.get("title") or "")
+def marker_authorised(issue, owner=None):
+    """Whether title markers may affect this issue.
+
+    Priority and dependency markers in a title are an owner-authoring
+    convention. A public-authored issue gains no priority or dependency
+    behaviour from them, even when the owner later applies ``ai-task``. The
+    caller may supply an explicit ``marker_authorised`` decision; otherwise an
+    issue whose author and owner are both known is compared directly. Legacy
+    documents without author information keep their historical title priority.
+    """
+    explicit = issue.get("marker_authorised")
+    if explicit is not None:
+        return explicit is True
+    author = issue.get("author")
+    if owner is not None and author is not None:
+        return str(author).lower() == str(owner).lower()
+    return True
+
+
+def priority_marker_authorised(issue, owner=None):
+    """Whether a title priority marker may order this issue.
+
+    This is separate from dependency authorisation so trusted evidence-backed
+    work can keep its P0-P1 ordering without gaining owner-only dependency
+    semantics.
+    """
+    explicit = issue.get("priority_marker_authorised")
+    if explicit is not None:
+        return explicit is True
+    return marker_authorised(issue, owner)
+
+
+def dependency_marker(issue):
+    """Parse the optional ``[#<issue>]`` marker after a priority marker.
+
+    Returns ``None`` when the title has no dependency attempt, ``{"number",
+    "marker"}`` for a valid owner-authorable marker, or ``{"marker", "error"}``
+    when the second bracket looks like a dependency but is unusable. Only the
+    bracket immediately after the priority marker is considered, so descriptive
+    brackets later in a title are ordinary text.
+    """
+    title = issue.get("title") or ""
+    priority_match = PRIORITY_TITLE.search(title)
+    if not priority_match:
+        return None
+    rest = title[priority_match.end():]
+    if not rest.startswith("["):
+        separated = re.match(r"\s*\[([^\]]*)\]", rest)
+        if separated and ("#" in separated[1]
+                          or separated[1].lower().startswith("http")):
+            return {"marker": separated[0].strip(),
+                    "error": "dependency marker must immediately follow "
+                             "the priority marker"}
+        return None
+    second = re.match(r"\[([^\]]*)\]", rest)
+    if not second:
+        return ({"marker": rest.strip(),
+                 "error": "dependency marker is not closed"} if "#" in rest else None)
+    content, marker = second[1], second[0]
+    if "#" not in content:
+        # A URL is unambiguously an attempt to name a dependency elsewhere;
+        # other bracket text (for example ``[Bug]``) stays descriptive.
+        if content.lower().startswith("http"):
+            return {"marker": marker,
+                    "error": "cross-repository dependencies are not allowed; "
+                             "name an issue in this repository"}
+        return None
+    tail = rest[second.end():]
+    extra = re.match(r"\s*\[([^\]]*)\]", tail)
+    if extra and "#" in extra[1]:
+        return {"marker": marker + extra[0],
+                "error": "exactly one dependency is allowed"}
+    if "," in content or content.count("#") > 1:
+        return {"marker": marker, "error": "exactly one dependency is allowed"}
+    if "/" in content or content.lower().startswith("http"):
+        return {"marker": marker,
+                "error": "cross-repository dependencies are not allowed; "
+                         "name an issue in this repository"}
+    number = DEPENDENCY_NUMBER.fullmatch(content.strip())
+    if not number:
+        return {"marker": marker, "error": "expected exactly [#<issue>]"}
+    dependency = int(number[1])
+    if issue.get("number") is not None and dependency == issue["number"]:
+        return {"marker": marker,
+                "error": f"issue cannot depend on itself (#{dependency})"}
+    return {"marker": marker, "number": dependency}
+
+
+def dependency_reason(record):
+    """Return the visible hold reason for a resolved dependency record, if any."""
+    if not record:
+        return None
+    marker = record.get("marker") or "dependency marker"
+    if record.get("error"):
+        return f"title dependency {marker} invalid: {record['error']}"
+    cycle = record.get("cycle")
+    if cycle:
+        return ("title dependency cycle "
+                + " -> ".join(f"#{number}" for number in cycle)
+                + "; no member is admitted")
+    number = record.get("number")
+    state = (record.get("state") or "").lower()
+    if state == "open":
+        return f"title dependency #{number} is open"
+    if state == "closed":
+        outcome = (record.get("state_reason") or "unknown").lower()
+        if outcome == "completed":
+            return None
+        return (f"title dependency #{number} closed as {outcome}; "
+                "only a completed dependency unblocks")
+    return f"title dependency #{number} state is unknown"
+
+
+def priority(issue, owner=None):
+    match = (PRIORITY_TITLE.search(issue.get("title") or "")
+             if priority_marker_authorised(issue, owner) else None)
     if match:
         return int(match[1])
     for label in labels(issue):
@@ -77,9 +192,10 @@ def priority(issue):
     return DEFAULT_PRIORITY
 
 
-def has_priority(issue):
+def has_priority(issue, owner=None):
     """True when the issue carries an explicit P0-P3 marker."""
-    return bool(PRIORITY_TITLE.search(issue.get("title") or "") or
+    return bool((PRIORITY_TITLE.search(issue.get("title") or "")
+                 if priority_marker_authorised(issue, owner) else None) or
                 any(PRIORITY_LABEL.match(label) for label in labels(issue)))
 
 
@@ -158,6 +274,10 @@ def validate(issue):
     if "policy_authorised" in issue:
         require(issue["policy_authorised"] in (True, False),
                 f"#{issue['number']}: invalid policy_authorised")
+    for key in ("marker_authorised", "priority_marker_authorised"):
+        if key in issue:
+            require(type(issue[key]) is bool,
+                    f"#{issue['number']}: invalid {key}")
     if "wip_active" in issue:
         require(type(issue["wip_active"]) is bool,
                 f"#{issue['number']}: invalid wip_active")
@@ -170,6 +290,24 @@ def validate(issue):
                 isinstance(record.get("source_digest"), str) and
                 re.fullmatch(r"[0-9a-f]{64}", record["source_digest"]),
                 f"#{issue['number']}: invalid requirements record")
+    record = issue.get("title_dependency")
+    if record is not None:
+        require(isinstance(record, dict) and
+                isinstance(record.get("marker"), str) and record["marker"],
+                f"#{issue['number']}: invalid title dependency record")
+        if record.get("error") is not None:
+            require(isinstance(record["error"], str) and record["error"],
+                    f"#{issue['number']}: invalid title dependency error")
+        else:
+            require(type(record.get("number")) is int and record["number"] > 0,
+                    f"#{issue['number']}: invalid title dependency number")
+            require((record.get("state") or "").lower() in ("open", "closed"),
+                    f"#{issue['number']}: invalid title dependency state")
+            require(record.get("cycle") is None or
+                    (isinstance(record["cycle"], list) and
+                     all(type(number) is int and number > 0
+                         for number in record["cycle"])),
+                    f"#{issue['number']}: invalid title dependency cycle")
 
 
 def assess(issue, max_attempts):
@@ -196,6 +334,12 @@ def assess(issue, max_attempts):
         return "in-progress", "AI branch already exists"
     if issue["attempts"] >= max_attempts:
         return "exhausted", f"{issue['attempts']} admission attempts without progress"
+    # A title dependency is an owner-authored hold in addition to the native
+    # blockedBy edge. It applies even when ai-task was applied manually, so the
+    # label can never jump the queue past an unsatisfied dependency.
+    dependency_hold = dependency_reason(issue.get("title_dependency"))
+    if dependency_hold:
+        return "blocked", dependency_hold
     # A requirement record is produced by the trusted reconciliation before
     # selection. A blocked record (unanswered or contradictory owner decision,
     # untrusted or unreadable evidence) never consumes an admission slot: it is
@@ -216,6 +360,9 @@ def decide(backlog):
     require(isinstance(repository, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repository),
             "Invalid repository")
     now = parse_time(backlog.get("now"))
+    owner = backlog.get("owner")
+    require(owner is None or (isinstance(owner, str) and owner),
+            "Invalid owner")
     limits = backlog.get("limits") or {}
     max_dispatch = limits.get("max_dispatch", 1)
     max_attempts = limits.get("max_attempts", 3)
@@ -238,6 +385,11 @@ def decide(backlog):
 
     items, seen, active_admissions = [], set(), 0
     for issue in backlog.get("issues") or []:
+        if not marker_authorised(issue, owner):
+            # Public-authored title markers confer nothing, including an
+            # invalid dependency attempt; the ordinary label policy still
+            # decides whether the issue may be admitted.
+            issue = {**issue, "title_dependency": None}
         validate(issue)
         require(issue["number"] not in seen,
                 f"Duplicate issue #{issue['number']}")
@@ -245,7 +397,7 @@ def decide(backlog):
         if issue.get("wip_active") is True:
             active_admissions += 1
         state, reason = assess(issue, max_attempts)
-        rank = priority(issue)
+        rank = priority(issue, owner)
         items.append({
             "number": issue["number"],
             "title": issue["title"],

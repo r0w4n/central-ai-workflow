@@ -170,16 +170,48 @@ admission contract (`scripts/central-maintenance/admission.py`) provides it:
 
 `scripts/central-maintenance/schedule.py` owns deterministic selection. Open
 `ai-task` issues with no AI branch, open AI pull request, active claim,
-exhausted attempt budget or open native dependency are ordered by severity
-(P0-P3 from the title or a priority label, default P2), `bug` before other work,
-then oldest first and issue number. At most the configured dispatch limit is
-selected; every other item is reported with its state and reason, so blocked
-work is visible rather than dropped.
+exhausted attempt budget, open native dependency or unsatisfied title dependency
+are ordered by severity (P0-P3 from the title or a priority label, default P2),
+`bug` before other work, then oldest first and issue number. At most the
+configured dispatch limit is selected; every other item is reported with its
+state and reason, so blocked work is visible rather than dropped.
 
 Both modules are pure and covered by
 `tests/test_central_maintenance_admission.py`,
 `tests/test_central_maintenance_scheduler.py` and
 `tests/test_central_maintenance_scheduler_live.py`.
+
+### Title dependency markers
+
+The first square-bracket marker in an owner-authored title is priority. An
+optional second marker immediately after it declares exactly one same-repository
+dependency:
+
+- `[P1] Limb independence 1/3: ...` - no dependency; existing behaviour.
+- `[P1][#475] Limb independence 2/3: ...` - held until #475 is closed as
+  completed.
+- `[P0][#569] Consumer backfill follow-up: ...` - the same rule at P0.
+
+Only an owner-authored issue may use the marker to affect admission,
+consistent with priority-marker authorisation. A public-authored issue gains no
+admission, priority or dependency behaviour from title markers. Exactly one
+dependency is allowed; longer sequences are chains where each slice names the
+previous slice. Slice numbering such as `2/3` is descriptive only and has no
+sequencing semantics: the `[#<issue>]` marker is the machine-read dependency.
+Native `blockedBy` remains an independent, working source, and sub-issue
+hierarchy is organisational only.
+
+An open dependency makes the issue ineligible: the sweep does not apply
+`ai-task`, create a claim, branch or pull request, and selects the next eligible
+issue for a free slot. A manually applied `ai-task` does not bypass the hold.
+Only a dependency closed as **completed** unblocks admission on the next sweep.
+A dependency closed as not planned, duplicate or without a completed outcome
+leaves the dependent issue held with a visible reason, because the work it
+depended on was not delivered. Invalid markers fail visibly and never admit:
+malformed second brackets that look like dependency attempts, missing or
+non-existent issue numbers, self-dependency, dependency cycles (reported for
+every member) and cross-repository references. There is no opt-in switch,
+workflow input or repository variable for the convention.
 
 The `scheduler` job of the reconciliation sweep collects authoritative state (open `ai-task` issues,
 native dependencies, assignees, AI branches, open AI pull requests and admission

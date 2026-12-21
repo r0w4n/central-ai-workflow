@@ -53,6 +53,9 @@ EVIDENCE_FRESH = timedelta(hours=24)
 LIVENESS_WORKFLOW = "Central AI reconciliation sweep"
 DISCOVERY_WORKFLOW = "Central AI maintenance discovery"
 DISCOVERY_WINDOW = timedelta(minutes=15)
+# Bound the transitive read used to detect a title-dependency cycle. A chain
+# longer than this is reported as unresolved rather than followed forever.
+MAX_TITLE_DEPENDENCY_DEPTH = 20
 
 QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
@@ -355,11 +358,92 @@ def linked_evidence(repository, number, texts, runner):
     return evidence
 
 
+def dependency_issue(number, repository, open_nodes, cache, runner):
+    """Read one issue for title-dependency resolution, at most once per sweep."""
+    if number in open_nodes:
+        node = open_nodes[number]
+        return {"number": number, "title": node.get("title") or "",
+                "state": (node.get("state") or "OPEN").lower(),
+                "state_reason": node.get("stateReason"),
+                "author": (node.get("author") or {}).get("login")}
+    if number in cache:
+        return cache[number]
+    try:
+        document = gh_json(["api", f"repos/{repository}/issues/{number}"],
+                           runner=runner)
+    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        detail = _error_detail(exc)
+        cache[number] = {
+            "number": number,
+            "error": (f"issue #{number} does not exist" if "404" in detail else
+                      f"issue #{number} could not be read: "
+                      f"{' '.join(detail.split())[:200]}")}
+        return cache[number]
+    if document.get("pull_request"):
+        cache[number] = {"number": number,
+                         "error": f"#{number} is a pull request, not an issue"}
+    else:
+        cache[number] = {
+            "number": number, "title": document.get("title") or "",
+            "state": (document.get("state") or "").lower(),
+            "state_reason": document.get("state_reason"),
+            "author": (document.get("user") or {}).get("login")}
+    return cache[number]
+
+
+def resolve_title_dependency(source, marker, repository, open_nodes, cache,
+                             runner, owner):
+    """Resolve one title dependency and detect a cycle along its open chain.
+
+    Only an open dependency can hold admission, so the chain stops at a closed
+    issue: its ``state_reason`` decides completed versus not-planned/duplicate.
+    Repeating a number in the chain is a cycle; every member reports it instead
+    of being admitted.
+    """
+    result = {"marker": marker["marker"], "number": marker["number"]}
+    path, current, first = [source], marker["number"], None
+    for _ in range(MAX_TITLE_DEPENDENCY_DEPTH):
+        if current in path:
+            result.update({
+                "state": "open",
+                "cycle": path[path.index(current):] + [current]})
+            return result
+        path.append(current)
+        info = dependency_issue(current, repository, open_nodes, cache, runner)
+        if info.get("error"):
+            if first is None:
+                result["error"] = info["error"]
+            else:
+                result["chain_error"] = info["error"]
+            return result
+        if first is None:
+            first = info
+            result["state"] = info["state"]
+            result["state_reason"] = info.get("state_reason")
+        if info["state"] != "open":
+            return result
+        if not schedule.marker_authorised({"author": info.get("author")}, owner):
+            return result
+        following = schedule.dependency_marker(
+            {"title": info.get("title") or "", "number": current})
+        if following is None:
+            return result
+        if following.get("error"):
+            result["chain_error"] = f"#{current}: {following['error']}"
+            return result
+        current = following["number"]
+    result["error"] = (f"dependency chain exceeds "
+                       f"{MAX_TITLE_DEPENDENCY_DEPTH} issues")
+    return result
+
+
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
             max_concurrent_source="default", owner=OWNER, apply=False,
             task_workflow=TASK_WORKFLOW, write_budget=None):
     nodes = issue_nodes(repository, runner)
+    open_nodes = {node["number"]: node for node in nodes}
+    dependency_cache = {}
     # Read the task runs of the workflow this scheduler actually dispatches:
     # a consumer's caller is not Central's own ``central-ai-task.yml``.
     run_index = task_runs(repository, runner, task_workflow)
@@ -407,6 +491,18 @@ def collect(repository, now, runner=gh,
                     node_author, node["body"], comments, owner),
                 runner))
         snapshot = admission.snapshot_sha256({**node, "labels": node_labels})
+        marker_authorised = schedule.marker_authorised(
+            {"author": node_author}, owner)
+        title_dependency = None
+        if marker_authorised:
+            marker = schedule.dependency_marker(
+                {"title": node["title"], "number": node["number"]})
+            if marker is not None:
+                title_dependency = (
+                    marker if marker.get("error") else
+                    resolve_title_dependency(
+                        node["number"], marker, repository, open_nodes,
+                        dependency_cache, runner, owner))
         branch = f"ai/issue-{node['number']}"
         pull = pull_requests.get(branch)
         pull_labels = [label["name"] if isinstance(label, dict) else label
@@ -448,6 +544,13 @@ def collect(repository, now, runner=gh,
             "body": node["body"] or "",
             "labels": node_labels,
             "author": node["author"]["login"],
+            "marker_authorised": marker_authorised,
+            # Trusted evidence-backed work keeps its P0-P1 ordering; only the
+            # owner may use a title marker to add dependency semantics.
+            "priority_marker_authorised": (
+                marker_authorised
+                or (node_author or "").lower() == TRUSTED_EVIDENCE_AUTHOR),
+            "title_dependency": title_dependency,
             "ai_label": "ai-task" in node_labels,
             "authorisation": policy,
             "policy_authorised": "ai-task" in node_labels or policy is not None,
@@ -468,7 +571,8 @@ def collect(repository, now, runner=gh,
         }
         entry["wip_active"] = schedule.wip_active(entry, now)
         issues.append(entry)
-    return {"repository": repository, "now": admission.format_time(now),
+    return {"repository": repository, "owner": owner,
+            "now": admission.format_time(now),
             # A sweep fills every free admission slot: max_concurrent bounds the
             # active set and schedule.decide subtracts what is already active.
             "limits": {"max_dispatch": max_concurrent_admissions,

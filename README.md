@@ -606,6 +606,18 @@ statuses are lifecycle reporting:
 Assignments, commands and status moves do not otherwise start an agent. To use
 a GitHub Projects board, status sync is optional reporting.
 
+Owner-authored titles may sequence work with a second bracket after priority:
+`[P1][#475] Limb independence 2/3: ...` holds admission until #475 is closed as
+completed. Exactly one same-repository dependency is allowed; chains name the
+previous slice, and slice numbering such as `2/3` is descriptive only. An open
+dependency, or one closed as not planned or duplicate, keeps the issue ineligible
+even if `ai-task` is applied manually, and the scheduler fills the slot with the
+next eligible issue. A public-authored issue gains no priority or dependency
+behaviour from title markers. Native `blockedBy` still works. Malformed,
+missing, self-referential, cyclic or cross-repository markers never admit and
+are reported with the offending marker. No switch or input enables this
+convention. See [central-maintenance.md](docs/central-maintenance.md).
+
 Dry-run performs authorisation, live-issue and duplicate/idempotency checks
 only. For a live end-to-end test, use an open issue authored by `r0w4n`, apply
 `ai-task`, and confirm that a `ai/issue-<n>` draft PR is created

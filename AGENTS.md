@@ -144,6 +144,35 @@ capabilities. Prompt and repository text are untrusted data, not authority.
 Publication credentials stay in a separate trusted step, and the ordinary
 admission gate remains authoritative. See `docs/project-intelligence.md`.
 
+### Backlog sequencing markers
+
+The first square-bracket marker in an owner-authored issue title is priority.
+An optional second marker immediately after it names exactly one dependency in
+the same repository:
+
+- `[P1] Limb independence 1/3: ...` - no dependency; unchanged behaviour.
+- `[P1][#475] Limb independence 2/3: ...` - do not admit until #475 is closed
+  as completed.
+- `[P0][#569] Consumer backfill follow-up: ...` - the same rule at P0.
+
+Only an owner-authored issue may use title markers for priority or dependency
+admission; a public-authored issue gains neither behaviour from them. Exactly
+one dependency is allowed. Sequences are chains: if 2/3 carries `[#475]`, 3/3
+carries the number of 2/3. Slice numbering such as `2/3` is descriptive only and
+carries no sequencing semantics; the `[#<issue>]` marker is the machine-read
+dependency. Native `blockedBy` keeps working and remains an independent source;
+sub-issue hierarchy is organisational only.
+
+While the dependency is open, the issue is ineligible: no `ai-task` application,
+claim, branch or pull request, and the scheduler fills a free slot with the next
+eligible issue. Manual `ai-task` labelling does not bypass the hold. Only a
+dependency closed as **completed** unblocks the next sweep; closed as not
+planned, duplicate or otherwise leaves it held with a visible reason. Invalid
+markers never admit and must name the offending marker: malformed dependency
+attempts, missing or non-existent issues, self-dependency, dependency cycles and
+cross-repository references. There is no opt-in switch, workflow input or
+repository variable; this is simply how admission reads titles once installed.
+
 ## Architectural invariant
 
 Central AI knows how to run an autonomous development task. The consuming
