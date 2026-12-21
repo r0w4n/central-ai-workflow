@@ -167,13 +167,47 @@ def finding_id(row):
     return "F-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
+def prior_claim(row):
+    """Canonical optional prior identity claimed by a row, or None.
+
+    Absence is exactly: the field is omitted, JSON null, or a blank string.
+    Any other value (false, zero, an array or object) is returned unchanged so
+    validation rejects it with a type-safe diagnostic instead of silently
+    treating malformed data as no claim.
+    """
+    if not isinstance(row, dict) or "prior_id" not in row:
+        return None
+    value = row["prior_id"]
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    return value
+
+
+def normalise_prior_claims(obj):
+    """Drop canonical non-claims in place; never coerce another type to absence."""
+    if not isinstance(obj, dict):
+        return obj
+    for key in ("requirements", "findings"):
+        rows = obj.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, dict) and "prior_id" in row and prior_claim(row) is None:
+                row.pop("prior_id", None)
+    return obj
+
+
 def requirement_identity(row):
     """Stable identity claimed by the reviewer, falling back to exact text."""
-    return row.get("prior_id") or criterion_id(row)
+    claimed = prior_claim(row)
+    return criterion_id(row) if claimed is None else claimed
 
 
 def finding_identity(row):
-    return row.get("prior_id") or finding_id(row)
+    claimed = prior_claim(row)
+    return finding_id(row) if claimed is None else claimed
 
 
 def _ids(label, values, pattern, unique=True):
@@ -350,20 +384,56 @@ def _changed_text(old, new):
             or old["source"].strip().casefold() != new["source"].strip().casefold())
 
 
+def _claim_diagnostic(value):
+    """A validated ID or a bounded type name; never model-controlled prose."""
+    if isinstance(value, str) and re.fullmatch(r"(?:AC|F)-[0-9a-f]{12}", value):
+        return value
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, (list, tuple)):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "string"
+
+
+def _reject_first_history_claims(current):
+    """No accepted history means there is nothing an identity claim can continue.
+
+    A syntactically valid invented AC-/F- value is still a claim about a past
+    that does not exist. Derive first-round identities from the validated rows.
+    """
+    for key in ("requirements", "findings"):
+        for index, row in enumerate(current.get(key) or []):
+            claimed = prior_claim(row)
+            if claimed is not None:
+                raise AcceptancePolicyError(
+                    f"{key}[{index}].prior_id has no accepted prior assessment: "
+                    f"{_claim_diagnostic(claimed)}")
+
+
 def transition(previous, current, context, policy, fingerprints=None, head=None):
     """Require complete, explicit reassessment while allowing faithful rewording."""
     if previous is None:
+        _reject_first_history_claims(current)
         return {"retained": 0, "reassessed": len(current["requirements"]), "invalidated": 0}
     old = {r["id"]: r for r in previous["criteria"]}
     new = {}
     reclassified = set()
     for row in current["requirements"]:
         derived = criterion_id(row)
-        claimed = row.get("prior_id")
-        identity = claimed or derived
+        claimed = prior_claim(row)
+        identity = derived if claimed is None else claimed
+        if claimed is not None and not (isinstance(claimed, str) and CRITERION_ID.fullmatch(claimed)):
+            raise AcceptancePolicyError(
+                f"Invalid acceptance criterion prior_id: {_claim_diagnostic(claimed)}")
         if identity in new:
             raise AcceptancePolicyError(f"Duplicate acceptance criterion identity: {identity}")
-        if claimed:
+        if claimed is not None:
             if claimed not in old:
                 raise AcceptancePolicyError(
                     f"prior_id does not match a prior acceptance criterion: {claimed}")
@@ -388,11 +458,13 @@ def transition(previous, current, context, policy, fingerprints=None, head=None)
     findings = {}
     for finding in current["findings"]:
         derived = finding_id(finding)
-        claimed = finding.get("prior_id")
-        identity = claimed or derived
-        if claimed and identity in findings:
+        claimed = prior_claim(finding)
+        identity = derived if claimed is None else claimed
+        if claimed is not None and not (isinstance(claimed, str) and FINDING_ID.fullmatch(claimed)):
+            raise AcceptancePolicyError(f"Invalid finding prior_id: {_claim_diagnostic(claimed)}")
+        if claimed is not None and identity in findings:
             raise AcceptancePolicyError(f"Duplicate finding identity: {identity}")
-        if claimed:
+        if claimed is not None:
             if claimed not in previous["finding_ids"]:
                 raise AcceptancePolicyError(f"prior_id does not match a prior finding: {claimed}")
             if derived in previous["finding_ids"] and derived != claimed:

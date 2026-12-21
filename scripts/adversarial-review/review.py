@@ -1398,29 +1398,33 @@ def manual_acceptance_criteria(issue):
 
 
 def safe_identity(value, limit=48):
-    """Bounded printable claim text for a diagnostic; never instructions."""
-    text = " ".join(str(value or "").split())
+    """Bounded printable claim text or JSON type for a diagnostic; never instructions."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, (list, tuple)):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    text = " ".join(str(value).split())
     return "".join(ch for ch in text if ch.isprintable())[:limit]
 
 
 def normalise_prior_ids(obj, previous):
     """Drop identity claims that add no safety.
 
-    An empty prior_id claims nothing, and a prior_id whose identity is already
-    retained by exact text duplicates that retention. Neither may reject the
-    whole review; non-empty, non-redundant invalid claims stay for a precise
-    rejection and repair.
+    Canonical absence (omitted, null or blank) claims nothing. With accepted
+    history, a prior_id whose identity is already retained by exact text
+    duplicates that retention. Neither may reject the whole review;
+    non-empty, non-redundant invalid claims stay for a precise rejection and
+    repair. Malformed non-string values are never coerced to absence.
     """
     if not isinstance(obj, dict):
         return obj
-    for key in ("requirements", "findings"):
-        rows = obj.get(key)
-        if not isinstance(rows, list):
-            continue
-        for row in rows:
-            if (isinstance(row, dict) and isinstance(row.get("prior_id"), str)
-                    and not row["prior_id"].strip()):
-                row.pop("prior_id", None)
+    assessments.normalise_prior_claims(obj)
     if not isinstance(previous, dict):
         return obj
     old_criteria = {row.get("id") for row in previous.get("criteria", [])
@@ -1686,6 +1690,10 @@ def validate_repair(previous, repaired, paths, history=None, mode=None):
     """A format repair must not silently discard prior assessments or findings."""
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
+    # Canonical non-claims are not content to preserve. Remove them before
+    # subset restoration so a null/blank identity cannot be resurrected into a
+    # repair, while genuine claims stay immutable.
+    assessments.normalise_prior_claims(old)
     try:
         candidate = json.loads(repaired)
     except json.JSONDecodeError as exc:
@@ -1784,6 +1792,11 @@ def validate_local():
         policy = os.environ.get("CENTRAL_SHA")
         require(bool(digest) and bool(policy), "Missing prior acceptance context")
         assessments.transition(prior, obj, digest, policy, head=manifest.get("head"))
+    else:
+        # First-history boundary: with no accepted assessment there is no
+        # identity to continue, so an invented prior claim is rejected locally
+        # as well as at trusted publication.
+        assessments.transition(None, obj, "", "")
 
 
 OUT_OF_SCOPE_MARKER = "<!-- central-ai-out-of-scope v=1 "

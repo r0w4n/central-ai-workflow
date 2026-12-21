@@ -141,10 +141,19 @@ Duplicate events for one identity remain no-ops.
 ## Schema repair and diagnostic evidence
 
 Deterministic normalisation runs before any model repair: an optional `prior_id`
-that is empty claims no identity and is dropped, a missing optional `correction`
+that is omitted, JSON `null` or blank claims no identity and is dropped, a
+missing optional `correction`
 is filled only for statuses that permit it, and a repair candidate that omits
 rows is completed from the original rejected report when the rows it returned
-are an ordered subset. Non-empty invalid identity claims, changed retained
+are an ordered subset. Other `prior_id` types (false, zero, arrays, objects) are
+never coerced to absence and are rejected with a bounded type diagnostic. With
+no accepted assessment there is no identity to continue, so a fabricated
+`AC-`/`F-` claim is rejected even when it is syntactically valid; with accepted
+history, an unchanged row keeps its derived identity without a literal
+`prior_id`, while a genuine claim must continue a real prior identity. Canonical
+non-claims are removed before immutable repair comparison and subset
+restoration, so a malformed absence cannot be resurrected from the rejected
+report. Non-empty invalid identity claims, changed retained
 fields and unrelated, reordered or duplicate rows still fail closed: no prior
 identity is fabricated and no verdict is promoted. Evidence is frozen as well,
 with one exception: a repair may append the documented continuity reason
