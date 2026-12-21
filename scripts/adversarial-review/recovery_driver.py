@@ -87,7 +87,8 @@ EPISODE = re.compile(
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) blocker=([0-9a-f]{64}) "
     r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16})"
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
-    r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))? -->")
+    r"(?: repo=([\w.-]+/[\w.-]+))?(?: continuation=([1-9][0-9]*))?"
+    r"(?: attempt=([1-9][0-9]*))? -->")
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
             "ambiguous")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
@@ -470,16 +471,23 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     applied = escalation is not None and escalation["applies"]
     # A scope-rejected remediation or an exhausted review round is not an owner
     # gate while the same snapshot still carries a valid actionable contract.
+    # A handoff/scope escalation or an ambiguous state is a genuine owner gate:
+    # replaying a coding handoff that may have pushed is never safe.
     continuable = (candidate["class"] == "escalated"
                    and not candidate.get("class_is_ambiguous")
                    and candidate.get("reason") in (
                        "conflict-exhausted", "ci-remediation-exhausted"))
-    if applied or continuable:
+    applied_continuable = (applied
+                           and not candidate.get("class_is_ambiguous")
+                           and escalation.get("reason") not in ("handoff", "scope"))
+    if applied_continuable or continuable:
         anchor = escalation["id"] if applied else (
             latest_remediation(comments, pr) or (0,))[0]
         continuation = _continuation(
             pr, comments, observation, anchor, latest_assessment, review_mode,
-            policy_revision, work, policy_identity)
+            policy_revision, work, policy_identity,
+            owner_decision=(_escalation_decision(escalation) if applied
+                            else candidate.get("owner_decision")))
         if continuation is not None:
             return continuation
     if applied:
@@ -786,8 +794,20 @@ def _armed_record(comments, pr):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
+def continuation_generation(comments, pr, anchor_id=0):
+    """Continuation generations already spent for this work after an anchor.
+
+    The generation is persisted in the durable episode record, so retries of
+    one generation (the same record key written again) never advance it and
+    cannot shorten the continuation budget.
+    """
+    return max([row["continuation"] for row in episode_records(comments, pr)
+                if row["class"] == "revision" and row["id"] > anchor_id] + [0])
+
+
 def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
-                  policy_revision, work=None, policy_identity=None):
+                  policy_revision, work=None, policy_identity=None,
+                  owner_decision=None):
     """Active continuation of a budget escalation with a live contract (#574).
 
     A chain escalation is not an owner gate while the same snapshot still has
@@ -811,11 +831,26 @@ def _continuation(pr, comments, observation, anchor_id, assessment, review_mode,
          "coverage": assessment.get("coverage") or [],
          "verdict": assessment.get("verdict")},
         expected, review_mode)
-    generation = sum(1 for row in episode_records(comments, pr)
-                     if row["class"] == "revision" and row["id"] > anchor_id)
+    generation = continuation_generation(comments, pr, anchor_id)
     action = continuation_action(contract, generation)
     if action["action"] == "owner":
-        return None
+        # The bound is spent. Do not fall through to an ordinary revision: the
+        # explicit owner decision is the terminal outcome of this episode.
+        row = _base(
+            pr, observation, "escalated", "escalation-owner-decision",
+            dispatchable=False,
+            detail=("The bounded continuation and split budget for this contract is "
+                    "exhausted; no further automatic revision is authorised."),
+            owner_decision=(owner_decision or
+                            "Decide whether the remaining review work should be "
+                            "retried, decomposed into a smaller issue, or accepted "
+                            "manually; the bounded review budget is exhausted."),
+            evidence=[_comment_url(assessment)],
+            blocker_class="policy")
+        row["attempt_budget"] = MAX_CONTINUATIONS
+        row["episode"] = episode(pr, comments, observation, row, policy_revision,
+                                 work, policy_identity)
+        return row
     split = action["action"] == "split"
     narrowed = action["contract"]
     row = _base(
@@ -985,7 +1020,9 @@ def episode_records(comments, p):
                      "blocker": match[8], "owner": match[9],
                      "clarification": match[10],
                      "claim": match[11] or "none", "work": match[12] or "none",
-                     "repo": match[13] or "", "attempt": int(match[14]) if match[14] else 1})
+                     "repo": match[13] or "",
+                     "continuation": int(match[14]) if match[14] else 0,
+                     "attempt": int(match[15]) if match[15] else 1})
     return sorted(rows, key=lambda row: row["id"])
 
 
@@ -1048,7 +1085,10 @@ def episode_body(classification, changed, outcome=None, attempt=1,
               f"owner={short(material['owner'])} "
               f"clarification={short(material['clarification'])} "
               f"claim={short(material['claim'])} work={short(material['work'])} "
-              f"repo={material['repository']} attempt={attempt} -->")
+              f"repo={material['repository']}"
+              + (f" continuation={classification['continuation']}"
+                 if classification.get("continuation") else "")
+              + f" attempt={attempt} -->")
     resolved = episode_outcome(classification, outcome)
     lines = [marker,
              f"### AI recovery episode: {classification['class']}",

@@ -16,7 +16,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
                              checkpoint_recovered, remediation_active, trusted,
-                             HANDOVER_PENDING, actionable_contract)
+                             HANDOVER_PENDING, actionable_contract,
+                             continuation_action)
 import assessments
 import issue_contract
 
@@ -2092,7 +2093,14 @@ def publish():
     for limitation in obj["limitations"]:
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
-    decision, work = chain_decision(obj, expected, auto_round(), mode) if auto_round() else ("", {})
+    generation = 0
+    try:
+        import recovery_driver
+        generation = recovery_driver.continuation_generation(comments, p)
+    except Exception:  # pragma: no cover - durable ledger is optional context
+        generation = 0
+    decision, work = (chain_decision(obj, expected, auto_round(), mode, generation)
+                      if auto_round() else ("", {}))
     if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
             previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], mode):
         decision, work = "escalate", {}
@@ -2226,15 +2234,32 @@ def publish_revalidated(p, cid, claim_id, sha, base):
         output.write("decision=ready\n")
 
 
-def chain_decision(obj, expected_paths, round_number, mode=None):
+def chain_decision(obj, expected_paths, round_number, mode=None, generation=0):
     require(round_number in (1, 2, 3), "Invalid round")
-    # The blocking contract is owned by the shared recovery policy so the
-    # review chain and the recovery driver cannot disagree about one snapshot.
+    # The blocking contract and the exhausted-budget decision are owned by the
+    # shared recovery policy so the review chain and the recovery driver cannot
+    # disagree about one snapshot (#574).
     contract = actionable_contract(obj, expected_paths, mode)
     findings, unmet = contract["findings"], contract["requirements"]
     if findings or unmet:
         if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):
             return "revise", {"findings": findings, "requirements": unmet}
+        if obj["verdict"] in ("changes_required", "incomplete"):
+            # The round budget is spent. The same bounded authority the
+            # recovery driver uses decides whether this snapshot continues,
+            # narrows (split) or requires an owner decision. A continuation is
+            # a revision handoff; it is never an absorbing escalation.
+            action = continuation_action(contract, generation)
+            if action["action"] in ("continue", "split"):
+                narrowed = action["contract"]
+                return "revise", {"findings": narrowed["findings"],
+                                  "requirements": narrowed["requirements"],
+                                  "continuation": action["generation"],
+                                  "split": action["action"] == "split"}
+            return "escalate", {"owner_decision":
+                                "The bounded continuation budget for this contract is "
+                                "exhausted; decide whether to retry, decompose or accept "
+                                "the remaining review work manually."}
         return "escalate", {}
     # A complete read that leaves only non-actionable unverified criteria or
     # explicit limitations cannot be improved by another review or revision:

@@ -238,18 +238,23 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["transition"], "revision")
         self.assertEqual(row["continuation"], 1)
 
-        # Each recorded continuation attempt spends one generation.
-        def recorded(count, start=1000):
-            return [comment(driver.episode_body(row, ["initial"], outcome="failed",
-                                                attempt=index + 1), start + index)
-                    for index in range(count)]
+        # Each recorded continuation generation spends one generation; retries
+        # of one generation share its durable continuation value and do not.
+        def recorded(generations, start=1000):
+            return [comment(driver.episode_body(
+                {**row, "continuation": value}, ["initial"], outcome="failed",
+                attempt=index + 1), start + index)
+                for index, value in enumerate(generations)]
 
-        continued = self.classify((pull, rows + recorded(3), observation()))
+        retried = self.classify((pull, rows + recorded((1, 1, 1)), observation()))
+        self.assertEqual(retried["reason"], "escalation-continuation")
+        self.assertEqual(retried["continuation"], 2)
+        continued = self.classify((pull, rows + recorded((1, 2, 3)), observation()))
         self.assertEqual(continued["class"], "revision")
         self.assertEqual(continued["reason"], "escalation-split")
         self.assertTrue(continued["split"])
         self.assertTrue(continued["dispatchable"])
-        owner = self.classify((pull, rows + recorded(6), observation()))
+        owner = self.classify((pull, rows + recorded((1, 2, 3, 4, 5, 6)), observation()))
         self.assertEqual(owner["class"], "escalated")
         self.assertFalse(owner["dispatchable"])
         self.assertIn("decomposed", owner["owner_decision"])
@@ -266,6 +271,38 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["class"], "revision")
         self.assertTrue(row["dispatchable"])
         self.assertIn(row["reason"], ("escalation-continuation", "escalation-split"))
+
+    def test_handoff_and_scope_escalations_remain_owner_gates(self):
+        # Replaying a coding handoff that may have pushed is unsafe, and a scope
+        # escalation needs an owner decision: neither is converted into a
+        # dispatchable revision by the continuation path.
+        for reason in ("handoff", "scope"):
+            pull = pr()
+            rows = [review_claim(600),
+                    assessment(claim=600, cid=901,
+                               statuses=(("unmet", "Correct criterion"),)),
+                    chain_escalated(cid=950, reason=reason)]
+            row = self.classify((pull, rows, observation()))
+            self.assertEqual(row["class"], "escalated", reason)
+            self.assertFalse(row["dispatchable"], reason)
+
+    def test_owner_bound_is_explicit_with_recorded_ledger(self):
+        # With the production ledger supplied, the exhausted bound must still
+        # be the owner gate, never one more ordinary revision.
+        pull = pr()
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, statuses=tuple(
+                    ("unmet", f"Correct criterion {i}") for i in range(2))),
+                chain_escalated(cid=950)]
+        probe = self.classify((pull, rows, observation()))
+        spent = [comment(driver.episode_body(
+            {**probe, "continuation": value}, ["initial"], outcome="failed",
+            attempt=1), 1000 + value) for value in range(1, 7)]
+        recorded = {row["key"] for row in driver.episode_records(rows + spent, pull)}
+        row = self.classify((pull, rows + spent, observation()), recorded=recorded)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+        self.assertIn("decomposed", row["owner_decision"])
 
     def test_owner_gated_escalation_has_no_code_continuation(self):
         # An owner product decision is not a code contract: it stays explicit.

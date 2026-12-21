@@ -36,7 +36,13 @@ class ChainTests(unittest.TestCase):
                 decision, work = review.chain_decision(accepted, ["a.py"], round_number)
                 self.assertEqual(decision, "revise")
                 self.assertEqual([f["priority"] for f in work["findings"]], [priority])
-            self.assertEqual(review.chain_decision(accepted, ["a.py"], 3), ("escalate", {}))
+            # A spent round budget with valid blockers continues under the
+            # shared bound; only an exhausted continuation budget escalates.
+            decision, work = review.chain_decision(accepted, ["a.py"], 3)
+            self.assertEqual(decision, "revise")
+            self.assertEqual([f["priority"] for f in work["findings"]], [priority])
+            self.assertEqual(review.chain_decision(accepted, ["a.py"], 3, generation=6)[0],
+                             "escalate")
         mixed = {**RESULT, "findings": [{**FINDING, "severity": severity} for severity in
                 ("low", "high", "medium", "critical")]}
         decision, work = review.chain_decision(review.result(json.dumps(mixed), ["a.py"]), ["a.py"], 1)
@@ -66,6 +72,14 @@ class ChainTests(unittest.TestCase):
                          "split")
         self.assertEqual(recovery_policy.continuation_action(contract, 6)["action"],
                          "owner")
+        # The same snapshot reaches the same decision through both authorities.
+        for generation, expected in ((0, "revise"), (3, "revise"), (6, "escalate")):
+            chain, chain_work = review.chain_decision(accepted, ["a.py"], 3,
+                                                      generation=generation)
+            action = recovery_policy.continuation_action(contract, generation)
+            self.assertEqual(chain, "escalate" if action["action"] == "owner" else "revise")
+            if chain == "revise":
+                self.assertEqual(chain_work["split"], action["action"] == "split")
         # No actionable contract (owner/product decision) never continues.
         owner_only = {**RESULT, "verdict": "incomplete",
                       "requirements": [{**CRITERION, "status": "owner_clarification_required",
@@ -85,7 +99,9 @@ class ChainTests(unittest.TestCase):
             decision, work = review.chain_decision(accepted, ["a.py"], round_number, central)
             self.assertEqual(decision, "revise")
             self.assertEqual([f["priority"] for f in work["findings"]], ["P0", "P1", "P2"])
-        self.assertEqual(review.chain_decision(accepted, ["a.py"], 3, central), ("escalate", {}))
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 3, central)[0], "revise")
+        self.assertEqual(review.chain_decision(accepted, ["a.py"], 3, central,
+                                               generation=6)[0], "escalate")
         # A Central candidate with a blocking P2 can never be handed over.
         p2_only = {**RESULT, "findings": [{**FINDING, "severity": "medium"}]}
         self.assertEqual(review.result(json.dumps(p2_only), ["a.py"], mode=central)["verdict"],
