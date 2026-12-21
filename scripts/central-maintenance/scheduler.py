@@ -597,6 +597,22 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     requirement_identity = requirements.require_effective(issue["requirements"])
     live = gh_json(["api", f"repos/{repository}/issues/{issue['number']}"],
                    runner=runner)
+    # Claim boundary: a title dependency is owner-authored authority, so
+    # re-resolve it from the live issue and live dependency state instead of
+    # trusting the sweep snapshot. A dependency reopened after collection, or a
+    # marker edited in the meantime, fails this admission closed before any
+    # claim or dispatch write.
+    if schedule.marker_authorised(
+            {"author": (live.get("user") or {}).get("login")}, owner):
+        marker = schedule.dependency_marker(live)
+        if marker is not None:
+            record = (marker if marker.get("error") else
+                      resolve_title_dependency(
+                          live["number"], marker, repository, {}, {}, runner,
+                          owner))
+            hold = schedule.dependency_reason(record)
+            if hold:
+                raise ValueError(hold)
     live_comments = api_pages(
         f"repos/{repository}/issues/{issue['number']}/comments?per_page=100",
         runner)

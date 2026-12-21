@@ -164,6 +164,23 @@ class FailFirstDispatchRunner(FakeRunner):
         return super().__call__(args, input_text)
 
 
+class ReopenedDependencyRunner(FakeRunner):
+    """A dependency reads as completed during collection, then reopens."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dependency_reads = 0
+
+    def __call__(self, args, input_text=None):
+        if (args[0] == "api" and
+                re.fullmatch(r"repos/[^/]+/[^/]+/issues/2", args[1])):
+            self.dependency_reads += 1
+            self.issue_overrides[2] = (
+                {"state": "closed", "state_reason": "completed"}
+                if self.dependency_reads == 1 else {"state": "open"})
+        return super().__call__(args, input_text)
+
+
 class Scheduler(unittest.TestCase):
     def test_collect_maps_branches_prs_claims_and_attempts(self):
         runner = FakeRunner([node(1), node(2)], branches=[{"name": "ai/issue-1"}],
@@ -287,6 +304,17 @@ class Scheduler(unittest.TestCase):
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["selected"], [1])
         self.assertEqual(decision["items"][0]["priority"], "P2")
+
+    def test_claim_boundary_revalidates_a_dependency_reopened_after_collection(self):
+        runner = ReopenedDependencyRunner(
+            [node(1, "[P1][#2] dependent", labels=())])
+        with self.assertRaises(ValueError) as raised:
+            scheduler.run(REPO, NOW, apply=True, run_id=99,
+                          run_url=RUN_URL, runner=runner)
+        self.assertIn("#2 is open", str(raised.exception))
+        self.assertFalse(any(
+            args[0] == "workflow" or args[:3] == ["api", "--method", "POST"]
+            for args, _ in runner.calls))
 
     def test_missing_title_dependency_is_reported_not_admitted(self):
         runner = FakeRunner([node(1, "[P1][#999] missing", labels=())],
