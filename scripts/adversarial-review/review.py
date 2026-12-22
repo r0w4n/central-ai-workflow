@@ -387,11 +387,13 @@ def gh(endpoint, *args):
             transient = limited or bool(re.search(
                 rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
                 rb"temporary failure", detail, re.I))
-            if limited and _DEFER_RATE_LIMITS:
+            if transient and _DEFER_RATE_LIMITS:
                 # No sleep in a short critical section: the caller records a
                 # durable deferral and resumes after reset.
-                _REQUEST_STATS["rate_limited"] += 1
-                raise rate_limit_error(exc) from exc
+                if limited:
+                    _REQUEST_STATS["rate_limited"] += 1
+                    raise rate_limit_error(exc) from exc
+                raise
             if not transient or attempt + 1 == attempts:
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
@@ -2058,6 +2060,15 @@ def completed_claim(comments, cid, claim_id, sha, base):
             and lines[2] == f"Reviewed commit: `{sha}` (base `{base}`).")
 
 
+def same_assessment(durable, obj):
+    """Whether a durable record carries the verdict being published now."""
+    return (durable.get("verdict") == obj.get("verdict")
+            and [r.get("id") for r in durable.get("criteria") or []]
+                == [assessments.requirement_identity(r) for r in obj["requirements"]]
+            and sorted(f.get("id") for f in durable.get("findings") or [])
+                == sorted(assessments.finding_id(f) for f in obj["findings"]))
+
+
 def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
@@ -2122,7 +2133,22 @@ def publish():
                      manual_acceptance_criteria(issue), repository=os.environ["GITHUB_REPOSITORY"],
                      previous=previous, mode=mode)
         stage = "acceptance history"
-        require(str(previous["id"] if previous else 0) == os.environ.get("PREVIOUS_ASSESSMENT_ID", "0"),
+        issue_url = f"https://api.github.com/{repo()}/issues/{p['number']}"
+        # A publication retry sees the assessment written by the failed attempt
+        # as the latest record. It may finish that exact authenticated pass, but
+        # only when the durable content equals the verdict being published.
+        durable = assessments.latest(comments, issue_url, claim=claim_id)
+        reusable = (durable is not None and durable["head"] == sha
+                    and durable["base"] == base
+                    and durable["context"] == os.environ["REVIEW_CONTEXT_DIGEST"]
+                    and assessments.policy_compatible(
+                        durable, os.environ["CENTRAL_SHA"],
+                        assessments.review_policy_identity())
+                    and same_assessment(durable, obj))
+        allowed = {os.environ.get("PREVIOUS_ASSESSMENT_ID", "0")}
+        if reusable:
+            allowed.add(str(durable["id"]))
+        require(str(previous["id"] if previous else 0) in allowed,
                 "Acceptance history changed during review")
         fingerprints = reviewed_file_fingerprints(p)
         counts = assessments.transition(previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"],
@@ -2168,16 +2194,11 @@ def publish():
     # A failed claim publication leaves it orphaned and ignored by latest().
     require(snapshot_valid(pr(), sha, base), "Review changed before acceptance publication")
     tree = commit_tree(sha)
-    issue_url = f"https://api.github.com/{repo()}/issues/{p['number']}"
-    # Reuse an authenticated, already-durable assessment for this exact claim
-    # instead of writing a second one. A throttle or lost response after this
-    # point must cost publication work only, never another model round.
-    durable = assessments.latest(comments, issue_url, claim=claim_id)
+    # Reuse the authenticated, already-durable assessment instead of writing a
+    # second one. A throttle or lost response after this point must cost
+    # publication work only, never another model round.
     history = None
-    if (durable is not None and durable["head"] == sha and durable["base"] == base
-            and durable["context"] == os.environ["REVIEW_CONTEXT_DIGEST"]
-            and assessments.policy_compatible(
-                durable, os.environ["CENTRAL_SHA"], assessments.review_policy_identity())):
+    if reusable:
         print("Authenticated assessment already durable for this claim; finishing publication")
     else:
         history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
@@ -2190,14 +2211,15 @@ def publish():
         try:
             saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST",
                                   "-f", "body=" + history))
-        except subprocess.TimeoutExpired:
-            # The write may have been accepted. Read back before repeating it.
-            marker = history.split("\n", 1)[0]
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            # The write may have been accepted. Read back the exact identity
+            # before repeating it.
             rows = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
                     for c in page]
             saved = next((r for r in (assessments.parse(c, issue_url) for c in rows)
-                          if r and f"claim={claim_id} " in marker
-                          and r["claim"] == claim_id and r["head"] == sha), None)
+                          if r and r["claim"] == claim_id and r["head"] == sha
+                          and r["base"] == base
+                          and r["context"] == os.environ["REVIEW_CONTEXT_DIGEST"]), None)
             if saved is None:
                 raise
             print("Acceptance history POST response was lost; read back the durable record")

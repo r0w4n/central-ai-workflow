@@ -671,7 +671,8 @@ def reserve():
                                      target=int(number))
     except review.RateLimitError as exc:
         try:
-            retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])
+            with review.defer_rate_limits():
+                retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])
             print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
         except review.RateLimitError:
             print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")

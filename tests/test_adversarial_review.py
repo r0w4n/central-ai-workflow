@@ -1026,8 +1026,65 @@ class ReviewTests(unittest.TestCase):
         write, finish, _ = self.publish_with_claim(
             self.claim(review.marker("123") + "\n### Independent AI review: in progress\n"
                        f"Requested commit: `{self.sha}`."),
-            extra=[durable], env_extra={"PREVIOUS_ASSESSMENT_ID": "900"})
+            extra=[durable])
         write.assert_not_called()
+        finish.assert_called_once()
+
+    def test_durable_record_with_different_content_is_not_reused(self):
+        base = "b" * 40
+        other = json.loads(json.dumps(self.valid))
+        other["verdict"] = "changes_required" if self.valid["verdict"] != "changes_required" else "pass"
+        history = review.assessments.record(
+            other, "456", self.sha, base, "d" * 64, "c" * 40, "f" * 40,
+            {"a.py": "e" * 40})
+        durable = {"id": 900, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                   "created_at": "a", "updated_at": "a", "body": history}
+        with self.assertRaisesRegex(ValueError, "Review validation failed"):
+            self.publish_with_claim(
+                self.claim(review.marker("123") + "\n### Independent AI review: in progress\n"
+                           f"Requested commit: `{self.sha}`."),
+                extra=[durable])
+
+    def test_lost_history_post_reads_the_exact_record_back(self):
+        base = "b" * 40
+        history = review.assessments.record(
+            self.valid, "456", self.sha, base, "d" * 64, "c" * 40, "f" * 40,
+            {"a.py": "e" * 40})
+        durable = {"id": 900, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                   "created_at": "a", "updated_at": "a", "body": history}
+        claim = self.claim(review.marker("123") + "\n### Independent AI review: in progress\n"
+                           f"Requested commit: `{self.sha}`.")
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": base,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
+               "REVIEW_CONTEXT_DIGEST": "d" * 64, "REVIEW_RESULT": "/not-used",
+               "CENTRAL_SHA": "c" * 40}
+        counter = {"reads": 0}
+
+        def pages_for(endpoint):
+            if "/files?" in endpoint:
+                return [[{"filename": "a.py", "sha": "e" * 40}]]
+            counter["reads"] += 1
+            return [[claim]] if counter["reads"] <= 2 else [[claim, durable]]
+
+        pull = {**self.p, "changed_files": 1,
+                "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}}}
+        with patch.dict(os.environ, env), \
+             patch.object(review, "pr", return_value=pull), \
+             patch.object(review, "check_pr", return_value=self.issue), \
+             patch.object(review, "assert_comment"), \
+             patch.object(review, "review_context", return_value={}), \
+             patch.object(review, "context_digest", return_value="d" * 64), \
+             patch.object(review, "pages", side_effect=pages_for), \
+             patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
+             patch.object(review, "gh", side_effect=subprocess.TimeoutExpired("gh", 40)) as write, \
+             patch.object(review, "commit_tree", return_value="f" * 40), \
+             patch.object(review, "finish") as finish:
+            review.publish()
+        # The ambiguous write is not repeated; publication finishes from the
+        # durable record that the read-back found.
+        self.assertEqual(write.call_count, 1)
         finish.assert_called_once()
 
     def test_injected_verdict_prose_cannot_complete_a_failed_claim(self):
