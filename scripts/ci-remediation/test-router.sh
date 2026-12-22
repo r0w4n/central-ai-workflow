@@ -42,6 +42,7 @@ PR48_MOVED="$(jq -c --arg s "$NEW_SHA" '.head.sha = $s' <<<"$PR48")"
 CHECKS_FAILED='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":"https://example.invalid/1"},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_GREEN='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"success","details_url":""},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_PENDING='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":""},{"id":2,"name":"Performance regression checks","status":"in_progress","conclusion":null,"details_url":""}]}'
+CHECKS_INTERRUPTED='{"total_count":2,"check_runs":[{"id":11,"name":"Browser correctness and accessibility","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/11"},{"id":12,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/12"}]}'
 CHECKS_RATE_LIMITED='{"total_count":1,"check_runs":[{"id":9,"name":"CodeQL static security analysis","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/777/job/9","output":{"title":"API rate limit exceeded","summary":"API rate limit exceeded for installation"}}]}'
 DISPATCH_BODY_FILE="$tmp/dispatch-body.json"
 RERUN_LOG="$tmp/rerun-calls.log"
@@ -172,6 +173,28 @@ check "a rate-limited check requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko "a rate-limited check dispatches no remediation"
 
+# --- 1c. A cancelled prerequisite behind a failed aggregate is re-driven ------
+make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":1}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" \
+  TRIGGER_RUN_ID=46150276705 \
+  REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an interrupted prerequisite re-runs the failed jobs" \
+  "grep -q 'actions/runs/778/rerun-failed-jobs' '$RERUN_LOG'"
+check "the interrupted re-drive is reported as infrastructure" \
+  "grep -q 'Interrupted required checks' <<<\"\$OUT\""
+check "an interrupted prerequisite requests no code revision" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+expect_no_dispatch && ok "an interrupted prerequisite dispatches no remediation" || ko "an interrupted prerequisite dispatches no remediation"
+
+# Restore the rate-limit fixture for the bounded re-drive sequence below.
+make_stub "[${PR48}]" "$PR48" "$CHECKS_RATE_LIMITED"
 # After the budget resets, a later event for the same run re-drives it again,
 # still bounded by the attempt limit and still without a code revision.
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"

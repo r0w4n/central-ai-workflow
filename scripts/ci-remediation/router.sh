@@ -144,7 +144,7 @@ dispatch_remediation() {
   echo "::notice::Dispatched ${event} remediation for PR #${pr_number} (trigger run ${REMEDIATION_RUN_ID:-n/a})."
 }
 
-redrive_rate_limited() {
+redrive_infrastructure() {
   # A failed required check caused by installation API exhaustion is an
   # infrastructure failure: re-run its failed jobs (bounded by run attempt)
   # instead of asking an AI worker to revise code that is not defective.
@@ -231,6 +231,16 @@ quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
 }
 
 CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
+# Interrupted jobs (cancelled prerequisite behind a failed aggregate, timeout,
+# startup failure or an action-required gate) are infrastructure, not a code
+# verdict. Re-drive the narrow native rerun of their run; never dispatch a
+# coding agent to change source for them.
+INTERRUPTED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "cancelled" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print}' <<<"${CHECK_ROWS}")"
+if [ -n "${INTERRUPTED_ROWS}" ]; then
+  echo "::notice::Interrupted required checks on ${HEAD_SHA:0:12}: $(cut -f3 <<<"${INTERRUPTED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
+  redrive_infrastructure "${INTERRUPTED_ROWS}" || exit $?
+  exit 0
+fi
 FAILED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print}' <<<"${CHECK_ROWS}")"
 FAILED_CHECKS="$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)"
 FAILED_COUNT="$(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
@@ -240,7 +250,7 @@ if [ "${FAILED_COUNT}" -gt 0 ]; then
   if [ -n "${RATE_LIMITED_ROWS}" ] && \
       [ "$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)" = "$(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u)" ]; then
     echo "::notice::Failing checks on ${HEAD_SHA:0:12} are rate-limit infrastructure failures: $(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
-    redrive_rate_limited "${RATE_LIMITED_ROWS}" || exit $?
+    redrive_infrastructure "${RATE_LIMITED_ROWS}" || exit $?
     exit 0
   fi
   echo "::notice::Failing checks on ${HEAD_SHA:0:12}: $(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | paste -sd', ' -); dispatching remediation."
