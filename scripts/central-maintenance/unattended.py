@@ -18,7 +18,8 @@ identity ``repository#pr``::
      "sha": "…40 hex…", "merged_at": "…", "merged_by": "central-ai-publisher[bot]",
      "native_merge": true, "verified_outcome": true,
      "evidence_current": true, "actor_known": true,
-     "release_required": false, "release_evidence": null,
+     "release_required": false, "release_evidence": null,   # status string/dict
+                                                           # in the completed set
      "interventions": [{"kind": "manual-rerun", "at": "…"}]}
 
 Rules (each maps to an acceptance criterion in #624):
@@ -121,7 +122,7 @@ def _judge(delivery, owner, admission):
     actor = (delivery.get("merged_by") or "").strip().lower()
     if not actor:
         return False, "unknown merge actor", True
-    if actor == (owner or "").lower():
+    if actor == (owner or "").strip().lower():
         return False, "owner merge", False
     if not delivery.get("native_merge", False):
         return False, "not a native merge", False
@@ -272,7 +273,8 @@ def evaluate(eligibility, deliveries, owner="r0w4n", required=REQUIRED):
     certified = last["length"] >= required and not blocked
     return {"state": "certified" if certified else "not-certified",
             "certified": certified, "consecutive": last["length"],
-            "runs": [run["length"] for run in runs], "streak": last["members"],
+            "runs": [run["length"] for run in runs],
+            "run_details": runs, "streak": last["members"],
             "excluded": excluded,
             "first_disqualifier": disqualifiers[0] if disqualifiers else None}
 
