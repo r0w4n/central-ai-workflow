@@ -769,15 +769,18 @@ def retry_at(now, attempts, retry_after=None, reset=None, jitter=0):
 
     ``now``, ``retry_after`` and ``reset`` are epoch seconds (the fake clock in
     tests makes this deterministic). A reset already in the past is not
-    evidence of availability, so the bounded backoff applies instead.
+    evidence of availability, so the bounded backoff applies instead. Every
+    branch is capped: stale or hostile evidence must not suppress a review
+    indefinitely.
     """
+    now = int(now)
     if retry_after is not None and int(retry_after) >= 0:
-        return int(now) + int(retry_after)
-    if reset is not None and int(reset) > int(now):
-        return int(reset) + 5
+        return now + min(int(retry_after), THROTTLE_CAP_SECONDS)
+    if reset is not None and int(reset) > now:
+        return now + min(int(reset) - now + 5, THROTTLE_CAP_SECONDS)
     delay = min(THROTTLE_BACKOFF_SECONDS * (2 ** max(int(attempts) - 1, 0)),
                 THROTTLE_CAP_SECONDS)
-    return int(now) + delay + max(int(jitter), 0)
+    return now + delay + max(int(jitter), 0)
 
 
 def throttle_decision(comments, p, now, stage, signature):
@@ -789,10 +792,13 @@ def throttle_decision(comments, p, now, stage, signature):
     """
     row = throttle_recorded(comments, p, stage)
     if row is None or row["signature"] != signature or row["head"] != p["head"]["sha"]:
-        return {"state": "new", "attempts": 0, "retry": 0, "comment": None}
-    state = ("exhausted" if row["attempts"] >= MAX_THROTTLE_ATTEMPTS
-             else "deferred" if int(now) < row["retry"] else "resume")
-    return {**row, "state": state}
+        return {"state": "new", "attempts": 0, "retry": 0, "comment": None,
+                "at_cap": False}
+    if int(now) < row["retry"]:
+        return {**row, "state": "deferred", "at_cap": row["attempts"] >= MAX_THROTTLE_ATTEMPTS}
+    # A healthy wake always resumes the original operation, even at the attempt
+    # cap: the retry interval is capped instead of the work being stranded.
+    return {**row, "state": "resume", "at_cap": row["attempts"] >= MAX_THROTTLE_ATTEMPTS}
 
 
 def throttle_body(stage, p, retry, attempts, signature):
@@ -801,7 +807,7 @@ def throttle_body(stage, p, retry, attempts, signature):
         raise ValueError("Invalid throttle stage")
     if type(attempts) is not int or attempts <= 0:
         raise ValueError("Invalid throttle attempts")
-    if type(retry) is not int or retry < 0:
+    if type(retry) is not int or retry <= 0:
         raise ValueError("Invalid throttle retry")
     return (f"<!-- central-ai-throttle stage={stage} head={p['head']['sha']} "
             f"base={p['base']['sha']} attempts={attempts} retry={retry} "

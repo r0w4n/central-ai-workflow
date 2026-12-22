@@ -1,13 +1,15 @@
 """Durable rate-limit deferral (#612): fake clock, no network or model."""
-import importlib.util
+import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys_path = ROOT / "scripts/adversarial-review"
 import sys
 sys.path.insert(0, str(sys_path))
 import recovery_policy as policy
+import review
 
 PR = {"number": 42, "state": "open", "draft": False, "merged": False,
       "head": {"sha": "a" * 40, "ref": "ai/issue-7"},
@@ -49,10 +51,15 @@ class ThrottleDecision(unittest.TestCase):
     def test_due_record_resumes_the_original_operation(self):
         self.assertEqual(self.decide([recorded(1, NOW)])["state"], "resume")
 
-    def test_attempts_are_bounded(self):
+    def test_attempt_cap_defers_but_a_healthy_wake_still_resumes(self):
+        at_cap = [recorded(1, NOW + 300, attempts=policy.MAX_THROTTLE_ATTEMPTS)]
+        self.assertEqual(self.decide(at_cap)["state"], "deferred")
+        self.assertTrue(self.decide(at_cap)["at_cap"])
+        # After the recorded retry the original operation resumes; exhaustion
+        # is not a terminal owner-command state.
         self.assertEqual(
             self.decide([recorded(1, NOW, attempts=policy.MAX_THROTTLE_ATTEMPTS)])["state"],
-            "exhausted")
+            "resume")
 
     def test_new_head_or_signature_is_a_new_identity(self):
         self.assertEqual(self.decide([recorded(1, NOW + 300)],
@@ -79,6 +86,29 @@ class ThrottleDecision(unittest.TestCase):
 
 
 class RetryEvidence(unittest.TestCase):
+    def test_gh_exposes_retry_after_from_the_failed_response(self):
+        error = subprocess.CalledProcessError(1, ["gh"], stderr=b"gh: API rate limit exceeded (HTTP 403)")
+        error.output = (b"HTTP/2.0 403 Forbidden\r\nRetry-After: 42\r\n"
+                        b"X-RateLimit-Reset: 1800000900\r\n\r\n{}")
+        with patch.object(review.subprocess, "check_output", side_effect=error), \
+                patch.object(review.time, "sleep"), \
+                patch.object(review.random, "uniform", return_value=0):
+            with self.assertRaises(review.RateLimitError) as caught:
+                review.gh("repos/example")
+        self.assertEqual((caught.exception.retry_after, caught.exception.reset),
+                         (42, 1800000900))
+
+    def test_gh_does_not_inherit_a_stale_global_reset(self):
+        review.reset_request_stats()
+        review._REQUEST_STATS["reset"] = NOW + 900
+        error = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 403 rate limit")
+        with patch.object(review.subprocess, "check_output", side_effect=error), \
+                patch.object(review.time, "sleep"), \
+                patch.object(review.random, "uniform", return_value=0):
+            with self.assertRaises(review.RateLimitError) as caught:
+                review.gh("repos/example")
+        self.assertIsNone(caught.exception.reset)
+
     def test_retry_after_wins(self):
         self.assertEqual(policy.retry_at(NOW, 1, retry_after=120, reset=NOW + 900), NOW + 120)
 
@@ -87,6 +117,12 @@ class RetryEvidence(unittest.TestCase):
 
     def test_past_reset_is_not_availability_evidence(self):
         self.assertEqual(policy.retry_at(NOW, 1, reset=NOW - 10), NOW + 60)
+
+    def test_honoured_evidence_is_capped(self):
+        self.assertEqual(policy.retry_at(NOW, 1, retry_after=10 ** 9),
+                         NOW + policy.THROTTLE_CAP_SECONDS)
+        self.assertEqual(policy.retry_at(NOW, 1, reset=10 ** 12),
+                         NOW + policy.THROTTLE_CAP_SECONDS)
 
     def test_backoff_is_bounded(self):
         self.assertEqual(policy.retry_at(NOW, 2), NOW + 120)

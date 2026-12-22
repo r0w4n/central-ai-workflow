@@ -346,7 +346,7 @@ def gh(endpoint, *args):
                     _REQUEST_STATS["rate_limited"] += 1
                     _, headers, _ = _http_response(getattr(exc, "output", b"") or b"")
                     retry_after = headers.get("retry-after")
-                    reset = headers.get("x-ratelimit-reset") or _REQUEST_STATS.get("reset")
+                    reset = headers.get("x-ratelimit-reset")
                     raise RateLimitError(
                         "GitHub API rate limit exhausted; re-drive after the budget resets",
                         retry_after=(int(retry_after) if str(retry_after or "").isdigit() else None),
