@@ -1,0 +1,147 @@
+"""Consecutive unattended deliveries (#624): deterministic ledger evaluation."""
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "unattended", ROOT / "scripts/central-maintenance/unattended.py")
+unattended = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(unattended)
+
+REPO = "r0w4n/Rudiment"
+
+
+def eligible(issue, at, admission="2026-11-30T09:00:00Z", exclusion=None):
+    return {"repository": REPO, "issue": issue,
+            "eligible_at": at if isinstance(at, str) else f"2026-12-{at:02d}T09:00:00Z",
+            "admitted_at": (admission if isinstance(admission, str) or admission is None
+                            else f"2026-12-{admission:02d}T09:05:00Z"),
+            "exclusion": exclusion}
+
+
+def delivery(issue, pr=None, merged="2026-12-20T10:00:00Z", **extra):
+    row = {"repository": REPO, "issue": issue, "pr": pr or 700 + issue, "run": 1,
+           "sha": "a" * 40, "merged_at": merged,
+           "merged_by": "central-ai-publisher[bot]", "native_merge": True,
+           "verified_outcome": True, "evidence_current": True, "actor_known": True,
+           "release_required": False, "release_evidence": None, "interventions": []}
+    row.update(extra)
+    return row
+
+
+def cohort(count, start=1):
+    return ([eligible(n, n) for n in range(start, start + count)],
+            [delivery(n) for n in range(start, start + count)])
+
+
+class UnattendedEvaluator(unittest.TestCase):
+    def test_ten_clean_deliveries_certify(self):
+        result = unattended.evaluate(*cohort(10))
+        self.assertTrue(result["certified"])
+        self.assertEqual((result["consecutive"], result["first_disqualifier"]), (10, None))
+
+    def test_nine_then_one_rescue_breaks_the_streak(self):
+        rows, deliveries = cohort(10)
+        deliveries[9]["interventions"] = [{"kind": "manual-rerun", "at": "2026-12-20T10:01:00Z"}]
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["runs"], [9])
+        self.assertIn("manual-rerun", result["first_disqualifier"]["reason"])
+
+    def test_older_stranded_item_blocks_a_later_ten(self):
+        rows = [eligible(1, 1), eligible(2, 2), eligible(3, 3)]
+        rows += [eligible(n, n) for n in range(4, 14)]
+        deliveries = [delivery(n) for n in range(4, 14)]  # issue 1 has no delivery
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["first_disqualifier"]["issue"], 1)
+        self.assertTrue(result["first_disqualifier"]["unresolved"])
+
+    def test_parallel_completion_is_counted_in_eligibility_order(self):
+        rows = [eligible(n, n) for n in range(1, 11)]
+        deliveries = [delivery(n, merged=f"2026-12-20T{20 - n:02d}:00:00Z")
+                      for n in range(1, 11)]
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+        self.assertEqual(result["consecutive"], 10)
+
+    def test_failed_deployment_is_not_a_verified_outcome(self):
+        rows, deliveries = cohort(10)
+        deliveries[4].update(release_required=True, release_evidence=None)
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertIn("release evidence", result["first_disqualifier"]["reason"])
+
+    def test_bot_merge_after_owner_action_is_not_autonomy(self):
+        rows, deliveries = cohort(10)
+        deliveries[0]["merged_by"] = "r0w4n"
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["first_disqualifier"]["reason"], "owner merge")
+
+    def test_a_fresh_ten_after_a_resolved_failure_can_qualify(self):
+        rows, deliveries = cohort(11)
+        deliveries[0]["merged_by"] = "r0w4n"          # resolved owner action
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+        self.assertEqual(result["runs"], [10])
+
+    def test_unresolved_gap_blocks_a_fresh_ten(self):
+        rows, deliveries = cohort(11)
+        deliveries[0]["admitted_at"] if False else None
+        rows[0]["admitted_at"] = None                  # unresolved, not resolved
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["runs"], [10])
+
+    def test_duplicate_retries_deduplicate_and_conflicts_refuse(self):
+        rows, deliveries = cohort(10)
+        deliveries.append(dict(deliveries[0], run=2))
+        self.assertTrue(unattended.evaluate(rows, deliveries)["certified"])
+        deliveries.append(dict(deliveries[0], verified_outcome=False, run=3))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertIn("conflicting duplicate", result["first_disqualifier"]["reason"])
+
+    def test_tied_timestamps_are_ordered_deterministically(self):
+        rows = [eligible(n, "2026-12-20T09:00:00Z") for n in range(1, 11)]
+        deliveries = [delivery(n) for n in range(1, 11)]
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+
+    def test_missing_admission_and_unknown_actor_are_unresolved(self):
+        rows, deliveries = cohort(10)
+        rows[2]["admitted_at"] = None
+        self.assertFalse(unattended.evaluate(rows, deliveries)["certified"])
+        rows[2]["admitted_at"] = "2026-12-05T09:05:00Z"
+        deliveries[3]["actor_known"] = False
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertTrue(result["first_disqualifier"]["unresolved"])
+
+    def test_stale_evidence_cannot_certify(self):
+        rows, deliveries = cohort(10)
+        deliveries[5]["evidence_current"] = False
+        self.assertFalse(unattended.evaluate(rows, deliveries)["certified"])
+
+    def test_exclusions_need_a_predeclared_reason(self):
+        rows, deliveries = cohort(10)
+        rows.append(eligible(99, 20, exclusion={"reason": "drill", "declared": True}))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+        self.assertEqual(result["excluded"], [{"repository": REPO, "issue": 99,
+                                               "reason": "drill"}])
+        rows[-1]["exclusion"] = {"reason": "because", "declared": True}
+        self.assertFalse(unattended.evaluate(rows, deliveries)["certified"])
+
+    def test_incomplete_eligibility_history_refuses(self):
+        rows, deliveries = cohort(10)
+        rows[4]["eligible_at"] = None
+        result = unattended.evaluate(rows, deliveries)
+        self.assertEqual(result["state"], "incomplete-eligibility-history")
+        self.assertFalse(result["certified"])
+
+
+if __name__ == "__main__":
+    unittest.main()
