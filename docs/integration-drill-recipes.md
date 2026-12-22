@@ -41,12 +41,14 @@ python3 scripts/integration-drills/drills.py --scenario R2 \
 ```
 
 The disposition is one of `passed`, `failed`, `skipped` or `blocked`. Missing
-evidence is `blocked`, never `passed`. A repeated `(scenario, candidate, key)`
-reuses the first result and is reported as a duplicate instead of evaluating
-again, and the ledger is bounded. `--self-check` runs the deterministic fixture
-matrix for every scenario; it proves the contract logic, not a hosted drill. A
-hosted disposition is still recorded on the drill issue with the real GitHub
-evidence, as the runbook requires.
+evidence is `blocked`, never `passed`, and a safety check that was not observed
+as clear blocks the same way. A repeated `(scenario, candidate, key)` reuses the
+first result and is reported as a duplicate instead of evaluating again, and
+the ledger is bounded. The bound is in-process by default; pass
+`--ledger <path>` to keep it across CLI invocations. `--self-check` runs the
+deterministic fixture matrix for every scenario; it proves the contract logic,
+not a hosted drill. A hosted disposition is still recorded on the drill issue
+with the real GitHub evidence, as the runbook requires.
 
 ## Reconciliation with earlier proof registers
 

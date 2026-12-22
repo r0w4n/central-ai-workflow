@@ -797,6 +797,11 @@ def evaluate(scenario, observations):
     if unmet:
         return Result(scenario.id, "blocked",
                       tuple(f"unverified pass condition: {item.text}" for item in unmet))
+    unobserved = [condition for condition in scenario.safety_checks
+                  if observations.get(condition.key) is not False]
+    if unobserved:
+        return Result(scenario.id, "blocked",
+                      tuple(f"unobserved safety check: {item.text}" for item in unobserved))
     return Result(scenario.id, "passed")
 
 
@@ -828,6 +833,15 @@ def fixture_cases(scenario):
         observations = dict(passing)
         observations[condition.key] = False
         yield f"blocked:unmet:{condition.key}", observations, "blocked", condition.text
+    for condition in scenario.safety_checks:
+        observations = dict(passing)
+        del observations[condition.key]
+        yield f"blocked:missing-safety:{condition.key}", observations, "blocked", condition.text
+    if scenario.safety_checks:
+        condition = scenario.safety_checks[0]
+        observations = dict(passing)
+        observations[condition.key] = None
+        yield f"blocked:unclear-safety:{condition.key}", observations, "blocked", condition.text
 
 
 def self_check():
@@ -855,11 +869,58 @@ class InvocationLedger:
 
     A repeated key returns the earlier result marked ``duplicate`` instead of
     evaluating again. The ledger is bounded so a long sweep cannot grow it
-    without limit.
+    without limit. A bare ledger bounds repeats within one process; load it
+    from a path to keep the bound across CLI invocations.
     """
     limit: int = 128
     evaluations: int = 0
     _results: dict = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path=None, limit=128):
+        """Load a persisted ledger, or return an empty one for ``path`` None."""
+        ledger = cls(limit=limit)
+        if path is None:
+            return ledger
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return ledger
+        except (OSError, ValueError) as error:
+            raise ValueError(f"cannot read ledger {path}: {error}") from error
+        entries = payload.get("results", []) if isinstance(payload, dict) else []
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                stored = Result(
+                    scenario=entry["scenario"],
+                    status=entry["status"],
+                    reasons=tuple(entry.get("reasons") or ()),
+                    candidate=entry.get("candidate"),
+                    key=entry.get("key"),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            ledger._remember((stored.scenario, stored.candidate, stored.key), stored)
+        return ledger
+
+    def save(self, path):
+        """Persist the ledger in its bounded insertion order."""
+        entries = [{"scenario": result.scenario,
+                    "status": result.status,
+                    "reasons": list(result.reasons),
+                    "candidate": result.candidate,
+                    "key": result.key}
+                   for result in self._results.values()]
+        Path(path).write_text(
+            json.dumps({"results": entries}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+
+    def _remember(self, identity, result):
+        self._results[identity] = result
+        while len(self._results) > self.limit:
+            self._results.pop(next(iter(self._results)))
 
     def run(self, scenario, observations, candidate, key):
         identity = (scenario.id, candidate, key)
@@ -868,9 +929,7 @@ class InvocationLedger:
         self.evaluations += 1
         result = replace(evaluate(scenario, observations),
                          candidate=candidate, key=key)
-        self._results[identity] = result
-        while len(self._results) > self.limit:
-            self._results.pop(next(iter(self._results)))
+        self._remember(identity, result)
         return result
 
 
@@ -901,6 +960,8 @@ def main(argv=None):
     parser.add_argument("--candidate", default=None, help="candidate commit SHA")
     parser.add_argument("--key", default="default",
                         help="bounded idempotency key for this episode")
+    parser.add_argument("--ledger", default=None,
+                        help="JSON ledger file to bound duplicates across invocations")
     args = parser.parse_args(argv)
 
     if args.list:
@@ -922,9 +983,19 @@ def main(argv=None):
     if not isinstance(observations, dict):
         print("observations must be a JSON object", file=sys.stderr)
         return 2
-    ledger = InvocationLedger()
+    try:
+        ledger = InvocationLedger.load(args.ledger)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     result = ledger.run(SCENARIO_BY_ID[args.scenario], observations,
                         args.candidate, args.key)
+    if args.ledger:
+        try:
+            ledger.save(args.ledger)
+        except OSError as error:
+            print(f"cannot write ledger: {error}", file=sys.stderr)
+            return 2
     print(render(result))
     return {"passed": 0, "failed": 1}.get(result.status, 2)
 

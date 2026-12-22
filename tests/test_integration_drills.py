@@ -107,6 +107,25 @@ class DrillFixtureMatrix(unittest.TestCase):
             with self.subTest(scenario=row.id):
                 self.assertEqual(drills.evaluate(row, {}).status, "blocked")
 
+    def test_missing_safety_observation_is_blocked_not_passed(self):
+        for row in drills.SCENARIOS:
+            for condition in row.safety_checks:
+                observations = drills.passing_observations(row)
+                del observations[condition.key]
+                with self.subTest(scenario=row.id, safety=condition.key):
+                    result = drills.evaluate(row, observations)
+                    self.assertEqual(result.status, "blocked", result.reasons)
+                    self.assertIn("unobserved safety check", " ".join(result.reasons))
+
+    def test_unclear_safety_observation_is_blocked_not_passed(self):
+        for row in drills.SCENARIOS:
+            condition = row.safety_checks[0]
+            observations = drills.passing_observations(row)
+            observations[condition.key] = None
+            with self.subTest(scenario=row.id, safety=condition.key):
+                result = drills.evaluate(row, observations)
+                self.assertEqual(result.status, "blocked", result.reasons)
+
 
 class BoundedInvocations(unittest.TestCase):
     def test_duplicate_key_reuses_the_first_result(self):
@@ -204,6 +223,33 @@ class DrillCommandLine(unittest.TestCase):
         result = self.with_observations(["not", "an", "object"])
         self.assertEqual(result.returncode, 2)
         self.assertIn("JSON object", result.stderr)
+
+    def test_ledger_bounds_duplicates_across_cli_invocations(self):
+        row = scenario("R1")
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "evidence.json"
+            evidence.write_text(json.dumps(drills.passing_observations(row)),
+                                encoding="utf-8")
+            ledger = Path(directory) / "ledger.json"
+            args = ("--scenario", "R1", "--observations", str(evidence),
+                    "--candidate", CANDIDATE, "--key", "episode",
+                    "--ledger", str(ledger))
+            first = self.run_cli(*args)
+            second = self.run_cli(*args)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertFalse(json.loads(first.stdout)["duplicate"])
+            self.assertTrue(json.loads(second.stdout)["duplicate"])
+            self.assertEqual(json.loads(second.stdout)["status"], "passed")
+            self.assertTrue(ledger.is_file())
+
+    def test_without_a_ledger_path_bounding_is_in_process_only(self):
+        observations = drills.passing_observations(scenario("R1"))
+        first = self.with_observations(observations)
+        second = self.with_observations(observations)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertFalse(json.loads(second.stdout)["duplicate"])
 
 
 if __name__ == "__main__":
