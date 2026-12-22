@@ -62,13 +62,14 @@ _DEVICE = re.compile(r"\breal (?:device|hardware|phone|browser device)\b|"
 _RELEASE = re.compile(
     r"\b(?:release authority|release approval|publish(?:ing)? (?:a )?release|"
     r"release candidate|release credentials|cut a release|deploy(?:ment)? to production|"
-    r"production (?:deploy|release)|deploy to production|rollout)\b", re.I)
+    r"production (?:deploy|release)|deploy to production|rollout to production|production rollout)\b", re.I)
 _DECISION = re.compile(
     r"\b(?:owner decision|product decision|approval required|"
-    r"owner approval(?!\s+(?:flow|process|docs?|documentation))|"
+    r"owner approval(?!\s+(?:flow|process|docs?|documentation|endpoint|api|test))|"
     r"requires? (?:the )?owner|owner (?:must|has to) (?:decide|approve))\b", re.I)
 _NEGATED_AFTER = re.compile(
-    r"^[^.;]{0,25}?\b(?:not|never|unnecessary|unneeded)\b", re.I)
+    r"^\s*(?:[\w-]+\s+){0,4}?(?:is|are|was|were)\s+"
+    r"(?:not|never|unnecessary|unneeded)\b", re.I)
 _CLAUSE = re.compile(r"[.;\n]|,\s+but\b")
 
 
@@ -137,8 +138,13 @@ def _normalise_path(raw):
     # names the same protected path; the policy applies to the suffix.
     for prefix in PROTECTED_PREFIXES:
         index = path.find("/" + prefix)
-        if index >= 0:
-            return path[index + 1:]
+        if index < 0:
+            continue
+        head = path[:index].lower().split("/")
+        if any(part in {"example", "examples", "fixture", "fixtures", "sample",
+                        "samples", "vendor", "docs", "docs-src"} for part in head):
+            continue
+        return path[index + 1:]
     return path
 
 
@@ -181,7 +187,8 @@ def classify(text, metadata=None, repository=None):
     ownership = {}
     for match in _ANY_PATH.finditer(text):
         raw = match.group(1)
-        if "." not in raw and not _protected(_normalise_path(raw)):
+        if ("." not in raw and len(raw.split("/")[-1].rstrip(".")) <= 2
+                and not _protected(_normalise_path(raw))):
             # Ordinary slash prose such as "read/write" is not a path.
             continue
         path = _normalise_path(raw)
@@ -191,10 +198,12 @@ def classify(text, metadata=None, repository=None):
             kind = PROTECTED if _protected(path) else CHECKOUT
             found.add(kind)
             _span(spans, text, match.start(1), match.start(1) + len(raw.rstrip(".")), kind)
-        elif governed is None:
+    for path, states in ownership.items():
+        if True in states and False in states:
             conflicts.add(path)
-    conflicts.update(path for path, states in ownership.items()
-                     if True in states and False in states)
+        elif None in states and _protected(path):
+            # Fail closed for protected paths; ordinary prose is not a conflict.
+            conflicts.add(path)
 
     for match in _PROTECTED_PROPOSAL.finditer(text):
         if _governed(text, match.start(), match.end()) is not False:
@@ -206,7 +215,9 @@ def classify(text, metadata=None, repository=None):
         for match in pattern.finditer(text):
             if _NEGATION.search(text[max(0, match.start() - 25):match.start()]):
                 continue
-            if _NEGATED_AFTER.search(text[match.end():match.end() + 26]):
+            clause_end = _CLAUSE.search(text, match.end())
+            tail = text[match.end():clause_end.start() if clause_end else len(text)]
+            if _NEGATED_AFTER.search(tail):
                 continue
             found.add(kind)
             _span(spans, text, match.start(), match.end(), kind)

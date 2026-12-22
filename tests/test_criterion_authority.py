@@ -195,6 +195,38 @@ class AuthorityRouting(unittest.TestCase):
         row = self.classify("Update README.md, but do not change README.md.")
         self.assertIn(authority.AMBIGUOUS, row["authorities"])
 
+    def test_negation_of_another_item_does_not_suppress_authority(self):
+        for text, kind in (
+                ("Run the hosted scenario, not the unit test.", authority.HOSTED),
+                ("Release approval is required, not optional.", authority.RELEASE),
+                ("Deploy to production, not staging.", authority.RELEASE)):
+            with self.subTest(text=text):
+                self.assertIn(kind, self.classify(text)["authorities"])
+
+    def test_ordinary_slash_prose_is_not_ambiguous(self):
+        for text in ("The ratio is 3.5/4.2 in the config.",
+                     "Support Python 3.11/3.12 and Node.js/TypeScript.",
+                     "The docs are at example.com/docs.",
+                     "Compare v1.2/v1.3 behavior.",
+                     "The path src/lib/foo.py is unchanged."):
+            with self.subTest(text=text):
+                self.assertNotIn(authority.AMBIGUOUS, self.classify(text)["authorities"])
+
+    def test_example_directories_are_not_the_protected_github_tree(self):
+        row = self.classify("Add an example under examples/.github/workflows/demo.yml.")
+        self.assertNotIn(authority.PROTECTED, row["authorities"])
+
+    def test_residual_noun_phrases_stay_ordinary(self):
+        for text in ("Add a rollout test for the canary.",
+                     "Add a test for the owner approval endpoint."):
+            with self.subTest(text=text):
+                self.assertEqual(self.classify(text)["authorities"], [authority.CHECKOUT])
+
+    def test_mixed_work_includes_a_dotless_ordinary_path(self):
+        row = self.classify("Update .github/workflows/x.yml and fix docs/README")
+        self.assertIn(authority.PROTECTED, row["authorities"])
+        self.assertIn(authority.CHECKOUT, row["authorities"])
+
 
 if __name__ == "__main__":
     unittest.main()
