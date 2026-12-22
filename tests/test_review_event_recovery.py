@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -453,6 +454,209 @@ class EventRecovery(unittest.TestCase):
                 "REVIEW_ROUTER": "router.yml", "GITHUB_REF": "refs/pull/42/merge"}):
             with self.assertRaisesRegex(ValueError, "default branch"):
                 reconcile.scan()
+
+
+class MultiHub:
+    """Several live pull requests behind the same mocked GitHub boundary.
+
+    Models the durable inventory the real API exposes: each pull request has
+    its own comments and ``updated_at``, which advances whenever Central writes
+    a reservation or status (as GitHub does).
+    """
+
+    def __init__(self, pulls):
+        self.pulls = {p["number"]: copy.deepcopy(p) for p in pulls}
+        self.comments = {n: [] for n in self.pulls}
+        self.runs, self.dispatches = [], []
+        self.now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        self.clock = self.sleeps = self.ids = 0
+        self.unreadable = set()
+        self.red = set()
+        self.workers = 0
+
+    def pull(self, number):
+        return self.pulls[number]
+
+    def bump(self, number):
+        self.ids += 1
+        stamp = (self.now + timedelta(seconds=self.ids)).isoformat().replace("+00:00", "Z")
+        self.pulls[number]["updated_at"] = stamp
+
+    def comment(self, number, body):
+        self.ids += 1
+        stamp = (self.now + timedelta(seconds=self.ids)).isoformat().replace("+00:00", "Z")
+        row = {"id": self.ids, "body": body,
+               "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
+               "created_at": stamp, "updated_at": stamp}
+        self.comments[number].append(row)
+        self.pulls[number]["updated_at"] = stamp
+        return row
+
+    def api(self, endpoint):
+        match = re.search(r"/pulls/([0-9]+)$", endpoint)
+        if match:
+            return copy.deepcopy(self.pulls[int(match[1])])
+        if "/compare/" in endpoint:
+            pair = endpoint.rsplit("/", 1)[1]
+            reviewed, current = pair.split("...", 1)
+            return {"status": "identical" if reviewed == current else "ahead"}
+        if "/git/commits/" in endpoint:
+            return {"tree": {"sha": "d" * 40}}
+        if re.search(r"/issues/[0-9]+$", endpoint):
+            return {"state": "open", "body": "Implement the requested change",
+                    "user": {"login": "r0w4n"}}
+        if "/issues/comments/" in endpoint:
+            cid = int(endpoint.rsplit("/", 1)[1])
+            return copy.deepcopy(next(c for rows in self.comments.values()
+                                      for c in rows if c["id"] == cid))
+        raise AssertionError(endpoint)
+
+    def pages(self, endpoint):
+        if "/pulls?" in endpoint:
+            return [list(copy.deepcopy(self.pulls).values())]
+        match = re.search(r"/pulls/([0-9]+)/files\?", endpoint)
+        if match:
+            return [[{"filename": "a.py", "sha": "a" * 40}]]
+        if "/issues/" in endpoint and "/comments?" in endpoint:
+            number = int(re.search(r"/issues/([0-9]+)/comments\?", endpoint)[1])
+            if number in self.pulls:
+                if number in self.unreadable:
+                    raise subprocess.TimeoutExpired("gh", 40)
+                return [copy.deepcopy(self.comments[number])]
+            return [[]]  # source issue conversation
+        if "/runs?status=" in endpoint:
+            state = endpoint.split("status=")[1].split("&")[0]
+            return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
+        if "/check-runs?" in endpoint:
+            sha = endpoint.split("/commits/")[1].split("/")[0]
+            owner = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)
+            green = owner["number"] not in self.red
+            return [{"check_runs": [{"name": "CI", "head_sha": sha, "status": "completed",
+                                     "conclusion": "success" if green else "failure"}]}]
+        raise AssertionError(endpoint)
+
+    def gh(self, endpoint, *args):
+        match = re.search(r"/issues/([0-9]+)/comments$", endpoint)
+        if match:
+            body = next(x[5:] for x in args if x.startswith("body="))
+            return json.dumps(self.comment(int(match[1]), body)).encode()
+        if endpoint.endswith("/dispatches"):
+            number = int(next(x.split("=", 1)[1] for x in args if x.startswith("inputs[pr_number]=")))
+            self.dispatches.append(number)
+            self.runs.append({"id": 900 + len(self.dispatches), "status": "queued",
+                              "event": "workflow_dispatch",
+                              "display_title": f"AI review PR #{number}"})
+            return b""
+        raise AssertionError(endpoint)
+
+    def sleep(self, seconds):
+        self.sleeps += 1
+        self.clock += seconds
+        self.now += timedelta(seconds=seconds)
+        queued, self.runs = self.runs, []
+        for run in queued:
+            number = int(run["display_title"].rsplit("#", 1)[1])
+            pull = self.pulls[number]
+            sha, base = pull["head"]["sha"], pull["base"]["sha"]
+            request = self.comment(number, f"<!-- central-ai-chain-review run=11 attempt=1 round=1 head={sha} base={base} -->")
+            self.comment(number, f"<!-- central-ai-advisory-review comment={request['id']} -->\n"
+                                 "### Independent AI review: pass\n\n```text\nCoverage: a.py\n```")
+            self.workers += 1
+
+
+def multi_pull(number, issue, sha, updated, **extra):
+    pull = copy.deepcopy(PR)
+    pull.update({"number": number, "updated_at": updated,
+                 "head": {"ref": f"ai/issue-{issue}", "sha": sha,
+                          "repo": {"full_name": REPO}}})
+    pull.update(extra)
+    return pull
+
+
+class BoundedCatchUp(unittest.TestCase):
+    """A cancelled or failed final wake must not strand a green pull request."""
+
+    def hub(self):
+        return MultiHub([
+            multi_pull(10, 100, "1" * 40, "2026-12-05T00:00:00Z",
+                       draft=True, body="<!-- central-ai-generated-pr -->\n<!-- central-ai-checkpoint-pending -->"),
+            multi_pull(11, 101, "2" * 40, "2026-12-05T00:01:00Z"),
+            multi_pull(12, 102, "3" * 40, "2026-12-05T00:02:00Z"),
+        ])
+
+    def run_controller(self, hub, target=10, event_name="workflow_run",
+                       conclusion="cancelled"):
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            event.write_text(json.dumps({"workflow_run": {
+                "head_sha": hub.pull(target)["head"]["sha"],
+                "display_title": "consumer CI", "conclusion": conclusion,
+                "pull_requests": [{"number": target}]}}))
+            env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+                   "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]", "GITHUB_RUN_ID": "10",
+                   "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": event_name,
+                   "GITHUB_EVENT_PATH": str(event), "REQUIRED_CHECKS": '["CI"]',
+                   "REVIEW_ROUTER": "adversarial-review.yml", "CENTRAL_SHA": "c" * 40}
+            with patch.dict(os.environ, env), patch.object(review, "api", side_effect=hub.api), \
+                    patch.object(review, "pages", side_effect=hub.pages), \
+                    patch.object(review, "gh", side_effect=hub.gh), \
+                    patch.object(reconcile.subprocess, "run", return_value=None), \
+                    patch.object(reconcile.time, "monotonic", side_effect=lambda: hub.clock), \
+                    patch.object(reconcile.time, "sleep", side_effect=hub.sleep), \
+                    patch.object(reconcile, "datetime") as dates, contextlib.redirect_stdout(io.StringIO()):
+                dates.now.side_effect = lambda _: hub.now
+                reconcile.watch()
+
+    def test_cancelled_final_wake_catches_up_one_oldest_green_pr(self):
+        hub = self.hub()
+        self.run_controller(hub)
+        # The target is checkpoint-pending; exactly one older stranded PR is
+        # reserved, not the whole inventory.
+        self.assertEqual(hub.dispatches, [11])
+
+    def test_unrelated_successful_completion_still_catches_up(self):
+        hub = self.hub()
+        self.run_controller(hub, conclusion="success")
+        self.assertEqual(hub.dispatches, [11])
+
+    def test_repeated_hot_arrivals_are_fair_and_restart_needs_no_memory(self):
+        hub = self.hub()
+        for _ in range(2):
+            # Every wake targets PR 10, which never becomes due.
+            self.run_controller(hub)
+        # Durable updated_at advanced for #11 when it was reserved, so the next
+        # wake rediscovers #12 from GitHub state alone (no process memory).
+        self.assertEqual(hub.dispatches, [11, 12])
+
+    def test_unreadable_inventory_read_waits_instead_of_widening(self):
+        hub = self.hub()
+        hub.unreadable.add(11)
+        with self.assertRaisesRegex(SystemExit, "Three consecutive"):
+            self.run_controller(hub)
+        self.assertEqual(hub.dispatches, [])
+
+    def test_red_ci_and_valid_pass_do_not_dispatch(self):
+        hub = self.hub()
+        hub.red.add(11)
+        passing = hub.comment(12, f"<!-- central-ai-chain-review run=11 attempt=1 round=1 "
+                                  f"head={'3' * 40} base={hub.pull(12)['base']['sha']} -->")
+        hub.comment(12, f"<!-- central-ai-advisory-review comment={passing['id']} -->\n"
+                        "### Independent AI review: pass\n\n```text\nCoverage: a.py\n```")
+        self.run_controller(hub)
+        self.assertEqual(hub.dispatches, [])
+
+    def test_unexpired_reservation_does_not_starve_the_next_candidate(self):
+        hub = self.hub()
+        hub.comment(11, f"<!-- central-ai-chain-recovery run=9 attempt=1 "
+                        f"head={'2' * 40} base={hub.pull(11)['base']['sha']} -->")
+        # Recording the reservation does not make #11 younger than #12 in this
+        # scenario's durable ordering.
+        hub.pull(11)["updated_at"] = "2026-12-05T00:01:00Z"
+        self.run_controller(hub)
+        # #11 is inside its visibility grace, so the bounded scan proceeds to
+        # #12 instead of reserving a duplicate or stopping forever on #11.
+        self.assertEqual(hub.dispatches, [12])
 
 
 if __name__ == "__main__":
