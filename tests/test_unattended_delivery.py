@@ -164,6 +164,13 @@ class UnattendedEvaluator(unittest.TestCase):
         self.assertEqual(unattended.evaluate(rows, deliveries)["state"],
                          "conflicting-eligibility-rows")
 
+    def test_completed_release_evidence_certifies(self):
+        for evidence in ({"status": "success"}, "deployed", "released"):
+            with self.subTest(evidence=evidence):
+                rows, deliveries = cohort(10)
+                deliveries[4].update(release_required=True, release_evidence=evidence)
+                self.assertTrue(unattended.evaluate(rows, deliveries)["certified"])
+
     def test_pending_release_evidence_cannot_certify(self):
         for evidence in ({"status": "pending"}, "queued", "in_progress", "unknown"):
             with self.subTest(evidence=evidence):
@@ -234,9 +241,11 @@ class UnattendedEvaluator(unittest.TestCase):
 
         # Issue tie-break: 5 breaks, 7 and 9 are clean. Issue order gives a
         # single run of 2; input order would give runs [1, 1].
-        rows = [row("r0w4n/Alpha", 9), row("r0w4n/Alpha", 7), row("r0w4n/Alpha", 5)]
-        deliveries = [delivery("r0w4n/Alpha", 9), delivery("r0w4n/Alpha", 7),
-                      delivery("r0w4n/Alpha", 5, owner=True)]
+        # Input order puts the failing issue in the middle: no tie-break gives
+        # runs [1, 1] while issue order gives one run of 2.
+        rows = [row("r0w4n/Alpha", 9), row("r0w4n/Alpha", 5), row("r0w4n/Alpha", 7)]
+        deliveries = [delivery("r0w4n/Alpha", 9), delivery("r0w4n/Alpha", 5, owner=True),
+                      delivery("r0w4n/Alpha", 7)]
         self.assertEqual(unattended.evaluate(rows, deliveries)["runs"], [2])
         # Repository tie-break: Alpha sorts before Zed. Alpha 2 breaks and
         # Alpha 3 is clean, so repository order gives [2]; input order [1, 1].
@@ -301,6 +310,12 @@ class UnattendedEvaluator(unittest.TestCase):
         rows.append(dict(eligible(99, 20), exclusion="drill"))
         self.assertEqual(unattended.evaluate(rows, deliveries)["state"],
                          "undeclared-exclusion")
+
+    def test_owner_argument_is_whitespace_normalised(self):
+        rows, deliveries = cohort(10)
+        deliveries[0]["merged_by"] = "r0w4n"
+        result = unattended.evaluate(rows, deliveries, owner=" r0w4n ")
+        self.assertFalse(result["certified"])
 
     def test_owner_attribution_is_whitespace_normalised(self):
         rows, deliveries = cohort(10)
