@@ -550,6 +550,8 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             report_delivery(p, "waiting",
                             f"independent review recovery reserved (attempt {attempt})",
                             "the review workflow will consume the reservation")
+        except review.RateLimitError:
+            raise
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             failures += 1
             pending = True
@@ -586,19 +588,91 @@ def discover():
         output.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
 
 
+def reserve_signature(p):
+    """Evidence identity for a reservation deferral (no model or file reads)."""
+    return hashlib.sha256(("reserve:" + p["head"]["sha"] + ":" + p["base"]["sha"]
+                          + ":" + os.environ.get("CENTRAL_SHA", "")).encode()).hexdigest()
+
+
+def record_throttle(endpoint, p, signature, now, exc, previous_attempts):
+    """Write one durable deferral for this exact identity, idempotently."""
+    comments = [c for page in review.pages(
+        f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    existing = policy.throttle_recorded(comments, p, "reserve")
+    if (existing is not None and existing["signature"] == signature
+            and existing["head"] == p["head"]["sha"] and existing["retry"] > now):
+        # A throttle during an existing cooldown adds nothing: same identity,
+        # same durable retry time.
+        return existing["retry"]
+    if existing is not None and existing["signature"] == signature:
+        # Never reset a higher attempt count (and its cooldown) backwards.
+        previous_attempts = max(previous_attempts, existing["attempts"])
+    attempts = min(previous_attempts + 1, policy.MAX_THROTTLE_ATTEMPTS)
+    # Deterministic per-identity jitter spreads PRs without breaking the
+    # idempotency of the marker for identical inputs.
+    jitter = int(hashlib.sha256(signature.encode()).hexdigest()[:4], 16) % 61
+    retry = policy.retry_at(now, attempts, retry_after=getattr(exc, "retry_after", None),
+                           reset=getattr(exc, "reset", None), jitter=jitter)
+    body = policy.throttle_body("reserve", p, retry, attempts, signature)
+    marker = body.split("\n", 1)[0]
+    if any(policy.first(c) == marker for c in comments if policy.trusted(c, p)):
+        return retry
+    row = json.loads(review.gh(f"{endpoint}/issues/{p['number']}/comments", "-X", "POST",
+                              "-f", "body=" + body))
+    written = review.api(f"{endpoint}/issues/comments/{row['id']}")
+    if (written.get("body") or "").split("\n", 1)[0] != marker:
+        raise ValueError("Throttle record was not verified")
+    return retry
+
+
 def reserve():
     """One short reservation pass for the pull request named by the job key.
 
     The workflow concurrency for this job is keyed by repository and PR, so
     the critical section is per-PR: discovery, live revalidation, durable
     reservation and dispatch. It never waits for CI, polls runs or sleeps;
-    the model executes afterwards in the review workflow.
+    the model executes afterwards in the review workflow. A throttled pass
+    records a durable deferral and returns instead of retrying under the lock.
     """
     number = os.environ.get("PR_NUMBER", "")
     if not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("Reservation requires a pull request number")
-    pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
-                             target=int(number))
+    os.environ["PR_NUMBER"] = number
+    endpoint = review.repo()
+    now = int(datetime.now(timezone.utc).timestamp())
+    p = None
+    try:
+        p = review.pr()
+        signature = reserve_signature(p)
+        comments = [c for page in review.pages(
+            f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+        decision = policy.throttle_decision(comments, p, now, "reserve", signature)
+        if decision["state"] == "deferred":
+            print(f"PR #{number}: reservation throttled (deferred); "
+                  f"retry at {decision['retry']}")
+            return
+    except review.RateLimitError as exc:
+        if p is None:
+            # No identity was read, so no durable record can be bound. The next
+            # wake retries from live state; nothing is lost.
+            print(f"PR #{number}: GitHub API throttled before identity; next wake retries")
+            return
+        try:
+            retry = record_throttle(endpoint, p, reserve_signature(p), now, exc, 0)
+            print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
+        except review.RateLimitError:
+            print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
+        return
+    try:
+        pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
+                                 target=int(number))
+    except review.RateLimitError as exc:
+        try:
+            retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])
+            print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
+        except review.RateLimitError:
+            print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
+        return
     if failures:
         raise SystemExit("Reservation scan failed; the next event retries")
     print(f"Reservation pass for PR #{number}: pending={pending}")
@@ -614,6 +688,11 @@ def watch():
         try:
             pending, failures = scan(wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS,
                                      cache=cache, catch_up=catch_up)
+        except review.RateLimitError as exc:
+            # Infrastructure, not a failed scan: stop and let the next event
+            # resume from durable state instead of burning the watch window.
+            print(f"Reconciliation throttled: {review.diagnostic(exc)}; the next event resumes")
+            return
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             print(f"Reconciliation read failed: {review.diagnostic(exc)}")
             pending, failures = True, 1

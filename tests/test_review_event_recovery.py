@@ -69,6 +69,10 @@ class GitHub:
         if "/comments?" in endpoint:
             return [copy.deepcopy(self.comments)]
         if "/runs?status=" in endpoint:
+            if getattr(self, "throttle_runs", 0) > 0:
+                self.throttle_runs -= 1
+                raise review.RateLimitError(
+                    "throttled", reset=int(self.now.timestamp()) + 60)
             state = endpoint.split("status=")[1].split("&")[0]
             return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
         if "/check-runs?" in endpoint:
@@ -527,6 +531,10 @@ class MultiHub:
                 return [copy.deepcopy(self.comments[number])]
             return [[]]  # source issue conversation
         if "/runs?status=" in endpoint:
+            if getattr(self, "throttle_runs", 0) > 0:
+                self.throttle_runs -= 1
+                raise review.RateLimitError(
+                    "throttled", reset=int(self.now.timestamp()) + 60)
             state = endpoint.split("status=")[1].split("&")[0]
             return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
         if "/check-runs?" in endpoint:
@@ -719,6 +727,52 @@ class PerPullReservation(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             dates.now.side_effect = lambda _: hub.now
             reconcile.reserve()
+
+    def test_throttled_reservation_defers_durably_and_resumes_once(self):
+        hub = self.hub()
+        hub.throttle_runs = 1
+        self.run_reserve(hub, 11)
+        records = [c for c in hub.comments[11] if "central-ai-throttle" in c["body"]]
+        self.assertEqual((hub.dispatches, len(records)), ([], 1))
+        # A duplicate wake during the cooldown reads the same record: no new
+        # write, no expensive scan and no dispatch.
+        hub.throttle_runs = 1
+        self.run_reserve(hub, 11)
+        self.assertEqual(len([c for c in hub.comments[11]
+                              if "central-ai-throttle" in c["body"]]), 1)
+        self.assertEqual(hub.dispatches, [])
+        # After the recorded retry time the original operation runs exactly once.
+        retry = int(re.search(r"retry=(\d+)", records[0]["body"])[1])
+        hub.now = datetime.fromtimestamp(retry + 1, tz=timezone.utc)
+        hub.throttle_runs = 0
+        self.run_reserve(hub, 11)
+        self.assertEqual(hub.dispatches, [11])
+
+    def test_throttle_before_identity_is_recoverable_without_a_record(self):
+        hub = self.hub()
+        with patch.dict(os.environ, self.environment(hub, 11)), \
+                patch.object(review, "pr", side_effect=review.RateLimitError("throttled")):
+            with patch.object(reconcile, "datetime") as dates:
+                dates.now.side_effect = lambda _: hub.now
+                reconcile.reserve()  # must not raise
+        self.assertEqual(hub.dispatches, [])
+        self.assertEqual([c for c in hub.comments[11] if "central-ai-throttle" in c["body"]], [])
+
+    def test_record_throttle_is_idempotent_for_identical_inputs(self):
+        hub = self.hub()
+        p = hub.pull(11)
+        # No reset evidence: the jittered backoff branch must still be idempotent.
+        exc = review.RateLimitError("throttled")
+        with patch.object(review, "api", side_effect=hub.api), \
+                patch.object(review, "pages", side_effect=hub.pages), \
+                patch.object(review, "gh", side_effect=hub.gh):
+            first = reconcile.record_throttle("repos/" + REPO, p, "c" * 64,
+                                              int(hub.now.timestamp()), exc, 0)
+            second = reconcile.record_throttle("repos/" + REPO, p, "c" * 64,
+                                               int(hub.now.timestamp()), exc, 0)
+        records = [c for c in hub.comments[11] if "central-ai-throttle" in c["body"]]
+        self.assertEqual((first, second), (first, first))
+        self.assertEqual(len(records), 1)
 
     def test_two_independent_prs_both_reserve_before_either_review_finishes(self):
         hub = self.hub()
