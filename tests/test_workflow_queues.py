@@ -36,4 +36,23 @@ class QueueSchemaTests(unittest.TestCase):
                       "github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}"
                       "\n  cancel-in-progress: false\n", text)
         self.assertIn("  queue: single\n", text)
-        self.assertIn("timeout-minutes: 7", text)
+
+    def test_review_reservation_is_per_pr_without_a_repository_writer(self):
+        text = (ROOT / ".github/workflows/reconcile-review.yml").read_text()
+        queues.validate(text)
+        # The repository-wide reservation FIFO must be gone: one slow review
+        # may not block another PR's short reservation.
+        self.assertNotIn("central-ai-review-reservation-${{ github.repository }}\n",
+                         text)
+        self.assertIn("group: central-ai-review-reservation-${{ github.repository }}-"
+                      "${{ matrix.pr }}", text)
+        reserve = text.split("  reserve_review:", 1)[1]
+        self.assertIn("  queue: max\n", reserve)
+        self.assertIn("timeout-minutes: 5", reserve)
+        self.assertIn("reconcile.py reserve", reserve)
+        # Discovery is read-only and precedes mutation.
+        discover = text.split("  discover_reviews:", 1)[1].split("  reserve_review:", 1)[0]
+        self.assertIn("reconcile.py discover", discover)
+        self.assertNotIn("pull-requests: write", discover)
+        # No watch/poll may run under the reservation lock.
+        self.assertNotIn("reconcile.py watch", text)
