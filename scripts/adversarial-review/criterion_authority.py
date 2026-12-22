@@ -39,7 +39,7 @@ _CHANGE_VERB = re.compile(
     r"keep|make|migrate|modify|move|normalise|normalize|patch|pin|publish|"
     r"refactor|relocate|remove|rename|repair|replace|require|restrict|retire|"
     r"rework|rewrite|route|secure|set|simplify|split|tighten|touch|trim|"
-    r"update|upgrade|validate|wire|write)\b", re.I)
+    r"update|upgrade|validate|wire|write|need|needs|needed|harden(?:ing|ed)?)\b", re.I)
 _ACTION_VERB = re.compile(
     r"\b(?:run|execute|perform|exercise|demonstrate|verify|validate|record|"
     r"attach|commission|reproduce|test|deploy|merge|ship)\b", re.I)
@@ -47,26 +47,28 @@ _NEGATION = re.compile(r"\b(?:not|never|no|without|nor)\b", re.I)
 _PROSE = re.compile(
     r"\b(?:references?|referenced?|mentions?|cited?|citation|background|for example|e\.g\.|"
     r"see|unchanged|read-only|evidence|context|documented?)\b", re.I)
-_PROTECTED_PATH = re.compile(
-    r"(?<![\w./-])((?:\.github|\.githooks|scripts/opencode-ai-task|"
-    r"scripts/delivery-report)/[A-Za-z0-9_./*-]+)")
+_PATH_BOUNDARY = r"(?:^|(?<=[\s`'\"(]))"
 _ANY_PATH = re.compile(
-    r"(?<![\w./-])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*"
-    r"|\b[A-Za-z0-9_-]+\.(?:py|sh|md|ya?ml|json|toml|cfg|ini|txt|js|ts|tsx|jsx|go|rs|java|rb|php|sql|xml)\b)")
+    _PATH_BOUNDARY +
+    r"((?:\./|/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+    r"|[A-Za-z0-9_-]+\.(?:py|sh|md|ya?ml|json|toml|cfg|ini|txt|js|ts|tsx|jsx|go|rs|java|rb|php|sql|xml))")
 _PROTECTED_PROPOSAL = re.compile(
     r"\bprotected[- ](?:proposal|change|workflow|route|boundary|release)s?\b", re.I)
 _HOSTED = re.compile(
-    r"\b(?:hosted|live run|actual run|real github|commission(?:ed|ing)?|"
-    r"integration drill|drill)\b", re.I)
+    r"\b(?:hosted\b(?![- ](?:runners?|documentation))|live run|actual run|"
+    r"real github|commission(?:ed|ing)?|integration drill)\b", re.I)
 _DEVICE = re.compile(r"\breal (?:device|hardware|phone|browser device)\b|"
                      r"\bphysical device\b", re.I)
 _RELEASE = re.compile(
     r"\b(?:release authority|release approval|publish(?:ing)? (?:a )?release|"
-    r"release candidate|release credentials|cut a release|deploy(?:ment|ed|ing)?|"
-    r"rollout|production)\b", re.I)
+    r"release candidate|release credentials|cut a release|deploy(?:ment)? to production|"
+    r"production (?:deploy|release)|deploy to production|rollout)\b", re.I)
 _DECISION = re.compile(
-    r"\b(?:owner decision|product decision|approval required|owner approval|"
+    r"\b(?:owner decision|product decision|approval required|"
+    r"owner approval(?!\s+(?:flow|process|docs?|documentation))|"
     r"requires? (?:the )?owner|owner (?:must|has to) (?:decide|approve))\b", re.I)
+_NEGATED_AFTER = re.compile(
+    r"^[^.;]{0,25}?\b(?:not|never|unnecessary|unneeded)\b", re.I)
 _CLAUSE = re.compile(r"[.;\n]|,\s+but\b")
 
 
@@ -108,7 +110,11 @@ def _governed(text, start, end, verbs=_CHANGE_VERB):
     state = _verb_state(prefix, verbs)
     prose = _last(_PROSE, prefix)
     if prose > max(_last(verbs, prefix), _last(_NEGATION, prefix)):
-        return False
+        next_verb = verbs.search(suffix)
+        if next_verb is None:
+            return False
+        before = suffix[max(0, next_verb.start() - 20):next_verb.start()]
+        return False if _NEGATION.search(before) else True
     if state is True and _NEGATION.search(suffix[:25]):
         return None
     if state is not None:
@@ -120,6 +126,24 @@ def _governed(text, start, end, verbs=_CHANGE_VERB):
         return None
     before = suffix[max(0, next_verb.start() - 20):next_verb.start()]
     return False if _NEGATION.search(before) else True
+
+
+def _normalise_path(raw):
+    """Apply the trusted policy to ./relative and absolute path spellings."""
+    path = raw.rstrip(".")
+    while path.startswith("./"):
+        path = path[2:]
+    # A checkout-relative, absolute or repository-qualified spelling still
+    # names the same protected path; the policy applies to the suffix.
+    for prefix in PROTECTED_PREFIXES:
+        index = path.find("/" + prefix)
+        if index >= 0:
+            return path[index + 1:]
+    return path
+
+
+def _protected(path):
+    return any(path.startswith(prefix) for prefix in PROTECTED_PREFIXES)
 
 
 def _span(spans, text, start, end, kind):
@@ -155,31 +179,22 @@ def classify(text, metadata=None, repository=None):
     spans, reasons, found = [], [], set()
     conflicts = set()
     ownership = {}
-    protected_spans = []
-
-    for match in _PROTECTED_PATH.finditer(text):
-        path = match.group(1).rstrip(".")
+    for match in _ANY_PATH.finditer(text):
+        raw = match.group(1)
+        if "." not in raw and not _protected(_normalise_path(raw)):
+            # Ordinary slash prose such as "read/write" is not a path.
+            continue
+        path = _normalise_path(raw)
         governed = _governed(text, match.start(1), match.end(1))
         ownership.setdefault(path, set()).add(governed)
         if governed is True:
-            found.add(PROTECTED)
-            _span(spans, text, match.start(1), match.start(1) + len(path), PROTECTED)
-            protected_spans.append((match.start(1), match.start(1) + len(path)))
+            kind = PROTECTED if _protected(path) else CHECKOUT
+            found.add(kind)
+            _span(spans, text, match.start(1), match.start(1) + len(raw.rstrip(".")), kind)
         elif governed is None:
             conflicts.add(path)
     conflicts.update(path for path, states in ownership.items()
                      if True in states and False in states)
-
-    for match in _ANY_PATH.finditer(text):
-        start, end = match.start(1), match.end(1)
-        if any(s <= start and end <= e for s, e in protected_spans):
-            continue
-        path = match.group(1).rstrip(".")
-        if any(path.startswith(prefix) for prefix in PROTECTED_PREFIXES):
-            continue
-        if _governed(text, start, end) is True:
-            found.add(CHECKOUT)
-            _span(spans, text, start, start + len(path), CHECKOUT)
 
     for match in _PROTECTED_PROPOSAL.finditer(text):
         if _governed(text, match.start(), match.end()) is not False:
@@ -190,6 +205,8 @@ def classify(text, metadata=None, repository=None):
                           (RELEASE, _RELEASE), (DECISION, _DECISION)):
         for match in pattern.finditer(text):
             if _NEGATION.search(text[max(0, match.start() - 25):match.start()]):
+                continue
+            if _NEGATED_AFTER.search(text[match.end():match.end() + 26]):
                 continue
             found.add(kind)
             _span(spans, text, match.start(), match.end(), kind)
@@ -220,8 +237,9 @@ def classify(text, metadata=None, repository=None):
                        + ", ".join(sorted(conflicts)))
     if not found:
         found.add(CHECKOUT)
+    ordered_spans = [span for span in _clean_spans(spans) if span["kind"] in found]
     return {"criterion": text, "repository": repository,
-            "authorities": sorted(found), "spans": _clean_spans(spans),
+            "authorities": sorted(found), "spans": ordered_spans,
             "reasons": reasons}
 
 

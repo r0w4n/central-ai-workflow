@@ -156,6 +156,45 @@ class AuthorityRouting(unittest.TestCase):
         self.assertEqual(len(protected), 1)
         self.assertFalse(protected[0]["text"].endswith("."))
 
+    def test_relative_and_absolute_spellings_keep_protection(self):
+        for text in ("Update ./.github/workflows/x.yml.",
+                     "Update ./scripts/opencode-ai-task/validate-changes.sh.",
+                     "Update /Users/me/central/scripts/opencode-ai-task/validate-changes.sh."):
+            with self.subTest(text=text):
+                self.assertIn(authority.PROTECTED, self.classify(text)["authorities"])
+
+    def test_prose_before_a_path_does_not_suppress_a_later_imperative(self):
+        for text in ("The referenced .github/workflows/x.yml must be split into two jobs.",
+                     "The cited scripts/opencode-ai-task/validate-changes.sh needs hardening."):
+            with self.subTest(text=text):
+                self.assertIn(authority.PROTECTED, self.classify(text)["authorities"])
+
+    def test_ordinary_documentation_and_tests_are_not_authority(self):
+        for text in ("Fix the typo in the production configuration docs.",
+                     "This is unrelated to production.",
+                     "Improve the deploy script error message.",
+                     "Update the hosted-runners documentation.",
+                     "Add a drill-down UI test.",
+                     "Document the owner approval flow."):
+            with self.subTest(text=text):
+                self.assertEqual(self.classify(text)["authorities"], [authority.CHECKOUT])
+
+    def test_negation_after_the_noun_is_not_authority(self):
+        for text, kind in (("Hosted run is not required.", authority.HOSTED),
+                           ("Release approval is unnecessary.", authority.RELEASE)):
+            with self.subTest(text=text):
+                self.assertNotIn(kind, self.classify(text)["authorities"])
+
+    def test_metadata_override_leaves_no_contradicting_span(self):
+        row = self.classify("Run the scenario on hosted GitHub and attach the receipt.",
+                            metadata={"authority": [authority.CHECKOUT]})
+        self.assertEqual(row["authorities"], [authority.CHECKOUT])
+        self.assertEqual([s for s in row["spans"] if s["kind"] == authority.HOSTED], [])
+
+    def test_ordinary_path_conflict_is_ambiguous(self):
+        row = self.classify("Update README.md, but do not change README.md.")
+        self.assertIn(authority.AMBIGUOUS, row["authorities"])
+
 
 if __name__ == "__main__":
     unittest.main()
