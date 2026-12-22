@@ -336,11 +336,9 @@ def linked_evidence(repository, number, texts, runner):
     never abort the whole sweep.
     """
     found = []
-    for text in texts:
-        for match in requirements.ISSUE_REFERENCE.finditer(text or ""):
-            linked = int(match.group(1))
-            if linked != number and linked not in found:
-                found.append(linked)
+    for linked in requirements.local_references(texts, number, repository):
+        if linked not in found:
+            found.append(linked)
     evidence = []
     for linked in found[:requirements.MAX_LINKED_ISSUES]:
         try:

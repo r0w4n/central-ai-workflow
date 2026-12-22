@@ -324,14 +324,10 @@ def delivery_present(repo, number, cache):
 def _linked_evidence(repo, issue, comments, owner=None):
     """Bounded evidence for owner decisions on issues referenced by owner text."""
     module = requirements_module()
-    found = []
-    for text in module.owner_texts(
-            (issue.get("user") or {}).get("login"), issue.get("body"),
-            comments, owner):
-        for match in module.ISSUE_REFERENCE.finditer(text):
-            linked = int(match.group(1))
-            if linked != issue.get("number") and linked not in found:
-                found.append(linked)
+    found = module.local_references(
+        module.owner_texts((issue.get("user") or {}).get("login"),
+                           issue.get("body"), comments, owner),
+        issue.get("number"), repo)
     evidence = []
     for linked in found[:module.MAX_LINKED_ISSUES]:
         try:

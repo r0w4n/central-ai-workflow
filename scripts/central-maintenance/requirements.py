@@ -96,6 +96,70 @@ OWNER_REQUIREMENT = re.compile(
 # bounded, deterministic match, not a model interpretation of prose.
 MECHANISM = re.compile(r"`([^`\s]+)`|\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
 ISSUE_REFERENCE = re.compile(r"(?<![\w/])#([1-9][0-9]*)")
+# Citation syntax: a bare #N is a LOCAL reference. A reference to another
+# repository must be qualified (owner/repo#N or its github.com URL) or clearly
+# attributed ("Rudiment PR #608", "in drum-converter #140"). Code spans and
+# fenced blocks are literals, never authority. Ambiguous text grants nothing.
+GITHUB_REFERENCE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)")
+QUALIFIED_REFERENCE = re.compile(
+    r"(?<![\w/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]*)")
+CODE_LITERAL = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+# Only an explicit "Rudiment PR #608", "Rudiment issue #608" or "in Rudiment
+# #608" attributes a bare number to another repository. A preceding verb like
+# "fix" must never make a local reference look foreign.
+ATTRIBUTION = re.compile(
+    r"(?:^|[\s(\[])(?:in\s+)?([A-Za-z0-9_.-]+)\s+(?:PR|pull request|issue)\s*$"
+    r"|(?:^|[\s(\[])(?:in|from)\s+([A-Za-z0-9_.-]+)\s*$", re.I)
+_NON_REPOSITORY = frozenset({"the", "this", "that", "a", "an", "pr", "pull",
+                            "request", "issue", "see", "from", "in", "at",
+                            "and", "or", "of", "for", "by", "with"})
+
+
+def _mask_literals(text):
+    return CODE_LITERAL.sub(lambda match: " " * len(match.group(0)), text or "")
+
+
+def local_references(texts, number, repository):
+    """Local issue numbers an owner text legitimately links, in order.
+
+    One pure extractor for scheduler selection and claim/revalidation:
+    foreign URLs, qualified foreign references, attributed external examples
+    and code literals confer nothing, and a foreign citation can never become
+    authority merely because the same number exists locally.
+    """
+    target = (repository or "").lower()
+    name = target.split("/")[-1]
+    found = []
+
+    def add(value):
+        if value != number and value not in found:
+            found.append(value)
+
+    for text in texts:
+        masked = _mask_literals(text)
+        candidates = []
+        for match in GITHUB_REFERENCE.finditer(masked):
+            if f"{match[1]}/{match[2]}".lower() == target:
+                candidates.append((match.start(), int(match[3])))
+        masked = GITHUB_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+        for match in QUALIFIED_REFERENCE.finditer(masked):
+            if f"{match[1]}/{match[2]}".lower() == target:
+                candidates.append((match.start(), int(match[3])))
+        masked = QUALIFIED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+        for match in ISSUE_REFERENCE.finditer(masked):
+            prefix = masked[max(0, match.start() - 60):match.start()]
+            attribution = ATTRIBUTION.search(prefix)
+            named = (attribution[1] or attribution[2]) if attribution else None
+            if (named
+                    and named.lower() not in _NON_REPOSITORY
+                    and named.lower() not in (name, target)):
+                # Clearly attributed to another repository: never local.
+                continue
+            candidates.append((match.start(), int(match[1])))
+        for _, value in sorted(candidates):
+            add(value)
+    return found
 MAX_LINKED_ISSUES = 3
 OWNER_TYPE = "User"
 MAX_DECISION_BODY = 20_000
