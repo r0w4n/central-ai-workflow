@@ -213,6 +213,131 @@ jobs:
             self.assertIn("unknown reusable workflow target.yml",
                           "\n".join(compat.check(root, caller)))
 
+    def test_dispatch_payload_matches_the_scheduler_request(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example)
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+            # The drum-converter 422 shape: a sent field is not declared.
+            path.write_text(example.replace(
+                "      admission_comment_id: {description: Trusted admission comment ID "
+                "from Central's backlog scheduler, type: string}\n", ""))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("admission_comment_id is not declared" in problem
+                                for problem in problems), problems)
+            # A declared field that the job does not forward is dropped input.
+            path.write_text(example.replace(
+                "      admission_comment_id: ${{ inputs.admission_comment_id || '' }}\n", ""))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("not forwarded" in problem for problem in problems), problems)
+            # A required caller input the scheduler never sends would 422 too.
+            path.write_text(example.replace(
+                "      issue_number:\n", "      owner_only_field:\n"
+                "        required: true\n        type: string\n      issue_number:\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("required input owner_only_field" in problem
+                                for problem in problems), problems)
+
+    def test_dispatch_type_and_choice_values_are_validated(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            # A choice that does not include the sent literal is a real 422.
+            path.write_text(example.replace(
+                "        options: [implementation, revision, remediation]\n",
+                "        options: [revision]\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("not one of" in problem for problem in problems), problems)
+
+    def test_required_input_with_a_default_is_not_rejected(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "      issue_number:\n",
+                "      owner_field:\n        required: true\n        default: x\n"
+                "        type: string\n      issue_number:\n", 1))
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_quoted_options_are_compared_unquoted(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "        options: [implementation, revision, remediation]\n",
+                "        options: ['implementation', 'revision', 'remediation']\n", 1))
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_inline_declared_options_are_validated(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "      task_mode:\n        description: Implementation, PR revision, or CI-failure remediation\n",
+                "      task_mode: {required: true, type: choice, options: [revision]}\n"
+                "      removed_mode:\n        description: x\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("not one of" in problem for problem in problems), problems)
+
+    def test_inline_option_list_with_several_values(self):
+        caller = """name: task
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {required: true, type: choice, options: [revision, implementation]}
+      issue_number: {type: string}
+      dry_run: {type: string}
+      admission_comment_id: {type: string}
+permissions: {}
+jobs:
+  ai-task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(caller)
+            # The valid sent value must not be rejected because only the first
+            # option was parsed.
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_number_type_is_validated(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "      dry_run:\n", "      dry_run: {type: number}\n      removed_dry:\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("number input dry_run" in problem for problem in problems), problems)
+
+    def test_inline_with_mapping_forwards_fields(self):
+        caller = """name: task
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      dry_run: {type: string}
+      admission_comment_id: {type: string}
+permissions: {}
+jobs:
+  ai-task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(caller)
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_router_with_several_targets_is_not_dispatch_validated(self):
+        # A remediation router also calls the task workflow, but it is not the
+        # scheduler's dispatch target, so its own input contract is unrelated.
+        self.assertEqual(compat.check_dispatch(ROOT, ROOT / "examples/ci-remediation.yml"), [])
+
     def test_recorded_consumer_snapshot_gaps_are_detected(self):
         """Sanitised real caller shapes, not synthetic permission fixtures."""
         snapshot = ROOT / "tests/fixtures/consumer-snapshot"

@@ -29,6 +29,16 @@ LOCAL = re.compile(r"^\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)$")
 LEVEL = {"none": 0, "read": 1, "write": 2}
 SHA = re.compile(r"[0-9a-f]{40}")
 NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
+DISPATCH_FIELD = re.compile(r'f?"([a-z_][a-z0-9_]*)=')
+
+
+def scalar(value):
+    """Strip YAML quotes or a trailing comment from one scalar."""
+    value = (value or "").strip()
+    for quote in ("\"", "'"):
+        if len(value) >= 2 and value.startswith(quote) and value.endswith(quote):
+            return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value)
 
 
 def indent(line):
@@ -119,10 +129,31 @@ def job_blocks(lines, jobs_index):
             current["permissions"] = permissions(lines, i, 4)
         elif indent(line) == 4 and content(line).startswith("uses:"):
             current["uses"] = content(line).partition(":")[2].strip()
-        elif indent(line) == 4 and content(line) in ("with:", "secrets:"):
-            current["section"] = content(line)[:-1]
+        elif indent(line) == 4 and content(line).startswith("with:"):
+            current["section"] = "with"
+            inline = content(line).partition(":")[2].strip()
+            if inline.startswith("{"):
+                # The flow mapping may continue on following lines.
+                pending = inline[1:]
+                for item in pending.split(","):
+                    key = item.partition(":")[0].strip()
+                    if key and key != "}":
+                        current["inputs"].add(key)
+                current["flow"] = inline.count("{") > inline.count("}")
+            elif inline:
+                current["inputs"].add(inline.partition(":")[0].strip())
+        elif indent(line) == 4 and content(line) == "secrets:":
+            current["section"] = "secrets"
         elif indent(line) >= 6 and current.get("section") == "with":
-            current["inputs"].add(content(line).partition(":")[0])
+            if current.get("flow"):
+                text_line = content(line)
+                for item in text_line.split(","):
+                    key = item.partition(":")[0].strip().lstrip("}")
+                    if key:
+                        current["inputs"].add(key)
+                current["flow"] = text_line.count("{") > text_line.count("}")
+            else:
+                current["inputs"].add(content(line).partition(":")[0])
         elif indent(line) >= 6 and current.get("section") == "secrets":
             text = content(line)
             if text.startswith("inherit:"):
@@ -164,6 +195,159 @@ def call_interface(path):
             (inputs if section == "inputs" else secrets)[name] = required
     return {"inputs": inputs, "secrets": secrets, "outputs": outputs,
             "permissions": effective_permissions(lines)}
+
+
+def scheduler_dispatch_fields(central_root):
+    """Request fields Central's scheduler sends to a task caller.
+
+    Read from the production dispatch call, never from a candidate workflow:
+    the scheduler is trusted default-branch code.
+    """
+    path = Path(central_root) / "scripts/central-maintenance/scheduler.py"
+    if not path.exists():
+        return []
+    text = path.read_text()
+    marker = '"workflow", "run", task_workflow'
+    if marker not in text:
+        return []
+    start = text.index(marker)
+    end = text.index("], None)", start)
+    fields, seen = [], set()
+    for match in DISPATCH_FIELD.finditer(text[start:end]):
+        if match[1] in seen:
+            continue
+        seen.add(match[1])
+        tail = text[start + match.end():start + end]
+        value = tail.split('"', 1)[0]
+        fields.append((match[1], value))
+    return fields
+
+
+def dispatch_inputs(lines):
+    """Workflow_dispatch input declarations of one caller: name -> metadata."""
+    on_index = next((i for i, line in enumerate(lines)
+                     if indent(line) == 0 and re.match(r"^on\s*:", content(line))), None)
+    if on_index is None:
+        return None
+    dispatch = next((i for i in range(on_index + 1, len(lines))
+                     if indent(lines[i]) == 2
+                     and content(lines[i]).startswith("workflow_dispatch:")), None)
+    if dispatch is None:
+        return None
+    inputs_index = next((i for i in range(dispatch + 1, len(lines))
+                         if indent(lines[i]) <= 2 or content(lines[i]) == "inputs:"), None)
+    if inputs_index is None or content(lines[inputs_index]) != "inputs:":
+        return {}
+    declared, current = {}, None
+    for line in lines[inputs_index + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if indent(line) <= 4:
+            break
+        if indent(line) == 6 and ":" in content(line):
+            name, _, inline = content(line).partition(":")
+            current = name.strip()
+            declared[current] = {"type": "string", "required": False,
+                                 "default": None, "options": []}
+            if inline.strip().startswith("{"):
+                body = inline.strip().strip("{}")
+                # A flow sequence may contain commas; read it before splitting.
+                option_list = re.search(r"options\s*:\s*\[([^\]]*)\]", body)
+                if option_list:
+                    declared[current]["options"] = [
+                        scalar(item) for item in option_list[1].split(",")
+                        if scalar(item)]
+                    body = body[:option_list.start()] + body[option_list.end():]
+                for item in body.split(","):
+                    key, _, value = item.partition(":")
+                    key, value = key.strip(), value.strip()
+                    if not key:
+                        continue
+                    if key == "type":
+                        declared[current]["type"] = value
+                    elif key == "required":
+                        declared[current]["required"] = scalar(value) == "true"
+                    elif key == "default":
+                        declared[current]["default"] = scalar(value)
+        elif indent(line) == 8 and current:
+            key, _, value = content(line).partition(":")
+            if key.strip() == "type":
+                declared[current]["type"] = value.strip()
+            elif key.strip() == "required":
+                declared[current]["required"] = scalar(value) == "true"
+            elif key.strip() == "default":
+                declared[current]["default"] = scalar(value)
+            elif key.strip() == "options" and value.strip().startswith("["):
+                declared[current]["options"] = [
+                    scalar(item) for item in value.strip().strip("[]").split(",")
+                    if scalar(item)]
+        elif indent(line) == 10 and current and content(line).startswith("- "):
+            declared[current]["options"].append(scalar(content(line)[2:]))
+    return declared
+
+
+def check_dispatch(central_root, caller):
+    """Validate the scheduler's dispatch payload against a caller declaration."""
+    lines = Path(caller).read_text().splitlines()
+    declared = dispatch_inputs(lines)
+    if declared is None:
+        return []  # not a dispatchable caller
+    jobs_index = next((i for i, line in enumerate(lines)
+                       if indent(line) == 0 and content(line) == "jobs:"), None)
+    jobs = job_blocks(lines, jobs_index) if jobs_index is not None else []
+    # Only a dedicated task caller is a scheduler dispatch target: it calls
+    # exactly the task reusable and nothing else. A remediation router that
+    # also calls it has its own, unrelated input contract.
+    targets = {CENTRAL.fullmatch(job["uses"])[1] for job in jobs
+               if CENTRAL.fullmatch(job["uses"] or "")}
+    if targets != {"opencode-ai-task.yml"}:
+        return []
+    problems = []
+    sent = scheduler_dispatch_fields(central_root)
+    sent_names = [name for name, _ in sent]
+    for name, _ in sent:
+        if name not in declared:
+            problems.append(f"{caller}::workflow_dispatch: dispatch field {name} "
+                            "is not declared (GitHub rejects the request with 422)")
+    for name, meta in sorted(declared.items()):
+        # An omitted input with a default is valid: GitHub applies the default.
+        if meta["required"] and meta["default"] is None and name not in sent_names:
+            problems.append(f"{caller}::workflow_dispatch: required input {name} "
+                            "is never sent by the scheduler")
+    for name, value in sent:
+        meta = declared.get(name)
+        # Only a plainly literal value can be validated; an expression,
+        # concatenation or format placeholder is resolved at run time.
+        if meta is None or not value or "{" in value or "%" in value:
+            continue
+        if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
+                            f"is not one of {meta['options']} (422)")
+        if meta["type"] == "boolean" and value not in ("true", "false"):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
+                            f"input {name} (422)")
+        if meta["type"] == "number" and not re.fullmatch(
+                r"[-+]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|0x[0-9a-fA-F]+)",
+                value):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for number "
+                            f"input {name} (422)")
+    # A sent field must be forwarded by at least one task job; separate
+    # implementation/remediation jobs legitimately forward different fields.
+    task_jobs = [job for job in jobs
+                 if CENTRAL.fullmatch(job["uses"] or "")
+                 and CENTRAL.fullmatch(job["uses"])[1] == "opencode-ai-task.yml"]
+    forwarded = set().union(*(job["inputs"] for job in task_jobs)) if task_jobs else set()
+    for job in task_jobs:
+        target = Path(central_root) / ".github/workflows" / "opencode-ai-task.yml"
+        if not target.exists():
+            continue
+        interface = call_interface(target)
+        for name in sent_names:
+            if (name in declared and name in interface["inputs"]
+                    and name not in forwarded):
+                problems.append(f"{caller}::{job['name']}: dispatch input {name} "
+                                "is declared but not forwarded")
+    return problems
 
 
 def satisfied(granted, required):
@@ -246,7 +430,8 @@ def main():
     parser.add_argument("--central-root", default=str(Path(__file__).resolve().parents[1]))
     args = parser.parse_args()
     problems = [problem for caller in args.callers
-                for problem in check(args.central_root, caller)]
+                for problem in check(args.central_root, caller)
+                + check_dispatch(args.central_root, caller)]
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
