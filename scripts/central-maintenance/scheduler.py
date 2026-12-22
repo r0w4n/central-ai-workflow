@@ -13,6 +13,8 @@ request, the unreleased admission claim and a bounded attempt count for the
 current issue snapshot.
 """
 import argparse
+import base64
+import hashlib
 import json
 import os
 import random
@@ -582,6 +584,44 @@ def collect(repository, now, runner=gh,
             "issues": issues}
 
 
+DISPATCH_REJECTED = re.compile(
+    r"<!-- central-ai-dispatch-rejected admission=([1-9][0-9]*) fields=([0-9a-f]{64}) "
+    r"caller=([0-9a-f]{64}|unknown) attempts=([1-9][0-9]*) -->")
+DISPATCH_REJECTION_CAP = 3
+
+
+def payload_digest(fields):
+    """One digest for the exact request field set Central sends."""
+    return hashlib.sha256("\n".join(fields).encode()).hexdigest()
+
+
+def caller_digest(repository, task_workflow, delivery_ref, runner=gh):
+    """Content digest of the installed caller, or 'unknown' when unreadable."""
+    try:
+        row = gh_json(["api", f"repos/{repository}/contents/.github/workflows/"
+                              f"{task_workflow}?ref={delivery_ref}"], runner=runner)
+        content = base64.b64decode(row.get("content") or "")
+        return hashlib.sha256(content).hexdigest()
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError):
+        return "unknown"
+
+
+def rejected_dispatch(comments, admission_id):
+    """Newest rejected-grant record for this admission, if any."""
+    rows = []
+    for comment in comments or []:
+        # Only trusted automation may suppress a dispatch.
+        if ((comment.get("user") or {}).get("login") != "github-actions[bot]"
+                or (comment.get("user") or {}).get("type") != "Bot"):
+            continue
+        first = (comment.get("body") or "").split("\n", 1)[0]
+        match = DISPATCH_REJECTED.match(first)
+        if match and int(match[1]) == admission_id:
+            rows.append({"comment": comment.get("id"), "fields": match[2],
+                         "caller": match[3], "attempts": int(match[4])})
+    return max(rows, key=lambda row: row["comment"] or 0) if rows else None
+
+
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
           delivery_ref="main", owner=OWNER, task_workflow=TASK_WORKFLOW):
     attempts = issue["attempts"]
@@ -646,10 +686,46 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # A failed response may follow a successful dispatch. Keep the grant and
     # attempt history; reconciliation releases it only with terminal evidence
     # or after expiry. Never delete the attempt or blindly replay the write.
-    runner(["workflow", "run", task_workflow, "--repo", repository,
-            "--ref", delivery_ref, "-f", "task_mode=implementation",
-            "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
-            "-f", f"admission_comment_id={comment_id}"], None)
+    sent = ["task_mode=implementation", f"issue_number={issue['number']}",
+            "dry_run=false", f"admission_comment_id={comment_id}"]
+    digest = payload_digest(sent)
+    installed = caller_digest(repository, task_workflow, delivery_ref, runner)
+    rejected = rejected_dispatch(live_comments, comment_id)
+    if rejected and rejected["fields"] == digest:
+        # The same payload was already refused with a definitive 422. Only a
+        # changed caller digest proves a correction; otherwise suppress the
+        # identical attempt instead of looping or asking for a label cycle.
+        if (installed == "unknown" or rejected["caller"] == "unknown"
+                or installed == rejected["caller"]
+                or rejected["attempts"] >= DISPATCH_REJECTION_CAP):
+            raise ValueError(
+                "An identical dispatch was already rejected with HTTP 422; "
+                "correct the installed caller before retrying")
+        print(f"Caller changed since the rejected dispatch; resuming once for issue #{issue['number']}")
+    try:
+        runner(["workflow", "run", task_workflow, "--repo", repository,
+                "--ref", delivery_ref, "-f", "task_mode=implementation",
+                "-f", f"issue_number={issue['number']}", "-f", "dry_run=false",
+                "-f", f"admission_comment_id={comment_id}"], None)
+    except Exception as exc:
+        detail = f"{getattr(exc, 'stderr', '') or ''} {exc}"
+        if "422" not in detail:
+            raise
+        attempts = (rejected["attempts"] + 1) if rejected else 1
+        marker = (f"<!-- central-ai-dispatch-rejected admission={comment_id} "
+                  f"fields={digest} caller={installed} attempts={attempts} -->\n"
+                  "### Central AI dispatch rejected\n\n"
+                  "The installed caller contract refused this dispatch (HTTP 422). "
+                  "Identical attempts are suppressed until the caller changes.")
+        try:
+            runner(["api", "--method", "POST",
+                    f"repos/{repository}/issues/{issue['number']}/comments",
+                    "--input", "-"], json.dumps({"body": marker}))
+        except Exception:
+            pass
+        raise ValueError(
+            "Dispatch was rejected with HTTP 422; recorded and suppressed until "
+            "the installed caller is corrected") from exc
     return comment_id
 
 
