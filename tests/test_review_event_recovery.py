@@ -715,7 +715,9 @@ class PerPullReservation(unittest.TestCase):
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh), \
                 patch.object(reconcile.subprocess, "run", return_value=None), \
+                patch.object(reconcile, "datetime") as dates, \
                 contextlib.redirect_stdout(io.StringIO()):
+            dates.now.side_effect = lambda _: hub.now
             reconcile.reserve()
 
     def test_two_independent_prs_both_reserve_before_either_review_finishes(self):
