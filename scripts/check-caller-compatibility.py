@@ -29,6 +29,7 @@ LOCAL = re.compile(r"^\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)$")
 LEVEL = {"none": 0, "read": 1, "write": 2}
 SHA = re.compile(r"[0-9a-f]{40}")
 NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
+DISPATCH_FIELD = re.compile(r'f?"([a-z_][a-z0-9_]*)=')
 
 
 def indent(line):
@@ -166,6 +167,114 @@ def call_interface(path):
             "permissions": effective_permissions(lines)}
 
 
+def scheduler_dispatch_fields(central_root):
+    """Request fields Central's scheduler sends to a task caller.
+
+    Read from the production dispatch call, never from a candidate workflow:
+    the scheduler is trusted default-branch code.
+    """
+    path = Path(central_root) / "scripts/central-maintenance/scheduler.py"
+    if not path.exists():
+        return []
+    text = path.read_text()
+    marker = '"workflow", "run", task_workflow'
+    if marker not in text:
+        return []
+    start = text.index(marker)
+    end = text.index("], None)", start)
+    fields, seen = [], set()
+    for match in DISPATCH_FIELD.finditer(text[start:end]):
+        if match[1] not in seen:
+            seen.add(match[1])
+            fields.append(match[1])
+    return fields
+
+
+def dispatch_inputs(lines):
+    """Workflow_dispatch input declarations of one caller: name -> metadata."""
+    on_index = next((i for i, line in enumerate(lines)
+                     if indent(line) == 0 and re.match(r"^on\s*:", content(line))), None)
+    if on_index is None:
+        return None
+    dispatch = next((i for i in range(on_index + 1, len(lines))
+                     if indent(lines[i]) == 2
+                     and content(lines[i]).startswith("workflow_dispatch:")), None)
+    if dispatch is None:
+        return None
+    inputs_index = next((i for i in range(dispatch + 1, len(lines))
+                         if indent(lines[i]) <= 2 or content(lines[i]) == "inputs:"), None)
+    if inputs_index is None or content(lines[inputs_index]) != "inputs:":
+        return {}
+    declared, current = {}, None
+    for line in lines[inputs_index + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if indent(line) <= 4:
+            break
+        if indent(line) == 6 and ":" in content(line):
+            name, _, inline = content(line).partition(":")
+            current = name.strip()
+            declared[current] = {"type": "string", "required": False}
+            if inline.strip().startswith("{"):
+                for item in inline.strip().strip("{}").split(","):
+                    key, _, value = item.partition(":")
+                    if key.strip() == "type":
+                        declared[current]["type"] = value.strip()
+                    elif key.strip() == "required":
+                        declared[current]["required"] = value.strip() == "true"
+        elif indent(line) == 8 and current:
+            key, _, value = content(line).partition(":")
+            if key.strip() == "type":
+                declared[current]["type"] = value.strip()
+            elif key.strip() == "required":
+                declared[current]["required"] = value.strip() == "true"
+    return declared
+
+
+def check_dispatch(central_root, caller):
+    """Validate the scheduler's dispatch payload against a caller declaration."""
+    lines = Path(caller).read_text().splitlines()
+    declared = dispatch_inputs(lines)
+    if declared is None:
+        return []  # not a dispatchable caller
+    jobs_index = next((i for i, line in enumerate(lines)
+                       if indent(line) == 0 and content(line) == "jobs:"), None)
+    jobs = job_blocks(lines, jobs_index) if jobs_index is not None else []
+    # Only a dedicated task caller is a scheduler dispatch target: it calls
+    # exactly the task reusable and nothing else. A remediation router that
+    # also calls it has its own, unrelated input contract.
+    targets = {CENTRAL.fullmatch(job["uses"])[1] for job in jobs
+               if CENTRAL.fullmatch(job["uses"] or "")}
+    if targets != {"opencode-ai-task.yml"}:
+        return []
+    problems = []
+    sent = scheduler_dispatch_fields(central_root)
+    for field in sent:
+        if field not in declared:
+            problems.append(f"{caller}::workflow_dispatch: dispatch field {field} "
+                            "is not declared (GitHub rejects the request with 422)")
+    for name, meta in sorted(declared.items()):
+        if meta["required"] and name not in sent:
+            problems.append(f"{caller}::workflow_dispatch: required input {name} "
+                            "is never sent by the scheduler")
+    # A declared field that reaches a Central reusable workflow must also be
+    # forwarded by the job, or the caller silently drops trusted input.
+    if jobs:
+        for job in jobs:
+            match = CENTRAL.fullmatch(job["uses"] or "")
+            if not match:
+                continue
+            target = Path(central_root) / ".github/workflows" / match[1]
+            if not target.exists():
+                continue
+            interface = call_interface(target)
+            for name in sent:
+                if name in declared and name in interface["inputs"] and name not in job["inputs"]:
+                    problems.append(f"{caller}::{job['name']}: dispatch input {name} "
+                                    "is declared but not forwarded")
+    return problems
+
+
 def satisfied(granted, required):
     wildcard = granted.get("*")
     missing = []
@@ -246,7 +355,8 @@ def main():
     parser.add_argument("--central-root", default=str(Path(__file__).resolve().parents[1]))
     args = parser.parse_args()
     problems = [problem for caller in args.callers
-                for problem in check(args.central_root, caller)]
+                for problem in check(args.central_root, caller)
+                + check_dispatch(args.central_root, caller)]
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
