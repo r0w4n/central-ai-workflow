@@ -932,6 +932,53 @@ class ReadyHeadStability(unittest.TestCase):
                                   currents=[self.ready] * 4)
                 gh.assert_not_called()
 
+    def test_armed_head_retains_state_across_additive_advances(self):
+        # An armed ready PR keeps its valid arming: the deferral touches
+        # neither the head nor any lifecycle marker, so no re-arm, draft
+        # transition or review request is created.
+        armed = copy.deepcopy(self.ready)
+        armed["body"] = self.ready["body"]
+        gh = self.run_sync("push", armed,
+                           [armed, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[armed] * 4)
+        gh.assert_not_called()
+
+    def test_two_additive_advances_then_a_genuine_change(self):
+        # Two consecutive compatible advances defer; the third wake sees a
+        # base that no longer contains the reviewed base and performs exactly
+        # one guarded update.
+        gh = self.run_sync("push", self.ready,
+                           [self.ready, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[self.ready] * 4)
+        gh.assert_not_called()
+        gh = self.run_sync("schedule", self.ready,
+                           [self.ready, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[self.ready] * 4)
+        gh.assert_not_called()
+        gh = self.run_sync("push", self.ready,
+                           [self.ready, {"status": "diverged"},
+                            {"status": "diverged"},
+                            {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
+                           currents=[self.ready, self.ready, self.updated])
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_head_movement_during_refresh_restarts_the_decision(self):
+        # A head move between the pinned read and the deferral must restart
+        # the loop rather than acting on the stale identity.
+        moved = copy.deepcopy(self.ready)
+        moved["head"]["sha"] = NEW
+        env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": ""}
+        with patch.dict(os.environ, env), \
+                patch.object(sync, "current", side_effect=[self.ready, moved, moved]), \
+                patch.object(sync.review, "api",
+                             side_effect=[{"status": "diverged"},
+                                          {"status": "identical"}]), \
+                patch.object(sync.time, "sleep"), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+        # The moved head contains the new base; nothing is mutated.
+        gh.assert_not_called()
+
     def test_manual_dispatch_still_updates_a_ready_head_on_request(self):
         gh = self.run_sync("workflow_dispatch", self.ready,
                            [self.ready, {"status": "diverged"},
