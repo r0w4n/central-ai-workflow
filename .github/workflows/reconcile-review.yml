@@ -521,7 +521,7 @@ jobs:
           python3 automation/scripts/adversarial-review/reconcile.py discover
   reserve_review:
     needs: discover_reviews
-    if: needs.discover_reviews.outputs.prs != '' && needs.discover_reviews.outputs.prs != '[]'
+    if: inputs.reconcile_reviews && needs.discover_reviews.outputs.prs != '' && needs.discover_reviews.outputs.prs != '[]'
     strategy:
       fail-fast: false
       # Bounded fan-out: independent PRs progress while the API burst stays

@@ -54,5 +54,11 @@ class QueueSchemaTests(unittest.TestCase):
         discover = text.split("  discover_reviews:", 1)[1].split("  reserve_review:", 1)[0]
         self.assertIn("reconcile.py discover", discover)
         self.assertNotIn("pull-requests: write", discover)
-        # No watch/poll may run under the reservation lock.
-        self.assertNotIn("reconcile.py watch", text)
+        # No bare watch/poll invocation may remain anywhere: the watch loop
+        # was the bare `reconcile.py` call, and it must not come back. Only
+        # the three named subcommands may invoke the script.
+        import re as _re
+        for call in _re.findall(r"reconcile\.py(?: \S+)?", text):
+            self.assertIn(call, ("reconcile.py discover", "reconcile.py reserve",
+                                 "reconcile.py discover-status",
+                                 "reconcile.py reconcile-status"), call)
