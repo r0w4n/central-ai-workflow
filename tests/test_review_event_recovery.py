@@ -750,7 +750,14 @@ class PerPullReservation(unittest.TestCase):
         self.assertEqual(heads, [old, "9" * 40])
 
     def test_discovery_is_read_only_and_fair_past_an_active_prefix(self):
-        hub = self.hub()
+        # GitHub's listing is newest-first; the discovery regression must use
+        # that order or it passes even when the updated_at ordering is removed.
+        hub = MultiHub([
+            multi_pull(14, 104, "5" * 40, "2026-12-05T00:04:00Z"),
+            multi_pull(13, 103, "4" * 40, "2026-12-05T00:03:00Z"),
+            multi_pull(12, 102, "3" * 40, "2026-12-05T00:02:00Z"),
+            multi_pull(11, 101, "2" * 40, "2026-12-05T00:01:00Z"),
+        ])
         hub.runs = [{"id": 1, "status": "queued", "event": "workflow_dispatch",
                      "display_title": f"AI review PR #{n}"} for n in (11, 12, 13)]
         before = copy.deepcopy(hub.comments)
