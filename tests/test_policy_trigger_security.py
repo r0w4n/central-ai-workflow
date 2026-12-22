@@ -118,8 +118,9 @@ class PolicyTriggerSecurity(unittest.TestCase):
         self.assertIn("reconcile.py reserve", reservation)
         discovery = re.split(r"\n  [a-zA-Z0-9_-]+:",
                              source.split("\n  discover_reviews:\n", 1)[1])[0]
-        self.assertNotIn("pull-requests: write", discovery)
-        self.assertNotIn("issues: write", discovery)
+        for key in ("pull-requests", "issues", "actions", "checks", "statuses",
+                    "contents", "deployments", "discussions", "pages"):
+            self.assertNotIn(f"      {key}: write", discovery, key)
         pub = (WORKFLOWS / "adversarial-review.yml").read_text()
         block = re.split(r"\n  [a-zA-Z0-9_-]+:", pub.split("\n  publish:\n", 1)[1])[0]
         self.assertIn("group: central-ai-review-publication-${{ github.repository }}", block)
