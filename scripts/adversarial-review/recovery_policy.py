@@ -49,6 +49,10 @@ HANDOFF_REJECTED_DETAIL = re.compile(
 SCOPE_REJECTED = re.compile(r"^(Trusted scope validation rejected[^\n]*)$", re.M)
 REQUEST = re.compile(rf"<!-- central-ai-chain-review run=({NUM}) attempt={NUM} round=[1-3] head=({SHA}) base=({SHA}) -->")
 CLAIM = re.compile(rf"<!-- central-ai-advisory-review comment=({NUM}) -->")
+# The bounded chain's explicit handoff of remaining work to recovery. It is
+# published after the final assessment and never authorises a pass or merge.
+CHAIN_RECOVERY = re.compile(
+    rf"<!-- central-ai-chain-decision run=({NUM}) decision=recovery head=({SHA}) base=({SHA}) -->")
 # The optional trailing fields scope an episode by lifecycle kind and, for a
 # conflict, by the content identity of the exact conflict snapshot. Markers
 # without them are CI episodes, including every marker written before the
@@ -276,6 +280,12 @@ def work_identity(tree, context, policy, policy_identity=None):
 
 
 FAILURE_LINE = re.compile(r"^Review validation failed at ([^.\n]{1,300})", re.M)
+# Reason-coded worker failure written by trusted publication. It carries only
+# static policy tokens (never model prose) and lets the bounded action be
+# chosen from the actual failure kind instead of a generic "incomplete".
+FAILURE_MARKER = re.compile(
+    r"^<!-- central-ai-review-failure kind=(timeout|execution|validation) "
+    r"stage=([a-z0-9-]{1,80}) -->$", re.M)
 
 
 def latest_claim(comments, p):
@@ -366,9 +376,18 @@ def failure(comments, p, base_contains=None):
             # A completed verdict ends the failure episode it belongs to. An
             # older failed attempt must not describe a later accepted review.
             return None
-        if "\n### Independent AI review: timed out" in prefix:
+        typed = FAILURE_MARKER.search(prefix)
+        if "\n### Independent AI review: timed out" in prefix or (
+                typed and typed[1] == "timeout"):
             return {"class": "transient", "stage": "review execution",
                     "detail": "timeout", "evidence": evidence}
+        if typed and typed[1] == "execution":
+            # A worker that failed before producing any verdict is not a code
+            # verdict. Preserve the named stage and keep the fail-closed
+            # unknown class so a blind retry is bounded, not unlimited.
+            return {"class": "unknown", "stage": typed[2].replace("-", " "),
+                    "detail": "review job failed before a verdict",
+                    "evidence": evidence}
         match = FAILURE_LINE.search(prefix)
         if match:
             stage, _, detail = match.group(1).partition(": ")
@@ -857,6 +876,19 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
                     and len(lines) >= 2 and lines[-2] == "<!-- central-ai-human-acceptance-required -->"
                     and body.startswith(first(c) + "\n### Independent AI review: pass\n")):
                 return "awaiting-human-acceptance"
+            # A round-exhaustion changes_required assessment that the chain
+            # explicitly handed to recovery is not a terminal verdict. Only the
+            # trusted chain decision, newer than the claim, releases it; a pass
+            # is never released this way.
+            if (re.search(r"^### Independent AI review: changes_required$",
+                          trusted_prefix(body), re.M)
+                    and any((d := CHAIN_RECOVERY.search((row.get("body") or "").split(
+                                "\n```text\n", 1)[0]))
+                            and d[2] == head and compatible(d[3], base)
+                            and type(row.get("id")) is int
+                            and type(c.get("id")) is int and row["id"] > c["id"]
+                            for row in rows)):
+                continue
             return "verdict"
     return ""
 

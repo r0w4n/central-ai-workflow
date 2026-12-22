@@ -573,6 +573,38 @@ class Recovery(unittest.TestCase):
         spoof = {**claim("### Independent AI review: timed out"), "user": {"login": "other", "type": "User"}}
         self.assertIsNone(policy.failure([spoof], PR))
 
+    def test_557_typed_worker_failure_keeps_one_bounded_disposition(self):
+        # The worker publishes a reason-coded failure instead of collapsing every
+        # non-verdict outcome to a generic "incomplete".
+        cases = (
+            ("### Independent AI review: incomplete\nReviewed commit.\n\nSee log.\n"
+             "<!-- central-ai-review-failure kind=execution stage=review-job -->",
+             "unknown", "review job"),
+            ("### Independent AI review: incomplete\nReviewed commit.\n\nSee log.\n"
+             "<!-- central-ai-review-failure kind=timeout stage=review-execution -->",
+             "transient", "timeout"),
+        )
+        for body, kind, stage in cases:
+            with self.subTest(kind=kind):
+                info = policy.failure([claim(body, id=70)], PR)
+                self.assertEqual(info["class"], kind)
+                self.assertIn(stage, f"{info['stage']} {info['detail']}")
+        # #557 replay: one outer reservation consumed, inner attempts exhausted,
+        # no accepted verdict, CI green. Safe recovery remains, so the policy
+        # dispatches the next bounded attempt instead of a terminal escalation.
+        work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
+        rows = [signed(1, work, id=10),
+                claim("### Independent AI review: incomplete\nReviewed commit.\n\nSee log.\n"
+                      "<!-- central-ai-review-failure kind=execution stage=review-job -->", id=70)]
+        self.assertEqual(policy.decide(PR, rows, [], NOW, work=work), ("dispatch", 2))
+        # A known deterministic validator defect is not blindly retried: the
+        # deterministic limit bounds it and the second failure is exhausted.
+        deterministic = [signed(n, work, id=10 + n) for n in (1, 2)] + [
+            claim("### Independent AI review: incomplete\n\nReview validation failed at "
+                  "review result schema: Invalid review schema.", id=71)]
+        self.assertEqual(policy.failure(deterministic, PR)["class"], "deterministic")
+        self.assertEqual(policy.decide(PR, deterministic, [], NOW, work=work), ("exhausted", 2))
+
     def test_scope_circuit_breaker_and_duplicate_reservations(self):
         scope = policy.work_identity("d" * 40, "e" * 64, "c" * 40)["scope"]
         rows = []

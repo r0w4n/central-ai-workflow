@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/adversarial-review"))
+import assessments
 import reconcile
 import review
 from test_adversarial_review_recovery import PR, HEAD, BASE, REPO
@@ -179,6 +180,51 @@ class EventRecovery(unittest.TestCase):
         with patch.dict(os.environ, {"SYNC_BEFORE_REVIEW": "true"}):
             self.run_controller(hub)
         self.assertEqual(hub.dispatches, [])
+
+    def seed_round_exhaustion(self, hub):
+        # The bounded chain's final round published a valid blocking assessment
+        # and handed the remaining budget to recovery.
+        sha, base = hub.p["head"]["sha"], hub.p["base"]["sha"]
+        request = hub.comment(f"<!-- central-ai-chain-review run=11 attempt=1 round=3 head={sha} base={base} -->")
+        hub.comment(f"<!-- central-ai-advisory-review comment={request['id']} -->\n"
+                    "### Independent AI review: changes_required\n"
+                    f"Reviewed commit: `{sha}` (base `{base}`).\n\n```text\nCoverage: a.py\n```")
+        obj = {"requirements": [{"requirement": "Fix the guard", "source": "issue #558",
+                                 "status": "unmet", "evidence": "a.py lacks the guard",
+                                 "correction": "Add the guard"}],
+               "findings": [], "verdict": "changes_required",
+               "coverage": ["a.py"], "limitations": []}
+        hub.comment(assessments.record(obj, str(request["id"]), sha, base, "d" * 64,
+                                       "c" * 40, "f" * 40, {"a.py": "1" * 40}))
+        hub.comment(f"<!-- central-ai-chain-status run=11 -->\n"
+                    f"<!-- central-ai-chain-decision run=11 decision=recovery "
+                    f"head={sha} base={base} -->\n"
+                    "### Bounded AI review: bounded recovery pending\n")
+
+    def test_round_exhaustion_completion_wakes_exact_pr_recovery_once(self):
+        # The chain completion event must classify this exact PR and dispatch
+        # one bounded revision, not publish a contradicting human escalation.
+        hub = GitHub()
+        self.seed_round_exhaustion(hub)
+        sha = hub.p["head"]["sha"]
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+        self.assertTrue(any("chain-recovery" in c["body"] and f"head={sha}" in c["body"]
+                            for c in hub.comments))
+        # A duplicate completion event converges on the same episode.
+        self.run_controller(hub)
+        self.assertEqual(len(hub.dispatches), 1)
+        # A delayed/red CI completion is a bounded wait, not a silent spend:
+        # no reservation is written and the next green completion dispatches.
+        red = GitHub()
+        self.seed_round_exhaustion(red)
+        red.green = False
+        self.run_controller(red)
+        self.assertEqual(red.dispatches, [])
+        self.assertFalse(any("chain-recovery" in c["body"] for c in red.comments))
+        red.green = True
+        self.run_controller(red)
+        self.assertEqual(len(red.dispatches), 1)
 
     def test_ci_wakes_missing_registration_then_duplicate_is_noop(self):
         hub = GitHub()

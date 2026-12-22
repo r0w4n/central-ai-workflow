@@ -512,6 +512,18 @@ def claim(cid, sha):
     return claim_id
 
 
+def failure_marker(kind, stage):
+    """Reason-coded worker failure carried in the trusted claim prefix.
+
+    The marker is static policy text written by trusted publication, never model
+    prose, so the recovery policy can distinguish a timeout, an execution
+    failure and a validation rejection without guessing from a message. The
+    stage keeps the failing sub-check visible for the next bounded action.
+    """
+    token = re.sub(r"[^a-z0-9]+", "-", (stage or "").lower()).strip("-")[:80] or "unknown"
+    return f"<!-- central-ai-review-failure kind={kind} stage={token} -->"
+
+
 def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
@@ -1312,8 +1324,13 @@ def final_chain():
                     else "The chain stopped without a passing verdict. ")
                    + final_outcome_reason(comments, p, round_number, claim_id)
                    + " No automatic merge was performed.")
+    # A machine-readable handoff lets the recovery policy distinguish a
+    # round-exhaustion recovery request from an absorbed terminal verdict.
+    recovery_marker = (f"<!-- central-ai-chain-decision run={os.environ['GITHUB_RUN_ID']} "
+                       f"decision=recovery head={sha} base={base} -->\n"
+                       if recovery and not superseded else "")
     body = (f"<!-- central-ai-chain-status run={os.environ['GITHUB_RUN_ID']} -->\n" + pending +
-            f"### Bounded AI review: {status}\n\n" + summary)
+            recovery_marker + f"### Bounded AI review: {status}\n\n" + summary)
     latest_pr = pr()
     latest_comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     if ((SHA.fullmatch(sha) and SHA.fullmatch(base) and not snapshot_valid(latest_pr, sha, base))
@@ -1401,7 +1418,8 @@ def authorise():
                     f"reuse_mode={reuse_mode or 'none'}\n")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
-               "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
+               "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.\n"
+               + failure_marker("execution", "evidence-preparation"))
         raise
 
 
@@ -2052,11 +2070,13 @@ def publish():
             finish(cid, claim_id, "### Independent AI review: timed out\n" + heading +
                    "\n\nThe AI reviewer exceeded its 30-minute execution limit without producing a verdict. "
                    "This is a review-workflow timeout, not a code-quality verdict. "
-                   "See the workflow log and submit a new /ai review after addressing the timeout.")
+                   "See the workflow log and submit a new /ai review after addressing the timeout.\n"
+                   + failure_marker("timeout", "review-execution"))
             raise ValueError("Review timed out")
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
                "\n\nThe review job failed before producing a verdict. "
-               "See the workflow log; submit a new /ai review after correcting the failure.")
+               "See the workflow log; submit a new /ai review after correcting the failure.\n"
+               + failure_marker("execution", "review-job"))
         raise ValueError("Review execution failed")
     if not snapshot_valid(p, sha, base):
         finish(cid, claim_id, stale)
@@ -2099,7 +2119,8 @@ def publish():
         return
     if failure is not None:
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.")
+               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.\n"
+               + failure_marker("validation", (failure or "").split(":", 1)[0]))
         raise ReviewPolicyError("Review validation failed")
     lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
     for criterion in obj["requirements"]:
