@@ -7,9 +7,15 @@ workflow YAML as indentation-structured text (no YAML dependency), compares
 each caller job with the called workflow's workflow_call inputs, secrets and
 effective job permissions, and reports mismatches before rollout.
 
+The same check follows nested reusable-workflow calls. A consumer router may
+look compatible at its own boundary while one of its jobs under-grants the
+workflow it calls (the Rudiment #492 failure shape), so the whole locally
+resolvable chain is validated, not only the first caller.
+
 Usage:
   python3 scripts/check-caller-compatibility.py .github/workflows/*.yml
-  python3 scripts/check-caller-compatibility.py --consumer /path/to/repo/.github/workflows/*.yml
+  python3 scripts/check-caller-compatibility.py --central-root /path/to/central \\
+      /path/to/consumer/.github/workflows/*.yml
 """
 import argparse
 import re
@@ -45,10 +51,15 @@ def block(lines, index, level):
 
 
 def permissions(lines, index, level):
-    """Parse a permissions mapping, including {} and read-all/write-all."""
+    """Parse a permissions mapping, including inline, {} and read-all/write-all."""
     inline = content(lines[index]).partition(":")[2].strip()
-    if inline == "{}":
-        return {}
+    if inline.startswith("{") and inline.endswith("}"):
+        result = {}
+        for item in inline[1:-1].split(","):
+            key, _, value = item.partition(":")
+            if key.strip():
+                result[key.strip()] = value.strip() or "read"
+        return result
     if inline in ("read-all", "write-all"):
         return {"*": inline.split("-")[0]}
     result = {}
@@ -63,7 +74,7 @@ def permissions(lines, index, level):
 
 def workflow_permissions(lines):
     for i, line in enumerate(lines):
-        if indent(line) == 0 and content(line) == "permissions:":
+        if indent(line) == 0 and re.match(r"^permissions\s*:", content(line)):
             return permissions(lines, i, 0)
     return {}
 
@@ -104,7 +115,7 @@ def job_blocks(lines, jobs_index):
             jobs.append(current)
         elif current is None:
             continue
-        elif indent(line) == 4 and content(line) == "permissions:":
+        elif indent(line) == 4 and re.match(r"^permissions\s*:", content(line)):
             current["permissions"] = permissions(lines, i, 4)
         elif indent(line) == 4 and content(line).startswith("uses:"):
             current["uses"] = content(line).partition(":")[2].strip()
@@ -167,9 +178,12 @@ def satisfied(granted, required):
     return missing
 
 
-def check(central_root, caller):
-    root = Path(central_root)
-    lines = Path(caller).read_text().splitlines()
+def check(central_root, caller, _seen=None):
+    root = Path(central_root).resolve()
+    caller_path = Path(caller).resolve()
+    seen = set() if _seen is None else _seen
+    seen.add(caller_path)
+    lines = caller_path.read_text().splitlines()
     jobs_index = next((i for i, line in enumerate(lines)
                        if indent(line) == 0 and content(line) == "jobs:"), None)
     if jobs_index is None:
@@ -177,17 +191,21 @@ def check(central_root, caller):
     base = workflow_permissions(lines)
     problems = []
     job_outputs = {}
+    workflows_dir = caller_path.parent
+    central_workflows = root / ".github/workflows"
     for job in job_blocks(lines, jobs_index):
         uses = job["uses"] or ""
         match = CENTRAL.fullmatch(uses)
         local = LOCAL.fullmatch(uses)
         if local:
-            # Local references only mean Central's own reusable workflow when
-            # the caller itself is a Central workflow. In a consumer checkout
-            # the same path would resolve to the consumer's file, so ignore it.
-            if Path(caller).resolve().parent != (root / ".github/workflows").resolve():
+            # A local reference resolves against the checkout that owns the
+            # caller: Central for its own workflows, the consumer repository for
+            # a consumer router. In a consumer checkout an absent local file is
+            # left alone for backwards compatibility; an existing one is part of
+            # the validated chain.
+            target = workflows_dir / local[1]
+            if workflows_dir != central_workflows and not target.exists():
                 continue
-            target = root / ".github/workflows" / local[1]
         elif match:
             reference = match[2]
             if reference != "main" and not SHA.fullmatch(reference):
@@ -210,6 +228,11 @@ def check(central_root, caller):
         granted = job["permissions"] if job["permissions"] is not None else base
         for gap in satisfied(granted, interface["permissions"]):
             problems.append(f"{caller}::{job['name']}: permission {gap}")
+        # Follow the chain: an outer caller may grant exactly what the router
+        # declares while the router under-grants the workflow it calls. GitHub
+        # still rejects that at startup, even though no job has run.
+        if target.resolve() not in seen:
+            problems.extend(check(root, target, seen))
     text = "\n".join(lines)
     for job_name, output in sorted(set(NEEDS_OUTPUT.findall(text))):
         if job_name in job_outputs and output not in job_outputs[job_name]:

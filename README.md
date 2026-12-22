@@ -79,6 +79,21 @@ and review across the central workflow and its consumer interfaces.
    Revalidate changed snapshots before handover or merge. Consumer repositories
    own application-specific build, test, preview and deployment policy.
 
+6. **Minimal consumer footprint.** Consumer repositories hold only thin
+   callers that delegate to Central reusable workflows. Some consumer workflow
+   code is unavoidable on GitHub - event and schedule triggers, required-check
+   publication and repository-specific configuration - but routing,
+   classification, retries, recovery, state and permission unions belong in
+   Central. Justify any consumer-resident logic or permission that cannot move,
+   prefer Central reusable workflows pinned to a known-good SHA with an
+   automated bump over drifting copies, and never add an opt-in switch, input
+   or repository variable merely to keep logic in a consumer. A caller must
+   stay statically compatible with every nested workflow it can reach.
+
+Consumer wiring is inventoried in
+[consumer-footprint.md](docs/consumer-footprint.md); the read-only audit tool is
+`scripts/consumer-config/footprint.py`.
+
 ### Target lifecycle and definition of done
 
 The intended consumer lifecycle is an authorised issue, implementation on an

@@ -47,6 +47,8 @@ jobs:
     def test_inline_and_wildcard_permissions(self):
         self.assertEqual(compat.permissions(["permissions: {}"], 0, 0), {})
         self.assertEqual(compat.permissions(["permissions: read-all"], 0, 0), {"*": "read"})
+        self.assertEqual(compat.permissions(["permissions: {contents: read, issues: write}"], 0, 0),
+                         {"contents": "read", "issues": "write"})
         self.assertEqual(compat.satisfied({"*": "write"}, {"contents": "read"}), [])
         self.assertEqual(compat.satisfied({"*": "read"}, {"contents": "write"}),
                          ["contents: read < write"])
@@ -104,6 +106,52 @@ jobs:
             path.parent.mkdir(parents=True)
             path.write_text(caller)
             self.assertEqual(compat.check(ROOT, path), [])
+
+    def test_nested_consumer_router_permission_gap_is_detected(self):
+        # The Rudiment #492 shape: the consumer caller grants what the router
+        # declares, but the router itself under-grants the workflow it calls.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "central"
+            central = root / ".github/workflows"
+            central.mkdir(parents=True)
+            (central / "inner.yml").write_text("""on:
+  workflow_call:
+permissions: {}
+jobs:
+  work:
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo inner
+""")
+            consumer = Path(tmp) / "consumer/.github/workflows"
+            consumer.mkdir(parents=True)
+            router = consumer / "router.yml"
+            router.write_text("""on:
+  workflow_call:
+permissions: {}
+jobs:
+  delegate:
+    permissions:
+      issues: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/inner.yml@main
+""")
+            caller = consumer / "caller.yml"
+            caller.write_text("""name: caller
+on: workflow_dispatch
+permissions: {}
+jobs:
+  route:
+    permissions:
+      issues: write
+    uses: ./.github/workflows/router.yml
+""")
+            problems = compat.check(root, caller)
+            self.assertTrue(any("permission issues: read < write" in problem
+                                for problem in problems), problems)
+            router.write_text(router.read_text().replace("issues: read", "issues: write"))
+            self.assertEqual(compat.check(root, caller), [])
 
     def test_local_reference_resolves_against_central_root(self):
         with tempfile.TemporaryDirectory() as tmp:

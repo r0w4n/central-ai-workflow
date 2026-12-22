@@ -6,7 +6,9 @@ tests and CI; Central owns authorisation, agent execution, review, recovery and
 the guarded merge gate.
 
 Read [compatibility.md](compatibility.md) for the caller interface and
-[integration-testing.md](integration-testing.md) before claiming hosted
+[consumer-footprint.md](consumer-footprint.md) for the thin-caller rule before
+adding workflow logic to a consumer.
+Read [integration-testing.md](integration-testing.md) before claiming hosted
 validation.
 
 ## 1. Prerequisites

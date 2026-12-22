@@ -19,7 +19,7 @@ The four shell suites that fail on a macOS developer host (`test-checkpoint`,
 on Linux tools or sandbox setup (`flock`, `timeout`, `bwrap`) and pass on the
 Ubuntu runner; they are host limitations, not flakes.
 
-## Python suite (50 files)
+## Python suite
 
 | File | Contract covered | Disposition |
 | --- | --- | --- |
@@ -38,6 +38,8 @@ Ubuntu runner; they are host limitations, not flakes.
 | `test_review_event_recovery.py` | Real controller loop under fault injection (lost POST, failed worker, duplicates, base/head changes) | Retain |
 | `test_validation_eligibility.py` | Shared validation-eligibility metadata truth table, completed-push safety, promotion evidence (exact head/base, marker/suite/run association, concurrent siblings, fail-closed negatives), marker-template contract and YAML wiring boundary | Retain |
 | `test_consumer_config.py` | Consumer configuration ownership: agreement across callers, variable fallbacks, malformed values and native ruleset divergence | Retain |
+| `test_caller_compatibility.py` | Caller interface compatibility: inputs, secrets, outputs, protected refs, effective permissions and nested consumer routers | Retain |
+| `test_consumer_footprint.py` | Read-only consumer inventory: thin callers, local routing, permission unions, version drift and the movable-wiring gate | Retain |
 | `test_preview_publication.py` | Preview artifact validation (symlinks, Git metadata, bounds, required/forbidden paths), target allowlisting, exact-head/closed refusal, comment ownership, idempotent cleanup and workflow wiring | Retain |
 | `test_workflow_queues.py` | Concurrency queue enum and cancellation constraints | Retain |
 
