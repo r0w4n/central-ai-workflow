@@ -256,22 +256,28 @@ def active_review_runs(endpoint, router):
             for r in page["workflow_runs"]]
 
 
-def discover_targets(inventory, scoped, repository, base, author, runs):
+def discover_targets(inventory, scoped, repository, base, author, runs, full=False):
     """Bounded, fair list of pull requests that deserve a reservation pass.
 
-    Event-scoped targets come first, then the oldest eligible catch-up rows.
-    Active targets are filtered before the bound is applied so a busy prefix
-    cannot starve a later due pull request on repeated wakes. Read-only: live
-    head, holds and workers are revalidated per PR inside the short lock.
+    A targeted wake keeps its named targets first. A full sweep has no named
+    target, so the whole inventory is ordered by durable ``updated_at`` before
+    truncation: otherwise GitHub's newest-first listing would let twenty newer
+    settled pull requests starve an older due one forever. Active targets are
+    filtered before the bound is applied. Read-only: live head, holds and
+    workers are revalidated per PR inside the short lock.
     """
+    def order(rows):
+        return sorted(rows, key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
+                                          p["number"]))
+
     ordered = [p for p in scoped if eligible(p, repository, base, author)]
+    if full:
+        ordered = order(ordered)
     seen = {p.get("number") for p in ordered}
     rest = [p for p in inventory
             if p.get("number") not in seen
             and eligible(p, repository, base, author)]
-    rest.sort(key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
-                             p["number"]))
-    ordered.extend(rest)
+    ordered.extend(order(rest))
     ordered = [p for p in ordered if not policy.active_for(runs, p)]
     return ordered[:TARGET_LIMIT]
 
@@ -324,7 +330,8 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
     # the event only narrows which live pull requests this run revalidates.
     scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
                                   event_scope.load_event())
-    inventory = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    inventory = ([] if target is not None else
+                 [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page])
     if target is not None:
         # Per-PR reservation job: its concurrency key already names this pull
         # request, so no inventory fan-out is needed. Re-read live identity.
@@ -571,7 +578,8 @@ def discover():
     inventory = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
     prs = event_scope.filter_pulls(inventory, scope)
     runs = active_review_runs(endpoint, router)
-    targets = discover_targets(inventory, prs, repository, base, author, runs)
+    targets = discover_targets(inventory, prs, repository, base, author, runs,
+                               full=scope.full)
     numbers = [p["number"] for p in targets]
     print(f"Reservation discovery: {scope.describe()}; {len(numbers)} target(s): {numbers}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
