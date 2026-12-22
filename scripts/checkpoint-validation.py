@@ -42,6 +42,8 @@ DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 300
 MAX_TOTAL_SECONDS = 900
 MAX_OUTPUT = 4000
+# How long a killed test may keep its output pipes open before they are closed.
+DRAIN_SECONDS = 5
 SHA = re.compile(r"^[0-9a-f]{40}$")
 # Credentials that must never reach checkpoint code. The validator itself does
 # not use them either; it only reads Git objects from the pinned repository.
@@ -49,7 +51,11 @@ SENSITIVE_ENV = {
     "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
     "OPENCODE_API_KEY", "OPENAI_API_KEY", "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "PUBLISH_TOKEN", "APP_PRIVATE_KEY",
 }
+# Environment variables that identify a job holding publication authority.
+TRUSTED_CREDENTIAL_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "PUBLISH_TOKEN",
+                          "APP_PRIVATE_KEY")
 
 
 def clean_text(value, limit=MAX_OUTPUT):
@@ -70,10 +76,23 @@ def sanitized_env(base=None):
     return source
 
 
+def git_env(base=None):
+    """Sanitised environment for every Git subprocess the validator starts.
+
+    System and global Git configuration is ignored so a repository or agent
+    workspace cannot contribute helpers, and no credential is inherited.
+    """
+    env = sanitized_env(base)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def trusted_credentials_present(base=None):
     """GitHub credentials that mean this is not the credential-free sandbox."""
     source = os.environ if base is None else base
-    return sorted(key for key in ("GH_TOKEN", "GITHUB_TOKEN") if source.get(key))
+    return sorted(key for key in TRUSTED_CREDENTIAL_ENV if source.get(key))
 
 
 def manifest_count(manifest):
@@ -115,26 +134,60 @@ def normalize_tests(manifest):
     return tests
 
 
+def filter_overrides(repo, env):
+    """Neutralise repository-configured smudge/clean/process filter drivers.
+
+    A checkpoint repository is agent-writable, so its local config or a
+    global config it can influence may define a filter command that Git would
+    otherwise execute while checking the worktree out.
+    """
+    probe = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-regexp",
+         r"^filter\..*\.(smudge|clean|process)$"],
+        capture_output=True, text=True, env=env)
+    drivers = set()
+    for line in probe.stdout.splitlines():
+        match = re.match(r"^filter\.(.*)\.(?:smudge|clean|process)(?:\s|$)", line)
+        if match:
+            drivers.add(match.group(1))
+    overrides = []
+    for driver in sorted(drivers):
+        overrides += ["-c", f"filter.{driver}.smudge=cat",
+                      "-c", f"filter.{driver}.clean=cat",
+                      "-c", f"filter.{driver}.process="]
+    return overrides
+
+
+def git_base(repo, env):
+    """Git invocation with hooks, fsmonitor and checkout filters disabled."""
+    return ["git", "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.attributesFile=/dev/null",
+            *filter_overrides(repo, env), "-C", str(repo)]
+
+
 def prepare_worktree(repo, head, base=None, root=None):
     """Check out exactly ``head`` in a disposable worktree and return it."""
     repo = Path(repo).resolve()
     if not SHA.match(str(head or "")):
         raise ValueError("checkpoint head must be a full 40-character commit SHA")
-    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo)]
+    env = git_env()
+    git = git_base(repo, env)
     probe = subprocess.run(git + ["rev-parse", "--git-dir"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
     if probe.returncode != 0:
         raise RuntimeError(clean_text(probe.stderr) or f"not a Git repository: {repo}")
     if base:
         if not SHA.match(str(base)):
             raise ValueError("checkpoint base must be a full 40-character commit SHA")
-        descent = subprocess.run(git + ["merge-base", "--is-ancestor", base, head])
+        descent = subprocess.run(git + ["merge-base", "--is-ancestor", base, head],
+                                 env=env)
         if descent.returncode != 0:
             raise ValueError("checkpoint head does not descend from the pinned base")
     holder = tempfile.mkdtemp(prefix="checkpoint-validation-", dir=root)
     worktree = Path(holder) / "checkpoint"
     added = subprocess.run(git + ["worktree", "add", "--detach", str(worktree), head],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
     if added.returncode != 0:
         shutil.rmtree(holder, ignore_errors=True)
         raise RuntimeError(clean_text(added.stderr) or "could not create checkpoint worktree")
@@ -143,10 +196,12 @@ def prepare_worktree(repo, head, base=None, root=None):
 
 def remove_worktree(repo, worktree, holder):
     """Remove only the disposable worktree created by prepare_worktree."""
-    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo)]
+    env = git_env()
+    git = git_base(Path(repo).resolve(), env)
     subprocess.run(git + ["worktree", "remove", "--force", str(worktree)],
-                   capture_output=True, text=True)
-    subprocess.run(git + ["worktree", "prune"], capture_output=True, text=True)
+                   capture_output=True, text=True, env=env)
+    subprocess.run(git + ["worktree", "prune"],
+                   capture_output=True, text=True, env=env)
     shutil.rmtree(holder, ignore_errors=True)
 
 
@@ -184,7 +239,21 @@ def run_test(spec, cwd, env):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        stdout, stderr = process.communicate()
+        try:
+            stdout, stderr = process.communicate(timeout=DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            # A descendant that detached from the killed group can keep the
+            # output pipes open. Close them instead of blocking forever.
+            for pipe in (process.stdout, process.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            stdout, stderr = "", ""
         return _result(spec["name"], "unrunnable",
                        f"timed out after {spec['timeout']}s", None,
                        (stdout or "") + (stderr or ""), elapsed())

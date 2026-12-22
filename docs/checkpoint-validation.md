@@ -18,14 +18,23 @@ lifecycle touches owner-protected paths.
   from the pinned repository. The authorised branch is never modified, nothing
   is pushed, and the worktree is removed afterwards.
 - **No credentials:** child processes receive an environment without
-  `GH_TOKEN`, `GITHUB_TOKEN`, `OPENCODE_API_KEY`, `OPENAI_API_KEY`, Actions
-  runtime tokens or workflow files. The command-line entry point also refuses to
-  run when `GH_TOKEN` or `GITHUB_TOKEN` is present, so it cannot silently execute
-  in a trusted publication job. Invoke it from the same unprivileged sandbox as
-  the implementation agent.
+  `GH_TOKEN`, `GITHUB_TOKEN`, `PUBLISH_TOKEN`, `APP_PRIVATE_KEY`,
+  `OPENCODE_API_KEY`, `OPENAI_API_KEY`, Actions runtime tokens or workflow
+  files. Every Git subprocess the validator starts uses that sanitised
+  environment with system/global configuration ignored, hooks and `fsmonitor`
+  disabled and repository-configured smudge/clean/process filters neutralised,
+  so checkpoint-controlled Git configuration cannot execute with inherited
+  credentials. The command-line entry point also refuses to run when
+  `GH_TOKEN`, `GITHUB_TOKEN`, `PUBLISH_TOKEN` or `APP_PRIVATE_KEY` is present,
+  so it cannot silently execute in a trusted publication job. Environment
+  inspection cannot see every credential form (an SSH agent socket or a
+  credential file, for example), so it must still be invoked only from the same
+  unprivileged sandbox as the implementation agent.
 - **Bounds:** at most 50 tests, 300 seconds per test, 900 seconds in total,
   4000 characters of output per test. Excess tests are reported as truncated,
-  not silently accepted.
+  not silently accepted. A timed-out test has its process group killed and its
+  output pipes drained for at most 5 seconds, so a detached descendant cannot
+  hang the validator.
 - **Per-test result:** `pass`, `fail` or `unrunnable` (missing command, timeout,
   setup error or exhausted total budget), with exit status, a short reason and
   bounded output.
@@ -89,5 +98,6 @@ pass. Existing checkpoint capture and diagnostic reporting stay authoritative.
 
 `tests/test_checkpoint_validation.py` covers a passing checkpoint, a failing
 checkpoint and an unrunnable checkpoint, plus base ancestry, worktree cleanup,
-credential stripping, timeouts, bounds and the CLI exit statuses. Git is real;
-only the test commands are stand-ins.
+credential stripping and refusal, Git filter hardening, timeouts (including a
+detached descendant), bounds and the CLI exit statuses. Git is real; only the
+test commands are stand-ins.

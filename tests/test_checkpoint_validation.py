@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -119,14 +120,20 @@ class CheckpointValidationTest(unittest.TestCase):
     def test_child_processes_do_not_receive_credentials(self):
         env = validation.sanitized_env({
             "GH_TOKEN": "gh", "GITHUB_TOKEN": "github", "OPENCODE_API_KEY": "model",
+            "PUBLISH_TOKEN": "publish", "APP_PRIVATE_KEY": "key",
             "GITHUB_ENV": "/tmp/env", "PATH": "/bin"})
         self.assertNotIn("GH_TOKEN", env)
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertNotIn("OPENCODE_API_KEY", env)
+        self.assertNotIn("PUBLISH_TOKEN", env)
+        self.assertNotIn("APP_PRIVATE_KEY", env)
         self.assertNotIn("GITHUB_ENV", env)
         self.assertEqual(
             validation.trusted_credentials_present({"GH_TOKEN": "gh", "PATH": "/bin"}),
             ["GH_TOKEN"])
+        self.assertEqual(
+            validation.trusted_credentials_present({"APP_PRIVATE_KEY": "key"}),
+            ["APP_PRIVATE_KEY"])
         self.assertEqual(validation.trusted_credentials_present({"PATH": "/bin"}), [])
         with patch.dict(os.environ, {"GH_TOKEN": "leak", "OPENAI_API_KEY": "leak"}):
             result = self.validate([{
@@ -135,6 +142,45 @@ class CheckpointValidationTest(unittest.TestCase):
                             "import os,sys; sys.exit(1 if "
                             "os.environ.get('GH_TOKEN') or os.environ.get('OPENAI_API_KEY') else 0)"]}])
         self.assertEqual(result["outcome"], "validated")
+
+    def test_git_environment_is_hardened(self):
+        with patch.dict(os.environ, {"GH_TOKEN": "leak"}):
+            env = validation.git_env()
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_ATTR_NOSYSTEM"], "1")
+
+    def test_repository_filters_do_not_run_during_checkout(self):
+        marker = self.root / "filter-ran"
+        filter_command = f"touch '{marker}'; cat"
+        (self.repo / ".gitattributes").write_text("*.txt filter=evil\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-qm", "attributes")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        # Configure the hostile filter only after the fixture commits, so the
+        # assertion observes the validator's checkout rather than test setup.
+        git(self.repo, "config", "filter.evil.smudge", filter_command)
+        git(self.repo, "config", "filter.evil.clean", "cat")
+        git(self.repo, "config", "filter.evil.process", filter_command)
+        result = self.validate([{"name": "ok", "command": ["true"]}])
+        self.assertEqual(result["outcome"], "validated")
+        self.assertFalse(marker.exists(),
+                         "checkpoint-controlled Git filter executed")
+
+    def test_detached_descendant_cannot_hang_a_timeout(self):
+        started = time.monotonic()
+        result = self.validate([{
+            "name": "detached child",
+            "command": [
+                PY, "-c",
+                "import subprocess,sys,time; "
+                "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'], "
+                "start_new_session=True); time.sleep(30)"],
+            "timeout": 1}])
+        self.assertEqual(result["outcome"], "unrunnable")
+        self.assertIn("timed out after 1s", result["tests"][0]["reason"])
+        self.assertLess(time.monotonic() - started, 15,
+                        "detached descendant kept the validator blocked")
 
     def test_manifest_and_output_are_bounded(self):
         many = [{"name": f"t{i}", "command": ["true"]}
@@ -176,6 +222,22 @@ class CheckpointValidationTest(unittest.TestCase):
                                    env=validation.sanitized_env())
         self.assertEqual(completed.returncode, 2)
         self.assertIn("Checkpoint not validated", completed.stdout)
+
+    def test_cli_refuses_to_run_with_trusted_credentials(self):
+        manifest = self.root / "tests.json"
+        manifest.write_text(json.dumps({"tests": [
+            {"name": "ok", "command": ["true"]}]}))
+        env = validation.sanitized_env()
+        env["GH_TOKEN"] = "leak"
+        completed = subprocess.run(
+            [PY, str(ROOT / "scripts/checkpoint-validation.py"),
+             "--repo", str(self.repo), "--head", self.head,
+             "--run-id", "42", "--tests", str(manifest),
+             "--work-root", str(self.root)],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("refusing to run", completed.stderr)
+        self.assertNotIn("Checkpoint validated", completed.stdout)
 
 
 if __name__ == "__main__":
