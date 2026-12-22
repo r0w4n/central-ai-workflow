@@ -84,7 +84,12 @@ match the interface table above. No new configuration format is introduced.
    regression checks and obtain the required central approval.
 2. Run `python3 scripts/check-caller-compatibility.py examples/*.yml` and, with
    a consumer checkout, `python3 scripts/check-caller-compatibility.py
-   --central-root <central> <consumer>/.github/workflows/*.yml`.
+   --central-root <central> <consumer>/.github/workflows/*.yml`. The check
+   follows nested reusable-workflow calls, so a consumer router that declares a
+   compatible boundary but under-grants a workflow it calls is rejected too.
+   Inventory the consumer with `python3 scripts/consumer-config/footprint.py
+   --central-only <consumer>/.github/workflows`; see
+   [consumer-footprint.md](consumer-footprint.md).
 3. If permissions, events, concurrency, inputs, secrets or publication changed,
    update every related consumer caller in a coordinated PR before broad
    rollout. Grant the minimum permission; never grant a consumer workflow token

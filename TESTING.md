@@ -24,6 +24,7 @@ actionlint \
   -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/*.yml examples/*.yml
 python3 scripts/check-caller-compatibility.py examples/*.yml examples/integration-consumer/.github/workflows/*.yml
+python3 scripts/consumer-config/footprint.py --central-only examples
 git diff --check
 ```
 

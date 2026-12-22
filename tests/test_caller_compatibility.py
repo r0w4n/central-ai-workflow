@@ -12,6 +12,39 @@ SPEC.loader.exec_module(compat)
 
 
 class CallerCompatibility(unittest.TestCase):
+    def test_cli_returns_nonzero_on_an_incompatible_caller(self):
+        """A checkout failure must be a process failure, not just a message."""
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text("""name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main
+""")
+            script = ROOT / "scripts/check-caller-compatibility.py"
+            failed = subprocess.run([sys.executable, str(script), str(path)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("missing required input approved_base", failed.stderr)
+            self.assertNotIn("Caller compatibility OK", failed.stdout)
+            passing = Path(tmp) / "passing.yml"
+            passing.write_text("""name: ok
+on: workflow_dispatch
+permissions: {}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo consumer-owned
+""")
+            result = subprocess.run([sys.executable, str(script), str(passing)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_examples_match_reusable_interfaces(self):
         callers = sorted((ROOT / "examples").glob("*.yml"))
         self.assertTrue(callers)
@@ -47,6 +80,8 @@ jobs:
     def test_inline_and_wildcard_permissions(self):
         self.assertEqual(compat.permissions(["permissions: {}"], 0, 0), {})
         self.assertEqual(compat.permissions(["permissions: read-all"], 0, 0), {"*": "read"})
+        self.assertEqual(compat.permissions(["permissions: {contents: read, issues: write}"], 0, 0),
+                         {"contents": "read", "issues": "write"})
         self.assertEqual(compat.satisfied({"*": "write"}, {"contents": "read"}), [])
         self.assertEqual(compat.satisfied({"*": "read"}, {"contents": "write"}),
                          ["contents: read < write"])
@@ -105,6 +140,52 @@ jobs:
             path.write_text(caller)
             self.assertEqual(compat.check(ROOT, path), [])
 
+    def test_nested_consumer_router_permission_gap_is_detected(self):
+        # The Rudiment #492 shape: the consumer caller grants what the router
+        # declares, but the router itself under-grants the workflow it calls.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "central"
+            central = root / ".github/workflows"
+            central.mkdir(parents=True)
+            (central / "inner.yml").write_text("""on:
+  workflow_call:
+permissions: {}
+jobs:
+  work:
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo inner
+""")
+            consumer = Path(tmp) / "consumer/.github/workflows"
+            consumer.mkdir(parents=True)
+            router = consumer / "router.yml"
+            router.write_text("""on:
+  workflow_call:
+permissions: {}
+jobs:
+  delegate:
+    permissions:
+      issues: read
+    uses: r0w4n/central-ai-workflow/.github/workflows/inner.yml@main
+""")
+            caller = consumer / "caller.yml"
+            caller.write_text("""name: caller
+on: workflow_dispatch
+permissions: {}
+jobs:
+  route:
+    permissions:
+      issues: write
+    uses: ./.github/workflows/router.yml
+""")
+            problems = compat.check(root, caller)
+            self.assertTrue(any("permission issues: read < write" in problem
+                                for problem in problems), problems)
+            router.write_text(router.read_text().replace("issues: read", "issues: write"))
+            self.assertEqual(compat.check(root, caller), [])
+
     def test_local_reference_resolves_against_central_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -131,6 +212,19 @@ jobs:
             target.unlink()
             self.assertIn("unknown reusable workflow target.yml",
                           "\n".join(compat.check(root, caller)))
+
+    def test_recorded_consumer_snapshot_gaps_are_detected(self):
+        """Sanitised real caller shapes, not synthetic permission fixtures."""
+        snapshot = ROOT / "tests/fixtures/consumer-snapshot"
+        observer = snapshot / "drum-converter/delivery-watchdog-observer.yml"
+        problems = "\n".join(compat.check(ROOT, observer))
+        self.assertIn("observe: permission pull-requests: none < read", problems)
+        self.assertIn("observe: permission statuses: none < read", problems)
+        for path in (snapshot / "drum-converter/delivery-watchdog-recovery.yml",
+                     snapshot / "Rudiment/delivery-watchdog-recovery.yml"):
+            with self.subTest(path=path.name, repo=path.parent.name):
+                self.assertIn("recover: permission pull-requests: read < write",
+                              "\n".join(compat.check(ROOT, path)))
 
 
 if __name__ == "__main__":
