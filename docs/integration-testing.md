@@ -105,6 +105,13 @@ When a drill deviates from documented behaviour, raise an issue in
 The canary is evidence, not the fix location. Fix Central in Central, then
 re-run the drill on the new pin if needed.
 
+## Drill recipes
+
+Reusable procedures for common questions are in
+[integration-drill-recipes.md](integration-drill-recipes.md). A recipe is not a
+coverage record: it has no result, and each actual drill is recorded on the
+issue or pull request that requested it.
+
 ## Historical records
 
 [Central Integration #8](https://github.com/r0w4n/central-integration/issues/8)
