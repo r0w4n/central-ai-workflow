@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Trusted, text-only adversarial review orchestration. Never execute PR code."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -157,6 +158,51 @@ class RateLimitError(subprocess.SubprocessError):
         super().__init__(message)
         self.retry_after = retry_after
         self.reset = reset
+
+
+_DEFER_RATE_LIMITS = False
+
+
+@contextlib.contextmanager
+def defer_rate_limits():
+    """Raise on a rate limit immediately instead of sleeping under a lock.
+
+    Used by short critical sections (the per-PR reservation) that record a
+    durable deferral and let the next event resume. Not a user-facing switch.
+    """
+    global _DEFER_RATE_LIMITS
+    previous = _DEFER_RATE_LIMITS
+    _DEFER_RATE_LIMITS = True
+    try:
+        yield
+    finally:
+        _DEFER_RATE_LIMITS = previous
+
+
+def rate_limit_error(exc):
+    """RateLimitError carrying this failed response's exact retry evidence."""
+    headers = {}
+    for part in (getattr(exc, "output", b""), getattr(exc, "stderr", b"")):
+        if part:
+            _, parsed, _ = _http_response(part)
+            headers.update(parsed)
+    retry_after = headers.get("retry-after")
+    if retry_after and not str(retry_after).isdigit():
+        from email.utils import parsedate_to_datetime
+        try:
+            when = parsedate_to_datetime(retry_after)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = int((when - datetime.now(timezone.utc)).total_seconds())
+            # A past date is not evidence of availability.
+            retry_after = seconds if seconds > 0 else None
+        except (TypeError, ValueError):
+            retry_after = None
+    reset = headers.get("x-ratelimit-reset")
+    return RateLimitError(
+        "GitHub API rate limit exhausted; re-drive after the budget resets",
+        retry_after=int(retry_after) if str(retry_after or "").isdigit() else None,
+        reset=int(reset) if str(reset or "").isdigit() else None)
 
 
 # Per-process API accounting. ``remaining`` comes from response headers we
@@ -341,32 +387,15 @@ def gh(endpoint, *args):
             transient = limited or bool(re.search(
                 rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
                 rb"temporary failure", detail, re.I))
+            if limited and _DEFER_RATE_LIMITS:
+                # No sleep in a short critical section: the caller records a
+                # durable deferral and resumes after reset.
+                _REQUEST_STATS["rate_limited"] += 1
+                raise rate_limit_error(exc) from exc
             if not transient or attempt + 1 == attempts:
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
-                    headers = {}
-                    for part in (getattr(exc, "output", b""), getattr(exc, "stderr", b"")):
-                        if part:
-                            _, parsed, _ = _http_response(part)
-                            headers.update(parsed)
-                    retry_after = headers.get("retry-after")
-                    if retry_after and not str(retry_after).isdigit():
-                        # Retry-After may be an HTTP date; convert to seconds.
-                        from email.utils import parsedate_to_datetime
-                        try:
-                            when = parsedate_to_datetime(retry_after)
-                            if when.tzinfo is None:
-                                when = when.replace(tzinfo=timezone.utc)
-                            seconds = int((when - datetime.now(timezone.utc)).total_seconds())
-                            # A past date is not evidence of availability.
-                            retry_after = seconds if seconds > 0 else None
-                        except (TypeError, ValueError):
-                            retry_after = None
-                    reset = headers.get("x-ratelimit-reset")
-                    raise RateLimitError(
-                        "GitHub API rate limit exhausted; re-drive after the budget resets",
-                        retry_after=(int(retry_after) if str(retry_after or "").isdigit() else None),
-                        reset=(int(reset) if str(reset or "").isdigit() else None)) from exc
+                    raise rate_limit_error(exc) from exc
                 raise
         # Rate-limited reads need a much longer pause than ordinary transient
         # errors; jitter avoids a synchronised retry burst.
@@ -2139,15 +2168,40 @@ def publish():
     # A failed claim publication leaves it orphaned and ignored by latest().
     require(snapshot_valid(pr(), sha, base), "Review changed before acceptance publication")
     tree = commit_tree(sha)
-    history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
-                                 os.environ["CENTRAL_SHA"], tree, fingerprints,
-                                 counts=counts, chain_ready=decision == "ready",
-                                 impact=assessments.impact_report(previous, os.environ["REVIEW_CONTEXT_DIGEST"],
-                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
-                                     changed_base_files(previous, base)))
-    require(len(history.encode()) <= 60_000, "Acceptance history too large")
-    saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + history))
-    require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
+    issue_url = f"https://api.github.com/{repo()}/issues/{p['number']}"
+    # Reuse an authenticated, already-durable assessment for this exact claim
+    # instead of writing a second one. A throttle or lost response after this
+    # point must cost publication work only, never another model round.
+    durable = assessments.latest(comments, issue_url, claim=claim_id)
+    history = None
+    if (durable is not None and durable["head"] == sha and durable["base"] == base
+            and durable["context"] == os.environ["REVIEW_CONTEXT_DIGEST"]
+            and assessments.policy_compatible(
+                durable, os.environ["CENTRAL_SHA"], assessments.review_policy_identity())):
+        print("Authenticated assessment already durable for this claim; finishing publication")
+    else:
+        history = assessments.record(obj, claim_id, sha, base, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                     os.environ["CENTRAL_SHA"], tree, fingerprints,
+                                     counts=counts, chain_ready=decision == "ready",
+                                     impact=assessments.impact_report(previous, os.environ["REVIEW_CONTEXT_DIGEST"],
+                                         os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
+                                         changed_base_files(previous, base)))
+        require(len(history.encode()) <= 60_000, "Acceptance history too large")
+        try:
+            saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST",
+                                  "-f", "body=" + history))
+        except subprocess.TimeoutExpired:
+            # The write may have been accepted. Read back before repeating it.
+            marker = history.split("\n", 1)[0]
+            rows = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                    for c in page]
+            saved = next((r for r in (assessments.parse(c, issue_url) for c in rows)
+                          if r and f"claim={claim_id} " in marker
+                          and r["claim"] == claim_id and r["head"] == sha), None)
+            if saved is None:
+                raise
+            print("Acceptance history POST response was lost; read back the durable record")
+        require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
     publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []),
                          escalate_out_of_scope(p, claim_id, sha, base,
                                                obj.get("out_of_scope", [])))

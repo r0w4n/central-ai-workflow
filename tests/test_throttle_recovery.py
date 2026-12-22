@@ -154,6 +154,31 @@ class RetryEvidence(unittest.TestCase):
     def test_jitter_is_bounded_and_deterministic(self):
         self.assertEqual(policy.retry_at(NOW, 1, jitter=7), NOW + 67)
 
+    def test_deferral_mode_raises_without_sleeping(self):
+        error = subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"gh: API rate limit exceeded (HTTP 403)")
+        with patch.object(review.subprocess, "check_output", side_effect=error) as call, \
+                patch.object(review.time, "sleep") as sleep:
+            with review.defer_rate_limits():
+                with self.assertRaises(review.RateLimitError):
+                    review.gh("repos/example")
+        # One attempt, no backoff under the lock.
+        self.assertEqual(call.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_deferral_mode_is_restored_after_the_block(self):
+        error = subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"gh: API rate limit exceeded (HTTP 403)")
+        with patch.object(review.subprocess, "check_output", side_effect=error) as call, \
+                patch.object(review.time, "sleep"):
+            with review.defer_rate_limits():
+                with self.assertRaises(review.RateLimitError):
+                    review.gh("repos/example")
+            with self.assertRaises(review.RateLimitError):
+                review.gh("repos/example")
+        # Outside the block the bounded retry is back (three attempts).
+        self.assertEqual(call.call_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

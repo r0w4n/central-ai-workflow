@@ -664,8 +664,11 @@ def reserve():
             print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
         return
     try:
-        pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
-                                 target=int(number))
+        # A short critical section never sleeps on a rate limit: gh raises at
+        # once and this pass records a durable deferral instead.
+        with review.defer_rate_limits():
+            pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
+                                     target=int(number))
     except review.RateLimitError as exc:
         try:
             retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])

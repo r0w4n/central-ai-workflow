@@ -963,12 +963,12 @@ class ReviewTests(unittest.TestCase):
             self.assertIn("merge=1 -->", finish.call_args.args[2])
             self.assertIn("decision=ready", Path(tmp, "out").read_text())
 
-    def publish_with_claim(self, claim):
+    def publish_with_claim(self, claim, extra=(), env_extra=None):
         base = "b" * 40
         env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": base,
                "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "success",
                "REVIEW_CONTEXT_DIGEST": "d" * 64, "REVIEW_RESULT": "/not-used",
-               "CENTRAL_SHA": "c" * 40}
+               "CENTRAL_SHA": "c" * 40, **(env_extra or {})}
         pull = {**self.p, "changed_files": 1,
                 "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}}}
         with patch.dict(os.environ, env), \
@@ -979,7 +979,7 @@ class ReviewTests(unittest.TestCase):
              patch.object(review, "context_digest", return_value="d" * 64), \
              patch.object(review, "pages",
                           side_effect=lambda endpoint: [[{"filename": "a.py", "sha": "e" * 40}]]
-                          if "/files?" in endpoint else [[claim]]), \
+                          if "/files?" in endpoint else [[claim, *extra]]), \
              patch.object(Path, "read_text", return_value=json.dumps(self.valid)), \
              patch.object(review, "gh", return_value=b'{"id": 789}') as write, \
              patch.object(review, "commit_tree", return_value="f" * 40), \
@@ -1010,6 +1010,24 @@ class ReviewTests(unittest.TestCase):
             review.marker("123") + "\n### Independent AI review: in progress\n"
             f"Requested commit: `{self.sha}`."))
         self.assertEqual(write.call_count, 1)
+        finish.assert_called_once()
+
+    def test_durable_assessment_is_reused_for_publication(self):
+        # A throttle or lost response after the authenticated assessment became
+        # durable must finish publication without a second assessment write and
+        # without another model round.
+        base = "b" * 40
+        history = review.assessments.record(
+            self.valid, "456", self.sha, base, "d" * 64, "c" * 40, "f" * 40,
+            {"a.py": "e" * 40})
+        durable = {"id": 900, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                   "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                   "created_at": "a", "updated_at": "a", "body": history}
+        write, finish, _ = self.publish_with_claim(
+            self.claim(review.marker("123") + "\n### Independent AI review: in progress\n"
+                       f"Requested commit: `{self.sha}`."),
+            extra=[durable], env_extra={"PREVIOUS_ASSESSMENT_ID": "900"})
+        write.assert_not_called()
         finish.assert_called_once()
 
     def test_injected_verdict_prose_cannot_complete_a_failed_claim(self):
