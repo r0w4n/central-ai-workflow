@@ -87,12 +87,44 @@ example `$RUNNER_TEMP`). The rendered escalation is written to stdout.
 
 ## Lifecycle placement
 
-A trusted caller should run this after the checkpoint artifact is validated and
-before the checkpoint is escalated, and pass the rendered text into the existing
-checkpoint escalation. A checkpoint is only eligible for automatic resume when
-the result is `validated`; `rejected` keeps it for inspection with the failing
-test named, and `unrunnable` must be reported as unverified rather than as a
-pass. Existing checkpoint capture and diagnostic reporting stay authoritative.
+A checkpoint is only eligible for automatic resume when the result is
+`validated`; `rejected` keeps it for inspection with the failing test named, and
+`unrunnable` must be reported as unverified rather than as a pass. Existing
+checkpoint capture and diagnostic reporting stay authoritative.
+
+This engine is not yet invoked by the trusted lifecycle. The caller has to be
+added to `.github/workflows/opencode-ai-task.yml` and/or
+`scripts/opencode-ai-task/`, which are owner-protected paths, so
+`Report isolated incomplete checkpoint` still says "Local validation is
+unverified" and the owner must apply and test the checkpoint by hand. The
+intended ordinary wiring needs no new input, switch or repository variable:
+
+1. **Validate in the implementation sandbox, never in a privileged job.** The
+   `implement` job already runs untrusted checkpoint code and creates the
+   checkpoint commit (`Checkpoint interrupted agent work` ->
+   `scripts/opencode-ai-task/checkpoint-on-failure.sh`). Run the validator after
+   that step succeeds and before `Export changes as restricted artifact`. The
+   `publish` and `escalate` jobs hold `GH_TOKEN`/App credentials, where the
+   validator's credential refusal would (correctly) stop it.
+2. **Pass the pinned context.** `--repo "$GITHUB_WORKSPACE"`,
+   `--base "$BASE_SHA"`, `--head "$(git rev-parse HEAD)"` (the checkpoint commit
+   just created), `--run-id "$GITHUB_RUN_ID"`, `--work-root "$RUNNER_TEMP"` and
+   `--tests` pointing at the consumer-owned manifest.
+3. **Carry the rendered text into the escalation.** Expose the rendered
+   escalation (and the JSON result) as `implement` job outputs and include them
+   in the `Report isolated incomplete checkpoint` reason. A `validated`
+   checkpoint may be described as resumable, `rejected` names the failing test
+   and reason, and `unrunnable` stays "unverified".
+4. **Name both heads.** The validated commit is the local checkpoint; the
+   `publish` job re-applies the restricted artifact on a fresh runner and
+   creates a different commit SHA for the isolated checkpoint branch. The
+   escalation must therefore name the validated checkpoint run id and head as
+   well as the published head, or validate the published tree in a separate
+   unprivileged job after publication. A published checkpoint must not be
+   called validated merely because its patch came from a validated commit.
+5. **Keep the authority boundary.** Validation is evidence for the owner. It
+   must not push, widen the agent's authority, make the checkpoint mergeable or
+   replace the protected-path validation of the published patch.
 
 ## Tests
 
