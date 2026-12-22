@@ -98,36 +98,81 @@ MECHANISM = re.compile(r"`([^`\s]+)`|\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
 ISSUE_REFERENCE = re.compile(r"(?<![\w/])#([1-9][0-9]*)")
 # Citation syntax: a bare #N is a LOCAL reference. A reference to another
 # repository must be qualified (owner/repo#N or its github.com URL) or clearly
-# attributed ("Rudiment PR #608", "in drum-converter #140"). Code spans and
-# fenced blocks are literals, never authority. Ambiguous text grants nothing.
+# attributed ("Rudiment PR #608"). Markdown link text is bound to its target,
+# code spans/fences and indented blocks are literals, and ambiguous text grants
+# nothing. Foreign citations never become local authority.
 GITHUB_REFERENCE = re.compile(
     r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)")
 QUALIFIED_REFERENCE = re.compile(
     r"(?<![\w/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]*)")
-CODE_LITERAL = re.compile(r"```.*?```|`[^`\n]*`", re.S)
-# Only an explicit "Rudiment PR #608", "Rudiment issue #608" or "in Rudiment
-# #608" attributes a bare number to another repository. A preceding verb like
-# "fix" must never make a local reference look foreign.
+NAMED_REFERENCE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+)#([1-9][0-9]*)")
+INLINE_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+REFERENCE_LINK = re.compile(r"\[([^\]]*)\]\[([^\]]+)\]")
+REFERENCE_DEF = re.compile(r"^\s*\[([^\]]+)\]:\s*(https?://\S+)", re.M)
+HTML_LINK = re.compile(r"<a\s+[^>]*href=[\"'](https?://[^\"']+)[\"'][^>]*>(.*?)</a>",
+                      re.I | re.S)
+FENCE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$")
+SPAN = re.compile(r"(`+)(?:(?!\1).)*?\1", re.S)
+INDENTED = re.compile(r"(?m)^(?: {4}|\t).*$")
 ATTRIBUTION = re.compile(
-    r"(?:^|[\s(\[])(?:in\s+)?([A-Za-z0-9_.-]+)\s+(?:PR|pull request|issue)\s*$"
-    r"|(?:^|[\s(\[])(?:in|from)\s+([A-Za-z0-9_.-]+)\s*$", re.I)
+    r"(?:^|[\s(\[*/])[*_\s]*([A-Za-z0-9_.-]+)(?:['\u2019]s)?[)\]*_\s]*"
+    r"(?:\*{0,2}\s*)?(?:PR|pull request|issue)\s*(?:\*{0,2}\s*)?$", re.I)
+repository_for_links = None
 _NON_REPOSITORY = frozenset({"the", "this", "that", "a", "an", "pr", "pull",
                             "request", "issue", "see", "from", "in", "at",
-                            "and", "or", "of", "for", "by", "with"})
+                            "and", "or", "of", "for", "by", "with", "fix",
+                            "fixes", "close", "closes", "resolve", "resolves"})
 
 
 def _mask_literals(text):
-    return CODE_LITERAL.sub(lambda match: " " * len(match.group(0)), text or "")
+    """Blank fenced blocks, backtick spans (any length) and indented blocks."""
+    text = text or ""
+    text = FENCE.sub(lambda match: " " * len(match.group(0)), text)
+    text = SPAN.sub(lambda match: " " * len(match.group(0)), text)
+    return INDENTED.sub(lambda match: " " * len(match.group(0)), text)
+
+
+def _reference_targets(text):
+    """Map link labels to URLs for reference-style links."""
+    return {match[1].strip().lower(): match[2] for match in REFERENCE_DEF.finditer(text)}
+
+
+def _bind_links(text):
+    """Replace markdown/HTML links by their target-aware meaning.
+
+    A foreign target removes the whole construct (its visible text included);
+    a local target keeps the visible text so its #N can be read as local.
+    """
+    target = (repository_for_links or "").lower()
+
+    def decide(url):
+        match = GITHUB_REFERENCE.fullmatch(url.rstrip("/"))
+        if match:
+            return f"{match[1]}/{match[2]}".lower() == target
+        return url.lower().startswith("https://github.com/" + target)
+
+    definitions = _reference_targets(text)
+    text = REFERENCE_DEF.sub(lambda m: " " * len(m.group(0)), text)
+    text = INLINE_LINK.sub(lambda m: m.group(1) if decide(m.group(2)) else " " * len(m.group(0)), text)
+    def reference(match):
+        url = definitions.get(match.group(2).strip().lower())
+        if url is None:
+            return match.group(0)
+        return match.group(1) if decide(url) else " " * len(match.group(0))
+    text = REFERENCE_LINK.sub(reference, text)
+    return HTML_LINK.sub(lambda m: m.group(2) if decide(m.group(1)) else " " * len(m.group(0)), text)
 
 
 def local_references(texts, number, repository):
-    """Local issue numbers an owner text legitimately links, in order.
+    """Local issue numbers an owner text legitimately links, in source order.
 
     One pure extractor for scheduler selection and claim/revalidation:
     foreign URLs, qualified foreign references, attributed external examples
     and code literals confer nothing, and a foreign citation can never become
     authority merely because the same number exists locally.
     """
+    global repository_for_links
+    repository_for_links = repository
     target = (repository or "").lower()
     name = target.split("/")[-1]
     found = []
@@ -136,29 +181,40 @@ def local_references(texts, number, repository):
         if value != number and value not in found:
             found.append(value)
 
-    for text in texts:
-        masked = _mask_literals(text)
-        candidates = []
-        for match in GITHUB_REFERENCE.finditer(masked):
-            if f"{match[1]}/{match[2]}".lower() == target:
-                candidates.append((match.start(), int(match[3])))
-        masked = GITHUB_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
-        for match in QUALIFIED_REFERENCE.finditer(masked):
-            if f"{match[1]}/{match[2]}".lower() == target:
-                candidates.append((match.start(), int(match[3])))
-        masked = QUALIFIED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
-        for match in ISSUE_REFERENCE.finditer(masked):
-            prefix = masked[max(0, match.start() - 60):match.start()]
-            attribution = ATTRIBUTION.search(prefix)
-            named = (attribution[1] or attribution[2]) if attribution else None
-            if (named
-                    and named.lower() not in _NON_REPOSITORY
-                    and named.lower() not in (name, target)):
-                # Clearly attributed to another repository: never local.
-                continue
-            candidates.append((match.start(), int(match[1])))
-        for _, value in sorted(candidates):
-            add(value)
+    try:
+        for text in texts:
+            masked = _bind_links(_mask_literals(text))
+            masked = re.sub(r"(#[1-9][0-9]*)/#", r"\1 #", masked)
+            candidates = []
+            for match in GITHUB_REFERENCE.finditer(masked):
+                if f"{match[1]}/{match[2]}".lower() == target:
+                    candidates.append((match.start(), int(match[3])))
+            masked = GITHUB_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+            for match in QUALIFIED_REFERENCE.finditer(masked):
+                if f"{match[1]}/{match[2]}".lower() == target:
+                    candidates.append((match.start(), int(match[3])))
+            masked = QUALIFIED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+            for match in NAMED_REFERENCE.finditer(masked):
+                token = match[1].lower()
+                if token in (name, target):
+                    candidates.append((match.start(), int(match[2])))
+                elif token not in _NON_REPOSITORY:
+                    continue
+            masked = NAMED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+            for match in ISSUE_REFERENCE.finditer(masked):
+                if match.start() and masked[match.start() - 1] == "\\":
+                    continue  # escaped hash is literal text
+                prefix = masked[max(0, match.start() - 80):match.start()].replace("\u200b", "")
+                attribution = ATTRIBUTION.search(prefix)
+                if (attribution
+                        and attribution[1].lower() not in _NON_REPOSITORY
+                        and attribution[1].lower() not in (name, target)):
+                    continue  # clearly attributed to another repository
+                candidates.append((match.start(), int(match[1])))
+            for _, value in sorted(candidates):
+                add(value)
+    finally:
+        repository_for_links = None
     return found
 MAX_LINKED_ISSUES = 3
 OWNER_TYPE = "User"

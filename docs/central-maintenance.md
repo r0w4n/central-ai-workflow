@@ -331,6 +331,18 @@ the sweep or prevents unrelated eligible work from being selected. Any first lin
 or `Owner decision:` that does not fully parse is unreadable evidence and blocks
 instead of being ignored as ordinary prose.
 
+### Local reference syntax
+
+Owner text links a local decision with a bare `#N`. A reference to another
+repository must be qualified (`owner/repo#N` or its `github.com` issue/pull
+URL) or attributed (`Rudiment PR #608`, `in drum-converter issue #140`).
+Markdown and HTML link text is bound to its target, so
+`[#608](https://github.com/r0w4n/Rudiment/pull/608)` is foreign while a link to
+this repository is local. Code spans, fenced blocks and indented blocks are
+literals. One pure extractor (`local_references`) serves both scheduler
+selection and claim/revalidation; foreign citations grant no authority even
+when the same number exists locally, and ambiguous text grants nothing.
+
 The reconciliation result is a deterministic effective record containing the
 exact source issue/comment/criterion, decision identity, actor and provenance,
 rationale, effective requirement text, superseded originals and the policy
