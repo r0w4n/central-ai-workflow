@@ -761,7 +761,8 @@ class PerPullReservation(unittest.TestCase):
     def test_record_throttle_is_idempotent_for_identical_inputs(self):
         hub = self.hub()
         p = hub.pull(11)
-        exc = review.RateLimitError("throttled", reset=int(hub.now.timestamp()) + 60)
+        # No reset evidence: the jittered backoff branch must still be idempotent.
+        exc = review.RateLimitError("throttled")
         with patch.object(review, "api", side_effect=hub.api), \
                 patch.object(review, "pages", side_effect=hub.pages), \
                 patch.object(review, "gh", side_effect=hub.gh):

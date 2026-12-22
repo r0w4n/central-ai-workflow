@@ -116,6 +116,7 @@ class RetryEvidence(unittest.TestCase):
 
     def test_gh_does_not_inherit_a_stale_global_reset(self):
         review.reset_request_stats()
+        self.addCleanup(review.reset_request_stats)
         review._REQUEST_STATS["reset"] = NOW + 900
         error = subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 403 rate limit")
         with patch.object(review.subprocess, "check_output", side_effect=error), \

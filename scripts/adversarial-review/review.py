@@ -357,7 +357,9 @@ def gh(endpoint, *args):
                             when = parsedate_to_datetime(retry_after)
                             if when.tzinfo is None:
                                 when = when.replace(tzinfo=timezone.utc)
-                            retry_after = max(int((when - datetime.now(timezone.utc)).total_seconds()), 0)
+                            seconds = int((when - datetime.now(timezone.utc)).total_seconds())
+                            # A past date is not evidence of availability.
+                            retry_after = seconds if seconds > 0 else None
                         except (TypeError, ValueError):
                             retry_after = None
                     reset = headers.get("x-ratelimit-reset")
