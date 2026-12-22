@@ -740,8 +740,11 @@ class PerPullReservation(unittest.TestCase):
         self.run_reserve(hub, 11)
         old = hub.pull(11)["head"]["sha"]
         hub.pull(11)["head"]["sha"] = "9" * 40
-        # The earlier review round has ended; only then may a new head reserve.
+        # The earlier review round has ended and its reservation grace has
+        # expired; only then may a new head reserve. The fixture clock makes
+        # this deterministic rather than dependent on the real date.
         hub.runs[0]["status"] = "completed"
+        hub.now += timedelta(seconds=reconcile.GRACE_SECONDS + 1)
         self.run_reserve(hub, 11)
         self.assertEqual(hub.dispatches, [11, 11])
         # Each dispatch is bound to the head it revalidated: the old reservation
