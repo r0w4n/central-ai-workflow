@@ -1690,10 +1690,12 @@ def validate_repair(previous, repaired, paths, history=None, mode=None):
     """A format repair must not silently discard prior assessments or findings."""
     old = json.loads(previous)
     require(isinstance(old, dict), "Prior review is not an object")
-    # Canonical non-claims are not content to preserve. Remove them before
-    # subset restoration so a null/blank identity cannot be resurrected into a
-    # repair, while genuine claims stay immutable.
-    assessments.normalise_prior_claims(old)
+    # Canonical non-claims and history-redundant invalid claims are not content
+    # to preserve. Apply the same history-aware normalisation as `result` before
+    # subset restoration and the immutable comparison, so the validator cannot
+    # later remove a claim the repair was required to keep, while genuine
+    # claims stay immutable.
+    normalise_prior_ids(old, history)
     try:
         candidate = json.loads(repaired)
     except json.JSONDecodeError as exc:

@@ -251,6 +251,25 @@ class RepairContract(unittest.TestCase):
         obj = review.validate_repair(json.dumps(old), json.dumps(mutated), [FILE])
         self.assertEqual(obj["requirements"][0]["evidence"], row["evidence"])
 
+    def test_history_redundant_claim_removed_by_validator_is_not_a_drop(self):
+        # The validator itself normalises a redundant invalid prior_id when
+        # accepted history already retains the row's derived identity. The
+        # immutable comparison must see the same normalised baseline, whether
+        # the repair kept the redundant field or omitted it.
+        row, other = criterion("Advance"), criterion("Other")
+        prior = history([row, other])
+        rejected = {**incident_rows(),
+                    "requirements": [{**row, "prior_id": "AC-not-an-id"}]}
+        unchanged = copy.deepcopy(rejected)
+        omitted = {**rejected, "requirements": [copy.deepcopy(row)]}
+        for label, repaired in (("unchanged", unchanged), ("omitted", omitted)):
+            with self.subTest(repaired=label):
+                obj = review.validate_repair(json.dumps(rejected), json.dumps(repaired),
+                                             [FILE], history=prior)
+                self.assertEqual(len(obj["requirements"]),
+                                 len(rejected["requirements"]))
+                self.assertNotIn("prior_id", obj["requirements"][0])
+
     def test_malformed_absence_is_not_resurrected_from_the_rejected_report(self):
         first, second = criterion("First"), criterion("Second")
         old = {**incident_rows(), "requirements": [{**first, "prior_id": None}, second]}
