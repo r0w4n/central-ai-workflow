@@ -739,6 +739,77 @@ def reservation_consumed(comments, p, reservation_id):
         for c in comments)
 
 
+THROTTLE = re.compile(
+    rf"<!-- central-ai-throttle stage=(reserve|publish) head=({SHA}) base=({SHA}) "
+    rf"attempts=({NUM}) retry=({NUM}) signature=({DIGEST}) -->")
+MAX_THROTTLE_ATTEMPTS = 5
+THROTTLE_BACKOFF_SECONDS = 60
+THROTTLE_CAP_SECONDS = 3600
+
+
+def throttle_row(comment):
+    """Decode one trusted durable throttle record."""
+    match = THROTTLE.fullmatch(first(comment))
+    if not match:
+        return None
+    return {"comment": comment, "stage": match[1], "head": match[2],
+            "base": match[3], "attempts": int(match[4]), "retry": int(match[5]),
+            "signature": match[6]}
+
+
+def throttle_recorded(comments, p, stage):
+    """Newest trusted throttle record for one stage, if any."""
+    rows = [row for c in comments if trusted(c, p)
+            and (row := throttle_row(c)) is not None and row["stage"] == stage]
+    return max(rows, key=lambda row: row["comment"]["id"]) if rows else None
+
+
+def retry_at(now, attempts, retry_after=None, reset=None, jitter=0):
+    """Earliest retry: Retry-After, then reset evidence, then bounded backoff.
+
+    ``now``, ``retry_after`` and ``reset`` are epoch seconds (the fake clock in
+    tests makes this deterministic). A reset already in the past is not
+    evidence of availability, so the bounded backoff applies instead.
+    """
+    if retry_after is not None and int(retry_after) >= 0:
+        return int(now) + int(retry_after)
+    if reset is not None and int(reset) > int(now):
+        return int(reset) + 5
+    delay = min(THROTTLE_BACKOFF_SECONDS * (2 ** max(int(attempts) - 1, 0)),
+                THROTTLE_CAP_SECONDS)
+    return int(now) + delay + max(int(jitter), 0)
+
+
+def throttle_decision(comments, p, now, stage, signature):
+    """Resume decision for a throttled stage on this exact evidence identity.
+
+    A record for another head or work signature is history, not a cooldown:
+    the new identity starts fresh. Duplicate wakes during a cooldown read the
+    same record and must not write another one.
+    """
+    row = throttle_recorded(comments, p, stage)
+    if row is None or row["signature"] != signature or row["head"] != p["head"]["sha"]:
+        return {"state": "new", "attempts": 0, "retry": 0, "comment": None}
+    state = ("exhausted" if row["attempts"] >= MAX_THROTTLE_ATTEMPTS
+             else "deferred" if int(now) < row["retry"] else "resume")
+    return {**row, "state": state}
+
+
+def throttle_body(stage, p, retry, attempts, signature):
+    """One durable record; identical inputs produce the identical marker."""
+    if stage not in ("reserve", "publish"):
+        raise ValueError("Invalid throttle stage")
+    if type(attempts) is not int or attempts <= 0:
+        raise ValueError("Invalid throttle attempts")
+    if type(retry) is not int or retry < 0:
+        raise ValueError("Invalid throttle retry")
+    return (f"<!-- central-ai-throttle stage={stage} head={p['head']['sha']} "
+            f"base={p['base']['sha']} attempts={attempts} retry={retry} "
+            f"signature={signature} -->\n### Central AI deferred by GitHub API throttling\n\n"
+            "The stage is durable and will resume after the recorded time. No model "
+            "round is replayed: an authenticated assessment is reused for publication.")
+
+
 def clarification_terminal(rows, head):
     """An unresolved owner question is terminal for this source.
 
