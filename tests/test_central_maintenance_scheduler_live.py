@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -75,6 +76,8 @@ class FakeRunner:
         self.dispatch_error = dispatch_error
         self.always_more = always_more
         self.label_applied = False
+        self.caller_content = "caller v1"
+        self.comment_posts = []
         self.label_posts = []
         self.calls = []
         self.task_run_workflows = []
@@ -103,7 +106,13 @@ class FakeRunner:
             self.label_posts.append(args[3])
             self.label_applied = True
             return "{}"
+        if args[0] == "api" and "/contents/.github/workflows/" in args[1]:
+            import base64
+            return json.dumps({"content": base64.b64encode(
+                self.caller_content.encode()).decode()})
         if args[:3] == ["api", "--method", "POST"]:
+            if args[3].endswith("/comments"):
+                self.comment_posts.append(json.loads(input_text or "{}").get("body", ""))
             return json.dumps({"id": 555})
         if args[0] == "workflow":
             if self.dispatch_error:
@@ -164,6 +173,36 @@ class FailFirstDispatchRunner(FakeRunner):
         return super().__call__(args, input_text)
 
 
+class RejectDispatchRunner(FakeRunner):
+    """Refuse the first N dispatches with a definitive HTTP 422."""
+
+    def __init__(self, *args, rejections=1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rejections = rejections
+
+    def __call__(self, args, input_text=None):
+        if args[0] == "workflow" and self.rejections > 0:
+            self.rejections -= 1
+            self.calls.append((list(args), input_text))
+            raise subprocess.CalledProcessError(1, ["gh"], stderr=b"HTTP 422: Validation Failed")
+        return super().__call__(args, input_text)
+
+
+class FreshIdRunner(RejectDispatchRunner):
+    """Reject dispatches and mint distinct comment ids, like GitHub."""
+
+    def __init__(self, *args, rejections=1, **kwargs):
+        super().__init__(*args, rejections=rejections, **kwargs)
+        self.next_id = 1000
+
+    def __call__(self, args, input_text=None):
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/comments"):
+            self.next_id += 1
+            self.comment_posts.append(json.loads(input_text or "{}").get("body", ""))
+            return json.dumps({"id": self.next_id})
+        return super().__call__(args, input_text)
+
+
 class ReopenedDependencyRunner(FakeRunner):
     """A dependency reads as completed during collection, then reopens."""
 
@@ -205,6 +244,55 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertEqual(len(dispatches), 1)
         self.assertIn("admission_comment_id=555", dispatches[0])
+
+    def test_rejected_dispatch_is_recorded_and_identical_attempts_suppressed(self):
+        # Faithful ids: the retry gets a NEW admission id, so only a record
+        # keyed per issue (not per grant) can suppress the identical payload.
+        runner = FreshIdRunner([node(1)])
+        with self.assertRaisesRegex(ValueError, "HTTP 422"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        marker = runner.comment_posts[-1]
+        self.assertIn("central-ai-dispatch-rejected", marker)
+        # The grant is gone (expired/released) but the durable record remains.
+        runner.comments[1] = [{"id": 2000, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                               "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                               "created_at": "2026-12-14T11:00:00Z",
+                               "updated_at": "2026-12-14T11:00:00Z",
+                               "body": marker}]
+        dispatches = len([args for args, _ in runner.calls if args[0] == "workflow"])
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls if args[0] == "workflow"]),
+                         dispatches)
+        # A changed installed caller is verified correction: resume exactly once.
+        runner.caller_content = "caller v2"
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls if args[0] == "workflow"]),
+                         dispatches + 1)
+
+    def test_rejected_dispatch_cap_stops_even_a_changed_caller(self):
+        runner = FakeRunner([node(1)])
+        digest = scheduler.payload_digest(scheduler.dispatch_fields(1))
+        runner.comments[1] = [{"id": 2001, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                               "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                               "created_at": "2026-12-14T11:00:00Z",
+                               "updated_at": "2026-12-14T11:00:00Z",
+                               "body": f"<!-- central-ai-dispatch-rejected issue=1 fields={digest} "
+                                       f"caller=unknown attempts=3 -->"}]
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual([args for args, _ in runner.calls if args[0] == "workflow"], [])
+
+    def test_untrusted_marker_cannot_suppress_a_dispatch(self):
+        runner = FakeRunner([node(1)])
+        digest = scheduler.payload_digest(
+            ["task_mode=implementation", "issue_number=1", "dry_run=false",
+             "admission_comment_id=555"])
+        runner.comments[1] = [{"id": 777, "user": {"login": "mallory", "type": "User"},
+                               "body": f"<!-- central-ai-dispatch-rejected admission=555 "
+                                       f"fields={digest} caller=unknown attempts=1 -->"}]
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls if args[0] == "workflow"]), 1)
 
     def test_owner_p0_is_selected_before_an_older_ai_task_p1_obligation(self):
         old = node(10, "[P1] old obligation")
