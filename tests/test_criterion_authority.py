@@ -85,6 +85,77 @@ class AuthorityRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             authority.classify("   ")
 
+    def test_common_change_verbs_on_protected_paths_fail_closed(self):
+        for text in ("Harden .github/workflows/x.yml against fork PRs.",
+                     "Make .github/workflows/x.yml reject forks.",
+                     "Ensure .github/workflows/x.yml has a concurrency group.",
+                     "Simplify scripts/opencode-ai-task/validate-changes.sh.",
+                     "Refactor scripts/delivery-report/delivery-status.sh."):
+            with self.subTest(text=text):
+                self.assertIn(authority.PROTECTED, self.classify(text)["authorities"])
+
+    def test_release_approval_device_and_hosted_requirements_are_partitioned(self):
+        cases = {
+            "Owner approval is required before release.": authority.DECISION,
+            "The release requires owner approval.": authority.DECISION,
+            "Deploy to production after merge.": authority.RELEASE,
+            "Merge and cut a release.": authority.RELEASE,
+            "Test on a real device before shipping.": authority.DEVICE,
+            "Hosted proof is required for this change.": authority.HOSTED,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(expected, self.classify(text)["authorities"])
+
+    def test_ordinary_prose_naming_protected_is_checkout(self):
+        for text in ("Fix the typo in docs/protected.md.",
+                     "Update the protected-paths documentation in README.md."):
+            with self.subTest(text=text):
+                self.assertNotIn(authority.PROTECTED, self.classify(text)["authorities"])
+
+    def test_trusted_policy_applies_in_every_checkout(self):
+        row = self.classify("Edit .githooks/pre-commit to run the linter.",
+                            repository="r0w4n/Rudiment")
+        self.assertIn(authority.PROTECTED, row["authorities"])
+        # A forgotten repository argument must not fail open.
+        row = authority.classify("Update scripts/opencode-ai-task/validate-changes.sh.")
+        self.assertIn(authority.PROTECTED, row["authorities"])
+
+    def test_mixed_work_keeps_the_checkout_component(self):
+        row = self.classify("Update .github/workflows/x.yml and fix the typo in README.md.")
+        self.assertIn(authority.PROTECTED, row["authorities"])
+        self.assertIn(authority.CHECKOUT, row["authorities"])
+
+    def test_negation_after_the_verb_is_not_authority(self):
+        row = self.classify("Run the unit test, not the hosted scenario.")
+        self.assertNotIn(authority.HOSTED, row["authorities"])
+
+    def test_metadata_wins_for_non_protected_authority(self):
+        row = self.classify("Run the scenario on hosted GitHub and attach the receipt.",
+                            metadata={"authority": [authority.CHECKOUT]})
+        self.assertEqual(row["authorities"], [authority.CHECKOUT])
+
+    def test_metadata_paths_are_classified(self):
+        row = self.classify("Do the work.",
+                            metadata={"paths": [".github/workflows/x.yml"]})
+        self.assertIn(authority.PROTECTED, row["authorities"])
+
+    def test_spans_are_ordered_deduplicated_and_do_not_overlap(self):
+        row = self.classify(
+            "Run the hosted drill, then update .github/workflows/x.yml.")
+        spans = row["spans"]
+        self.assertEqual([s["start"] for s in spans],
+                         sorted(s["start"] for s in spans))
+        for left, right in zip(spans, spans[1:]):
+            self.assertLessEqual(left["end"], right["start"])
+        for span in spans:
+            self.assertEqual(span["text"],
+                             row["criterion"][span["start"]:span["end"]])
+        single = self.classify("Update scripts/opencode-ai-task/protected-thing.sh.")
+        protected = [s for s in single["spans"] if s["kind"] == authority.PROTECTED]
+        self.assertEqual(len(protected), 1)
+        self.assertFalse(protected[0]["text"].endswith("."))
+
 
 if __name__ == "__main__":
     unittest.main()
