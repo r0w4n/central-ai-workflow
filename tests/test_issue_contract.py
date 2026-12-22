@@ -78,7 +78,18 @@ class ClaimTests(unittest.TestCase):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             with self.assertRaisesRegex(ValueError, "protected-authority"):
                 issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
-        self.assertIsNone(self.created)
+        # Refused, but not silently: exactly one durable blocked record.
+        self.assertIn("central-ai-protected-authority-blocked", self.created["body"])
+        self.assertNotIn("central-ai-issue-claim", self.created["body"])
+        # A repeat wake with the same blocked set writes nothing new.
+        marker = self.created["body"].splitlines()[0]
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "protected-authority"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+        blocked = [c for c in self.comments
+                   if "central-ai-protected-authority-blocked" in (c.get("body") or "")]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["body"].splitlines()[0], marker)
 
     def test_hosted_criterion_is_partitioned_not_silently_dropped(self):
         record = {"requirements": [
