@@ -1152,8 +1152,13 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     if comment and isinstance(comment.get("html_url"), str) and comment["html_url"].startswith("https://github.com/"):
         parts.append("Evidence: " + comment["html_url"] + ".")
     if blocking or unmet:
-        parts.append("Smallest next step: address the latest blocking findings and criteria, "
-                     "or amend the issue contract, then post /ai review.")
+        if str(round_number) == "3":
+            parts.append("Smallest next step: bounded automatic recovery decides the "
+                         "next action from the remaining revision budget; no owner "
+                         "command is required while safe recovery remains.")
+        else:
+            parts.append("Smallest next step: address the latest blocking findings and criteria, "
+                         "or amend the issue contract, then post /ai review.")
     elif clarify:
         parts.append("Smallest next step: answer each question in the issue contract "
                      "(open a new issue if the frozen contract must change), then post /ai review.")
@@ -1260,11 +1265,14 @@ def final_chain():
     # Only the separate trusted merge job receives a merge credential.
     candidate = bool(ready and not manual and os.environ.get("AUTO_MERGE_ENABLED") == "true")
     verify = os.environ.get("FINAL_DECISION") == "verify"
+    recovery = os.environ.get("FINAL_DECISION") == "recovery"
     superseded = review_claim_stale(comments, claim_id)
     if superseded:
         status = "superseded; automatic review will re-drive"
     elif verify:
         status = "awaiting hosted verification evidence"
+    elif recovery:
+        status = "bounded recovery pending"
     elif ready:
         status = ("passed; awaiting human acceptance" if manual else "passed; handover pending")
     else:
@@ -1282,6 +1290,12 @@ def final_chain():
                    + ("Manual acceptance remains outstanding; automatic merge is disabled. See the independent review for the exact criteria. "
                       "Any original incomplete checkpoint notice is historical." if manual else
                       "The separate trusted merge gate will revalidate before any merge." if candidate else "No automatic merge was performed."))
+    elif recovery:
+        summary = ("The bounded review rounds are spent with blocking work remaining. "
+                   "The recovery driver owns the remaining revision budget and will "
+                   "either dispatch one bounded revision or publish the terminal escalation. "
+                   "No owner command is required while safe automatic recovery remains. "
+                   + final_outcome_reason(comments, p, round_number, claim_id))
     else:
         summary = (("The chain is waiting for hosted verification evidence. " if verify
                     else "The chain stopped without a passing verdict. ")
@@ -2093,7 +2107,7 @@ def publish():
         lines += ["", "Limitation: " + limitation]
     rendered = "\n".join(lines).replace("\x60", "[backtick]").replace("@", "[at]")
     decision, work = chain_decision(obj, expected, auto_round(), mode) if auto_round() else ("", {})
-    if auto_round() > 1 and decision == "revise" and assessments.no_actionable_progress(
+    if auto_round() > 1 and decision in ("revise", "recovery") and assessments.no_actionable_progress(
             previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"], os.environ["CENTRAL_SHA"], mode):
         decision, work = "escalate", {}
         rendered += "\n\nNo further automatic revision: the same blocking findings or actionable criteria persisted with unchanged evidence."
@@ -2249,6 +2263,14 @@ def chain_decision(obj, expected_paths, round_number, mode=None):
     if findings or unmet:
         if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):
             return "revise", {"findings": findings, "requirements": unmet}
+        if obj["verdict"] in ("changes_required", "incomplete"):
+            # The bounded chain has spent its rounds. The recovery driver owns
+            # the remaining episode budget, so the chain must hand the exact
+            # assessment to it instead of declaring a human escalation that
+            # contradicts a revision the driver may still dispatch. A
+            # no-progress assessment is still escalated by the publication
+            # check below.
+            return "recovery", {}
         return "escalate", {}
     # A complete read that leaves only non-actionable unverified criteria or
     # explicit limitations cannot be improved by another review or revision:

@@ -1759,5 +1759,60 @@ class DeploymentReevaluation(unittest.TestCase):
         self.assertEqual(terminal["on_clean"], "bounded-completion")
 
 
+class Convergence(unittest.TestCase):
+    """Round exhaustion, stale pins and replayed events converge on one episode."""
+
+    def test_557_round_three_blocking_assessment_is_one_bounded_revision(self):
+        # A valid changes_required assessment after the bounded chain's last
+        # round is still dispatchable revision work: the recovery episode budget,
+        # not the chain round cap, owns the terminal decision.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),),
+                           findings=(finding(),))]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        self.assertEqual(row["reason"], "assessment-driven-revision")
+        # A duplicate sweep for the same material inputs is a no-op.
+        again = driver.classify(pr(), rows, observation(), NOW,
+                                policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertTrue(again["episode_recorded"])
+        self.assertFalse(again["dispatchable"])
+
+    def test_pinned_review_on_an_old_head_is_superseded_not_a_revision(self):
+        old_head = "f" * 40
+        rows = [review_claim(650, head=old_head, verdict="changes_required"),
+                assessment(head=old_head, claim=650, cid=902,
+                           statuses=(("unmet", "Old finding"),))]
+        pull = pr()
+        row = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertNotEqual(row["class"], "revision")
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-missing")
+        # Repeating the same stale evidence keeps the identical episode.
+        again = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["episode"]["key"], again["episode"]["key"])
+        # Materially new owner input is re-evaluated as a fresh episode.
+        fresh = driver.classify(pull, rows + [owner_comment("Yes, keep the scope.", 950)],
+                                observation(), NOW, policy_revision=POLICY)
+        self.assertNotEqual(fresh["episode"]["key"], row["episode"]["key"])
+
+    def test_duplicate_and_out_of_order_events_converge_on_one_episode(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),)),
+                owner_comment("Yes, keep the existing gates.", 950)]
+        forward = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        for variant in (list(reversed(rows)), rows + rows):
+            with self.subTest(variant=len(variant)):
+                row = driver.classify(pr(), variant, observation(), NOW,
+                                      policy_revision=POLICY)
+                self.assertEqual(row["class"], forward["class"])
+                self.assertEqual(row["reason"], forward["reason"])
+                self.assertEqual(row["episode"]["key"], forward["episode"]["key"])
+
+
 if __name__ == "__main__":
     unittest.main()

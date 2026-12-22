@@ -309,6 +309,19 @@ mixed feedback that still carries objective blockers, keeps the bounded
 revision. An unanswered clarification remains the owner's terminal decision,
 and a hold or veto always wins over either command.
 
+The third and final chain round hands a blocking assessment to the recovery
+driver instead of declaring a human escalation. The driver's durable episode
+budget is the single owner of any further bounded revision, so the chain never
+asks the owner to post `/ai review` while safe automatic revision remains; the
+recovery record carries the reason code for the dispatched revision, the
+deferred review obligation or the terminal escalation. A repeated assessment
+with unchanged blocking evidence still stops rather than looping.
+
+An authenticated owner PR review is requirement input: it has one identity in
+both the review context and the recovery requirements digest, so an owner
+approval cannot make a pinned review stale without also changing the recovery
+scope.
+
 A revision that failed at a named handoff validation sub-check (provenance,
 reservation, base containment, ...) never produced a patch. Its handoff is
 retryable feedback rather than an abandoned coding chain: the recovery driver

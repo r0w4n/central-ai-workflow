@@ -139,7 +139,12 @@ def reconcile_status_one():
 
 
 def requirements_digest(issue, comments, endpoint, p, cache):
-    """Owner-controlled requirement fingerprint; base and bot traffic excluded."""
+    """Owner-controlled requirement fingerprint; base and bot traffic excluded.
+
+    The same authenticated owner input has one identity here as in the review
+    context: an owner PR review (state and body) is requirement input, so it
+    must move this digest instead of only making a pinned review stale (#533).
+    """
     number = int(re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
     if "_claim_comments" in issue:
         issue_comments = issue["_claim_comments"]
@@ -149,6 +154,10 @@ def requirements_digest(issue, comments, endpoint, p, cache):
             cache[key] = [c for page in review.pages(
                 f"{endpoint}/issues/{number}/comments?per_page=100") for c in page]
         issue_comments = cache[key]
+    key = ("pr-reviews", p["number"])
+    if key not in cache:
+        cache[key] = [r for page in review.pages(
+            f"{endpoint}/pulls/{p['number']}/reviews?per_page=100") for r in page]
 
     def owner(rows):
         return [c.get("body") for c in rows
@@ -156,8 +165,14 @@ def requirements_digest(issue, comments, endpoint, p, cache):
                 and (c.get("user") or {}).get("type") == "User"
                 and not (c.get("body") or "").strip().startswith("/ai review")]
 
+    def owner_reviews(rows):
+        return [{"state": r.get("state"), "body": r.get("body")} for r in rows
+                if (r.get("user") or {}).get("login") == review.OWNER
+                and (r.get("user") or {}).get("type") == "User"]
+
     payload = {"title": issue.get("title"), "issue": issue.get("body"),
-               "issue_comments": owner(issue_comments), "pr_comments": owner(comments)}
+               "issue_comments": owner(issue_comments), "pr_comments": owner(comments),
+               "pr_reviews": owner_reviews(cache[key])}
     if issue.get("_requirements") is not None:
         # The frozen effective record also captures linked owner decisions that
         # are not comments on this issue.

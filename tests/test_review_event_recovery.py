@@ -65,6 +65,8 @@ class GitHub:
             return [[{"filename": "a.py", "sha": "a" * 40}]]
         if "/issues/3/comments?" in endpoint:
             return [[]]
+        if "/reviews?" in endpoint:
+            return [[]]
         if "/comments?" in endpoint:
             return [copy.deepcopy(self.comments)]
         if "/runs?status=" in endpoint:

@@ -118,7 +118,7 @@ class Assessments(unittest.TestCase):
         self.assertEqual(decision, "revise")
         self.assertEqual(handoff["requirements"][0]["criterion_id"], assessments.criterion_id(gap))
         self.assertEqual(handoff["requirements"][0]["proposed_correction"], gap["correction"])
-        self.assertEqual(review.chain_decision(obj, [FILE], 3), ("escalate", {}))
+        self.assertEqual(review.chain_decision(obj, [FILE], 3), ("recovery", {}))
         manual = criterion("Listen and approve", "manual_required")
         self.assertEqual(review.chain_decision(result(manual), [FILE], 1), ("ready", {}))
         infrastructure = criterion("CI metadata available", "unverified")
@@ -272,6 +272,11 @@ class Assessments(unittest.TestCase):
         self.assertIn("HIGH " + FILE + ":12", text)
         self.assertIn("Evidence: https://github.com/example/project/pull/42#issuecomment-8", text)
         self.assertIn("Smallest next step", text)
+        # Round 3 is the end of the bounded chain, but the recovery driver may
+        # still own revision budget: never send the owner to /ai review while a
+        # safe automatic revision remains possible.
+        self.assertIn("bounded automatic recovery", text)
+        self.assertNotIn("post /ai review", text)
         self.assertNotIn("unresolved blockers, incomplete/stale evidence", text)
 
     def test_owner_clarification_is_terminal_and_specific(self):
