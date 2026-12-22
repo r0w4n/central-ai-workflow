@@ -333,6 +333,30 @@ jobs:
             path.write_text(caller)
             self.assertEqual(compat.check_dispatch(ROOT, path), [])
 
+    def test_driver_dispatch_payload_is_included(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts/central-maintenance").mkdir(parents=True)
+            (root / "scripts/adversarial-review").mkdir(parents=True)
+            (root / "scripts/central-maintenance/scheduler.py").write_text(
+                'runner(["workflow", "run", task_workflow, "-f", "task_mode=x"], None)\n')
+            (root / "scripts/adversarial-review/watchdog.py").write_text(
+                'args = ["-X", "POST", "-f", "ref=main"]\n'
+                'args += ["-f", f"inputs[admission_comment_id]={claim}"]\n'
+                '# Record intent\n')
+            fields = compat.scheduler_dispatch_fields(root)
+            self.assertEqual([name for name, _ in fields],
+                             ["task_mode", "admission_comment_id"])
+
+    def test_unreadable_dispatch_source_is_loud_not_silent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts/central-maintenance").mkdir(parents=True)
+            (root / "scripts/central-maintenance/scheduler.py").write_text(
+                "# the dispatch call was refactored away\n")
+            with self.assertRaisesRegex(ValueError, "dispatch call not found"):
+                compat.scheduler_dispatch_fields(root)
+
     def test_router_with_several_targets_is_not_dispatch_validated(self):
         # A remediation router also calls the task workflow, but it is not the
         # scheduler's dispatch target, so its own input contract is unrelated.

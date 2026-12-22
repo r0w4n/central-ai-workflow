@@ -29,7 +29,7 @@ LOCAL = re.compile(r"^\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)$")
 LEVEL = {"none": 0, "read": 1, "write": 2}
 SHA = re.compile(r"[0-9a-f]{40}")
 NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
-DISPATCH_FIELD = re.compile(r'f?"([a-z_][a-z0-9_]*)=')
+DISPATCH_FIELD = re.compile(r'f?(?:"([a-z_][a-z0-9_]*)=|inputs\[([a-z_][a-z0-9_]*)]=)')
 
 
 def scalar(value):
@@ -198,28 +198,43 @@ def call_interface(path):
 
 
 def scheduler_dispatch_fields(central_root):
-    """Request fields Central's scheduler sends to a task caller.
+    """Request fields Central sends to a task caller, scheduler and driver.
 
-    Read from the production dispatch call, never from a candidate workflow:
-    the scheduler is trusted default-branch code.
+    Read from production dispatch calls, never from a candidate workflow: both
+    files are trusted default-branch code. The driver path uses the REST form
+    ``inputs[name]=...``.
     """
-    path = Path(central_root) / "scripts/central-maintenance/scheduler.py"
-    if not path.exists():
-        return []
-    text = path.read_text()
-    marker = '"workflow", "run", task_workflow'
-    if marker not in text:
-        return []
-    start = text.index(marker)
-    end = text.index("], None)", start)
+    sources = (
+        (Path(central_root) / "scripts/central-maintenance/scheduler.py",
+         '"workflow", "run", task_workflow', "], None)", False),
+        # The driver also sets top-level request parameters (ref); only
+        # inputs[...] entries are caller input fields.
+        (Path(central_root) / "scripts/adversarial-review/watchdog.py",
+         'args = ["-X", "POST"', '# Record intent', True),
+    )
     fields, seen = [], set()
-    for match in DISPATCH_FIELD.finditer(text[start:end]):
-        if match[1] in seen:
+    for path, marker, stop, inputs_only in sources:
+        if not path.exists():
             continue
-        seen.add(match[1])
-        tail = text[start + match.end():start + end]
-        value = tail.split('"', 1)[0]
-        fields.append((match[1], value))
+        text = path.read_text()
+        if marker not in text:
+            # A trusted dispatch source that cannot be read must be loud, not a
+            # silent pass that disables the whole payload check.
+            raise ValueError(f"dispatch call not found in trusted {path.name}")
+        start = text.index(marker)
+        end = text.index(stop, start)
+        for match in DISPATCH_FIELD.finditer(text[start:end]):
+            name = match[1] or match[2]
+            if inputs_only and not match[2]:
+                continue
+            if name in seen:
+                continue
+            seen.add(name)
+            remainder = text[start + match.end():start + end]
+            value = remainder.split('"', 1)[0]
+            fields.append((name, value))
+    if not fields:
+        raise ValueError("no dispatch fields could be read from trusted Central sources")
     return fields
 
 
