@@ -213,6 +213,19 @@ jobs:
             self.assertIn("unknown reusable workflow target.yml",
                           "\n".join(compat.check(root, caller)))
 
+    def test_recorded_consumer_snapshot_gaps_are_detected(self):
+        """Sanitised real caller shapes, not synthetic permission fixtures."""
+        snapshot = ROOT / "tests/fixtures/consumer-snapshot"
+        observer = snapshot / "drum-converter/delivery-watchdog-observer.yml"
+        problems = "\n".join(compat.check(ROOT, observer))
+        self.assertIn("observe: permission pull-requests: none < read", problems)
+        self.assertIn("observe: permission statuses: none < read", problems)
+        for path in (snapshot / "drum-converter/delivery-watchdog-recovery.yml",
+                     snapshot / "Rudiment/delivery-watchdog-recovery.yml"):
+            with self.subTest(path=path.name, repo=path.parent.name):
+                self.assertIn("recover: permission pull-requests: read < write",
+                              "\n".join(compat.check(ROOT, path)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,28 @@
+# Sanitised snapshot of drum-converter's recovery caller. Reproduces the
+# recorded gap: pull-requests: read < write.
+name: Delivery liveness recovery
+on:
+  workflow_dispatch:
+    inputs:
+      max_writes:
+        default: '3'
+permissions: {}
+jobs:
+  recover:
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-recovery.yml@main
+    with:
+      approved_base: main
+      owner: r0w4n
+      automation_pr_author: central-ai-publisher[bot]
+      required_checks: '["CI"]'
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: reconcile-review.yml
+      max_writes: ${{ fromJSON(inputs.max_writes) }}
+      dispatch_workflow: 'implement=opencode-ai-task.yml,reconcile=adversarial-review.yml'
+      driver_routes: 'remediate=opencode-ai-task.yml,revise=opencode-ai-task.yml'

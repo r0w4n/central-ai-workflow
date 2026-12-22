@@ -1,0 +1,22 @@
+# Sanitised snapshot of drum-converter's observer caller (project values removed,
+# permission block and Central call preserved). Reproduces the recorded gap:
+# the Central observer needs pull-requests: read and statuses: read.
+name: Delivery liveness observer
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/delivery-watchdog-observer.yml@main
+    with:
+      approved_base: main
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: reconcile-review.yml
+      watchdog_stale_seconds: 5400
+      reconciler_stale_seconds: 3900

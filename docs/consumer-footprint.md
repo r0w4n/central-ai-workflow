@@ -49,8 +49,8 @@ reject new fat wiring in its own CI. The tool never writes, dispatches or calls
 the network.
 
 Line count is every line in the file, including comments and blank lines; it is
-a footprint measure, not a logic measure. Permissions are the union of the
-workflow-level and job-level grants resolved by the tool.
+a footprint measure, not a logic measure. Permissions are each job's effective grant (a job-level block overrides the
+workflow-level one), merged across jobs by the tool.
 
 ## Snapshot
 
@@ -99,6 +99,47 @@ in Rudiment #492.
 | `opencode-ai-task.yml` | 126 | 1 | 1 | 0 | actions:w, checks:r, contents:w, issues:w, pull-requests:w | thin |
 | `reconcile-review.yml` | 80 | 2 | 2 | 0 | actions:w, checks:r, contents:r, issues:w, pull-requests:w, statuses:w | thin |
 | `sync-ready-prs.yml` | 33 | 1 | 1 | 0 | actions:w, contents:r, issues:r, pull-requests:w | thin |
+
+## Triggers, call targets and check identities
+
+The inventory records structure; this table records what each file actually
+routes. A "check identity" is the caller job name, because that is the status
+context GitHub publishes for a reusable-workflow job. Application CI contexts
+listed here are consumer-owned; the required set itself lives in the consumer's
+branch protection, not in Central.
+
+### Rudiment (`0b88857`)
+
+| File | Trigger(s) | Jobs (check identities) | Central call (job -> workflow@ref) |
+| --- | --- | --- | --- |
+| `adversarial-review.yml` | issue_comment, workflow_dispatch | chain, advisory | chain -> bounded-review.yml@main; advisory -> adversarial-review.yml@main |
+| `ai-branch-sync.yml` | push, schedule, workflow_dispatch, workflow_run | sync | sync -> sync-ready-prs.yml@main |
+| `ai-ci-remediation.yml` | workflow_dispatch, workflow_run | evaluate, close_green_episode, reconcile_after_remediation | evaluate -> ci-remediation.yml@main; close_green_episode -> opencode-ai-task.yml@main |
+| `ai-policy.yml` | issue_comment, issues, push, workflow_dispatch, workflow_run | policy | policy -> ai-policy.yml@main |
+| `ai-pr-preview.yml` | pull_request | validation-eligibility, build, publish, cleanup | validation-eligibility -> validation-eligibility.yml@main; publish/cleanup -> pr-preview.yml@main |
+| `ai-review-reconciliation.yml` | push, schedule, workflow_call, workflow_dispatch, workflow_run | reconcile, recover | reconcile -> reconcile-review.yml@main; recover -> delivery-watchdog-recovery.yml@main |
+| `codeql.yml` | pull_request, push, schedule | validation-eligibility, analyze | validation-eligibility -> validation-eligibility.yml@main |
+| `delivery-watchdog-observer.yml` | schedule, workflow_dispatch | observe | observe -> delivery-watchdog-observer.yml@main |
+| `delivery-watchdog-recovery.yml` | workflow_dispatch | recover | recover -> delivery-watchdog-recovery.yml@main |
+| `delivery-watchdog.yml` | schedule, workflow_dispatch | audit | audit -> delivery-watchdog.yml@main |
+| `opencode-ai-task.yml` | issue_comment, issues, workflow_dispatch | ai-task | ai-task -> opencode-ai-task.yml@main |
+| `performance.yml` | pull_request, schedule, workflow_dispatch | validation-eligibility, fast, extended | validation-eligibility -> validation-eligibility.yml@main |
+| `project-intelligence.yml` | issues, schedule | intelligence | intelligence -> project-intelligence.yml@main |
+| `quality.yml` | pull_request, schedule, workflow_dispatch | validation-eligibility, build, code-and-unit, browser, accessibility, browser-and-accessibility | validation-eligibility -> validation-eligibility.yml@main |
+
+### drum-converter (`7f53849`)
+
+| File | Trigger(s) | Jobs (check identities) | Central call (job -> workflow@ref) |
+| --- | --- | --- | --- |
+| `adversarial-review.yml` | issue_comment, workflow_dispatch | chain, advisory | chain -> bounded-review.yml@main; advisory -> adversarial-review.yml@main |
+| `ai-policy.yml` | issue_comment, issues, push, workflow_dispatch, workflow_run | policy | policy -> ai-policy.yml@main |
+| `ci-remediation.yml` | workflow_dispatch, workflow_run | route | route -> ci-remediation.yml@main |
+| `delivery-watchdog-observer.yml` | schedule, workflow_dispatch | observe | observe -> delivery-watchdog-observer.yml@main |
+| `delivery-watchdog-recovery.yml` | workflow_dispatch | recover | recover -> delivery-watchdog-recovery.yml@main |
+| `delivery-watchdog.yml` | schedule, workflow_dispatch | audit | audit -> delivery-watchdog.yml@main |
+| `opencode-ai-task.yml` | issue_comment, issues, workflow_dispatch | ai-task | ai-task -> opencode-ai-task.yml@main |
+| `reconcile-review.yml` | push, schedule, workflow_dispatch, workflow_run | reconcile, recover | reconcile -> reconcile-review.yml@main; recover -> delivery-watchdog-recovery.yml@main |
+| `sync-ready-prs.yml` | push, schedule, workflow_dispatch, workflow_run | synchronize | synchronize -> sync-ready-prs.yml@main |
 
 ## What is unavoidable
 
@@ -174,6 +215,21 @@ they are not fixed by this audit:
 Each needs a small consumer PR (or a coordinated Central change), not an opt-in
 switch. The Rudiment nested router is currently compatible; that is why the
 chain check matters, because the local permission repair can regress silently.
+
+## Reduction contract mapping
+
+Each reduction below is a contract, not a delivered change. It needs a
+Central implementation and a consumer caller edit released together; this
+audit changes neither. No reduction is claimed as delivered.
+
+| Reduction | Central-side implementation | Equivalence fixture | Held because |
+| --- | --- | --- | --- |
+| Rudiment green-episode handover | `ci-remediation.yml` closes the episode and requests reconciliation itself, removing the consumer's `close_green_episode` and `reconcile_after_remediation` jobs | A fixture caller with only the trigger and `route` job must produce the same episode closure and one reconciliation request | Central reusable workflow change plus consumer `.github/` edit |
+| Rudiment recovery duplication | `reconcile-review.yml` owns the recovery obligation, so `ai-review-reconciliation.yml` drops its `recover` job | Fixture router with one Central call must recover the same PR exactly once | Protected Central wiring plus consumer edit |
+| Route-name configuration | Central derives route filenames from the installed caller filenames where possible | Fixture with non-default filenames must route without new inputs | Needs a Central interface decision; no opt-in switch allowed |
+
+A partial grant cannot cover these: the original criterion stays mapped to the
+held reduction until a valid separate contract exists.
 
 ## Validation
 
