@@ -26,6 +26,28 @@ it only when a new question or a new candidate needs an answer.
 5. Record the disposition (`not-run`, `blocked`, `partial`, `passed` or
    `failed`) with the evidence the recipe requires, then clean up.
 
+## Executable drill contract
+
+The machine-checkable part of every recipe lives in
+`scripts/integration-drills/drills.py`. For each scenario it records the
+required evidence, pass conditions, fail signals, skip and blocked reasons and
+structured safety checks, and it evaluates a recorded observation file:
+
+```sh
+python3 scripts/integration-drills/drills.py --list
+python3 scripts/integration-drills/drills.py --self-check
+python3 scripts/integration-drills/drills.py --scenario R2 \
+  --observations /tmp/r2-evidence.json --candidate <full-sha> --key <episode>
+```
+
+The disposition is one of `passed`, `failed`, `skipped` or `blocked`. Missing
+evidence is `blocked`, never `passed`. A repeated `(scenario, candidate, key)`
+reuses the first result and is reported as a duplicate instead of evaluating
+again, and the ledger is bounded. `--self-check` runs the deterministic fixture
+matrix for every scenario; it proves the contract logic, not a hosted drill. A
+hosted disposition is still recorded on the drill issue with the real GitHub
+evidence, as the runbook requires.
+
 ## Reconciliation with earlier proof registers
 
 The owner retired the standing hosted catalogue and its status file (#561).
@@ -73,7 +95,8 @@ requirements carried by #520 and its source issues as follows:
   `tests/test_branch_lifecycle.py`, `tests/test_adversarial_review_merge.py`.
 - Safety and negative checks: hold labels, draft, moved head/base, stale claim,
   pending or failing policy, and a manual-acceptance PR must never merge. Keep
-  the scoped PR-plus-contents permission assertion from #460.
+  the #460 token-identity structural regression and the scoped
+  PR-plus-contents permission assertion.
 
 ## R2 Bounded recovery and no-op sweep
 
@@ -87,12 +110,18 @@ requirements carried by #520 and its source issues as follows:
 - Expected transitions: one visible dispatch or terminal disposition per
   episode; a repeat sweep with the same key performs nothing; the held PR is
   only safely disarmed; the failed dispatch leaves one durable failed-attempt
-  record and one retry per new permitted attempt until the cap.
+  record and one retry per new permitted attempt until the cap. For an
+  already-clean authorised PR, the bounded-completion marker is written once,
+  the issue closes once and the merged head branch is deleted. The default
+  pending-policy native arm still applies, and a missing route fails visibly.
 - Pass: exactly one transition per episode, a durable outcome or named
-  escalation, and no blind replay after an ambiguous timeout.
+  escalation, no blind replay after an ambiguous timeout, one completion
+  marker, one issue closure, a deleted branch, and the old merge executor plus
+  its old inputs and variables retired. The no-switch rollback and hold
+  controls remain intact.
 - Fail: two dispatches for one episode, a repeated unchanged sweep that acts
-  again, a held PR that is dispatched or merged, or a successful outer job with
-  no real dispatch receipt.
+  again, a held PR that is dispatched or merged, a bounded merge on an unsafe
+  state, or a successful outer job with no real dispatch receipt.
 - Skip or blocked: no isolated stale PR, recovery disabled by policy, missing
   dispatch permission, or no way to observe the dispatch receipt.
 - Record: candidate SHA, drill PRs, run IDs, exact head/base, recovery key, dispatch receipts,
@@ -101,7 +130,7 @@ requirements carried by #520 and its source issues as follows:
   branches, close the drill issue.
 - Deterministic coverage: `tests/test_recovery_driver.py`,
   `tests/test_lifecycle_invariants.py`,
-  `tests/test_review_event_recovery.py`.
+  `tests/test_review_event_recovery.py`, `tests/test_native_auto_merge.py`.
 - Safety and negative checks: never bounded-merge on pending or failing policy,
   a moved head/base, a hold, draft or manual acceptance, an escalation, a
   change request or a stale claim. A genuine named escalation appears once and
@@ -137,40 +166,58 @@ requirements carried by #520 and its source issues as follows:
   coverage, unauthorised edits and blanket protected-path exceptions must be
   refused.
 
-## R4 Severity policy and incomplete evidence
+## R4 Severity policy, incomplete evidence and review-format recovery
 
-- Sources: #371, #243, #325, #517, #557.
+- Sources: #371, #243, #325, #517, #557, #559, #558, #541.
 - Question: Does Central block on P2 findings, keep P3 advisory, honour a
-  consumer-selected review severity on the next review, and keep an
-  evidence-only incomplete review from becoming an execution failure merely
-  because an advisory finding exists?
+  consumer-selected review severity on the next review, keep an evidence-only
+  incomplete review from becoming an execution failure merely because an
+  advisory finding exists, and recover the #557 review-format and
+  worker/fallback lifecycle within its bound?
 - Setup: one isolated consumer with a configured severity, a review with a P2
   blocking finding, a review with a P3 advisory finding, and a replay of the
   accepted structured review with five of six criteria met, one unverified
-  criterion with an empty correction, and a low advisory finding.
+  criterion with an empty correction, and a low advisory finding. Separately
+  replay the sanitised rejected artifact from Central run 50605033062: 14
+  criteria and 4 findings, a null optional `prior_id` and a `changes_required`
+  verdict with no accepted prior history. Inject a real worker/fallback failure
+  that consumes only one outer recovery reservation.
 - Expected transitions: P2 blocks and requires revision; P3 stays advisory and
   visible; a policy change applies to the next review without bypassing
   mandatory checks; the incomplete review is retained with its advisory and
-  waits for trusted fresh evidence rather than auto-merging.
-- Pass: the dispositions match policy, the advisory survives, and exactly one
-  re-evaluation is woken by fresh evidence while an unchanged sweep is a
-  no-op.
+  waits for trusted fresh evidence rather than auto-merging. The null
+  `prior_id` is corrected as safe absence without another model invocation,
+  every finding and evidence item survives, and a genuine identity violation
+  is still rejected. A validated `changes_required` verdict follows revision,
+  CI and a fresh review. The worker/fallback failure gets one targeted bounded
+  automatic recovery, no false human escalation, truthful delivery and policy
+  status including PR identity, a recovered missed completion, and a genuine
+  terminal escalation only at the authoritative budget or an owner decision.
+- Pass: the dispositions match policy, the advisory survives, exactly one
+  re-evaluation is woken by fresh evidence while an unchanged sweep is a no-op,
+  and the historical failure signature is checked for recurrence in the
+  release.
 - Fail: P3 silently blocks or disappears, P2 is advisory, a policy change is
-  bypassed by an old review, or an advisory is turned into an execution
-  failure.
-- Skip or blocked: no isolated consumer with a configurable severity, or a
-  replay fixture that cannot be sanitised safely.
+  bypassed by an old review, an advisory is turned into an execution failure,
+  accepted prior history is invented, an identity violation is accepted, a
+  `changes_required` review auto-merges, a false escalation is raised, or
+  recovery repeats beyond its bound.
+- Skip or blocked: no isolated consumer with a configurable severity, a replay
+  fixture that cannot be sanitised safely, or no way to inject the
+  worker/fallback failure.
 - Record: candidate SHA, fixture, run IDs, exact head/base, review IDs,
-  severity configuration before and after, verdicts, finding IDs, disposition
-  and cleanup.
+  severity configuration before and after, verdicts, finding IDs, recovery
+  reservation and attempt, delivery/policy status, disposition and cleanup.
 - Cleanup: restore severity configuration, close scratch PRs and the drill
   issue.
 - Deterministic coverage: `tests/test_assessments.py`,
   `tests/test_adversarial_review.py`,
-  `tests/test_adversarial_review_recovery.py`.
+  `tests/test_adversarial_review_recovery.py`,
+  `tests/test_review_handoff_snapshot.py`.
 - Safety and negative checks: a genuine blocking or undisposed finding still
   blocks. A `changes_required` verdict follows revision, CI and a fresh
-  review; it never auto-merges immediately.
+  review; it never auto-merges immediately. Duplicate and cancelled events and
+  holds remain safe.
 
 ## R5 Project intelligence to admission
 
@@ -351,3 +398,91 @@ requirements carried by #520 and its source issues as follows:
   manufacture owner approvals. Enabling a new privilege, switching a
   production ruleset, removing protection or promoting a candidate still needs
   the established protected validation and genuine owner action.
+
+## R11 Verified deployment and incident control
+
+- Sources: #240.
+- Question: Does a deployment event produce one deduplicated incident, a
+  scoped hold and exactly-once closure, while unrelated repositories keep
+  progressing?
+- Setup: isolated deploy success, failure, stale success, concurrent and
+  superseding deploys, duplicate events and a cancellation, with an unrelated
+  repository as a control and a merge-only consumer fixture.
+- Expected transitions: one deduplicated P0 incident; preemption and a scoped
+  delivery hold; unrelated repositories still progress; no competing fix;
+  commit and artifact lineage recorded; multi-issue closure exactly once;
+  verified restoration resumes delivery; the merge-only consumer stays
+  compatible.
+- Pass: each event maps to its documented disposition and the hold is scoped to
+  the affected delivery.
+- Fail: duplicate incidents, a competing fix, an unrelated repository held,
+  multi-issue closure twice, or a stale deploy success accepted.
+- Skip or blocked: no isolated deployment fixture, or no deployment evidence to
+  inspect.
+- Record: candidate SHA, deployment IDs, run IDs, exact head/base, incident ID,
+  hold scope, lineage, closure receipts, disposition and cleanup.
+- Cleanup: remove holds, close scratch issues, restore the fixture deployment
+  state.
+- Deterministic coverage: `tests/test_reconciliation_sweep.py`,
+  `tests/test_lifecycle_invariants.py`,
+  `tests/test_delivery_observability.py`.
+- Safety and negative checks: a deployment-required consumer issue is never
+  closed without a successful deployment.
+
+## R12 Disposable greenfield onboarding
+
+- Sources: #246.
+- Question: Does the documented idempotent setup enrol a disposable repository,
+  measure owner and elapsed time separately, and then deliver without manual
+  labels, review or merge?
+- Setup: a disposable isolated greenfield repository using the documented
+  setup path, with no pre-existing labels or workflow state, then one issue.
+- Expected transitions: enrolment succeeds and is idempotent; active owner time
+  and elapsed time are measured separately; the issue dispatches and delivers
+  without manual labels, review or merge; registry and watchdog coverage are
+  correct; rollback works; privileges stay minimal.
+- Pass: the consumer example matches and the measured active owner time
+  excludes provisioning and CI wait.
+- Fail: a manual label, review or merge is required; coverage is missing; the
+  example diverges; rollback fails; or the setup grants excessive privilege.
+- Skip or blocked: no disposable repository, or the App cannot be installed in
+  the fixture.
+- Record: candidate SHA, fixture repository, run IDs, exact head/base, active
+  owner time, elapsed time, registry and watchdog coverage, rollback receipt,
+  disposition and cleanup.
+- Cleanup: archive the disposable repository, remove secrets, close the drill
+  issue.
+- Deterministic coverage: `tests/test_onboarding_templates.py`,
+  `tests/test_consumer_config.py`.
+- Safety and negative checks: no live consumer is changed to prove this, and
+  owner time excludes provisioning and CI wait.
+
+## R13 Telemetry and delivered-issue baseline
+
+- Sources: #418.
+- Question: Do fixture event-to-metrics queries keep their field mapping, and
+  does authorised delivered-issue telemetry produce a cross-repository
+  baseline, a matched native-auto-merge comparison and a
+  detection-to-delivery cycle?
+- Setup: fixture events with a before/after field mapping, authorised
+  delivered-issue telemetry in the integration runner, and a matched
+  native-auto-merge pivot comparison.
+- Expected transitions: the field mapping is unchanged across the comparison;
+  the historical cross-repository baseline is generated; the pivot comparison
+  is matched; the detection, deduplicated proposal and delivery cycle is
+  measured.
+- Pass: every baseline value names its recorded source and unknown values stay
+  null.
+- Fail: fabricated telemetry, a baseline without a source, or duplicate
+  proposals.
+- Skip or blocked: telemetry is not prioritised yet, or no authorised telemetry
+  access exists.
+- Record: candidate SHA, run IDs, exact head/base, query inputs, field mapping
+  before and after, baseline source, pivot comparison, cycle measurements,
+  disposition and cleanup.
+- Cleanup: remove fixture events, close the drill issue.
+- Deterministic coverage: `tests/test_reliability_baseline.py`,
+  `tests/test_delivery_observability.py`,
+  `tests/test_delivery_report.py`.
+- Safety and negative checks: no production credentials or data are required,
+  and unknown values stay null instead of being invented.

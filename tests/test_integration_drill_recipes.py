@@ -1,4 +1,5 @@
 """The drill recipe library stays a procedure library, not a proof register."""
+import importlib.util
 import re
 import unittest
 from pathlib import Path
@@ -6,6 +7,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "docs/integration-drill-recipes.md"
 RUNBOOK = ROOT / "docs/integration-testing.md"
+SPEC = importlib.util.spec_from_file_location(
+    "integration_drills", ROOT / "scripts/integration-drills/drills.py")
+drills = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(drills)
+
+# Owner requirements that must remain reachable from a recipe. The value names
+# the recipe that owns the requirement so a dropped row fails loudly.
+REQUIRED_SOURCES = {
+    460: "R1", 476: "R1", 514: "R1",
+    482: "R2", 466: "R2", 497: "R2", 504: "R2",
+    424: "R3",
+    371: "R4", 243: "R4", 325: "R4", 517: "R4", 557: "R4", 559: "R4",
+    558: "R4", 541: "R4",
+    379: "R5", 251: "R5", 339: "R5",
+    152: "R6",
+    471: "R7",
+    505: "R8",
+    507: "R9",
+    419: "R10", 319: "R10", 237: "R10",
+    240: "R11",
+    246: "R12",
+    418: "R13",
+}
 
 RECIPE_HEADING = re.compile(r"^## (R[0-9]+) (.+)$", re.MULTILINE)
 FIELD = re.compile(r"^- ([A-Z][^:\n]*):[ \t]*(.*(?:[ \t]*\n[ \t]+.*)*)",
@@ -75,6 +99,28 @@ class DrillRecipes(unittest.TestCase):
                                  "cleanup"):
                     self.assertIn(required, record)
                 self.assertTrue(parsed["Safety and negative checks"])
+
+    def source_issues(self, block):
+        return {int(number) for number in
+                re.findall(r"#([0-9]+)", fields(block)["Sources"])}
+
+    def test_every_required_source_issue_maps_to_a_recipe(self):
+        by_id = {recipe_id: block for recipe_id, _, block in recipes()}
+        for issue, recipe_id in REQUIRED_SOURCES.items():
+            with self.subTest(issue=issue, recipe=recipe_id):
+                self.assertIn(recipe_id, by_id)
+                self.assertIn(issue, self.source_issues(by_id[recipe_id]))
+
+    def test_document_and_executable_registry_agree(self):
+        documented = {recipe_id: (title, self.source_issues(block))
+                      for recipe_id, title, block in recipes()}
+        executable = {row.id: (row.title, set(row.sources))
+                      for row in drills.SCENARIOS}
+        self.assertEqual(set(documented), set(executable))
+        for recipe_id, (title, sources) in executable.items():
+            with self.subTest(recipe=recipe_id):
+                self.assertEqual(documented[recipe_id][1], sources)
+                self.assertEqual(documented[recipe_id][0].lower(), title.lower())
 
     def test_deterministic_coverage_paths_exist(self):
         for recipe_id, _, block in recipes():
