@@ -64,13 +64,33 @@ class LocalReferenceExtraction(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(refs(text), [])
 
+    def test_more_foreign_forms_grant_nothing(self):
+        for text in ('[#608](https://github.com/r0w4n/Rudiment/pull/608 "t")',
+                     "[#608](github.com/r0w4n/Rudiment/pull/608)",
+                     "[#608](<https://github.com/r0w4n/Rudiment/pull/608>)",
+                     "[#9](https://github.com/r0w4n/central-ai-workflow-fork/issues/9#c)",
+                     "in drum-converter #140", "from Rudiment #608",
+                     "Rudiment\u200dPR #608", "```\n#608"):
+            with self.subTest(text=text):
+                self.assertEqual(refs(text), [])
+
+    def test_ordinary_words_before_pr_or_issue_stay_local(self):
+        for text in ("blocking issue #12", "related issue #12", "parent issue #12",
+                     "open PR #12", "merged PR #12"):
+            with self.subTest(text=text):
+                self.assertEqual(refs(text), [12])
+
+    def test_indented_continuation_is_not_a_code_block(self):
+        self.assertEqual(refs("Some prose\n    #12"), [12])
+        self.assertEqual(refs("- item\n    #12"), [12])
+
     def test_legitimate_local_forms_are_kept(self):
         self.assertEqual(refs("in Fix #12"), [12])
         self.assertEqual(refs("#12/#13"), [12, 13])
         self.assertEqual(refs("central-ai-workflow#13"), [13])
 
     def test_code_literals_are_not_authority(self):
-        self.assertEqual(refs("use `#608` in the script ```sh\necho #609\n```"), [])
+        self.assertEqual(refs("use `#608` in the script\n```sh\necho #609\n```"), [])
 
     def test_local_url_and_qualified_local_count(self):
         self.assertEqual(refs("https://github.com/r0w4n/central-ai-workflow/pull/15 "

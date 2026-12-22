@@ -102,34 +102,61 @@ ISSUE_REFERENCE = re.compile(r"(?<![\w/])#([1-9][0-9]*)")
 # code spans/fences and indented blocks are literals, and ambiguous text grants
 # nothing. Foreign citations never become local authority.
 GITHUB_REFERENCE = re.compile(
-    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)")
+    r"(?:https?://)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)")
 QUALIFIED_REFERENCE = re.compile(
     r"(?<![\w/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]*)")
 NAMED_REFERENCE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+)#([1-9][0-9]*)")
-INLINE_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
-REFERENCE_LINK = re.compile(r"\[([^\]]*)\]\[([^\]]+)\]")
-REFERENCE_DEF = re.compile(r"^\s*\[([^\]]+)\]:\s*(https?://\S+)", re.M)
-HTML_LINK = re.compile(r"<a\s+[^>]*href=[\"'](https?://[^\"']+)[\"'][^>]*>(.*?)</a>",
-                      re.I | re.S)
+INLINE_LINK = re.compile(
+    r"\[([^\]]*)\]\(\s*<?((?:https?://)?github\.com/[^)\s>]+|https?://[^)\s>]+)>?"
+    r"(?:\s+\"[^\"]*\")?\s*\)", re.S)
+REFERENCE_LINK = re.compile(r"\[([^\]]*)\]\[([^\]]*)\]")
+SHORTCUT_LINK = re.compile(r"\[([^\]]+)\](?![\[(])")
+REFERENCE_DEF = re.compile(
+    r"^\s*\[([^\]]+)\]:\s*<?((?:https?://)?github\.com/\S+|https?://\S+)>?", re.M)
+HTML_LINK = re.compile(
+    r"<a\s+[^>]*href=[\"']?([^\"'\s>]+)[\"']?[^>]*>(.*?)</a>", re.I | re.S)
 FENCE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$")
-SPAN = re.compile(r"(`+)(?:(?!\1).)*?\1", re.S)
+SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1).)*?(?<!`)\1(?!`)", re.S)
 INDENTED = re.compile(r"(?m)^(?: {4}|\t).*$")
 ATTRIBUTION = re.compile(
     r"(?:^|[\s(\[*/])[*_\s]*([A-Za-z0-9_.-]+)(?:['\u2019]s)?[)\]*_\s]*"
-    r"(?:\*{0,2}\s*)?(?:PR|pull request|issue)\s*(?:\*{0,2}\s*)?$", re.I)
-repository_for_links = None
-_NON_REPOSITORY = frozenset({"the", "this", "that", "a", "an", "pr", "pull",
-                            "request", "issue", "see", "from", "in", "at",
-                            "and", "or", "of", "for", "by", "with", "fix",
-                            "fixes", "close", "closes", "resolve", "resolves"})
+    r"(?:\*{0,2}\s*)?(?:PR|pull request|issue)\s*(?:\*{0,2}\s*)?$"
+    r"|(?:^|[\s(\[])(?:in|from)\s+([A-Za-z0-9_.-]+)\s*$", re.I)
+_NON_REPOSITORY = frozenset({
+    "the", "this", "that", "a", "an", "pr", "pull", "request", "issue", "see",
+    "from", "in", "at", "and", "or", "of", "for", "by", "with", "fix", "fixes",
+    "close", "closes", "resolve", "resolves", "commit", "review", "version",
+    "main", "branch", "run", "attempt", "round", "comment", "note", "section",
+    "step", "order", "sequence", "blocking", "related", "parent", "open",
+    "merged", "failed", "green", "red", "latest", "current", "previous",
+    "next", "first", "second", "third", "new", "old", "same", "other", "full",
+    "final", "initial", "summary", "total", "general", "particular", "case"})
 
 
 def _mask_literals(text):
     """Blank fenced blocks, backtick spans (any length) and indented blocks."""
     text = text or ""
     text = FENCE.sub(lambda match: " " * len(match.group(0)), text)
+    # An unclosed fence is malformed Markdown: mask it to the end before span
+    # masking can eat part of the opener and leak the body.
+    unclosed = re.search(r"(?m)^[ \t]*(?:`{3,}|~{3,})", text)
+    if unclosed:
+        text = text[:unclosed.start()] + " " * (len(text) - unclosed.start())
     text = SPAN.sub(lambda match: " " * len(match.group(0)), text)
-    return INDENTED.sub(lambda match: " " * len(match.group(0)), text)
+    lines, in_block, result = text.split("\n"), False, []
+    for line in lines:
+        indented = line.startswith("    ") or line.startswith("\t")
+        if indented and in_block:
+            result.append(" " * len(line))
+            continue
+        if indented and (not result or not result[-1].strip()):
+            in_block = True
+            result.append(" " * len(line))
+            continue
+        in_block = False
+        result.append(line)
+    text = "\n".join(result)
+    return text
 
 
 def _reference_targets(text):
@@ -137,30 +164,44 @@ def _reference_targets(text):
     return {match[1].strip().lower(): match[2] for match in REFERENCE_DEF.finditer(text)}
 
 
-def _bind_links(text):
+def _bind_links(text, repository):
     """Replace markdown/HTML links by their target-aware meaning.
 
     A foreign target removes the whole construct (its visible text included);
     a local target keeps the visible text so its #N can be read as local.
+    Unresolved bracketed references are ambiguous and grant nothing.
     """
-    target = (repository_for_links or "").lower()
+    target = (repository or "").lower()
 
     def decide(url):
-        match = GITHUB_REFERENCE.fullmatch(url.rstrip("/"))
+        match = GITHUB_REFERENCE.match(url.strip("<> ").rstrip("/"))
         if match:
             return f"{match[1]}/{match[2]}".lower() == target
-        return url.lower().startswith("https://github.com/" + target)
+        return False
 
-    definitions = _reference_targets(text)
+    definitions = {key: url for key, url in
+                   ((m[1].strip().lower(), m[2]) for m in REFERENCE_DEF.finditer(text))}
     text = REFERENCE_DEF.sub(lambda m: " " * len(m.group(0)), text)
-    text = INLINE_LINK.sub(lambda m: m.group(1) if decide(m.group(2)) else " " * len(m.group(0)), text)
+    text = INLINE_LINK.sub(
+        lambda m: m.group(1) if decide(m.group(2)) else " " * len(m.group(0)), text)
+
     def reference(match):
-        url = definitions.get(match.group(2).strip().lower())
+        groups = match.groups()
+        label = groups[0] or ""
+        explicit = groups[1] if len(groups) > 1 else ""
+        url = definitions.get((explicit or label).strip().lower())
         if url is None:
+            # A bracketed bare number with no definition is ambiguous and
+            # grants nothing; ordinary brackets (checkboxes, prose) stay.
+            if re.fullmatch(r"\s*#[1-9][0-9]*\s*", label):
+                return " " * len(match.group(0))
             return match.group(0)
-        return match.group(1) if decide(url) else " " * len(match.group(0))
+        return label if decide(url) else " " * len(match.group(0))
+
     text = REFERENCE_LINK.sub(reference, text)
-    return HTML_LINK.sub(lambda m: m.group(2) if decide(m.group(1)) else " " * len(m.group(0)), text)
+    text = SHORTCUT_LINK.sub(reference, text)
+    return HTML_LINK.sub(
+        lambda m: m.group(2) if decide(m.group(1)) else " " * len(m.group(0)), text)
 
 
 def local_references(texts, number, repository):
@@ -171,8 +212,6 @@ def local_references(texts, number, repository):
     and code literals confer nothing, and a foreign citation can never become
     authority merely because the same number exists locally.
     """
-    global repository_for_links
-    repository_for_links = repository
     target = (repository or "").lower()
     name = target.split("/")[-1]
     found = []
@@ -181,40 +220,39 @@ def local_references(texts, number, repository):
         if value != number and value not in found:
             found.append(value)
 
-    try:
-        for text in texts:
-            masked = _bind_links(_mask_literals(text))
-            masked = re.sub(r"(#[1-9][0-9]*)/#", r"\1 #", masked)
-            candidates = []
-            for match in GITHUB_REFERENCE.finditer(masked):
-                if f"{match[1]}/{match[2]}".lower() == target:
-                    candidates.append((match.start(), int(match[3])))
-            masked = GITHUB_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
-            for match in QUALIFIED_REFERENCE.finditer(masked):
-                if f"{match[1]}/{match[2]}".lower() == target:
-                    candidates.append((match.start(), int(match[3])))
-            masked = QUALIFIED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
-            for match in NAMED_REFERENCE.finditer(masked):
-                token = match[1].lower()
-                if token in (name, target):
-                    candidates.append((match.start(), int(match[2])))
-                elif token not in _NON_REPOSITORY:
-                    continue
-            masked = NAMED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
-            for match in ISSUE_REFERENCE.finditer(masked):
-                if match.start() and masked[match.start() - 1] == "\\":
-                    continue  # escaped hash is literal text
-                prefix = masked[max(0, match.start() - 80):match.start()].replace("\u200b", "")
-                attribution = ATTRIBUTION.search(prefix)
-                if (attribution
-                        and attribution[1].lower() not in _NON_REPOSITORY
-                        and attribution[1].lower() not in (name, target)):
-                    continue  # clearly attributed to another repository
-                candidates.append((match.start(), int(match[1])))
-            for _, value in sorted(candidates):
-                add(value)
-    finally:
-        repository_for_links = None
+    for text in texts:
+        masked = _bind_links(_mask_literals(text), repository)
+        masked = re.sub(r"(#[1-9][0-9]*)/#", r"\1 #", masked)
+        candidates = []
+        for match in GITHUB_REFERENCE.finditer(masked):
+            if f"{match[1]}/{match[2]}".lower() == target:
+                candidates.append((match.start(), int(match[3])))
+        masked = GITHUB_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+        for match in QUALIFIED_REFERENCE.finditer(masked):
+            if f"{match[1]}/{match[2]}".lower() == target:
+                candidates.append((match.start(), int(match[3])))
+        masked = QUALIFIED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+        for match in NAMED_REFERENCE.finditer(masked):
+            token = match[1].lower()
+            if token in (name, target):
+                candidates.append((match.start(), int(match[2])))
+            elif token not in _NON_REPOSITORY:
+                continue
+        masked = NAMED_REFERENCE.sub(lambda m: " " * len(m.group(0)), masked)
+        for match in ISSUE_REFERENCE.finditer(masked):
+            if match.start() and masked[match.start() - 1] == "\\":
+                continue  # escaped hash is literal text
+            prefix = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "",
+                            masked[max(0, match.start() - 80):match.start()])
+            attribution = ATTRIBUTION.search(prefix)
+            named = (attribution[1] or attribution[2]) if attribution else None
+            if (named
+                    and named.lower() not in _NON_REPOSITORY
+                    and named.lower() not in (name, target)):
+                continue  # clearly attributed to another repository
+            candidates.append((match.start(), int(match[1])))
+        for _, value in sorted(candidates):
+            add(value)
     return found
 MAX_LINKED_ISSUES = 3
 OWNER_TYPE = "User"
