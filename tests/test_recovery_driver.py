@@ -1986,6 +1986,40 @@ class Convergence(unittest.TestCase):
                                     policy_revision=POLICY)
         self.assertEqual(later_row["class"], "revision")
 
+    def test_no_change_revision_does_not_swallow_a_newer_owner_request(self):
+        # A completed no-change revision normally converges on one exact-head
+        # review. A newer explicit revise is authoritative input, not part of
+        # that unchanged snapshot, so it must still spend the bounded revision.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),)),
+                comment("<!-- central-ai-revision comment=7 status=completed run=11 -->\n"
+                        "The agent completed its diagnostic run against the existing PR "
+                        "head without producing code changes. No commit was pushed.", 960)]
+        baseline = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(baseline["reason"], "review-no-change-revision")
+        rows.append(owner_comment("/ai revise tighten the guard", 970))
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+
+    def test_554_answer_that_merely_mentions_merge_gates_is_reassessed(self):
+        # #554's clarification answer mentioned the security and merge gates.
+        # "merge" is not a revision verb (the merge gate owns merging), so a
+        # polite answer about preserving them must not churn the head.
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required",
+                                      "Is the existing security decision acceptable?"),))]
+        answer = owner_comment(
+            "Please keep the existing security and merge gates; they still satisfy #529.",
+            950)
+        row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+        self.assertTrue(row["dispatchable"])
+
     def test_lifecycle_disposition_is_one_reason_coded_outcome(self):
         cases = {
             (("review", "review-superseded")): "superseded",

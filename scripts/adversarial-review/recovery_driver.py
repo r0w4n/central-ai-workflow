@@ -148,15 +148,17 @@ REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
 # decides whether an answer to an assessment's clarification asks for code to
 # change. It is deliberately conservative: an ambiguous answer is reassessed by
 # independent review (which can still route a real gap to revision) instead of
-# churning the head.
+# churning the head. "merge" is deliberately not a revision verb: merging is
+# owned by the merge gate (and conflicts by remediation), so "keep the merge
+# gates" in a clarification answer must not be read as a request to change code.
 CHANGE_VERB = re.compile(
     r"\b(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
-    r"rebase|merge|refactor|revert|improve|revise|rework|implement|support|"
+    r"rebase|refactor|revert|improve|revise|rework|implement|support|"
     r"prevent|restore)\b")
 POLITE = re.compile(r"\b(?:please|can you|could you|would you|will you|kindly)\b")
 IMPERATIVE = re.compile(
     r"^(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
-    r"rebase|merge|refactor|revert|improve|revise|rework|implement|support|"
+    r"rebase|refactor|revert|improve|revise|rework|implement|support|"
     r"prevent|restore)\b")
 
 
@@ -780,11 +782,14 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      blocker_class="deterministic")
     if state == "assessed":
         unchanged = no_change_revision(comments, pr, assessment)
-        if unchanged is not None:
+        if unchanged is not None and latest_input(owners, after=unchanged[0]) is None:
             # The revision worker examined this snapshot and deliberately made
             # no code change. Re-dispatching the same revision would be an
             # absorbing loop; one fresh exact-head review evaluates the decision
-            # without requiring an artificial commit.
+            # without requiring an artificial commit. A newer owner input is not
+            # swallowed by that review: it is handled below with the same
+            # authority as any other feedback (an explicit revise or a concrete
+            # change request still spends the bounded revision).
             return _base(pr, observation, "review", "review-no-change-revision",
                          dispatchable=True,
                          detail="The last revision completed without code changes; "
