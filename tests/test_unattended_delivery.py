@@ -89,7 +89,6 @@ class UnattendedEvaluator(unittest.TestCase):
 
     def test_unresolved_gap_blocks_a_fresh_ten(self):
         rows, deliveries = cohort(11)
-        deliveries[0]["admitted_at"] if False else None
         rows[0]["admitted_at"] = None                  # unresolved, not resolved
         result = unattended.evaluate(rows, deliveries)
         self.assertFalse(result["certified"])
@@ -141,6 +140,131 @@ class UnattendedEvaluator(unittest.TestCase):
         result = unattended.evaluate(rows, deliveries)
         self.assertEqual(result["state"], "incomplete-eligibility-history")
         self.assertFalse(result["certified"])
+
+    def test_second_delivery_identity_cannot_be_discarded(self):
+        rows, deliveries = cohort(10)
+        deliveries.append(dict(delivery(1, pr=999), merged_by="r0w4n"))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertIn("multiple delivery identities", result["first_disqualifier"]["reason"])
+
+    def test_duplicate_eligibility_rows_do_not_inflate_the_count(self):
+        rows = [eligible(n, n) for n in range(1, 6)] * 2
+        deliveries = [delivery(n) for n in range(1, 6)]
+        result = unattended.evaluate(rows, deliveries)
+        self.assertEqual(result["consecutive"], 5)
+        self.assertFalse(result["certified"])
+
+    def test_conflicting_eligibility_rows_refuse(self):
+        rows, deliveries = cohort(10)
+        rows.append(dict(eligible(1, 1), admitted_at="2026-12-05T09:05:00Z"))
+        self.assertEqual(unattended.evaluate(rows, deliveries)["state"],
+                         "conflicting-eligibility-rows")
+
+    def test_pending_release_evidence_cannot_certify(self):
+        rows, deliveries = cohort(10)
+        deliveries[4].update(release_required=True,
+                             release_evidence={"status": "pending"})
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertIn("release evidence", result["first_disqualifier"]["reason"])
+
+    def test_timestamps_are_parsed_not_compared_as_strings(self):
+        rows, deliveries = cohort(10)
+        deliveries[0]["merged_at"] = "not-a-timestamp"
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertTrue(result["first_disqualifier"]["unresolved"])
+        rows, deliveries = cohort(10)
+        rows[0]["admitted_at"] = "2026-12-20T10:00:00Z"
+        deliveries[0]["merged_at"] = "2026-12-20T11:00:00+01:00"  # same instant
+        result = unattended.evaluate(rows, deliveries)
+        self.assertNotEqual(result["first_disqualifier"]["reason"]
+                            if result["first_disqualifier"] else None,
+                            "delivered before admission")
+
+    def test_excluded_delivery_does_not_poison_the_cohort(self):
+        rows, deliveries = cohort(10)
+        rows.append(eligible(99, 20, exclusion={"reason": "drill", "declared": True}))
+        deliveries.append(delivery(99))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+        self.assertEqual(result["excluded"][0]["issue"], 99)
+
+    def test_retry_from_unmerged_to_merged_is_one_delivery(self):
+        rows, deliveries = cohort(10)
+        failed = dict(delivery(1, run=1), merged_at=None, verified_outcome=False)
+        deliveries.append(failed)
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+
+    def test_streak_members_bind_issue_pr_run_sha_and_release(self):
+        rows, deliveries = cohort(10)
+        result = unattended.evaluate(rows, deliveries)
+        first = result["streak"][0]
+        self.assertEqual((first["issue"], first["pr"], first["run"]), (1, 701, 1))
+        self.assertEqual(first["sha"], "a" * 40)
+
+    def test_cohort_order_is_eligibility_not_merge_order(self):
+        rows = [eligible(n, n) for n in range(1, 12)]
+        # Issue 2 is eligible second but merges last, and is owner-merged.
+        # Merge-order sorting would see ten clean deliveries first and certify;
+        # eligibility order sees 1 clean, the break, then 9 clean.
+        deliveries = [delivery(n, merged=f"2026-12-20T{10 + n:02d}:00:00Z")
+                      for n in (1, 3, 4, 5, 6, 7, 8, 9, 10, 11)]
+        deliveries.append(delivery(2, merged="2026-12-22T00:00:00Z", merged_by="r0w4n"))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["runs"], [1, 9])
+
+    def test_tied_eligibility_uses_repository_and_issue_order(self):
+        rows = [{"repository": "r0w4n/Alpha", "issue": 9,
+                 "eligible_at": "2026-12-01T00:00:00Z",
+                 "admitted_at": "2026-11-01T00:00:00Z", "exclusion": None},
+                {"repository": "r0w4n/Alpha", "issue": 5,
+                 "eligible_at": "2026-12-01T00:00:00Z",
+                 "admitted_at": "2026-11-01T00:00:00Z", "exclusion": None}]
+        deliveries = [dict(delivery(5), repository="r0w4n/Alpha", merged_by="r0w4n"),
+                      dict(delivery(9), repository="r0w4n/Alpha")]
+        result = unattended.evaluate(rows, deliveries)
+        # Issue 5 sorts first and breaks; without the issue tie-break it would not.
+        self.assertEqual(result["first_disqualifier"]["issue"], 5)
+
+    def test_owner_intervention_before_a_bot_merge_breaks_the_run(self):
+        rows, deliveries = cohort(10)
+        deliveries[3]["interventions"] = [{"kind": "owner-comment", "at": "2026-12-20T09:59:00Z"}]
+        self.assertFalse(unattended.evaluate(rows, deliveries)["certified"])
+
+    def test_a_later_unresolved_gap_does_not_erase_a_completed_ten(self):
+        rows, deliveries = cohort(11)
+        rows[10]["admitted_at"] = None
+        result = unattended.evaluate(rows, deliveries)
+        self.assertTrue(result["certified"])
+        self.assertEqual(result["consecutive"], 10)
+
+    def test_delivered_before_admission_is_unresolved(self):
+        rows, deliveries = cohort(10)
+        rows[0]["admitted_at"] = "2026-12-20T12:00:00Z"
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["first_disqualifier"]["reason"], "delivered before admission")
+
+    def test_undeclared_exclusion_refuses(self):
+        rows, deliveries = cohort(10)
+        rows.append(eligible(99, 20, exclusion={"reason": "because", "declared": True}))
+        self.assertEqual(unattended.evaluate(rows, deliveries)["state"],
+                         "undeclared-exclusion")
+
+    def test_520_drill_record_reuses_the_evidence_without_inventing_a_merge(self):
+        # A #520 drill record with a passing disposition and a bound head still
+        # cannot certify an unattended delivery: it proves no native merge.
+        record = {"candidate_sha": "f" * 40, "head_bound": True,
+                  "status": "passed", "run": 77}
+        rows = [eligible(1, 1)]
+        mapped = unattended.from_drill(record, REPO, 1)
+        result = unattended.evaluate(rows, [mapped])
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["first_disqualifier"]["reason"], "delivery not merged or invalid timestamp")
 
 
 if __name__ == "__main__":
