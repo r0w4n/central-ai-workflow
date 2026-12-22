@@ -225,16 +225,22 @@ def promotion_evidence(rows, names, env):
         # id. Two distinct jobs that merely share a name in one run stay in the
         # same attempt and must agree; a rerun is a later attempt and is the
         # only thing that may supersede an earlier failure.
-        attempts = [job_attempt(entry[3]) if entry[3] else 0 for entry in entries]
-        if len(entries) > 1 and any(value == 0 for value in attempts):
-            # Unprovable attempt lineage: every row must agree, never a pick.
-            top = entries
-        else:
-            # Only a later ATTEMPT supersedes. Distinct jobs in the same
-            # attempt (matrix legs, repeated reusable calls) must all agree.
+        if len(entries) > 1:
+            # Attempt lineage must be provable. The number of jobs carrying a
+            # name is stable within one run definition, so exactly one row per
+            # attempt proves the later rows are reruns of the same logical job.
+            # A repeated attempt, or any unknown attempt, is ambiguous and
+            # retains validation - never a pick.
+            attempts = [job_attempt(entry[3]) if entry[3] else 0 for entry in entries]
+            if any(value == 0 for value in attempts) or \
+                    len(attempts) != len(set(attempts)):
+                problems.append(f"{name}: ambiguous attempt lineage")
+                continue
             newest = max(attempts)
             top = [entry for entry, attempt in zip(entries, attempts)
                    if attempt == newest]
+        else:
+            top = entries
         events = {entry[2] for entry in top}
         if events == {"synchronize"} and all(
                 green(row) and all(green(m) for _, m in records)

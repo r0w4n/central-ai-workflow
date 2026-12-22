@@ -201,7 +201,7 @@ class EligibilityDecisionTests(unittest.TestCase):
     def test_rerun_attempts_resolve_to_the_authoritative_terminal_attempt(self):
         env = promotion()
         base = [marker()] + [row(n) for n in NAMES if n != "Browser QA"]
-        attempts = {"21": 1, "22": 1, "23": 2, "24": 3}
+        attempts = {"21": 1, "22": 2, "23": 3, "24": 4}
         # Two and three attempts of one job, then a green retry, in arbitrary
         # API order. Only the terminal attempt is authoritative.
         rows = [dict(row("Browser QA", "failure", job="21"), id=21),
@@ -257,6 +257,39 @@ class EligibilityDecisionTests(unittest.TestCase):
                              side_effect=eligibility.subprocess.CalledProcessError(1, ["gh"])):
             # An unreadable attempt is unknown lineage, never an optimistic value.
             self.assertEqual(eligibility.job_attempt(56), 0)
+
+    def test_a_later_attempt_cannot_conceal_a_distinct_unresolved_job(self):
+        env = promotion()
+        base = [marker()] + [row(n) for n in NAMES if n != "fast"]
+        attempts = {"10": 1, "11": 1, "12": 2}
+
+        def run(rows):
+            with patch.object(eligibility, "job_attempt",
+                              side_effect=lambda job: attempts.get(str(job), 0)):
+                return decide_promotion(env, rows)[0]
+
+        # Two distinct same-named jobs fail in attempt 1; only one succeeds in
+        # attempt 2. The other is still unresolved, so validation is retained.
+        rows = base + [dict(row("fast", "failure", job="10"), id=10),
+                       dict(row("fast", "failure", job="11"), id=11),
+                       dict(row("fast", job="12"), id=12)]
+        self.assertIs(run(rows), True)
+        # One remains pending while another gets a successful later attempt.
+        rows = base + [dict(row("fast", status="in_progress", conclusion=None, job="10"), id=10),
+                       dict(row("fast", "failure", job="11"), id=11),
+                       dict(row("fast", job="12"), id=12)]
+        self.assertIs(run(rows), True)
+
+    def test_unknown_attempt_lineage_is_ineligible_for_reuse(self):
+        env = promotion()
+        base = [marker()] + [row(n) for n in NAMES if n != "fast"]
+        rows = base + [dict(row("fast", job="10"), id=10),
+                       dict(row("fast", job="11"), id=11)]
+        with patch.object(eligibility, "job_attempt", return_value=0):
+            self.assertIs(decide_promotion(env, rows)[0], True)
+        # A single attempt needs no lineage and stays reusable.
+        with patch.object(eligibility, "job_attempt", return_value=0):
+            self.assertIs(decide_promotion(env, valid_rows())[0], False)
 
     def test_promotion_revalidates_the_base_during_the_evidence_read(self):
         calls = iter([BASE, "c" * 40])
