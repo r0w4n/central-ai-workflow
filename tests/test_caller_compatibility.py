@@ -280,6 +280,29 @@ jobs:
             problems = compat.check_dispatch(ROOT, path)
             self.assertTrue(any("not one of" in problem for problem in problems), problems)
 
+    def test_inline_option_list_with_several_values(self):
+        caller = """name: task
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {required: true, type: choice, options: [revision, implementation]}
+      issue_number: {type: string}
+      dry_run: {type: string}
+      admission_comment_id: {type: string}
+permissions: {}
+jobs:
+  ai-task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(caller)
+            # The valid sent value must not be rejected because only the first
+            # option was parsed.
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
     def test_number_type_is_validated(self):
         example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
         with tempfile.TemporaryDirectory() as tmp:

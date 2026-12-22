@@ -33,13 +33,12 @@ DISPATCH_FIELD = re.compile(r'f?"([a-z_][a-z0-9_]*)=')
 
 
 def scalar(value):
-    """Strip YAML quotes and a trailing comment from one scalar."""
+    """Strip YAML quotes or a trailing comment from one scalar."""
     value = (value or "").strip()
-    value = re.sub(r"\s+#.*$", "", value)
     for quote in ("\"", "'"):
         if len(value) >= 2 and value.startswith(quote) and value.endswith(quote):
             return value[1:-1]
-    return value
+    return re.sub(r"\s+#.*$", "", value)
 
 
 def indent(line):
@@ -140,7 +139,7 @@ def job_blocks(lines, jobs_index):
                     key = item.partition(":")[0].strip()
                     if key and key != "}":
                         current["inputs"].add(key)
-                current["flow"] = pending.count("{") > pending.count("}")
+                current["flow"] = inline.count("{") > inline.count("}")
             elif inline:
                 current["inputs"].add(inline.partition(":")[0].strip())
         elif indent(line) == 4 and content(line) == "secrets:":
@@ -251,25 +250,31 @@ def dispatch_inputs(lines):
             declared[current] = {"type": "string", "required": False,
                                  "default": None, "options": []}
             if inline.strip().startswith("{"):
-                for item in inline.strip().strip("{}").split(","):
+                body = inline.strip().strip("{}")
+                # A flow sequence may contain commas; read it before splitting.
+                option_list = re.search(r"options\s*:\s*\[([^\]]*)\]", body)
+                if option_list:
+                    declared[current]["options"] = [
+                        scalar(item) for item in option_list[1].split(",")
+                        if scalar(item)]
+                    body = body[:option_list.start()] + body[option_list.end():]
+                for item in body.split(","):
                     key, _, value = item.partition(":")
                     key, value = key.strip(), value.strip()
+                    if not key:
+                        continue
                     if key == "type":
                         declared[current]["type"] = value
                     elif key == "required":
-                        declared[current]["required"] = value == "true"
+                        declared[current]["required"] = scalar(value) == "true"
                     elif key == "default":
                         declared[current]["default"] = scalar(value)
-                    elif key == "options" and value.startswith("["):
-                        declared[current]["options"] = [
-                            scalar(item) for item in value.strip("[]").split(",")
-                            if scalar(item)]
         elif indent(line) == 8 and current:
             key, _, value = content(line).partition(":")
             if key.strip() == "type":
                 declared[current]["type"] = value.strip()
             elif key.strip() == "required":
-                declared[current]["required"] = value.strip() == "true"
+                declared[current]["required"] = scalar(value) == "true"
             elif key.strip() == "default":
                 declared[current]["default"] = scalar(value)
             elif key.strip() == "options" and value.strip().startswith("["):
@@ -321,7 +326,9 @@ def check_dispatch(central_root, caller):
         if meta["type"] == "boolean" and value not in ("true", "false"):
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
                             f"input {name} (422)")
-        if meta["type"] == "number" and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+        if meta["type"] == "number" and not re.fullmatch(
+                r"[-+]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|0x[0-9a-fA-F]+)",
+                value):
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for number "
                             f"input {name} (422)")
     # A sent field must be forwarded by at least one task job; separate
