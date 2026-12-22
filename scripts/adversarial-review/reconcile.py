@@ -550,6 +550,8 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             report_delivery(p, "waiting",
                             f"independent review recovery reserved (attempt {attempt})",
                             "the review workflow will consume the reservation")
+        except review.RateLimitError:
+            raise
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             failures += 1
             pending = True
@@ -586,19 +588,62 @@ def discover():
         output.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
 
 
+def reserve_signature(p):
+    """Evidence identity for a reservation deferral (no model or file reads)."""
+    return hashlib.sha256(("reserve:" + p["head"]["sha"] + ":" + p["base"]["sha"]
+                          + ":" + os.environ.get("CENTRAL_SHA", "")).encode()).hexdigest()
+
+
+def record_throttle(endpoint, p, signature, now, exc, previous_attempts):
+    """Write one durable deferral for this exact identity, idempotently."""
+    attempts = previous_attempts + 1
+    retry = policy.retry_at(now, attempts, retry_after=getattr(exc, "retry_after", None),
+                           reset=getattr(exc, "reset", None))
+    body = policy.throttle_body("reserve", p, retry, attempts, signature)
+    marker = body.split("\n", 1)[0]
+    comments = [c for page in review.pages(
+        f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    if any(policy.first(c) == marker for c in comments if policy.trusted(c, p)):
+        return retry
+    row = json.loads(review.gh(f"{endpoint}/issues/{p['number']}/comments", "-X", "POST",
+                              "-f", "body=" + body))
+    written = review.api(f"{endpoint}/issues/comments/{row['id']}")
+    if (written.get("body") or "").split("\n", 1)[0] != marker:
+        raise ValueError("Throttle record was not verified")
+    return retry
+
+
 def reserve():
     """One short reservation pass for the pull request named by the job key.
 
     The workflow concurrency for this job is keyed by repository and PR, so
     the critical section is per-PR: discovery, live revalidation, durable
     reservation and dispatch. It never waits for CI, polls runs or sleeps;
-    the model executes afterwards in the review workflow.
+    the model executes afterwards in the review workflow. A throttled pass
+    records a durable deferral and returns instead of retrying under the lock.
     """
     number = os.environ.get("PR_NUMBER", "")
     if not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("Reservation requires a pull request number")
-    pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
-                             target=int(number))
+    os.environ["PR_NUMBER"] = number
+    endpoint = review.repo()
+    p = review.pr()
+    now = int(datetime.now(timezone.utc).timestamp())
+    signature = reserve_signature(p)
+    comments = [c for page in review.pages(
+        f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    decision = policy.throttle_decision(comments, p, now, "reserve", signature)
+    if decision["state"] in ("deferred", "exhausted"):
+        print(f"PR #{number}: reservation throttled ({decision['state']}); "
+              f"retry at {decision['retry']}")
+        return
+    try:
+        pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
+                                 target=int(number))
+    except review.RateLimitError as exc:
+        retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])
+        print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
+        return
     if failures:
         raise SystemExit("Reservation scan failed; the next event retries")
     print(f"Reservation pass for PR #{number}: pending={pending}")

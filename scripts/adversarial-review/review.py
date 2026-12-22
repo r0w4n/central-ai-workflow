@@ -145,7 +145,18 @@ def diagnostic(exc):
 
 
 class RateLimitError(subprocess.SubprocessError):
-    """The installation budget is exhausted; this is infrastructure, not work."""
+    """The installation budget is exhausted; this is infrastructure, not work.
+
+    Carries the exact retry evidence when GitHub exposed it: ``retry_after``
+    seconds from Retry-After, or the epoch ``reset`` of the exhausted budget.
+    Callers use it to record a durable deferral instead of sleeping under a
+    shared lock.
+    """
+
+    def __init__(self, message, retry_after=None, reset=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.reset = reset
 
 
 # Per-process API accounting. ``remaining`` comes from response headers we
@@ -333,8 +344,13 @@ def gh(endpoint, *args):
             if not transient or attempt + 1 == attempts:
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
+                    _, headers, _ = _http_response(getattr(exc, "output", b"") or b"")
+                    retry_after = headers.get("retry-after")
+                    reset = headers.get("x-ratelimit-reset") or _REQUEST_STATS.get("reset")
                     raise RateLimitError(
-                        "GitHub API rate limit exhausted; re-drive after the budget resets") from exc
+                        "GitHub API rate limit exhausted; re-drive after the budget resets",
+                        retry_after=(int(retry_after) if str(retry_after or "").isdigit() else None),
+                        reset=(int(reset) if str(reset or "").isdigit() else None)) from exc
                 raise
         # Rate-limited reads need a much longer pause than ordinary transient
         # errors; jitter avoids a synchronised retry burst.

@@ -69,6 +69,10 @@ class GitHub:
         if "/comments?" in endpoint:
             return [copy.deepcopy(self.comments)]
         if "/runs?status=" in endpoint:
+            if getattr(self, "throttle_runs", 0) > 0:
+                self.throttle_runs -= 1
+                raise review.RateLimitError(
+                    "throttled", reset=int(self.now.timestamp()) + 60)
             state = endpoint.split("status=")[1].split("&")[0]
             return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
         if "/check-runs?" in endpoint:
@@ -527,6 +531,10 @@ class MultiHub:
                 return [copy.deepcopy(self.comments[number])]
             return [[]]  # source issue conversation
         if "/runs?status=" in endpoint:
+            if getattr(self, "throttle_runs", 0) > 0:
+                self.throttle_runs -= 1
+                raise review.RateLimitError(
+                    "throttled", reset=int(self.now.timestamp()) + 60)
             state = endpoint.split("status=")[1].split("&")[0]
             return [{"workflow_runs": [r for r in self.runs if r["status"] == state]}]
         if "/check-runs?" in endpoint:
@@ -719,6 +727,26 @@ class PerPullReservation(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             dates.now.side_effect = lambda _: hub.now
             reconcile.reserve()
+
+    def test_throttled_reservation_defers_durably_and_resumes_once(self):
+        hub = self.hub()
+        hub.throttle_runs = 1
+        self.run_reserve(hub, 11)
+        records = [c for c in hub.comments[11] if "central-ai-throttle" in c["body"]]
+        self.assertEqual((hub.dispatches, len(records)), ([], 1))
+        # A duplicate wake during the cooldown reads the same record: no new
+        # write, no expensive scan and no dispatch.
+        hub.throttle_runs = 1
+        self.run_reserve(hub, 11)
+        self.assertEqual(len([c for c in hub.comments[11]
+                              if "central-ai-throttle" in c["body"]]), 1)
+        self.assertEqual(hub.dispatches, [])
+        # After the recorded retry time the original operation runs exactly once.
+        retry = int(re.search(r"retry=(\d+)", records[0]["body"])[1])
+        hub.now = datetime.fromtimestamp(retry + 1, tz=timezone.utc)
+        hub.throttle_runs = 0
+        self.run_reserve(hub, 11)
+        self.assertEqual(hub.dispatches, [11])
 
     def test_two_independent_prs_both_reserve_before_either_review_finishes(self):
         hub = self.hub()
