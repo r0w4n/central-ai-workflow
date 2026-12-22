@@ -68,8 +68,12 @@ _DECISION = re.compile(
     r"owner approval(?!\s+(?:flow|process|docs?|documentation|endpoint|api|test))|"
     r"requires? (?:the )?owner|owner (?:must|has to) (?:decide|approve))\b", re.I)
 _NEGATED_AFTER = re.compile(
-    r"^\s*(?:[\w-]+\s+){0,4}?(?:is|are|was|were)\s+"
-    r"(?:not|never|unnecessary|unneeded)\b", re.I)
+    r"^\s*(?:[\w-]+\s+){0,4}?"
+    r"(?:(?:is|are|was|were)\s+"
+    r"(?:not(?!\s+optional)|never|unnecessary|unneeded)\b"
+    r"|(?:isn't|aren't|wasn't|weren't)\b"
+    r"|(?:will|may|might|must|should|can|could)\s+not\s+(?:be\s+)?"
+    r"(?:required|needed|necessary)\b)", re.I)
 _CLAUSE = re.compile(r"[.;\n]|,\s+but\b")
 
 

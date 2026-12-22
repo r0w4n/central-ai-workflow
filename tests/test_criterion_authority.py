@@ -227,6 +227,17 @@ class AuthorityRouting(unittest.TestCase):
         self.assertIn(authority.PROTECTED, row["authorities"])
         self.assertIn(authority.CHECKOUT, row["authorities"])
 
+    def test_contractions_modals_and_double_negatives(self):
+        for text in ("Hosted run isn't required.",
+                     "Hosted run will not be required.",
+                     "Release approval may not be needed."):
+            with self.subTest(text=text):
+                self.assertNotIn(authority.HOSTED, self.classify(text)["authorities"])
+                self.assertNotIn(authority.RELEASE, self.classify(text)["authorities"])
+        # "not optional" is emphasis, not a negation of the requirement.
+        self.assertIn(authority.HOSTED,
+                      self.classify("Hosted proof is not optional.")["authorities"])
+
 
 if __name__ == "__main__":
     unittest.main()
