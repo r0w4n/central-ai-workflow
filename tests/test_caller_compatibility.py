@@ -12,6 +12,39 @@ SPEC.loader.exec_module(compat)
 
 
 class CallerCompatibility(unittest.TestCase):
+    def test_cli_returns_nonzero_on_an_incompatible_caller(self):
+        """A checkout failure must be a process failure, not just a message."""
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text("""name: fixture
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    uses: r0w4n/central-ai-workflow/.github/workflows/bounded-review.yml@main
+""")
+            script = ROOT / "scripts/check-caller-compatibility.py"
+            failed = subprocess.run([sys.executable, str(script), str(path)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("missing required input approved_base", failed.stderr)
+            self.assertNotIn("Caller compatibility OK", failed.stdout)
+            passing = Path(tmp) / "passing.yml"
+            passing.write_text("""name: ok
+on: workflow_dispatch
+permissions: {}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo consumer-owned
+""")
+            result = subprocess.run([sys.executable, str(script), str(passing)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_examples_match_reusable_interfaces(self):
         callers = sorted((ROOT / "examples").glob("*.yml"))
         self.assertTrue(callers)
