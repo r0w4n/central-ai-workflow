@@ -526,7 +526,7 @@ def run():
             outcome(n, "deferred", "branch state could not be refreshed safely (unknown)")
             return
         required = refresh in ("base-diverged", "native-up-to-date")
-        if (not required
+        if (refresh == ""
                 and os.environ.get("GITHUB_EVENT_NAME") in CONTINUOUS_EVENTS):
             # #614: neither automation drafts nor ready/armed heads may be
             # churned merely because main advanced. The shared refresh

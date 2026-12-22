@@ -890,17 +890,14 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("central-ai-handover-pending", gh.call_args.args[-1])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReadyHeadStability(unittest.TestCase):
     """#614: compatible additive base movement must not churn a ready PR."""
 
     def setUp(self):
-        tip = patch.object(sync, "base_tip", return_value=NEW)
-        tip.start()
-        self.addCleanup(tip.stop)
+        self.tip = patch.object(sync, "base_tip", return_value=NEW)
+        self.tip.start()
+        self.addCleanup(self.tip.stop)
         worker = patch.object(sync, "busy", return_value=False)
         worker.start()
         self.addCleanup(worker.stop)
@@ -937,7 +934,7 @@ class ReadyHeadStability(unittest.TestCase):
         # neither the head nor any lifecycle marker, so no re-arm, draft
         # transition or review request is created.
         armed = copy.deepcopy(self.ready)
-        armed["body"] = self.ready["body"]
+        armed["auto_merge"] = {"enabled": True, "merge_method": "squash"}
         gh = self.run_sync("push", armed,
                            [armed, {"status": "diverged"}, {"status": "ahead"}],
                            currents=[armed] * 4)
@@ -945,20 +942,25 @@ class ReadyHeadStability(unittest.TestCase):
 
     def test_two_additive_advances_then_a_genuine_change(self):
         # Two consecutive compatible advances defer; the third wake sees a
-        # base that no longer contains the reviewed base and performs exactly
-        # one guarded update.
+        # force-pushed base that no longer contains the reviewed base and
+        # performs exactly one guarded update.
+        mid, other = "d" * 40, "e" * 40
+        self.tip.return_value = mid
         gh = self.run_sync("push", self.ready,
                            [self.ready, {"status": "diverged"}, {"status": "ahead"}],
                            currents=[self.ready] * 4)
         gh.assert_not_called()
+        self.tip.return_value = NEW
         gh = self.run_sync("schedule", self.ready,
                            [self.ready, {"status": "diverged"}, {"status": "ahead"}],
                            currents=[self.ready] * 4)
         gh.assert_not_called()
+        self.tip.return_value = other
         gh = self.run_sync("push", self.ready,
                            [self.ready, {"status": "diverged"},
                             {"status": "diverged"},
-                            {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
+                            {"parents": [{"sha": HEAD}, {"sha": other}]},
+                            {"status": "ahead"}],
                            currents=[self.ready, self.ready, self.updated])
         self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
 
@@ -971,7 +973,7 @@ class ReadyHeadStability(unittest.TestCase):
         with patch.dict(os.environ, env), \
                 patch.object(sync, "current", side_effect=[self.ready, moved, moved]), \
                 patch.object(sync.review, "api",
-                             side_effect=[{"status": "diverged"},
+                             side_effect=[self.ready, {"status": "diverged"},
                                           {"status": "identical"}]), \
                 patch.object(sync.time, "sleep"), \
                 patch.object(sync.review, "gh") as gh:
@@ -1004,3 +1006,7 @@ class ReadyHeadStability(unittest.TestCase):
                             {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
                            currents=[self.ready, self.ready, self.updated])
         self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+
+if __name__ == "__main__":
+    unittest.main()
