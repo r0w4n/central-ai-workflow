@@ -68,11 +68,9 @@ def _identity(delivery):
 
 
 def _release_ok(value):
-    if isinstance(value, dict):
-        return str(value.get("status") or "").lower() in RELEASE_OK
-    if isinstance(value, str):
-        return value.strip().lower() not in ("", "pending", "failed", "in-progress")
-    return False
+    """Only an explicit completed release status counts; unknown is pending."""
+    status = value.get("status") if isinstance(value, dict) else value
+    return isinstance(status, str) and status.strip().lower() in RELEASE_OK
 
 
 def _resolve(records):
@@ -96,12 +94,13 @@ def _resolve(records):
         if len(distinct) > 1:
             return None, f"conflicting duplicate records for {identity}"
         terminal[identity] = merged[0] if merged else rows[-1]
-    merged_ids = [i for i, row in terminal.items() if row.get("merged_at") is not None]
-    if len(merged_ids) > 1:
+    if len(terminal) > 1:
+        # Retries share one identity. A second PR for the same issue is
+        # ambiguity (reopen, replacement or a discarded rescue) and is never
+        # discarded by input order, merged or not.
         return None, "multiple delivery identities for one issue"
-    if merged_ids:
-        return terminal[merged_ids[0]], None
-    return terminal[max(terminal)], None
+    identity = next(iter(terminal))
+    return terminal[identity], None
 
 
 def _intervention(delivery):
@@ -119,7 +118,7 @@ def _judge(delivery, owner, admission):
         return False, "delivery not merged or invalid timestamp", True
     if not delivery.get("actor_known", False):
         return False, "unknown attribution", True
-    actor = (delivery.get("merged_by") or "").lower()
+    actor = (delivery.get("merged_by") or "").strip().lower()
     if not actor:
         return False, "unknown merge actor", True
     if actor == (owner or "").lower():
@@ -160,9 +159,7 @@ def _normalise_eligibility(rows):
         entry = {"repository": key[0], "issue": key[1], "eligible_at": eligible_at,
                  "admitted_at": _time(admitted), "exclusion": row.get("exclusion")}
         if key in normalised:
-            previous = normalised[key]
-            if {k: v for k, v in previous.items() if k != "exclusion"} != \
-                    {k: v for k, v in entry.items() if k != "exclusion"}:
+            if normalised[key] != entry:
                 return None, "conflicting-eligibility-rows"
             continue
         normalised[key] = entry
@@ -201,7 +198,11 @@ def evaluate(eligibility, deliveries, owner="r0w4n", required=REQUIRED):
     excluded, cohort = [], []
     for row in rows:
         exclusion = row.get("exclusion")
-        if exclusion:
+        if exclusion is not None:
+            if not isinstance(exclusion, dict):
+                return {"state": "undeclared-exclusion", "certified": False,
+                        "consecutive": 0, "runs": [], "streak": [], "excluded": [],
+                        "first_disqualifier": None}
             reason = exclusion.get("reason")
             if reason not in EXCLUSION_REASONS or not exclusion.get("declared"):
                 return {"state": "undeclared-exclusion", "certified": False,
@@ -225,6 +226,17 @@ def evaluate(eligibility, deliveries, owner="r0w4n", required=REQUIRED):
                                            "reason": "no eligibility row",
                                            "unresolved": True}}
         by_issue.setdefault(key, []).append(delivery)
+    identity_issue = {}
+    for key, rows in by_issue.items():
+        for row in rows:
+            identity = _identity(row)
+            if identity in identity_issue and identity_issue[identity] != key:
+                return {"state": "delivery-identity-reused", "certified": False,
+                        "consecutive": 0, "runs": [], "streak": [], "excluded": excluded,
+                        "first_disqualifier": {"repository": key[0], "issue": key[1],
+                                               "reason": "delivery identity reused across issues",
+                                               "unresolved": True}}
+            identity_issue[identity] = key
 
     runs, disqualifiers, members = [], [], []
     for index, row in enumerate(cohort):

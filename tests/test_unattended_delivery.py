@@ -30,6 +30,9 @@ def delivery(issue, pr=None, merged="2026-12-20T10:00:00Z", **extra):
     return row
 
 
+unattended_delivery = delivery
+
+
 def cohort(count, start=1):
     return ([eligible(n, n) for n in range(start, start + count)],
             [delivery(n) for n in range(start, start + count)])
@@ -162,12 +165,14 @@ class UnattendedEvaluator(unittest.TestCase):
                          "conflicting-eligibility-rows")
 
     def test_pending_release_evidence_cannot_certify(self):
-        rows, deliveries = cohort(10)
-        deliveries[4].update(release_required=True,
-                             release_evidence={"status": "pending"})
-        result = unattended.evaluate(rows, deliveries)
-        self.assertFalse(result["certified"])
-        self.assertIn("release evidence", result["first_disqualifier"]["reason"])
+        for evidence in ({"status": "pending"}, "queued", "in_progress", "unknown"):
+            with self.subTest(evidence=evidence):
+                rows, deliveries = cohort(10)
+                deliveries[4].update(release_required=True,
+                                     release_evidence=evidence)
+                result = unattended.evaluate(rows, deliveries)
+                self.assertFalse(result["certified"])
+                self.assertIn("release evidence", result["first_disqualifier"]["reason"])
 
     def test_timestamps_are_parsed_not_compared_as_strings(self):
         rows, deliveries = cohort(10)
@@ -218,17 +223,27 @@ class UnattendedEvaluator(unittest.TestCase):
         self.assertEqual(result["runs"], [1, 9])
 
     def test_tied_eligibility_uses_repository_and_issue_order(self):
-        rows = [{"repository": "r0w4n/Alpha", "issue": 9,
-                 "eligible_at": "2026-12-01T00:00:00Z",
-                 "admitted_at": "2026-11-01T00:00:00Z", "exclusion": None},
-                {"repository": "r0w4n/Alpha", "issue": 5,
-                 "eligible_at": "2026-12-01T00:00:00Z",
-                 "admitted_at": "2026-11-01T00:00:00Z", "exclusion": None}]
-        deliveries = [dict(delivery(5), repository="r0w4n/Alpha", merged_by="r0w4n"),
-                      dict(delivery(9), repository="r0w4n/Alpha")]
-        result = unattended.evaluate(rows, deliveries)
-        # Issue 5 sorts first and breaks; without the issue tie-break it would not.
-        self.assertEqual(result["first_disqualifier"]["issue"], 5)
+        def row(repo, issue):
+            return {"repository": repo, "issue": issue,
+                    "eligible_at": "2026-12-01T00:00:00Z",
+                    "admitted_at": "2026-11-01T00:00:00Z", "exclusion": None}
+
+        def delivery(repo, issue, owner=False):
+            return dict(unattended_delivery(issue), repository=repo,
+                        merged_by="r0w4n" if owner else "central-ai-publisher[bot]")
+
+        # Issue tie-break: 5 breaks, 7 and 9 are clean. Issue order gives a
+        # single run of 2; input order would give runs [1, 1].
+        rows = [row("r0w4n/Alpha", 9), row("r0w4n/Alpha", 7), row("r0w4n/Alpha", 5)]
+        deliveries = [delivery("r0w4n/Alpha", 9), delivery("r0w4n/Alpha", 7),
+                      delivery("r0w4n/Alpha", 5, owner=True)]
+        self.assertEqual(unattended.evaluate(rows, deliveries)["runs"], [2])
+        # Repository tie-break: Alpha sorts before Zed. Alpha 2 breaks and
+        # Alpha 3 is clean, so repository order gives [2]; input order [1, 1].
+        rows = [row("r0w4n/Zed", 1), row("r0w4n/Alpha", 3), row("r0w4n/Alpha", 2)]
+        deliveries = [delivery("r0w4n/Zed", 1), delivery("r0w4n/Alpha", 3),
+                      delivery("r0w4n/Alpha", 2, owner=True)]
+        self.assertEqual(unattended.evaluate(rows, deliveries)["runs"], [2])
 
     def test_owner_intervention_before_a_bot_merge_breaks_the_run(self):
         rows, deliveries = cohort(10)
@@ -265,6 +280,34 @@ class UnattendedEvaluator(unittest.TestCase):
         result = unattended.evaluate(rows, [mapped])
         self.assertFalse(result["certified"])
         self.assertEqual(result["first_disqualifier"]["reason"], "delivery not merged or invalid timestamp")
+
+    def test_second_unmerged_identity_still_refuses(self):
+        rows, deliveries = cohort(10)
+        deliveries.append(dict(delivery(1, pr=999), merged_at=None,
+                               interventions=[{"kind": "manual-rerun", "at": "2026-12-20T09:00:00Z"}]))
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertIn("multiple delivery identities", result["first_disqualifier"]["reason"])
+
+    def test_one_pr_cannot_count_for_two_issues(self):
+        rows = [eligible(n, n) for n in range(1, 11)]
+        deliveries = [delivery(n, pr=(n + 1) // 2) for n in range(1, 11)]  # only 5 unique PRs
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["state"], "delivery-identity-reused")
+
+    def test_malformed_exclusion_refuses_instead_of_crashing(self):
+        rows, deliveries = cohort(10)
+        rows.append(dict(eligible(99, 20), exclusion="drill"))
+        self.assertEqual(unattended.evaluate(rows, deliveries)["state"],
+                         "undeclared-exclusion")
+
+    def test_owner_attribution_is_whitespace_normalised(self):
+        rows, deliveries = cohort(10)
+        deliveries[0]["merged_by"] = " r0w4n "
+        result = unattended.evaluate(rows, deliveries)
+        self.assertFalse(result["certified"])
+        self.assertEqual(result["first_disqualifier"]["reason"], "owner merge")
 
 
 if __name__ == "__main__":
