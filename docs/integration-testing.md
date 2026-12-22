@@ -112,10 +112,11 @@ Reusable procedures for common questions are in
 coverage record: it has no result, and each actual drill is recorded on the
 issue or pull request that requested it. The recipe contract is executable:
 `scripts/integration-drills/drills.py` evaluates a recorded observation file
-into an explicit `passed`/`failed`/`skipped`/`blocked` disposition, bounds a
-duplicate invocation by `(scenario, candidate, key)` (in-process by default,
-or across commands with `--ledger <path>`), and its `--self-check` exercises
-the deterministic fixture matrix:
+into an explicit `passed`/`failed`/`skipped`/`blocked` disposition, requires the
+evaluated candidate SHA to match the recorded `candidate_sha`, bounds a
+duplicate invocation by `(scenario, candidate, key)` on the verified SHA
+(in-process by default, or across commands with `--ledger <path>`), and its
+`--self-check` exercises the deterministic fixture matrix:
 
 ```sh
 python3 scripts/integration-drills/drills.py --self-check

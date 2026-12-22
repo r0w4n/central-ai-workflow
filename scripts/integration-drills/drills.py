@@ -24,6 +24,9 @@ from pathlib import Path
 
 STATUSES = ("passed", "failed", "skipped", "blocked")
 
+# Deterministic fixture identity. A real drill always supplies its own SHA.
+FIXTURE_CANDIDATE = "0" * 40
+
 
 @dataclass(frozen=True)
 class Condition:
@@ -751,7 +754,7 @@ SCENARIO_BY_ID = {scenario.id: scenario for scenario in SCENARIOS}
 # Fixture evaluation
 # --------------------------------------------------------------------------
 
-def passing_observations(scenario):
+def passing_observations(scenario, candidate=FIXTURE_CANDIDATE):
     """A deterministic observation set where every declared check passes."""
     observations = {condition.key: True for condition in scenario.pass_conditions}
     observations.update({condition.key: False for condition in scenario.fail_signals})
@@ -759,11 +762,17 @@ def passing_observations(scenario):
     observations.update({condition.key: False for condition in scenario.blocked_conditions})
     observations.update({condition.key: False for condition in scenario.safety_checks})
     observations.update({key: f"recorded:{key}" for key in scenario.evidence})
+    observations["candidate_sha"] = candidate
     return observations
 
 
-def evaluate(scenario, observations):
-    """Evaluate one observation set. Missing evidence is blocked, never passed."""
+def evaluate(scenario, observations, candidate=None):
+    """Evaluate one observation set. Missing evidence is blocked, never passed.
+
+    ``candidate`` is the SHA the drill claims to evaluate. It must be supplied
+    and it must equal the ``candidate_sha`` recorded in the observations, so a
+    result can never be attributed to a different candidate than its evidence.
+    """
     observations = observations or {}
 
     def raised(conditions):
@@ -786,6 +795,16 @@ def evaluate(scenario, observations):
     if skipped:
         return Result(scenario.id, "skipped",
                       tuple(f"skipped: {item.text}" for item in skipped))
+
+    if candidate in (None, ""):
+        return Result(scenario.id, "blocked", ("missing candidate SHA",))
+    recorded_candidate = observations.get("candidate_sha")
+    if recorded_candidate in (None, ""):
+        return Result(scenario.id, "blocked", ("missing evidence: candidate_sha",))
+    if recorded_candidate != candidate:
+        return Result(scenario.id, "blocked",
+                      (f"candidate mismatch: evidence records {recorded_candidate} "
+                       f"but evaluation requested {candidate}",))
 
     missing = [key for key in scenario.evidence
                if observations.get(key) in (None, "")]
@@ -849,7 +868,7 @@ def self_check():
     lines, ok = [], True
     for scenario in SCENARIOS:
         for name, observations, expected, reason in fixture_cases(scenario):
-            result = evaluate(scenario, observations)
+            result = evaluate(scenario, observations, FIXTURE_CANDIDATE)
             good = result.status == expected and (
                 reason is None or any(reason in item for item in result.reasons))
             ok = ok and good
@@ -923,13 +942,18 @@ class InvocationLedger:
             self._results.pop(next(iter(self._results)))
 
     def run(self, scenario, observations, candidate, key):
-        identity = (scenario.id, candidate, key)
-        if identity in self._results:
+        # Bound only a verified episode: the candidate must match the SHA the
+        # evidence records, never merely the argument passed on the command line.
+        recorded = (observations or {}).get("candidate_sha")
+        verified = candidate if candidate and recorded == candidate else None
+        identity = (scenario.id, verified, key)
+        if verified is not None and identity in self._results:
             return replace(self._results[identity], duplicate=True)
         self.evaluations += 1
-        result = replace(evaluate(scenario, observations),
+        result = replace(evaluate(scenario, observations, candidate),
                          candidate=candidate, key=key)
-        self._remember(identity, result)
+        if verified is not None:
+            self._remember(identity, result)
         return result
 
 
@@ -957,7 +981,9 @@ def main(argv=None):
                         help="scenario ID to evaluate")
     parser.add_argument("--observations",
                         help="JSON observation file recorded for the drill")
-    parser.add_argument("--candidate", default=None, help="candidate commit SHA")
+    parser.add_argument("--candidate", default=None,
+                        help="candidate commit SHA; required when evaluating and "
+                             "must match candidate_sha in the observations")
     parser.add_argument("--key", default="default",
                         help="bounded idempotency key for this episode")
     parser.add_argument("--ledger", default=None,
@@ -983,6 +1009,8 @@ def main(argv=None):
     if not isinstance(observations, dict):
         print("observations must be a JSON object", file=sys.stderr)
         return 2
+    if args.candidate in (None, ""):
+        parser.error("--candidate is required when evaluating a scenario")
     try:
         ledger = InvocationLedger.load(args.ledger)
     except ValueError as error:
