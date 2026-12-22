@@ -75,6 +75,9 @@ class ConsumerFootprint(unittest.TestCase):
         self.assertEqual(row["findings"], [])
 
     def test_local_router_is_movable_and_consumer_ci_is_unavoidable(self):
+        # The local target is what decides movability: a router that itself
+        # delegates to Central can move; a consumer application workflow cannot.
+        self.write("central-caller.yml", THIN)
         router = footprint.inventory(self.write("router.yml", ROUTER))
         self.assertEqual(router["classification"], "local router")
         self.assertTrue(any(finding.startswith("movable:") for finding in router["findings"]))
@@ -102,13 +105,14 @@ class ConsumerFootprint(unittest.TestCase):
     def test_cli_json_central_only_and_movable_failure(self):
         self.write("task.yml", THIN)
         self.write("ci.yml", CI)
+        self.write("central-caller.yml", THIN)
         self.write("router.yml", ROUTER)
         command = [sys.executable, str(ROOT / "scripts/consumer-config/footprint.py"),
                    "--json", "--central-only", str(self.dir)]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
-        self.assertEqual({Path(row["path"]).name for row in rows}, {"task.yml"})
+        self.assertEqual({Path(row["path"]).name for row in rows}, {"task.yml", "central-caller.yml"})
         self.assertTrue(all(row["central_calls"] for row in rows))
         command.append("--fail-on-movable")
         result = subprocess.run(command, capture_output=True, text=True)

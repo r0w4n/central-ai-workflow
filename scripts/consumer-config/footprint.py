@@ -120,6 +120,21 @@ def jobs(lines):
     return result
 
 
+def local_target_calls_central(path, workflow):
+    """Whether a local reusable target is Central routing, not consumer CI.
+
+    A consumer application workflow that happens to call another local workflow
+    is not movable to Central; only a local router that itself delegates to
+    Central is. An unreadable target is reported as not movable rather than
+    guessing.
+    """
+    target = Path(path).parent / workflow
+    try:
+        return "r0w4n/central-ai-workflow/.github/workflows/" in target.read_text()
+    except OSError:
+        return False
+
+
 def inventory(path):
     path = Path(path)
     lines = path.read_text().splitlines()
@@ -135,7 +150,9 @@ def inventory(path):
         if match:
             central.append({"job": job["name"], "workflow": match[1], "ref": match[2]})
         elif LOCAL_CALL.match(uses):
-            local.append({"job": job["name"], "workflow": LOCAL_CALL.match(uses)[1]})
+            target = LOCAL_CALL.match(uses)[1]
+            local.append({"job": job["name"], "workflow": target,
+                          "calls_central": local_target_calls_central(path, target)})
     with_steps = [job["name"] for job in job_rows if job["steps"] or job["runs_on"]]
     if central and with_steps:
         kind = "mixed: caller plus consumer CI"
@@ -156,16 +173,20 @@ def inventory(path):
     if len(refs) > 1:
         findings.append("version drift: Central references mix " + ", ".join(refs))
     for ref in refs:
-        if ref != "main" and not SHA.match(ref):
+        if ref != "main" and not SHA.fullmatch(ref):
             findings.append(f"invalid Central reference {ref}")
-    if local:
+    movable = [call for call in local if call["calls_central"]]
+    if movable:
         findings.append("movable: local reusable routing (" +
-                        ", ".join(call["workflow"] for call in local) +
+                        ", ".join(call["workflow"] for call in movable) +
                         "); fold into Central and validate the nested chain")
+    if len(movable) != len(local):
+        findings.append("unavoidable: local reusable call that does not route to Central")
     if with_steps and central:
         findings.append("unavoidable: consumer-owned application/CI jobs")
     return {"path": str(path), "lines": len(lines), "events": events(lines),
-            "jobs": len(job_rows), "central_calls": central, "local_calls": local,
+            "jobs": len(job_rows), "job_names": [job["name"] for job in job_rows],
+            "central_calls": central, "local_calls": local,
             "permissions": dict(sorted(granted.items())), "classification": kind,
             "findings": findings}
 
@@ -185,14 +206,17 @@ def render(rows):
     for row in rows:
         out.append(f"### {row['path']}")
         out.append("")
-        out.append(f"- lines: {row['lines']}; jobs: {row['jobs']}; "
+        out.append(f"- lines: {row['lines']}; jobs: {row['jobs']} "
+                   f"({', '.join(row['job_names'])}); "
                    f"classification: {row['classification']}")
         out.append(f"- events: {', '.join(row['events']) or 'none'}")
         out.append("- Central calls: " + (", ".join(
             f"{call['job']} -> {call['workflow']}@{call['ref']}"
             for call in row["central_calls"]) or "none"))
         out.append("- local calls: " + (", ".join(
-            f"{call['job']} -> {call['workflow']}" for call in row["local_calls"]) or "none"))
+            f"{call['job']} -> {call['workflow']}"
+            + ("" if call["calls_central"] else " (consumer-owned)")
+            for call in row["local_calls"]) or "none"))
         out.append("- permissions: " + (", ".join(
             f"{key}: {value}" for key, value in row["permissions"].items()) or "none"))
         for finding in row["findings"]:
