@@ -225,9 +225,6 @@ def promotion_evidence(rows, names, env):
         # id. Two distinct jobs that merely share a name in one run stay in the
         # same attempt and must agree; a rerun is a later attempt and is the
         # only thing that may supersede an earlier failure.
-        def key(entry):
-            row, _, _, job = entry
-            return (job_attempt(job) if job else 0, row.get("id") or 0)
         attempts = [job_attempt(entry[3]) if entry[3] else 0 for entry in entries]
         if len(entries) > 1 and any(value == 0 for value in attempts):
             # Unprovable attempt lineage: every row must agree, never a pick.

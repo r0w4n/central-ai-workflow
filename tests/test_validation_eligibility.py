@@ -240,6 +240,24 @@ class EligibilityDecisionTests(unittest.TestCase):
         with patch.object(eligibility, "job_attempt", return_value=0):
             self.assertIs(decide_promotion(env, rows)[0], True)
 
+    def test_job_attempt_is_read_once_and_fails_closed(self):
+        eligibility._JOB_ATTEMPTS.clear()
+        self.addCleanup(eligibility._JOB_ATTEMPTS.clear)
+        with patch.dict(os.environ, {"REPOSITORY": "r0w4n/example"}), \
+                patch.object(eligibility.subprocess, "check_output",
+                             return_value='{"run_attempt": 2}') as call:
+            self.assertEqual(eligibility.job_attempt(55), 2)
+            self.assertEqual(eligibility.job_attempt(55), 2)
+        # Cached: one subprocess for the same job.
+        self.assertEqual(call.call_count, 1)
+        self.assertIn("actions/jobs/55", call.call_args.args[0][2])
+        eligibility._JOB_ATTEMPTS.clear()
+        with patch.dict(os.environ, {"REPOSITORY": "r0w4n/example"}), \
+                patch.object(eligibility.subprocess, "check_output",
+                             side_effect=eligibility.subprocess.CalledProcessError(1, ["gh"])):
+            # An unreadable attempt is unknown lineage, never an optimistic value.
+            self.assertEqual(eligibility.job_attempt(56), 0)
+
     def test_promotion_revalidates_the_base_during_the_evidence_read(self):
         calls = iter([BASE, "c" * 40])
         run, reason = decide_promotion(promotion(), valid_rows(),
