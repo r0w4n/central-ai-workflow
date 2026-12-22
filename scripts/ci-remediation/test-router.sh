@@ -81,7 +81,7 @@ case "$*" in
   *"actions/workflows/opencode-ai-task.yml/dispatches"*)
     cat >"$DISPATCH_BODY_FILE"
     ;;
-  *"actions/runs/"*"/rerun"*)
+  *"actions/jobs/"*"/rerun"* | *"actions/runs/"*"/rerun"*)
     [ "${ROUTER_RERUN_FAIL:-0}" = 1 ] && exit 1
     printf '%s\n' "$*" >>"$RERUN_LOG"
     ;;
@@ -192,8 +192,8 @@ OUT="$(run_router \
   TRIGGER_RUN_ID=46150276705 \
   REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
-check "a cancelled prerequisite re-runs the whole run (narrowest supported)" \
-  "grep -q 'actions/runs/778/rerun\$' '$RERUN_LOG'"
+check "a cancelled prerequisite re-runs that job, not successful siblings" \
+  "grep -q 'actions/jobs/12/rerun' '$RERUN_LOG' && ! grep -q 'actions/runs/778/rerun' '$RERUN_LOG'"
 check "the interrupted re-drive is reported as infrastructure" \
   "grep -q 'Interrupted checks' <<<\"\$OUT\""
 check "an interrupted prerequisite requests no code revision" \
@@ -230,7 +230,7 @@ OUT="$(run_router \
   REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
 check "an exhausted re-drive is reported instead of looping" \
-  "grep -q 're-drive deferred until a later attempt' <<<\"\$OUT\""
+  "grep -q 're-drive is deferred' <<<\"\$OUT\""
 check "an exhausted re-drive still requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 check "an exhausted re-drive re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
@@ -245,7 +245,7 @@ OUT="$(run_router \
 check "an interrupted prerequisite does not suppress a deterministic failure" \
   "[ -s '$DISPATCH_BODY_FILE' ]"
 check "the interrupted run is still re-driven" \
-  "grep -q 'actions/runs/901/rerun' '$RERUN_LOG'"
+  "grep -q 'actions/jobs/22/rerun' '$RERUN_LOG'"
 check "the deterministic run is not re-run" \
   "! grep -q 'actions/runs/900/rerun' '$RERUN_LOG'"
 
@@ -257,10 +257,12 @@ OUT="$(run_router \
   TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
 check "an interrupted run at the attempt cap is deferred with a named failure" \
-  "grep -q 'deferred until a later attempt' <<<\"\$OUT\""
+  "grep -q 're-drive is deferred' <<<\"\$OUT\""
 check "an interrupted run at the cap re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
-check "an interrupted run at the cap dispatches no code" \
-  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+# The rerun budget is spent: the failure is no longer explained by a rerun,
+# so it falls through as code evidence instead of silently stranding.
+check "an interrupted run at the cap falls through as code evidence" \
+  "grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RERUN_FAIL=1 ROUTER_RUN_FIXTURE="$(run_fixture 1)"

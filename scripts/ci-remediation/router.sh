@@ -148,7 +148,10 @@ redrive_infrastructure() {
   # An interrupted required check (cancelled prerequisite behind a failed
   # aggregate, timeout or startup failure) is an infrastructure failure. Ask
   # for the narrowest native rerun of its exact-head run; never a coding agent.
+  # REDRIVEN_RUNS records runs actually re-driven so a failure is only treated
+  # as explained when its rerun really happened.
   local rows="$1" head="$2" run_ids run_id run_json attempt endpoint reason deferred=0
+  REDRIVEN_RUNS="${REDRIVEN_RUNS:-}"
   run_ids="$(awk -F'\t' '{print $5}' <<<"${rows}" \
     | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u)"
   if [ -z "${run_ids}" ]; then
@@ -177,24 +180,38 @@ redrive_infrastructure() {
       continue
     fi
     if [ "${attempt}" -ge "${RATE_LIMIT_REDRIVE_MAX_ATTEMPTS:-3}" ]; then
-      echo "::warning::Run ${run_id} already has attempt ${attempt}; re-drive deferred until a later attempt is permitted. No code revision is requested." >&2
+      echo "::warning::Run ${run_id} already has attempt ${attempt}; re-drive is deferred and any remaining failure is handled as code evidence, not as a silent pass." >&2
       deferred=1
       continue
     fi
-    if awk -F'\t' -v rid="${run_id}" '$2 == "cancelled" && index($5, "/actions/runs/" rid "/") {found=1} END {exit !found}' <<<"${rows}"; then
-      # A failed-jobs rerun does not replay a cancelled prerequisite, so the
-      # narrowest supported rerun that includes it is the whole run.
-      endpoint="rerun"
-      reason="a cancelled prerequisite is not replayed by a failed-jobs rerun"
-    else
-      endpoint="rerun-failed-jobs"
-      reason="failed jobs and their dependants"
+    cancelled_jobs="$(awk -F'\t' -v rid="${run_id}" '$2 == "cancelled" && index($5, "/actions/runs/" rid "/") {print $5}' <<<"${rows}" \
+      | sed -n 's#.*/job/\([0-9][0-9]*\).*#\1#p' | sort -u)"
+    if [ -n "${cancelled_jobs}" ]; then
+      # The narrowest supported rerun that includes a cancelled prerequisite:
+      # re-run each affected job (and its dependants), not successful siblings.
+      endpoint=""
+      reason="cancelled job re-run"
+      for job_id in ${cancelled_jobs}; do
+        if ! gh api -X POST "repos/${REPOSITORY}/actions/jobs/${job_id}/rerun" >/dev/null; then
+          echo "::warning::Re-driving job ${job_id} of run ${run_id} was rejected; deferred until the next completed check event without retrying in this pass." >&2
+          deferred=1
+          REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
+          continue 2
+        fi
+        echo "::notice::Requested one bounded native rerun of job ${job_id} in run ${run_id} (cancelled prerequisite; attempt ${attempt}). No code revision is requested."
+      done
+      REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
+      continue
     fi
+    endpoint="rerun-failed-jobs"
+    reason="failed jobs and their dependants"
     if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/${endpoint}" >/dev/null; then
       echo "::warning::Re-driving run ${run_id} was rejected; deferred until the next completed check event without retrying in this pass." >&2
       deferred=1
+      REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
       continue
     fi
+    REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
     echo "::notice::Requested one bounded native rerun of run ${run_id} (${endpoint}: ${reason}; attempt ${attempt}). No code revision is requested."
   done
   if [ "${deferred}" -eq 1 ]; then
@@ -269,8 +286,7 @@ if [ -n "${ACTION_ROWS}" ]; then
   # A permission/approval gate is neither a rerun nor a code defect.
   echo "::warning::Checks awaiting approval or permission on ${HEAD_SHA:0:12}: $(cut -f3 <<<"${ACTION_ROWS}" | sort -u | paste -sd', ' -); no rerun and no code revision is requested." >&2
 fi
-EXPLAINED_RUNS="$(awk -F'\t' '{print $5}' <<<"${INTERRUPTED_ROWS}" \
-  | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u | paste -sd'|' -)"
+EXPLAINED_RUNS="$(tr ' ' '\n' <<<"${REDRIVEN_RUNS:-}" | sed '/^$/d' | sort -u | paste -sd'|' -)"
 FAILED_ROWS="$(awk -F'\t' '$1 == "completed" && $2 == "failure" {print}' <<<"${CHECK_ROWS}")"
 if [ -n "${EXPLAINED_RUNS}" ]; then
   # A failed aggregate in the same run as its interrupted prerequisite is
@@ -337,44 +353,6 @@ else
     echo "::notice::Event head is not the PR head; dropping stale event."
     exit 0
   }
-fi
-
-quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
-
-# Re-verify the head after quiescing: a push that lands between the
-# last poll and this check must not receive remediation for an old
-# head. Central revalidates the head authoritatively as well.
-[ "$(head_of_pr "${PR_NUMBER}")" = "${HEAD_SHA}" ] || {
-  echo "::notice::PR #${PR_NUMBER} head moved after quiesce; dropping stale event."
-  exit 0
-}
-
-CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
-# Interrupted jobs (cancelled prerequisite behind a failed aggregate, timeout,
-# startup failure or an action-required gate) are infrastructure, not a code
-# verdict. Re-drive the narrow native rerun of their run; never dispatch a
-# coding agent to change source for them.
-INTERRUPTED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "cancelled" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print}' <<<"${CHECK_ROWS}")"
-if [ -n "${INTERRUPTED_ROWS}" ]; then
-  echo "::notice::Interrupted required checks on ${HEAD_SHA:0:12}: $(cut -f3 <<<"${INTERRUPTED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
-  redrive_infrastructure "${INTERRUPTED_ROWS}" || exit $?
-  exit 0
-fi
-FAILED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "failure" || $2 == "timed_out" || $2 == "startup_failure" || $2 == "action_required") {print}' <<<"${CHECK_ROWS}")"
-FAILED_CHECKS="$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)"
-FAILED_COUNT="$(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
-
-if [ "${FAILED_COUNT}" -gt 0 ]; then
-  RATE_LIMITED_ROWS="$(awk -F'\t' 'tolower($6 " " $7) ~ /rate limit|secondary rate|abuse detection/ {print}' <<<"${FAILED_ROWS}")"
-  if [ -n "${RATE_LIMITED_ROWS}" ] && \
-      [ "$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)" = "$(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u)" ]; then
-    echo "::notice::Failing checks on ${HEAD_SHA:0:12} are rate-limit infrastructure failures: $(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
-    redrive_infrastructure "${RATE_LIMITED_ROWS}" || exit $?
-    exit 0
-  fi
-  echo "::notice::Failing checks on ${HEAD_SHA:0:12}: $(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | paste -sd', ' -); dispatching remediation."
-  dispatch_remediation "${PR_NUMBER}" checks-failed
-  exit 0
 fi
 
 if [ "${EVENT_NAME}" = workflow_dispatch ] || [ "${TRIGGER_CONCLUSION:-}" != success ]; then
