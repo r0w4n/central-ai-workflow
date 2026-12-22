@@ -85,6 +85,11 @@ case "$*" in
     [ "${ROUTER_RERUN_FAIL:-0}" = 1 ] && exit 1
     printf '%s\n' "$*" >>"$RERUN_LOG"
     ;;
+  *"actions/jobs/"*)
+    job_fixture="${ROUTER_JOB_FIXTURE:-}"
+    [ -n "${job_fixture}" ] || job_fixture='{"run_id":0,"head_sha":""}'
+    respond "${job_fixture}" "${jq_expr:-}"
+    ;;
   *"actions/runs/"*)
     respond "${ROUTER_RUN_FIXTURE}" "${jq_expr:-}"
     ;;
@@ -184,6 +189,7 @@ expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko 
 make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'"}'
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -235,6 +241,7 @@ check "an exhausted re-drive still requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 check "an exhausted re-drive re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
 # --- 1d. Non-preemptive, bounded infrastructure handling ----------------------
+export ROUTER_JOB_FIXTURE='{"run_id":901,"head_sha":"'"$SHA"'"}'
 make_stub "[${PR48}]" "$PR48" "$CHECKS_MIXED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
@@ -266,14 +273,17 @@ check "an interrupted run at the cap falls through as code evidence" \
 
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RERUN_FAIL=1 ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'"}'
 OUT="$(run_router \
   EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
   TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
 check "a rejected rerun defers without a retry storm" \
-  "grep -q 'deferred until the next completed check event' <<<\"\$OUT\""
-check "a rejected rerun dispatches no code" \
-  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+  "grep -q 'retries once' <<<\"\$OUT\""
+# Without a durable reservation the alternative to a silent strand is an
+# explicit fall-through to ordinary failure handling; the deferral is visible.
+check "a rejected rerun falls through to ordinary failure handling" \
+  "grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 unset ROUTER_RERUN_FAIL
 
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"

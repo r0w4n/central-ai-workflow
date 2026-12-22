@@ -187,19 +187,26 @@ redrive_infrastructure() {
     cancelled_jobs="$(awk -F'\t' -v rid="${run_id}" '$2 == "cancelled" && index($5, "/actions/runs/" rid "/") {print $5}' <<<"${rows}" \
       | sed -n 's#.*/job/\([0-9][0-9]*\).*#\1#p' | sort -u)"
     if [ -n "${cancelled_jobs}" ]; then
-      # The narrowest supported rerun that includes a cancelled prerequisite:
-      # re-run each affected job (and its dependants), not successful siblings.
-      endpoint=""
-      reason="cancelled job re-run"
-      for job_id in ${cancelled_jobs}; do
-        if ! gh api -X POST "repos/${REPOSITORY}/actions/jobs/${job_id}/rerun" >/dev/null; then
-          echo "::warning::Re-driving job ${job_id} of run ${run_id} was rejected; deferred until the next completed check event without retrying in this pass." >&2
-          deferred=1
-          REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
-          continue 2
-        fi
-        echo "::notice::Requested one bounded native rerun of job ${job_id} in run ${run_id} (cancelled prerequisite; attempt ${attempt}). No code revision is requested."
-      done
+      # One rerun per run per pass is the in-pass reservation bound: a single
+      # attempt read must not authorise several writes.
+      job_id="$(head -1 <<<"${cancelled_jobs}")"
+      if ! job_json="$(gh api "repos/${REPOSITORY}/actions/jobs/${job_id}")"; then
+        echo "::warning::Could not read job ${job_id}; deferred until the next completed check event." >&2
+        deferred=1
+        continue
+      fi
+      if ! jq -e --arg head "$head" --argjson run "${run_id}" \
+          '.run_id == $run and .head_sha == $head' >/dev/null <<<"${job_json}"; then
+        echo "::warning::Job ${job_id} does not belong to verified run ${run_id} at this head; refusing to re-drive it." >&2
+        deferred=1
+        continue
+      fi
+      if ! gh api -X POST "repos/${REPOSITORY}/actions/jobs/${job_id}/rerun" >/dev/null; then
+        echo "::warning::Re-driving job ${job_id} of run ${run_id} was rejected; the next completed check event retries once, and any remaining failure is handled as code evidence." >&2
+        deferred=1
+        continue
+      fi
+      echo "::notice::Requested one bounded native rerun of job ${job_id} in run ${run_id} (cancelled prerequisite; attempt ${attempt}). No code revision is requested."
       REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
       continue
     fi
@@ -208,14 +215,13 @@ redrive_infrastructure() {
     if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/${endpoint}" >/dev/null; then
       echo "::warning::Re-driving run ${run_id} was rejected; deferred until the next completed check event without retrying in this pass." >&2
       deferred=1
-      REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
       continue
     fi
     REDRIVEN_RUNS="${REDRIVEN_RUNS} ${run_id}"
     echo "::notice::Requested one bounded native rerun of run ${run_id} (${endpoint}: ${reason}; attempt ${attempt}). No code revision is requested."
   done
   if [ "${deferred}" -eq 1 ]; then
-    echo "::warning::Infrastructure re-drive deferred: see the named run failure above; the next healthy probe is the next completed check event on this head." >&2
+    echo "::warning::Infrastructure re-drive deferred: see the named run failure above; the next completed check event retries it once, and a spent budget falls through to ordinary failure handling." >&2
   fi
   return 0
 }
@@ -312,47 +318,6 @@ fi
 if [ -n "${INTERRUPTED_ROWS}" ] || [ -n "${ACTION_ROWS}" ]; then
   echo "::notice::No unexplained code failure on ${HEAD_SHA:0:12}; infrastructure handling above is the whole action."
   exit 0
-fi
-
-if [ "${EVENT_NAME}" = workflow_dispatch ]; then
-  PR_NUMBER="${INPUT_PR_NUMBER}"
-  [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be numeric"; exit 1; }
-  if ! PR_JSON="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"; then
-    echo "::error::Could not read PR #${PR_NUMBER} (GET /repos/${REPOSITORY}/pulls/${PR_NUMBER})." >&2
-    exit 1
-  fi
-  HEAD_SHA="$(jq -r '.head.sha' <<<"${PR_JSON}")"
-  HEAD_BRANCH="$(jq -r '.head.ref' <<<"${PR_JSON}")"
-  if ! jq -e --arg author "${AUTOMATION_PR_AUTHOR}" --arg base "${APPROVED_BASE_BRANCH}" \
-      --arg repository "${REPOSITORY}" \
-      '.state == "open" and .user.login == $author and .base.ref == $base
-       and .head.repo.full_name == $repository
-       and (.head.ref | test("^ai/issue-[0-9]+$"))' \
-      <<<"${PR_JSON}" >/dev/null; then
-    echo "::notice::PR #${PR_NUMBER} is not an open AI pull request; nothing to recover."
-    exit 0
-  fi
-  echo "::notice::Recovering AI PR #${PR_NUMBER} from head ${HEAD_SHA:0:12} (router run: ${RUN_URL:-})."
-else
-  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[0-9]+$ ]] || {
-    echo "::notice::Head branch is not an AI task branch; nothing to do."
-    exit 0
-  }
-  HEAD_BRANCH="${TRIGGER_HEAD_BRANCH}"
-  HEAD_SHA="${TRIGGER_HEAD_SHA}"
-  PR_JSON=""
-  RC=0
-  PR_JSON="$(auth_pr_for_commit "${HEAD_SHA}")" || RC=$?
-  if [ "${RC}" -ne 0 ]; then
-    [ "${RC}" -eq 1 ] || exit "${RC}"
-    echo "::notice::No open authorised AI PR for ${HEAD_BRANCH}; nothing to do."
-    exit 0
-  fi
-  PR_NUMBER="$(jq -r '.number' <<<"${PR_JSON}")"
-  [ "$(jq -r '.head.sha' <<<"${PR_JSON}")" = "${HEAD_SHA}" ] || {
-    echo "::notice::Event head is not the PR head; dropping stale event."
-    exit 0
-  }
 fi
 
 if [ "${EVENT_NAME}" = workflow_dispatch ] || [ "${TRIGGER_CONCLUSION:-}" != success ]; then
