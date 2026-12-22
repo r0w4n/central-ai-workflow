@@ -893,7 +893,7 @@ class ShadowWiringTests(unittest.TestCase):
         # The recovery sweep keeps its opt-in and event gating in the
         # reconciliation caller.
         self.assertIn("      publish_ai_policy_shadow: true\n", self.caller)
-        for name in ("discover_status", "reconcile"):
+        for name in ("discover_status", "reserve_review", "discover_reviews"):
             self.assertIn("inputs.reconcile_reviews", job(self.reusable, name))
 
     def test_event_caller_is_prompt_and_never_checks_out_the_head(self):

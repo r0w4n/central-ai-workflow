@@ -100,13 +100,28 @@ class PolicyTriggerSecurity(unittest.TestCase):
                 self.assertIn(path, boundary)
                 self.assertIn("/" + path + " @r0w4n", owners)
 
-    def test_reservation_and_publication_have_repository_wide_writer_locks(self):
-        for name, job, lock in (
-            ("reconcile-review", "reconcile", "reservation"),
-            ("adversarial-review", "publish", "publication"),
-        ):
-            source = (WORKFLOWS / (name + ".yml")).read_text()
-            # Extract full job block, not the first indent.
-            block = re.split(r"\n  [a-zA-Z0-9_-]+:", source.split("\n  " + job + ":\n", 1)[1])[0]
-            self.assertIn("group: central-ai-review-" + lock + "-${{ github.repository }}", block)
-            self.assertIn("cancel-in-progress: false", block)
+    def test_reservation_is_per_pr_and_publication_has_its_own_lock(self):
+        # #611 removed the repository-wide reservation writer: the short
+        # reservation critical section is keyed by the live PR, discovery is
+        # read-only, and no watch or polling may run under the lock.
+        source = (WORKFLOWS / "reconcile-review.yml").read_text()
+        self.assertIn(
+            "group: central-ai-review-reservation-${{ github.repository }}-${{ matrix.pr }}",
+            source)
+        self.assertNotIn(
+            "group: central-ai-review-reservation-${{ github.repository }}\n", source)
+        reservation = re.split(r"\n  [a-zA-Z0-9_-]+:",
+                                source.split("\n  reserve_review:\n", 1)[1])[0]
+        self.assertIn("cancel-in-progress: false", reservation)
+        self.assertIn("queue: max", reservation)
+        self.assertIn("timeout-minutes: 5", reservation)
+        self.assertIn("reconcile.py reserve", reservation)
+        discovery = re.split(r"\n  [a-zA-Z0-9_-]+:",
+                             source.split("\n  discover_reviews:\n", 1)[1])[0]
+        for key in ("pull-requests", "issues", "actions", "checks", "statuses",
+                    "contents", "deployments", "discussions", "pages"):
+            self.assertNotIn(f"      {key}: write", discovery, key)
+        pub = (WORKFLOWS / "adversarial-review.yml").read_text()
+        block = re.split(r"\n  [a-zA-Z0-9_-]+:", pub.split("\n  publish:\n", 1)[1])[0]
+        self.assertIn("group: central-ai-review-publication-${{ github.repository }}", block)
+        self.assertIn("cancel-in-progress: false", block)
