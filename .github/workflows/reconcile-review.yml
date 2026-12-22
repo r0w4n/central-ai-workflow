@@ -483,13 +483,9 @@ jobs:
           # Invalidate first: a hold or a moved head must disarm before any arm.
           python3 automation/scripts/adversarial-review/auto_merge.py invalidate
           python3 automation/scripts/adversarial-review/auto_merge.py arm
-  reconcile:
-    # Event-specific wake groups are not a reservation lock. Every scan
-    # rescans live state, so coalesce behind one repository-wide writer.
-    concurrency:
-      group: central-ai-review-reservation-${{ github.repository }}
-      cancel-in-progress: false
-      queue: single
+  discover_reviews:
+    # Read-only inventory discovery. A reservation key is never derived from a
+    # workflow_dispatch main SHA: a manual sweep lists live eligible PRs.
     if: >-
       inputs.reconcile_reviews &&
       (github.event_name == 'schedule' ||
@@ -497,7 +493,14 @@ jobs:
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -505,7 +508,52 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - name: Reconcile eligible exact-head review obligations
+      - id: discover
+        name: Discover trusted review targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
+          APPROVED_BASE: ${{ inputs.approved_base }}
+          REVIEW_ROUTER: ${{ inputs.review_router }}
+          CENTRAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          python3 automation/scripts/adversarial-review/reconcile.py discover
+  reserve_review:
+    needs: discover_reviews
+    if: needs.discover_reviews.outputs.prs != '' && needs.discover_reviews.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      # Bounded fan-out: independent PRs progress while the API burst stays
+      # within the caller's granted budget.
+      max-parallel: 4
+      matrix:
+        pr: ${{ fromJson(needs.discover_reviews.outputs.prs) }}
+    concurrency:
+      # Short per-PR critical section. This replaces the repository-wide
+      # writer, so a slow review for one PR cannot block reservation for
+      # another. The key is the live PR, never a dispatch's main SHA.
+      group: central-ai-review-reservation-${{ github.repository }}-${{ matrix.pr }}
+      cancel-in-progress: false
+      # Distinct wakes for the same PR must wait, not be dropped; a duplicate
+      # is harmless because reservation history is revalidated inside.
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - name: Reserve and dispatch one exact-head review
         env:
           GH_TOKEN: ${{ github.token }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
@@ -513,11 +561,12 @@ jobs:
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           REVIEW_ROUTER: ${{ inputs.review_router }}
           SYNC_BEFORE_REVIEW: ${{ inputs.sync_before_review }}
+          PR_NUMBER: ${{ matrix.pr }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           PYTHONUNBUFFERED: '1'
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          python3 automation/scripts/adversarial-review/reconcile.py
+          python3 automation/scripts/adversarial-review/reconcile.py reserve
   recover_issue_closures:
     if: inputs.handover_recovery && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'r0w4n'))
     runs-on: ubuntu-latest
