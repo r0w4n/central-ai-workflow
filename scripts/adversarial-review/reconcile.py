@@ -217,8 +217,60 @@ def latest_remediation_status(comments, p):
     return max(rows, key=lambda row: row[0])[1] if rows else None
 
 
-def scan(wait_for_checks=False, cache=None):
+CATCH_UP_LIMIT = 3
+
+
+def catch_up_candidates(inventory, scoped, repository, base, author):
+    """Oldest eligible out-of-scope pull requests for one bounded catch-up.
+
+    A targeted wake still reconciles its own target first. These extra
+    candidates let a cancelled or failed final wake recover a green pull
+    request without waiting for the hourly full sweep. Ordering is the pull
+    request's durable ``updated_at``: GitHub advances it whenever Central
+    writes a reservation or status, so a handled pull request moves behind
+    unhandled ones instead of being selected forever. The caller stops after
+    the first dispatch, so at most one catch-up review is reserved, while a
+    reserved, held or otherwise settled older candidate cannot starve the
+    next one. Selection reads only the inventory row; the caller re-reads
+    live identity before reserving.
+    """
+    numbers = {p.get("number") for p in scoped}
+    rows = [p for p in inventory
+            if p.get("number") not in numbers
+            and eligible(p, repository, base, author)]
+    rows.sort(key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
+                             p["number"]))
+    return rows[:CATCH_UP_LIMIT]
+
+
+def reservation_wait(comments, p, now, work=None):
+    """Age of the newest current review reservation and its remaining grace."""
+    rows = []
+    for c in comments:
+        if not trusted(c, p) or not c.get("created_at"):
+            continue
+        m = policy.RESERVATION.fullmatch(first(c))
+        if not m:
+            continue
+        if work and m[5] == work.get("signature"):
+            rows.append(c)
+        elif m[3] == p["head"]["sha"] and m[4] == p["base"]["sha"]:
+            rows.append(c)
+    if not rows:
+        return None
+    latest = max(rows, key=lambda c: c["id"] if type(c.get("id")) is int else 0)
+    stamp = datetime.fromisoformat(latest["created_at"].replace("Z", "+00:00"))
+    age = max(int((now - stamp).total_seconds()), 0)
+    return age, max(GRACE_SECONDS - age, 0)
+
+
+def scan(wait_for_checks=False, cache=None, catch_up=True):
     cache = {} if cache is None else cache
+    # A watch may pass one mutable state so the bounded catch-up is spent at
+    # most once per invocation, not once per poll; an unreadable candidate is
+    # retried (and the existing consecutive-failure stop still applies).
+    catch_state = catch_up if isinstance(catch_up, dict) else {"spent": False}
+    catch_enabled = catch_up if isinstance(catch_up, bool) else True
     repository = os.environ["GITHUB_REPOSITORY"]
     base = os.environ["APPROVED_BASE"]
     author = os.environ["AUTOMATION_PR_AUTHOR"]
@@ -241,12 +293,31 @@ def scan(wait_for_checks=False, cache=None):
     # the event only narrows which live pull requests this run revalidates.
     scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
                                   event_scope.load_event())
-    prs = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
-    prs = event_scope.filter_pulls(prs, scope)
+    inventory = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = event_scope.filter_pulls(inventory, scope)
     print(f"Reconciliation scan: {scope.describe()}; {len(prs)} pull request(s)")
     pending = False
-    runs = active_runs() if any(eligible(p, repository, base, author) for p in prs) else []
-    for candidate in prs:
+    # A targeted wake is a hint, not proof that every other obligation is
+    # handled. On a healthy targeted scan, reconcile the oldest out-of-scope
+    # candidates too, stopping at one dispatch; the full sweep remains the
+    # quiet-period path. An attributable wake may still have no live target
+    # (it just merged): the catch-up is then exactly what keeps another
+    # obligation from being stranded. An unattributable event stays a no-op.
+    named = bool(prs) or bool(scope.prs or scope.heads or scope.issues)
+    catch = (catch_up_candidates(inventory, prs, repository, base, author)
+             if catch_enabled and not catch_state["spent"] and not scope.full and named else [])
+    runs = (active_runs()
+            if catch or any(eligible(p, repository, base, author) for p in prs) else [])
+    catch = [p for p in catch if not policy.active_for(runs, p)]
+    catch_numbers = {p["number"] for p in catch}
+    targets = list(prs) + catch
+    dispatched = False
+    for candidate in targets:
+        if candidate["number"] in catch_numbers and (failures or dispatched):
+            # The targeted scan was unhealthy, or the one catch-up reservation
+            # is already spent; do not widen either an unknown read or the
+            # bounded recovery into a second dispatch.
+            continue
         if not eligible(candidate, repository, base, author):
             continue
         n = candidate["number"]
@@ -310,6 +381,24 @@ def scan(wait_for_checks=False, cache=None):
                 current_identity=policy_identity)
             if action in ("active", "grace"):
                 print(f"PR #{n}: {action}")
+                now = datetime.now(timezone.utc)
+                if action == "active":
+                    blocking = next((rid for rid, row in observed.items()
+                                     if row.get("status") != "completed"), None)
+                    reason = ("independent review worker is active"
+                              + (f" (run {blocking})" if blocking else ""))
+                    next_step = "the worker updates its durable status when it completes"
+                else:
+                    wait = reservation_wait(comments, p, now, work)
+                    if wait is None:
+                        reason = "independent review reservation is in its visibility grace"
+                        next_step = "retry after the reservation grace period"
+                    else:
+                        age, retry = wait
+                        reason = (f"independent review reservation observed {age}s ago "
+                                  "is in its visibility grace")
+                        next_step = f"retry eligible in {retry}s unless the worker starts first"
+                report_delivery(p, "waiting", reason, next_step)
                 pending = True
                 continue
             if action in ("abandoned-handoff", "exhausted"):
@@ -377,6 +466,9 @@ def scan(wait_for_checks=False, cache=None):
                 # workflow_run may precede Checks API visibility. Give reads a
                 # bounded settling window without reserving a model attempt.
                 print(f"PR #{n}: waiting for required checks")
+                report_delivery(p, "waiting",
+                                f"required checks are not green on head {sha[:12]}",
+                                "the next CI completion re-evaluates this exact head")
                 pending = pending or wait_for_checks
                 continue
             print(f"PR #{n}: dispatch")
@@ -404,6 +496,8 @@ def scan(wait_for_checks=False, cache=None):
                 "-f", f"ref={base}", "-f", f"inputs[pr_number]={n}",
                 "-f", f"inputs[expected_head]={sha}", "-f", f"inputs[expected_base]={base_sha}",
                 "-f", f"inputs[reservation_id]={cid}")
+            dispatched = True
+            catch_state["spent"] = True
             report_delivery(p, "waiting",
                             f"independent review recovery reserved (attempt {attempt})",
                             "the review workflow will consume the reservation")
@@ -419,10 +513,11 @@ def watch():
     deadline = started + WATCH_SECONDS
     failed_scans = 0
     cache = {}
+    catch_up = {"spent": False}
     while True:
         try:
             pending, failures = scan(wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS,
-                                     cache=cache)
+                                     cache=cache, catch_up=catch_up)
         except (ValueError, OSError, KeyError, TypeError, review.subprocess.SubprocessError) as exc:
             print(f"Reconciliation read failed: {review.diagnostic(exc)}")
             pending, failures = True, 1
