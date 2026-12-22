@@ -585,7 +585,7 @@ def collect(repository, now, runner=gh,
 
 
 DISPATCH_REJECTED = re.compile(
-    r"<!-- central-ai-dispatch-rejected admission=([1-9][0-9]*) fields=([0-9a-f]{64}) "
+    r"<!-- central-ai-dispatch-rejected issue=([1-9][0-9]*) fields=([0-9a-f]{64}) "
     r"caller=([0-9a-f]{64}|unknown) attempts=([1-9][0-9]*) -->")
 DISPATCH_REJECTION_CAP = 3
 
@@ -606,17 +606,30 @@ def caller_digest(repository, task_workflow, delivery_ref, runner=gh):
         return "unknown"
 
 
-def rejected_dispatch(comments, admission_id):
-    """Newest rejected-grant record for this admission, if any."""
+def dispatch_fields(issue_number):
+    """The exact task-dispatch field set, excluding the per-grant admission id."""
+    return ["task_mode=implementation", f"issue_number={issue_number}", "dry_run=false"]
+
+
+def rejected_dispatch(comments, issue_number, repository):
+    """Newest rejected-grant record for this issue, across grants.
+
+    The admission id is deliberately not part of the identity: a grant is
+    replaced after expiry or release, so a per-grant key could never suppress
+    a repeated doomed dispatch.
+    """
     rows = []
     for comment in comments or []:
-        # Only trusted automation may suppress a dispatch.
-        if ((comment.get("user") or {}).get("login") != "github-actions[bot]"
-                or (comment.get("user") or {}).get("type") != "Bot"):
+        # Only trusted, unedited automation bound to this issue may suppress.
+        if ((comment.get("user") or {}).get("login") != admission.TRUSTED_AUTHOR
+                or (comment.get("user") or {}).get("type") != "Bot"
+                or comment.get("created_at") != comment.get("updated_at")
+                or comment.get("issue_url") !=
+                f"https://api.github.com/repos/{repository}/issues/{issue_number}"):
             continue
         first = (comment.get("body") or "").split("\n", 1)[0]
-        match = DISPATCH_REJECTED.match(first)
-        if match and int(match[1]) == admission_id:
+        match = DISPATCH_REJECTED.fullmatch(first)
+        if match and int(match[1]) == issue_number:
             rows.append({"comment": comment.get("id"), "fields": match[2],
                          "caller": match[3], "attempts": int(match[4])})
     return max(rows, key=lambda row: row["comment"] or 0) if rows else None
@@ -686,11 +699,11 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # A failed response may follow a successful dispatch. Keep the grant and
     # attempt history; reconciliation releases it only with terminal evidence
     # or after expiry. Never delete the attempt or blindly replay the write.
-    sent = ["task_mode=implementation", f"issue_number={issue['number']}",
-            "dry_run=false", f"admission_comment_id={comment_id}"]
-    digest = payload_digest(sent)
-    installed = caller_digest(repository, task_workflow, delivery_ref, runner)
-    rejected = rejected_dispatch(live_comments, comment_id)
+    digest = payload_digest(dispatch_fields(issue["number"]))
+    rejected = rejected_dispatch(live_comments, issue["number"], repository)
+    # The caller digest is read only when a rejection competes with this grant.
+    installed = (caller_digest(repository, task_workflow, delivery_ref, runner)
+                 if rejected else "unknown")
     if rejected and rejected["fields"] == digest:
         # The same payload was already refused with a definitive 422. Only a
         # changed caller digest proves a correction; otherwise suppress the
@@ -709,23 +722,34 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
                 "-f", f"admission_comment_id={comment_id}"], None)
     except Exception as exc:
         detail = f"{getattr(exc, 'stderr', '') or ''} {exc}"
-        if "422" not in detail:
+        # Only a definitive HTTP 422 is a rejected contract; 403, 5xx and
+        # timeouts stay ambiguous and keep the grant.
+        if not re.search(r"HTTP 422\b", detail):
             raise
         attempts = (rejected["attempts"] + 1) if rejected else 1
-        marker = (f"<!-- central-ai-dispatch-rejected admission={comment_id} "
+        if installed == "unknown":
+            # The caller that produced this rejection is the current one; record
+            # it so a later correction is detectable.
+            installed = caller_digest(repository, task_workflow, delivery_ref, runner)
+        marker = (f"<!-- central-ai-dispatch-rejected issue={issue['number']} "
                   f"fields={digest} caller={installed} attempts={attempts} -->\n"
                   "### Central AI dispatch rejected\n\n"
                   "The installed caller contract refused this dispatch (HTTP 422). "
                   "Identical attempts are suppressed until the caller changes.")
+        recorded = True
         try:
             runner(["api", "--method", "POST",
                     f"repos/{repository}/issues/{issue['number']}/comments",
                     "--input", "-"], json.dumps({"body": marker}))
         except Exception:
-            pass
+            recorded = False
+            print("::warning::Could not record the rejected dispatch; the next wake retries",
+                  file=sys.stderr)
         raise ValueError(
-            "Dispatch was rejected with HTTP 422; recorded and suppressed until "
-            "the installed caller is corrected") from exc
+            "Dispatch was rejected with HTTP 422; "
+            + ("recorded and suppressed until the installed caller is corrected"
+               if recorded else "the rejection could not be recorded")
+        ) from exc
     return comment_id
 
 

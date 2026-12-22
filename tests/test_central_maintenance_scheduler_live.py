@@ -188,6 +188,21 @@ class RejectDispatchRunner(FakeRunner):
         return super().__call__(args, input_text)
 
 
+class FreshIdRunner(RejectDispatchRunner):
+    """Reject dispatches and mint distinct comment ids, like GitHub."""
+
+    def __init__(self, *args, rejections=1, **kwargs):
+        super().__init__(*args, rejections=rejections, **kwargs)
+        self.next_id = 1000
+
+    def __call__(self, args, input_text=None):
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/comments"):
+            self.next_id += 1
+            self.comment_posts.append(json.loads(input_text or "{}").get("body", ""))
+            return json.dumps({"id": self.next_id})
+        return super().__call__(args, input_text)
+
+
 class ReopenedDependencyRunner(FakeRunner):
     """A dependency reads as completed during collection, then reopens."""
 
@@ -231,16 +246,20 @@ class Scheduler(unittest.TestCase):
         self.assertIn("admission_comment_id=555", dispatches[0])
 
     def test_rejected_dispatch_is_recorded_and_identical_attempts_suppressed(self):
-        runner = RejectDispatchRunner([node(1)])
+        # Faithful ids: the retry gets a NEW admission id, so only a record
+        # keyed per issue (not per grant) can suppress the identical payload.
+        runner = FreshIdRunner([node(1)])
         with self.assertRaisesRegex(ValueError, "HTTP 422"):
             scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
         marker = runner.comment_posts[-1]
         self.assertIn("central-ai-dispatch-rejected", marker)
-        self.assertIn("admission=555", marker)
-        runner.comments[1] = [{"id": 556, "user": {"login": "github-actions[bot]", "type": "Bot"},
+        # The grant is gone (expired/released) but the durable record remains.
+        runner.comments[1] = [{"id": 2000, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                               "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                               "created_at": "2026-12-14T11:00:00Z",
+                               "updated_at": "2026-12-14T11:00:00Z",
                                "body": marker}]
         dispatches = len([args for args, _ in runner.calls if args[0] == "workflow"])
-        # Identical payload and unchanged caller: no second doomed dispatch.
         with self.assertRaisesRegex(ValueError, "identical dispatch"):
             scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
         self.assertEqual(len([args for args, _ in runner.calls if args[0] == "workflow"]),
@@ -250,6 +269,19 @@ class Scheduler(unittest.TestCase):
         scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
         self.assertEqual(len([args for args, _ in runner.calls if args[0] == "workflow"]),
                          dispatches + 1)
+
+    def test_rejected_dispatch_cap_stops_even_a_changed_caller(self):
+        runner = FakeRunner([node(1)])
+        digest = scheduler.payload_digest(scheduler.dispatch_fields(1))
+        runner.comments[1] = [{"id": 2001, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                               "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+                               "created_at": "2026-12-14T11:00:00Z",
+                               "updated_at": "2026-12-14T11:00:00Z",
+                               "body": f"<!-- central-ai-dispatch-rejected issue=1 fields={digest} "
+                                       f"caller=unknown attempts=3 -->"}]
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        self.assertEqual([args for args, _ in runner.calls if args[0] == "workflow"], [])
 
     def test_untrusted_marker_cannot_suppress_a_dispatch(self):
         runner = FakeRunner([node(1)])
