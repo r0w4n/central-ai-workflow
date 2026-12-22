@@ -85,6 +85,18 @@ class TriggerSurface(unittest.TestCase):
         self.assertIn("- cron: '17 * * * *'", self.text)
         self.assertIn("Missed-event recovery", self.text)
 
+    def test_review_and_task_completion_wake_the_one_sweep(self):
+        # Bounded-review chain completion (including a round-exhaustion handoff)
+        # and task-worker completion wake recovery through the existing
+        # workflow_run route, so a missing sweep is a bounded wait rather than a
+        # silent absorption. There is no second scheduled loop or fanout.
+        block = self.text.split("workflow_run:", 1)[1].split("\n  push:", 1)[0]
+        self.assertIn("types: [completed]", block)
+        listed = re.search(r"workflows:\s*\[(.*?)\]", block, re.S)[1]
+        for name in ("Central AI task", "Central AI review"):
+            self.assertIn(name, listed)
+        self.assertEqual(len(re.findall(r"^  schedule:", self.text, re.M)), 1)
+
 
 class ObligationOwners(unittest.TestCase):
     def setUp(self):

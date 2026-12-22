@@ -1839,6 +1839,16 @@ class Convergence(unittest.TestCase):
                                 recorded={row["episode"]["key"]})
         self.assertEqual(again["class"], "escalated")
         self.assertFalse(again["dispatchable"])
+        # Exactly one deduplicated escalation is written; a later sweep no-ops.
+        decision = driver.episode_decision(row, rows, pr())
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["body"].splitlines()[0].split("outcome=")[1].split()[0],
+                         "escalated")
+        stored = rows + [comment(decision["body"], 1000)]
+        self.assertEqual(driver.episode_decision(
+            driver.classify_with_ledger(pr(), stored, observation(), NOW,
+                                        policy_revision=POLICY),
+            stored, pr())["action"], "no-op")
 
     def test_restart_resumes_the_recorded_episode_without_redispatch(self):
         rows = [review_claim(600, verdict="changes_required"),
@@ -1867,6 +1877,24 @@ class Convergence(unittest.TestCase):
         row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
         self.assertEqual(row["class"], "in-flight")
         self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["disposition"], "deferred")
+        # Once the revision terminates on the published head, the same command
+        # converges on exactly one correct-head review; the old pinned head is
+        # superseded rather than reviewed again.
+        published = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                     assessment(head="f" * 40, claim=650, cid=902),
+                     comment("<!-- central-ai-revision comment=7 status=completed run=11 -->", 960),
+                     owner_comment("/ai review", 951)]
+        pull = pr(head="a" * 40)
+        after = driver.classify(pull, published, observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(after["class"], "review")
+        self.assertTrue(after["dispatchable"])
+        self.assertEqual(after["reason"], "review-superseded")
+        duplicate = driver.classify(pull, published, observation(), NOW,
+                                    policy_revision=POLICY,
+                                    recorded={after["episode"]["key"]})
+        self.assertFalse(duplicate["dispatchable"])
 
     def test_owner_review_command_does_not_displace_active_ci_remediation(self):
         pull = pr(checks=[check(name, "failure") for name in REQUIRED])
@@ -1894,6 +1922,91 @@ class Convergence(unittest.TestCase):
         again = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
                                 recorded={row["episode"]["key"]})
         self.assertFalse(again["dispatchable"])
+
+    def test_557_replay_material_key_is_fresh_across_rounds_and_attempt_is_recorded(self):
+        # A prior round's durable episode must not absorb the round-3
+        # assessment. Progress onto a new head mints a fresh material key and a
+        # fresh attempt that the episode ledger records.
+        old_head = "1" * 40
+        first_rows = [review_claim(600, head=old_head, verdict="changes_required"),
+                      assessment(head=old_head, claim=600, cid=901,
+                                 verdict="changes_required",
+                                 statuses=(("unmet", "First criterion"),))]
+        first = driver.classify(pr(head=old_head), first_rows, observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(first["class"], "revision")
+        recorded = {first["episode"]["key"]}
+        head = "2" * 40
+        rows = [review_claim(600, head=head, verdict="changes_required"),
+                assessment(head=head, claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "First criterion"),)),
+                assessment(head=head, claim=600, cid=902, verdict="changes_required",
+                           statuses=(("unmet", "Second criterion"),)),
+                assessment(head=head, claim=600, cid=903, verdict="changes_required",
+                           statuses=(("unmet", "Third criterion"),),
+                           findings=(finding(),))]
+        pull = pr(head=head)
+        row = driver.classify(pull, rows, observation(), NOW,
+                              policy_revision=POLICY, recorded=recorded)
+        self.assertNotEqual(row["episode"]["key"], first["episode"]["key"])
+        self.assertTrue(row["dispatchable"])
+        decision = driver.episode_decision(row, rows, pull)
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["attempt"], 1)
+        stored = rows + [comment(decision["body"], 1000)]
+        self.assertEqual(driver.episode_decision(
+            driver.classify_with_ledger(pull, stored, observation(), NOW,
+                                        policy_revision=POLICY),
+            stored, pull)["action"], "no-op")
+
+    def test_no_change_revision_converges_to_one_exact_head_review(self):
+        # A completed diagnostic revision pushed no commit. Re-dispatching the
+        # same revision would be an absorbing loop; one exact-head review of the
+        # unchanged snapshot converges without an artificial commit.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),)),
+                comment("<!-- central-ai-revision comment=7 status=completed run=11 -->\n"
+                        "### Central AI revision completed\n\n"
+                        "The agent completed its diagnostic run against the existing PR "
+                        "head without producing code changes. No commit was pushed and no "
+                        "new CI run was triggered.", 960)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-no-change-revision")
+        self.assertTrue(row["dispatchable"])
+        again = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertFalse(again["dispatchable"])
+        # A later assessment consumes the no-change record: ordinary routing resumes.
+        later = [review_claim(700, verdict="changes_required"),
+                 assessment(claim=700, cid=970, verdict="changes_required",
+                            statuses=(("unmet", "Still failing"),))]
+        later_row = driver.classify(pr(), rows + later, observation(), NOW,
+                                    policy_revision=POLICY)
+        self.assertEqual(later_row["class"], "revision")
+
+    def test_lifecycle_disposition_is_one_reason_coded_outcome(self):
+        cases = {
+            (("review", "review-superseded")): "superseded",
+            (("in-flight", "active-revision")): "deferred",
+            (("escalated", "owner-clarification-required")): "terminal-owner-escalation",
+            (("handover", "handover-ready")): "accepted-assessment",
+            (("review", "review-failed-transport")): "retry-pending",
+            (("review", "review-missing")): "active-review",
+            (("revision", "assessment-driven-revision")): "revision-pending",
+        }
+        for (kind, reason), expected in cases.items():
+            with self.subTest(kind=kind, reason=reason):
+                self.assertEqual(
+                    driver.disposition({"class": kind, "reason": reason}), expected)
+        # The episode telemetry records the same code, not a second taxonomy.
+        rows = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                assessment(head="f" * 40, claim=650, cid=902)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["disposition"], "superseded")
+        self.assertIn(f"- Disposition: {row['disposition']}",
+                      driver.episode_body(row, ["initial"]))
 
 
 if __name__ == "__main__":

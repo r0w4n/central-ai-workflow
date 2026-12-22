@@ -315,6 +315,25 @@ def latest_revision(comments, p):
     return max(rows, key=lambda row: row[0]) if rows else None
 
 
+def no_change_revision(comments, pr, assessment=None):
+    """The newest completed revision that produced no code change, if current.
+
+    A diagnostic no-change revision is not a failed attempt and must not be
+    re-dispatched forever: the unchanged head needs one fresh independent
+    review of the agent's decision. A later assessment already consumed it.
+    """
+    revision = latest_revision(comments, pr)
+    if not revision or revision[1][2] != "completed":
+        return None
+    if assessment and revision[0] <= (assessment.get("id") or 0):
+        return None
+    body = revision[2].get("body") or ""
+    if "without producing code changes" not in body \
+            and "No commit was pushed" not in body:
+        return None
+    return revision
+
+
 def remediation_records(comments, p):
     return [(c["id"], m, c) for c in trusted_rows(comments, p)
             if (m := REMEDIATION.fullmatch(first(c))) and int(m[1]) == p["number"]]
@@ -508,16 +527,18 @@ def snapshot_health(pr, now):
 def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
           evidence=(), blocker_class="unknown", owner_decision="", hold="",
           snapshot=None):
-    return {"class": kind, "dispatchable": dispatchable,
-            "mechanism": MECHANISMS.get(kind, "none"),
-            "transition": TRANSITIONS.get(kind, "none"),
-            "repository": observation.get("repository") or "",
-            "number": pr.get("number"),
-            "reason": reason, "detail": detail, "owner_decision": owner_decision,
-            "hold": hold, "evidence": [e for e in evidence if e][:5],
-            "blocker": {"class": blocker_class, "reason": reason,
-                        "snapshot": snapshot or {}},
-            "class_is_ambiguous": False}
+    row = {"class": kind, "dispatchable": dispatchable,
+           "mechanism": MECHANISMS.get(kind, "none"),
+           "transition": TRANSITIONS.get(kind, "none"),
+           "repository": observation.get("repository") or "",
+           "number": pr.get("number"),
+           "reason": reason, "detail": detail, "owner_decision": owner_decision,
+           "hold": hold, "evidence": [e for e in evidence if e][:5],
+           "blocker": {"class": blocker_class, "reason": reason,
+                       "snapshot": snapshot or {}},
+           "class_is_ambiguous": False}
+    row["disposition"] = disposition(row)
+    return row
 
 
 def classify(pr, comments, observation, now=None, policy_revision="", work=None,
@@ -583,15 +604,17 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
     if escalation is not None and escalation["applies"]:
         if recorded is None or candidate["episode"]["key"] in set(recorded):
-            return {**candidate, "class": "escalated", "dispatchable": False,
-                    "mechanism": "escalate", "transition": "none",
-                    "reason": "recorded-escalation",
-                    "underlying": candidate["class"],
-                    "owner_decision": _escalation_decision(escalation),
-                    "detail": "A trusted escalation already covers this episode.",
-                    "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
-                    "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
-                    "class_is_ambiguous": False}
+            escalated = {**candidate, "class": "escalated", "dispatchable": False,
+                         "mechanism": "escalate", "transition": "none",
+                         "reason": "recorded-escalation",
+                         "underlying": candidate["class"],
+                         "owner_decision": _escalation_decision(escalation),
+                         "detail": "A trusted escalation already covers this episode.",
+                         "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
+                         "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
+                         "class_is_ambiguous": False}
+            escalated["disposition"] = disposition(escalated)
+            return escalated
     if recorded is not None and candidate["episode"]["key"] in set(recorded):
         # A dispatchable class whose exact episode is already recorded is not
         # dispatchable again. The class stays truthful; the no-op is explicit.
@@ -756,6 +779,17 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      evidence=[_comment_url(review.get("record"))],
                      blocker_class="deterministic")
     if state == "assessed":
+        unchanged = no_change_revision(comments, pr, assessment)
+        if unchanged is not None:
+            # The revision worker examined this snapshot and deliberately made
+            # no code change. Re-dispatching the same revision would be an
+            # absorbing loop; one fresh exact-head review evaluates the decision
+            # without requiring an artificial commit.
+            return _base(pr, observation, "review", "review-no-change-revision",
+                         dispatchable=True,
+                         detail="The last revision completed without code changes; "
+                                "re-review this exact snapshot instead of re-dispatching it.",
+                         evidence=[unchanged[2].get("html_url")], blocker_class="unknown")
         if review.get("evidence_pending"):
             info = evidence_pending(comments, pr,
                                     claim=str((assessment or {}).get("claim")),
@@ -1116,6 +1150,32 @@ def episode_outcome(classification, outcome=None):
     return "escalated" if classification["class"] == "escalated" else "planned"
 
 
+def disposition(classification):
+    """One canonical, reason-coded lifecycle disposition for reporting.
+
+    The delivery report, recovery and finalization all describe the same
+    transition: active review, retry pending, terminal owner escalation or an
+    accepted assessment. Deferred and superseded are explicit non-failure
+    outcomes, so ordinary supersession is never reported as a human failure.
+    """
+    kind = classification.get("class")
+    reason = classification.get("reason") or ""
+    if kind == "escalated":
+        return "terminal-owner-escalation"
+    if reason.endswith("superseded"):
+        return "superseded"
+    if kind == "in-flight":
+        return "deferred"
+    if kind == "revision":
+        return "revision-pending"
+    if kind == "review":
+        return ("retry-pending" if reason.startswith("review-failed")
+                else "active-review")
+    if kind in ("handover", "clean-completion", "completed"):
+        return "accepted-assessment"
+    return "waiting"
+
+
 def episode_body(classification, changed, outcome=None, attempt=1,
                  failure_reason=None):
     """Auditable episode record: trusted marker plus bounded static text.
@@ -1144,6 +1204,7 @@ def episode_body(classification, changed, outcome=None, attempt=1,
              f"- Outcome: {resolved}",
              f"- Attempt: {attempt}",
              f"- Reason: {classification['reason']}",
+             f"- Disposition: {disposition(classification)}",
              f"- Material change: {', '.join(changed) or 'none'}",
              f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
              f"Central revision `{provenance[:12] or 'unknown'}`",
