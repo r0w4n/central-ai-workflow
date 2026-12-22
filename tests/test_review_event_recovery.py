@@ -468,6 +468,7 @@ class MultiHub:
         self.pulls = {p["number"]: copy.deepcopy(p) for p in pulls}
         self.comments = {n: [] for n in self.pulls}
         self.runs, self.dispatches = [], []
+        self.dispatch_args = []
         self.now = datetime(2026, 12, 5, tzinfo=timezone.utc)
         self.clock = self.sleeps = self.ids = 0
         self.unreadable = set()
@@ -544,6 +545,7 @@ class MultiHub:
         if endpoint.endswith("/dispatches"):
             number = int(next(x.split("=", 1)[1] for x in args if x.startswith("inputs[pr_number]=")))
             self.dispatches.append(number)
+            self.dispatch_args.append(args)
             self.runs.append({"id": 900 + len(self.dispatches), "status": "queued",
                               "event": "workflow_dispatch",
                               "display_title": f"AI review PR #{number}"})
@@ -657,6 +659,101 @@ class BoundedCatchUp(unittest.TestCase):
         # #11 is inside its visibility grace, so the bounded scan proceeds to
         # #12 instead of reserving a duplicate or stopping forever on #11.
         self.assertEqual(hub.dispatches, [12])
+
+    def test_watch_catch_up_skips_an_active_prefix(self):
+        hub = MultiHub([
+            multi_pull(11, 101, "2" * 40, "2026-12-05T00:01:00Z"),
+            multi_pull(12, 102, "3" * 40, "2026-12-05T00:02:00Z"),
+            multi_pull(13, 103, "4" * 40, "2026-12-05T00:03:00Z"),
+            multi_pull(14, 104, "5" * 40, "2026-12-05T00:04:00Z"),
+        ])
+        hub.runs = [{"id": 1, "status": "queued", "event": "workflow_dispatch",
+                     "display_title": f"AI review PR #{n}"} for n in (11, 12, 13)]
+        self.run_controller(hub, target=11)
+        self.assertEqual(hub.dispatches, [14])
+
+
+class PerPullReservation(unittest.TestCase):
+    """#611: short per-PR reservation without a repository-wide critical section."""
+
+    def hub(self):
+        return MultiHub([
+            multi_pull(11, 101, "2" * 40, "2026-12-05T00:01:00Z"),
+            multi_pull(12, 102, "3" * 40, "2026-12-05T00:02:00Z"),
+            multi_pull(13, 103, "4" * 40, "2026-12-05T00:03:00Z"),
+            multi_pull(14, 104, "5" * 40, "2026-12-05T00:04:00Z"),
+        ])
+
+    def environment(self, hub, number=None, event_name="workflow_dispatch"):
+        env = {"GITHUB_REPOSITORY": REPO, "APPROVED_BASE": "main",
+               "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]",
+               "GITHUB_RUN_ID": "10", "GITHUB_REF": "refs/heads/main",
+               "GITHUB_EVENT_NAME": event_name, "REQUIRED_CHECKS": '["CI"]',
+               "REVIEW_ROUTER": "adversarial-review.yml", "CENTRAL_SHA": "c" * 40}
+        if number is not None:
+            env["PR_NUMBER"] = str(number)
+        return env
+
+    def run_reserve(self, hub, number):
+        with patch.dict(os.environ, self.environment(hub, number)), \
+                patch.object(review, "api", side_effect=hub.api), \
+                patch.object(review, "pages", side_effect=hub.pages), \
+                patch.object(review, "gh", side_effect=hub.gh), \
+                patch.object(reconcile.subprocess, "run", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            reconcile.reserve()
+
+    def test_two_independent_prs_both_reserve_before_either_review_finishes(self):
+        hub = self.hub()
+        self.run_reserve(hub, 11)
+        self.run_reserve(hub, 12)
+        # Both queued reviews still exist; neither was waited for.
+        self.assertEqual(hub.dispatches, [11, 12])
+        self.assertEqual(len([r for r in hub.runs if r["status"] == "queued"]), 2)
+        self.assertEqual(hub.sleeps, 0)
+
+    def test_duplicate_wake_consumes_no_second_reservation(self):
+        hub = self.hub()
+        self.run_reserve(hub, 11)
+        self.run_reserve(hub, 11)
+        self.assertEqual(hub.dispatches, [11])
+
+    def test_head_move_cannot_publish_an_old_reservation(self):
+        hub = self.hub()
+        self.run_reserve(hub, 11)
+        old = hub.pull(11)["head"]["sha"]
+        hub.pull(11)["head"]["sha"] = "9" * 40
+        # The earlier review round has ended; only then may a new head reserve.
+        hub.runs[0]["status"] = "completed"
+        self.run_reserve(hub, 11)
+        self.assertEqual(hub.dispatches, [11, 11])
+        # Each dispatch is bound to the head it revalidated: the old reservation
+        # carries the old head, the new one the live head. review.py refuses a
+        # reservation whose expected head is not the current head.
+        heads = [next(x.split("=", 1)[1] for x in args if x.startswith("inputs[expected_head]="))
+                 for args in hub.dispatch_args]
+        self.assertEqual(heads, [old, "9" * 40])
+
+    def test_discovery_is_read_only_and_fair_past_an_active_prefix(self):
+        hub = self.hub()
+        hub.runs = [{"id": 1, "status": "queued", "event": "workflow_dispatch",
+                     "display_title": f"AI review PR #{n}"} for n in (11, 12, 13)]
+        before = copy.deepcopy(hub.comments)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            output.write_text("")
+            env = {**self.environment(hub), "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "api", side_effect=hub.api), \
+                    patch.object(review, "pages", side_effect=hub.pages), \
+                    patch.object(review, "gh", side_effect=hub.gh), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                reconcile.discover()
+            numbers = json.loads(output.read_text().split("prs=", 1)[1])
+        # The active prefix is excluded before the bound, so the fourth is seen.
+        self.assertIn(14, numbers)
+        self.assertEqual(hub.dispatches, [])
+        self.assertEqual(hub.comments, before)
 
 
 if __name__ == "__main__":

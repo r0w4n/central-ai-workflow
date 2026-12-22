@@ -218,9 +218,12 @@ def latest_remediation_status(comments, p):
 
 
 CATCH_UP_LIMIT = 3
+# Bounded fan-out for per-PR reservation jobs. Discovery is read-only; each
+# selected pull request revalidates itself in its own short concurrency slot.
+TARGET_LIMIT = 20
 
 
-def catch_up_candidates(inventory, scoped, repository, base, author):
+def catch_up_candidates(inventory, scoped, repository, base, author, runs=()):
     """Oldest eligible out-of-scope pull requests for one bounded catch-up.
 
     A targeted wake still reconciles its own target first. These extra
@@ -231,8 +234,10 @@ def catch_up_candidates(inventory, scoped, repository, base, author):
     unhandled ones instead of being selected forever. The caller stops after
     the first dispatch, so at most one catch-up review is reserved, while a
     reserved, held or otherwise settled older candidate cannot starve the
-    next one. Selection reads only the inventory row; the caller re-reads
-    live identity before reserving.
+    next one. Already-active targets are removed *before* truncation: three
+    older PRs with live workers must not hide a fourth due PR forever.
+    Selection reads only the inventory row; the caller re-reads live identity
+    before reserving.
     """
     numbers = {p.get("number") for p in scoped}
     rows = [p for p in inventory
@@ -240,7 +245,35 @@ def catch_up_candidates(inventory, scoped, repository, base, author):
             and eligible(p, repository, base, author)]
     rows.sort(key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
                              p["number"]))
+    rows = [p for p in rows if not policy.active_for(runs, p)]
     return rows[:CATCH_UP_LIMIT]
+
+
+def active_review_runs(endpoint, router):
+    """Review-router runs in every non-terminal state (single implementation)."""
+    return [r for status in ("queued", "in_progress", "waiting", "pending", "requested")
+            for page in review.pages(f"{endpoint}/actions/workflows/{router}/runs?status={status}&per_page=100")
+            for r in page["workflow_runs"]]
+
+
+def discover_targets(inventory, scoped, repository, base, author, runs):
+    """Bounded, fair list of pull requests that deserve a reservation pass.
+
+    Event-scoped targets come first, then the oldest eligible catch-up rows.
+    Active targets are filtered before the bound is applied so a busy prefix
+    cannot starve a later due pull request on repeated wakes. Read-only: live
+    head, holds and workers are revalidated per PR inside the short lock.
+    """
+    ordered = [p for p in scoped if eligible(p, repository, base, author)]
+    seen = {p.get("number") for p in ordered}
+    rest = [p for p in inventory
+            if p.get("number") not in seen
+            and eligible(p, repository, base, author)]
+    rest.sort(key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
+                             p["number"]))
+    ordered.extend(rest)
+    ordered = [p for p in ordered if not policy.active_for(runs, p)]
+    return ordered[:TARGET_LIMIT]
 
 
 def reservation_wait(comments, p, now, work=None):
@@ -264,7 +297,7 @@ def reservation_wait(comments, p, now, work=None):
     return age, max(GRACE_SECONDS - age, 0)
 
 
-def scan(wait_for_checks=False, cache=None, catch_up=True):
+def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
     cache = {} if cache is None else cache
     # A watch may pass one mutable state so the bounded catch-up is spent at
     # most once per invocation, not once per poll; an unreadable candidate is
@@ -285,16 +318,22 @@ def scan(wait_for_checks=False, cache=None, catch_up=True):
     # Retrieve active runs across all relevant states rather than only the newest
     # page, so a long-running review cannot be mistaken for a missing review.
     def active_runs():
-        return [r for status in ("queued", "in_progress", "waiting", "pending", "requested")
-                for page in review.pages(f"{endpoint}/actions/workflows/{router}/runs?status={status}&per_page=100")
-                for r in page["workflow_runs"]]
+        return active_review_runs(endpoint, router)
     # Trigger payloads are wake-up signals only. Never trust a CI artifact,
     # branch checkout, PR number, or result supplied by the preceding workflow;
     # the event only narrows which live pull requests this run revalidates.
     scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
                                   event_scope.load_event())
     inventory = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
-    prs = event_scope.filter_pulls(inventory, scope)
+    if target is not None:
+        # Per-PR reservation job: its concurrency key already names this pull
+        # request, so no inventory fan-out is needed. Re-read live identity.
+        os.environ["PR_NUMBER"] = str(target)
+        current = review.pr()
+        prs = [current] if eligible(current, repository, base, author) else []
+        catch = []
+    else:
+        prs = event_scope.filter_pulls(inventory, scope)
     print(f"Reconciliation scan: {scope.describe()}; {len(prs)} pull request(s)")
     pending = False
     # A targeted wake is a hint, not proof that every other obligation is
@@ -304,11 +343,14 @@ def scan(wait_for_checks=False, cache=None, catch_up=True):
     # (it just merged): the catch-up is then exactly what keeps another
     # obligation from being stranded. An unattributable event stays a no-op.
     named = bool(prs) or bool(scope.prs or scope.heads or scope.issues)
-    catch = (catch_up_candidates(inventory, prs, repository, base, author)
-             if catch_enabled and not catch_state["spent"] and not scope.full and named else [])
-    runs = (active_runs()
-            if catch or any(eligible(p, repository, base, author) for p in prs) else [])
-    catch = [p for p in catch if not policy.active_for(runs, p)]
+    if target is None:
+        needs_runs = bool(prs) or (catch_enabled and not catch_state["spent"]
+                                  and not scope.full and named)
+        runs = active_runs() if needs_runs else []
+        catch = (catch_up_candidates(inventory, prs, repository, base, author, runs)
+                 if catch_enabled and not catch_state["spent"] and not scope.full and named else [])
+    else:
+        runs = active_runs()
     catch_numbers = {p["number"] for p in catch}
     targets = list(prs) + catch
     dispatched = False
@@ -508,6 +550,52 @@ def scan(wait_for_checks=False, cache=None, catch_up=True):
     return pending, failures
 
 
+def discover():
+    """Read-only, bounded inventory of pull requests for reservation jobs.
+
+    Runs before any mutation. It never derives a target from the dispatch's
+    default-branch SHA: workflow_dispatch has no PR, so it lists eligible
+    inventory rows, ordered fairly by durable updated_at.
+    """
+    endpoint = review.repo()
+    repository = os.environ["GITHUB_REPOSITORY"]
+    base = os.environ["APPROVED_BASE"]
+    author = os.environ["AUTOMATION_PR_AUTHOR"]
+    router = os.environ["REVIEW_ROUTER"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", router):
+        raise ValueError("Invalid review router filename")
+    if os.environ["GITHUB_REF"] != f"refs/heads/{base}":
+        raise ValueError("Discovery must run on default branch")
+    scope = event_scope.scope_for(os.environ.get("GITHUB_EVENT_NAME", ""),
+                                  event_scope.load_event())
+    inventory = [p for page in review.pages(f"{endpoint}/pulls?state=open&base={base}&per_page=100") for p in page]
+    prs = event_scope.filter_pulls(inventory, scope)
+    runs = active_review_runs(endpoint, router)
+    targets = discover_targets(inventory, prs, repository, base, author, runs)
+    numbers = [p["number"] for p in targets]
+    print(f"Reservation discovery: {scope.describe()}; {len(numbers)} target(s): {numbers}")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
+
+
+def reserve():
+    """One short reservation pass for the pull request named by the job key.
+
+    The workflow concurrency for this job is keyed by repository and PR, so
+    the critical section is per-PR: discovery, live revalidation, durable
+    reservation and dispatch. It never waits for CI, polls runs or sleeps;
+    the model executes afterwards in the review workflow.
+    """
+    number = os.environ.get("PR_NUMBER", "")
+    if not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("Reservation requires a pull request number")
+    pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
+                             target=int(number))
+    if failures:
+        raise SystemExit("Reservation scan failed; the next event retries")
+    print(f"Reservation pass for PR #{number}: pending={pending}")
+
+
 def watch():
     started = time.monotonic()
     deadline = started + WATCH_SECONDS
@@ -537,6 +625,7 @@ if __name__ == "__main__":
     command = __import__("sys").argv[1] if len(__import__("sys").argv) > 1 else "watch"
     try:
         {"watch": watch, "discover-status": discover_status,
-         "reconcile-status": reconcile_status_one}[command]()
+         "reconcile-status": reconcile_status_one,
+         "discover": discover, "reserve": reserve}[command]()
     finally:
         review.budget_report(query=True)
