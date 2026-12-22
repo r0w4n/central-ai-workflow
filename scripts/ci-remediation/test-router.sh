@@ -42,11 +42,17 @@ PR48_MOVED="$(jq -c --arg s "$NEW_SHA" '.head.sha = $s' <<<"$PR48")"
 CHECKS_FAILED='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":"https://example.invalid/1"},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_GREEN='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"success","details_url":""},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_PENDING='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":""},{"id":2,"name":"Performance regression checks","status":"in_progress","conclusion":null,"details_url":""}]}'
+CHECKS_MIXED='{"total_count":2,"check_runs":[{"id":21,"name":"Unit tests","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/900/job/21"},{"id":22,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/901/job/22"}]}'
+CHECKS_ACTION_REQUIRED='{"total_count":1,"check_runs":[{"id":31,"name":"Deploy approval","status":"completed","conclusion":"action_required","details_url":"https://github.com/r0w4n/example/actions/runs/902/job/31"}]}'
+CHECKS_EXTERNAL_CANCELLED='{"total_count":1,"check_runs":[{"id":41,"name":"External scanner","status":"completed","conclusion":"cancelled","details_url":"https://example.invalid/scanner"}]}'
 CHECKS_INTERRUPTED='{"total_count":2,"check_runs":[{"id":11,"name":"Browser correctness and accessibility","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/11"},{"id":12,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/12"}]}'
 CHECKS_RATE_LIMITED='{"total_count":1,"check_runs":[{"id":9,"name":"CodeQL static security analysis","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/777/job/9","output":{"title":"API rate limit exceeded","summary":"API rate limit exceeded for installation"}}]}'
 DISPATCH_BODY_FILE="$tmp/dispatch-body.json"
 RERUN_LOG="$tmp/rerun-calls.log"
 CALL_LOG="$tmp/gh-calls.log"
+run_fixture() { # $1 = attempt; the run must belong to the exact head
+  printf '{"run_attempt":%s,"status":"completed","head_sha":"%s","repository":{"full_name":"r0w4n/example"},"head_repository":{"full_name":"r0w4n/example"}}' "$1" "$SHA"
+}
 GREEN_OUTPUT="$tmp/green-output"
 export DISPATCH_BODY_FILE CALL_LOG RERUN_LOG
 
@@ -75,7 +81,8 @@ case "$*" in
   *"actions/workflows/opencode-ai-task.yml/dispatches"*)
     cat >"$DISPATCH_BODY_FILE"
     ;;
-  *"actions/runs/"*"/rerun-failed-jobs"*)
+  *"actions/runs/"*"/rerun"*)
+    [ "${ROUTER_RERUN_FAIL:-0}" = 1 ] && exit 1
     printf '%s\n' "$*" >>"$RERUN_LOG"
     ;;
   *"actions/runs/"*)
@@ -156,7 +163,7 @@ check "no PR comment is posted" "! grep -q 'issues/48/comments' '$CALL_LOG'"
 # --- 1b. A rate-limit check failure is re-driven, never revised -----------------
 make_stub "[${PR48}]" "$PR48" "$CHECKS_RATE_LIMITED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
-export ROUTER_RUN_FIXTURE='{"run_attempt":1}'
+export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -176,7 +183,7 @@ expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko 
 # --- 1c. A cancelled prerequisite behind a failed aggregate is re-driven ------
 make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
-export ROUTER_RUN_FIXTURE='{"run_attempt":1}'
+export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -185,10 +192,10 @@ OUT="$(run_router \
   TRIGGER_RUN_ID=46150276705 \
   REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
-check "an interrupted prerequisite re-runs the failed jobs" \
-  "grep -q 'actions/runs/778/rerun-failed-jobs' '$RERUN_LOG'"
+check "a cancelled prerequisite re-runs the whole run (narrowest supported)" \
+  "grep -q 'actions/runs/778/rerun\$' '$RERUN_LOG'"
 check "the interrupted re-drive is reported as infrastructure" \
-  "grep -q 'Interrupted required checks' <<<\"\$OUT\""
+  "grep -q 'Interrupted checks' <<<\"\$OUT\""
 check "an interrupted prerequisite requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 expect_no_dispatch && ok "an interrupted prerequisite dispatches no remediation" || ko "an interrupted prerequisite dispatches no remediation"
@@ -198,7 +205,7 @@ make_stub "[${PR48}]" "$PR48" "$CHECKS_RATE_LIMITED"
 # After the budget resets, a later event for the same run re-drives it again,
 # still bounded by the attempt limit and still without a code revision.
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
-export ROUTER_RUN_FIXTURE='{"run_attempt":2}'
+export ROUTER_RUN_FIXTURE="$(run_fixture 2)"
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -213,7 +220,7 @@ check "the second bounded re-drive still requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
-export ROUTER_RUN_FIXTURE='{"run_attempt":3}'
+export ROUTER_RUN_FIXTURE="$(run_fixture 3)"
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -223,10 +230,80 @@ OUT="$(run_router \
   REMEDIATION_RUN_ID=46150276705 \
   DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
 check "an exhausted re-drive is reported instead of looping" \
-  "grep -q 're-drive is exhausted' <<<\"\$OUT\""
+  "grep -q 're-drive deferred until a later attempt' <<<\"\$OUT\""
 check "an exhausted re-drive still requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 check "an exhausted re-drive re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
+# --- 1d. Non-preemptive, bounded infrastructure handling ----------------------
+make_stub "[${PR48}]" "$PR48" "$CHECKS_MIXED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an interrupted prerequisite does not suppress a deterministic failure" \
+  "[ -s '$DISPATCH_BODY_FILE' ]"
+check "the interrupted run is still re-driven" \
+  "grep -q 'actions/runs/901/rerun' '$RERUN_LOG'"
+check "the deterministic run is not re-run" \
+  "! grep -q 'actions/runs/900/rerun' '$RERUN_LOG'"
+
+make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE="$(run_fixture 3)"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an interrupted run at the attempt cap is deferred with a named failure" \
+  "grep -q 'deferred until a later attempt' <<<\"\$OUT\""
+check "an interrupted run at the cap re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
+check "an interrupted run at the cap dispatches no code" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RERUN_FAIL=1 ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a rejected rerun defers without a retry storm" \
+  "grep -q 'deferred until the next completed check event' <<<\"\$OUT\""
+check "a rejected rerun dispatches no code" \
+  "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+unset ROUTER_RERUN_FAIL
+
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE='{"run_attempt":1,"status":"completed","head_sha":"'"$NEW_SHA"'","repository":{"full_name":"r0w4n/example"},"head_repository":{"full_name":"r0w4n/example"}}'
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a run of another head is refused" \
+  "grep -q 'not a completed run of this exact head' <<<\"\$OUT\""
+check "a run of another head is never re-run" "[ ! -s '$RERUN_LOG' ]"
+
+make_stub "[${PR48}]" "$PR48" "$CHECKS_ACTION_REQUIRED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an approval gate is reported" "grep -q 'awaiting approval or permission' <<<\"\$OUT\""
+check "an approval gate is neither re-run nor remediated" \
+  "[ ! -s '$RERUN_LOG' ] && ! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+
+make_stub "[${PR48}]" "$PR48" "$CHECKS_EXTERNAL_CANCELLED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "an unattributable interrupted check requests nothing" \
+  "[ ! -s '$RERUN_LOG' ] && ! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
+
 unset ROUTER_RUN_FIXTURE
 
 # --- 2. Green checks close the episode ------------------------------------------

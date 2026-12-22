@@ -145,39 +145,158 @@ dispatch_remediation() {
 }
 
 redrive_infrastructure() {
-  # A failed required check caused by installation API exhaustion is an
-  # infrastructure failure: re-run its failed jobs (bounded by run attempt)
-  # instead of asking an AI worker to revise code that is not defective.
-  local rows="$1" run_ids run_id attempt redriven=0
+  # An interrupted required check (cancelled prerequisite behind a failed
+  # aggregate, timeout or startup failure) is an infrastructure failure. Ask
+  # for the narrowest native rerun of its exact-head run; never a coding agent.
+  local rows="$1" head="$2" run_ids run_id run_json attempt endpoint reason deferred=0
   run_ids="$(awk -F'\t' '{print $5}' <<<"${rows}" \
     | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u)"
   if [ -z "${run_ids}" ]; then
-    echo "::warning::Rate-limit check failures have no attributable workflow run; no code revision is requested." >&2
+    echo "::warning::Interrupted checks have no attributable workflow run; nothing is re-driven and no code revision is requested." >&2
     return 0
   fi
   for run_id in ${run_ids}; do
-    if ! attempt="$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}" --jq '.run_attempt')"; then
-      echo "::error::Could not read run ${run_id} before deciding whether to re-drive it." >&2
-      return 2
-    fi
-    if [[ ! "${attempt}" =~ ^[0-9]+$ ]]; then
-      echo "::error::Run ${run_id} reported an invalid attempt count; refusing an unbounded re-drive." >&2
-      return 2
-    fi
-    if [ "${attempt}" -ge "${RATE_LIMIT_REDRIVE_MAX_ATTEMPTS:-3}" ]; then
-      echo "::warning::Rate-limited run ${run_id} already has attempt ${attempt}; re-drive is exhausted and no code revision is requested." >&2
+    if ! run_json="$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}")"; then
+      echo "::warning::Could not read run ${run_id}; deferred until the next completed check event." >&2
+      deferred=1
       continue
     fi
-    if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/rerun-failed-jobs" >/dev/null; then
-      echo "::error::Re-driving rate-limited run ${run_id} failed (POST /repos/${REPOSITORY}/actions/runs/${run_id}/rerun-failed-jobs); the router needs 'actions: write'." >&2
-      return 2
+    # A details_url is a hint, not authority: the run must be this repository
+    # and exactly this head before any rerun.
+    if ! jq -e --arg repo "$REPOSITORY" --arg head "$head" \
+        '.repository.full_name == $repo and .head_repository.full_name == $repo and .head_sha == $head and .status == "completed"' \
+        >/dev/null <<<"${run_json}"; then
+      echo "::warning::Run ${run_id} is not a completed run of this exact head; refusing to re-drive it." >&2
+      deferred=1
+      continue
     fi
-    echo "::notice::Re-driving rate-limited run ${run_id} (attempt ${attempt}); no code revision is requested."
-    redriven=1
+    attempt="$(jq -r '.run_attempt // empty' <<<"${run_json}")"
+    if [[ ! "${attempt}" =~ ^[0-9]+$ ]]; then
+      echo "::warning::Run ${run_id} reported no valid attempt count; refusing an unbounded re-drive." >&2
+      deferred=1
+      continue
+    fi
+    if [ "${attempt}" -ge "${RATE_LIMIT_REDRIVE_MAX_ATTEMPTS:-3}" ]; then
+      echo "::warning::Run ${run_id} already has attempt ${attempt}; re-drive deferred until a later attempt is permitted. No code revision is requested." >&2
+      deferred=1
+      continue
+    fi
+    if awk -F'\t' -v rid="${run_id}" '$2 == "cancelled" && index($5, "/actions/runs/" rid "/") {found=1} END {exit !found}' <<<"${rows}"; then
+      # A failed-jobs rerun does not replay a cancelled prerequisite, so the
+      # narrowest supported rerun that includes it is the whole run.
+      endpoint="rerun"
+      reason="a cancelled prerequisite is not replayed by a failed-jobs rerun"
+    else
+      endpoint="rerun-failed-jobs"
+      reason="failed jobs and their dependants"
+    fi
+    if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/${endpoint}" >/dev/null; then
+      echo "::warning::Re-driving run ${run_id} was rejected; deferred until the next completed check event without retrying in this pass." >&2
+      deferred=1
+      continue
+    fi
+    echo "::notice::Requested one bounded native rerun of run ${run_id} (${endpoint}: ${reason}; attempt ${attempt}). No code revision is requested."
   done
-  [ "${redriven}" -eq 1 ] || echo "::notice::No rate-limited run was re-driven; no code revision is requested."
+  if [ "${deferred}" -eq 1 ]; then
+    echo "::warning::Infrastructure re-drive deferred: see the named run failure above; the next healthy probe is the next completed check event on this head." >&2
+  fi
   return 0
 }
+
+if [ "${EVENT_NAME}" = workflow_dispatch ]; then
+  PR_NUMBER="${INPUT_PR_NUMBER}"
+  [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be numeric"; exit 1; }
+  if ! PR_JSON="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"; then
+    echo "::error::Could not read PR #${PR_NUMBER} (GET /repos/${REPOSITORY}/pulls/${PR_NUMBER})." >&2
+    exit 1
+  fi
+  HEAD_SHA="$(jq -r '.head.sha' <<<"${PR_JSON}")"
+  HEAD_BRANCH="$(jq -r '.head.ref' <<<"${PR_JSON}")"
+  if ! jq -e --arg author "${AUTOMATION_PR_AUTHOR}" --arg base "${APPROVED_BASE_BRANCH}" \
+      --arg repository "${REPOSITORY}" \
+      '.state == "open" and .user.login == $author and .base.ref == $base
+       and .head.repo.full_name == $repository
+       and (.head.ref | test("^ai/issue-[0-9]+$"))' \
+      <<<"${PR_JSON}" >/dev/null; then
+    echo "::notice::PR #${PR_NUMBER} is not an open AI pull request; nothing to recover."
+    exit 0
+  fi
+  echo "::notice::Recovering AI PR #${PR_NUMBER} from head ${HEAD_SHA:0:12} (router run: ${RUN_URL:-})."
+else
+  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[0-9]+$ ]] || {
+    echo "::notice::Head branch is not an AI task branch; nothing to do."
+    exit 0
+  }
+  HEAD_BRANCH="${TRIGGER_HEAD_BRANCH}"
+  HEAD_SHA="${TRIGGER_HEAD_SHA}"
+  PR_JSON=""
+  RC=0
+  PR_JSON="$(auth_pr_for_commit "${HEAD_SHA}")" || RC=$?
+  if [ "${RC}" -ne 0 ]; then
+    [ "${RC}" -eq 1 ] || exit "${RC}"
+    echo "::notice::No open authorised AI PR for ${HEAD_BRANCH}; nothing to do."
+    exit 0
+  fi
+  PR_NUMBER="$(jq -r '.number' <<<"${PR_JSON}")"
+  [ "$(jq -r '.head.sha' <<<"${PR_JSON}")" = "${HEAD_SHA}" ] || {
+    echo "::notice::Event head is not the PR head; dropping stale event."
+    exit 0
+  }
+fi
+
+quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
+
+# Re-verify the head after quiescing: a push that lands between the
+# last poll and this check must not receive remediation for an old
+# head. Central revalidates the head authoritatively as well.
+[ "$(head_of_pr "${PR_NUMBER}")" = "${HEAD_SHA}" ] || {
+  echo "::notice::PR #${PR_NUMBER} head moved after quiesce; dropping stale event."
+  exit 0
+}
+
+CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
+# Interrupted jobs (cancelled prerequisite behind a failed aggregate, timeout
+# or startup failure) are infrastructure, not a code verdict. They are
+# re-driven, but this is NOT preemptive: an unexplained deterministic failure
+# still reaches ordinary remediation.
+INTERRUPTED_ROWS="$(awk -F'\t' '$1 == "completed" && ($2 == "cancelled" || $2 == "timed_out" || $2 == "startup_failure") {print}' <<<"${CHECK_ROWS}")"
+ACTION_ROWS="$(awk -F'\t' '$1 == "completed" && $2 == "action_required" {print}' <<<"${CHECK_ROWS}")"
+if [ -n "${INTERRUPTED_ROWS}" ]; then
+  echo "::notice::Interrupted checks on ${HEAD_SHA:0:12}: $(cut -f3 <<<"${INTERRUPTED_ROWS}" | sort -u | paste -sd', ' -); re-driving before any code decision."
+  redrive_infrastructure "${INTERRUPTED_ROWS}" "${HEAD_SHA}" || exit $?
+fi
+if [ -n "${ACTION_ROWS}" ]; then
+  # A permission/approval gate is neither a rerun nor a code defect.
+  echo "::warning::Checks awaiting approval or permission on ${HEAD_SHA:0:12}: $(cut -f3 <<<"${ACTION_ROWS}" | sort -u | paste -sd', ' -); no rerun and no code revision is requested." >&2
+fi
+EXPLAINED_RUNS="$(awk -F'\t' '{print $5}' <<<"${INTERRUPTED_ROWS}" \
+  | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u | paste -sd'|' -)"
+FAILED_ROWS="$(awk -F'\t' '$1 == "completed" && $2 == "failure" {print}' <<<"${CHECK_ROWS}")"
+if [ -n "${EXPLAINED_RUNS}" ]; then
+  # A failed aggregate in the same run as its interrupted prerequisite is
+  # explained by it; a failure in another run is independent evidence.
+  FAILED_ROWS="$(awk -F'\t' -v runs="${EXPLAINED_RUNS}" 'BEGIN {n = split(runs, a, "|"); for (i = 1; i <= n; i++) skip[a[i]] = 1}
+    { rid = $5; sub(/.*\/actions\/runs\//, "", rid); sub(/\/.*/, "", rid); if (!(rid in skip)) print }' <<<"${FAILED_ROWS}")"
+fi
+FAILED_CHECKS="$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)"
+FAILED_COUNT="$(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
+
+if [ "${FAILED_COUNT}" -gt 0 ]; then
+  RATE_LIMITED_ROWS="$(awk -F'\t' 'tolower($6 " " $7) ~ /rate limit|secondary rate|abuse detection/ {print}' <<<"${FAILED_ROWS}")"
+  if [ -n "${RATE_LIMITED_ROWS}" ] && \
+      [ "$(cut -f3 <<<"${FAILED_ROWS}" | sort -u)" = "$(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u)" ]; then
+    echo "::notice::Failing checks on ${HEAD_SHA:0:12} are rate-limit infrastructure failures: $(cut -f3 <<<"${RATE_LIMITED_ROWS}" | sort -u | paste -sd', ' -); re-driving instead of dispatching remediation."
+    redrive_infrastructure "${RATE_LIMITED_ROWS}" "${HEAD_SHA}" || exit $?
+    exit 0
+  fi
+  echo "::notice::Failing checks on ${HEAD_SHA:0:12}: $(printf '%s\n' "${FAILED_CHECKS}" | sed '/^$/d' | paste -sd', ' -); dispatching remediation."
+  dispatch_remediation "${PR_NUMBER}" checks-failed
+  exit 0
+fi
+if [ -n "${INTERRUPTED_ROWS}" ] || [ -n "${ACTION_ROWS}" ]; then
+  echo "::notice::No unexplained code failure on ${HEAD_SHA:0:12}; infrastructure handling above is the whole action."
+  exit 0
+fi
 
 if [ "${EVENT_NAME}" = workflow_dispatch ]; then
   PR_NUMBER="${INPUT_PR_NUMBER}"
