@@ -260,6 +260,35 @@ jobs:
                 "        type: string\n      issue_number:\n", 1))
             self.assertEqual(compat.check_dispatch(ROOT, path), [])
 
+    def test_quoted_options_are_compared_unquoted(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "        options: [implementation, revision, remediation]\n",
+                "        options: ['implementation', 'revision', 'remediation']\n", 1))
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_inline_declared_options_are_validated(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "      task_mode:\n        description: Implementation, PR revision, or CI-failure remediation\n",
+                "      task_mode: {required: true, type: choice, options: [revision]}\n"
+                "      removed_mode:\n        description: x\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("not one of" in problem for problem in problems), problems)
+
+    def test_number_type_is_validated(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caller.yml"
+            path.write_text(example.replace(
+                "      dry_run:\n", "      dry_run: {type: number}\n      removed_dry:\n", 1))
+            problems = compat.check_dispatch(ROOT, path)
+            self.assertTrue(any("number input dry_run" in problem for problem in problems), problems)
+
     def test_inline_with_mapping_forwards_fields(self):
         caller = """name: task
 on:

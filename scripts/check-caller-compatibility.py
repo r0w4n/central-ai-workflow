@@ -32,6 +32,16 @@ NEEDS_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
 DISPATCH_FIELD = re.compile(r'f?"([a-z_][a-z0-9_]*)=')
 
 
+def scalar(value):
+    """Strip YAML quotes and a trailing comment from one scalar."""
+    value = (value or "").strip()
+    value = re.sub(r"\s+#.*$", "", value)
+    for quote in ("\"", "'"):
+        if len(value) >= 2 and value.startswith(quote) and value.endswith(quote):
+            return value[1:-1]
+    return value
+
+
 def indent(line):
     return len(line) - len(line.lstrip(" "))
 
@@ -123,15 +133,28 @@ def job_blocks(lines, jobs_index):
         elif indent(line) == 4 and content(line).startswith("with:"):
             current["section"] = "with"
             inline = content(line).partition(":")[2].strip()
-            if inline.startswith("{") and inline.endswith("}"):
-                for item in inline[1:-1].split(","):
+            if inline.startswith("{"):
+                # The flow mapping may continue on following lines.
+                pending = inline[1:]
+                for item in pending.split(","):
                     key = item.partition(":")[0].strip()
-                    if key:
+                    if key and key != "}":
                         current["inputs"].add(key)
+                current["flow"] = pending.count("{") > pending.count("}")
+            elif inline:
+                current["inputs"].add(inline.partition(":")[0].strip())
         elif indent(line) == 4 and content(line) == "secrets:":
             current["section"] = "secrets"
         elif indent(line) >= 6 and current.get("section") == "with":
-            current["inputs"].add(content(line).partition(":")[0])
+            if current.get("flow"):
+                text_line = content(line)
+                for item in text_line.split(","):
+                    key = item.partition(":")[0].strip().lstrip("}")
+                    if key:
+                        current["inputs"].add(key)
+                current["flow"] = text_line.count("{") > text_line.count("}")
+            else:
+                current["inputs"].add(content(line).partition(":")[0])
         elif indent(line) >= 6 and current.get("section") == "secrets":
             text = content(line)
             if text.startswith("inherit:"):
@@ -236,7 +259,11 @@ def dispatch_inputs(lines):
                     elif key == "required":
                         declared[current]["required"] = value == "true"
                     elif key == "default":
-                        declared[current]["default"] = value
+                        declared[current]["default"] = scalar(value)
+                    elif key == "options" and value.startswith("["):
+                        declared[current]["options"] = [
+                            scalar(item) for item in value.strip("[]").split(",")
+                            if scalar(item)]
         elif indent(line) == 8 and current:
             key, _, value = content(line).partition(":")
             if key.strip() == "type":
@@ -244,13 +271,13 @@ def dispatch_inputs(lines):
             elif key.strip() == "required":
                 declared[current]["required"] = value.strip() == "true"
             elif key.strip() == "default":
-                declared[current]["default"] = value.strip()
+                declared[current]["default"] = scalar(value)
             elif key.strip() == "options" and value.strip().startswith("["):
                 declared[current]["options"] = [
-                    item.strip() for item in value.strip().strip("[]").split(",")
-                    if item.strip()]
+                    scalar(item) for item in value.strip().strip("[]").split(",")
+                    if scalar(item)]
         elif indent(line) == 10 and current and content(line).startswith("- "):
-            declared[current]["options"].append(content(line)[2:].strip())
+            declared[current]["options"].append(scalar(content(line)[2:]))
     return declared
 
 
@@ -284,13 +311,18 @@ def check_dispatch(central_root, caller):
                             "is never sent by the scheduler")
     for name, value in sent:
         meta = declared.get(name)
-        if meta is None or "{" in value:
-            continue  # an expression is resolved at run time, not statically
+        # Only a plainly literal value can be validated; an expression,
+        # concatenation or format placeholder is resolved at run time.
+        if meta is None or not value or "{" in value or "%" in value:
+            continue
         if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
                             f"is not one of {meta['options']} (422)")
         if meta["type"] == "boolean" and value not in ("true", "false"):
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
+                            f"input {name} (422)")
+        if meta["type"] == "number" and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for number "
                             f"input {name} (422)")
     # A sent field must be forwarded by at least one task job; separate
     # implementation/remediation jobs legitimately forward different fields.
