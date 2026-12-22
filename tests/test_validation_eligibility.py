@@ -48,11 +48,14 @@ def base(**overrides):
     return env
 
 
-def row(name, conclusion="success", status="completed", run="1", head=HEAD):
-    return {"name": name, "status": status, "conclusion": conclusion,
-            "head_sha": head, "app": {"slug": "github-actions"},
-            "check_suite": {"id": int(run)},
-            "details_url": f"https://github.com/r0w4n/example/actions/runs/{run}/job/1"}
+def row(name, conclusion="success", status="completed", run="1", head=HEAD, id=None, job="1"):
+    entry = {"name": name, "status": status, "conclusion": conclusion,
+             "head_sha": head, "app": {"slug": "github-actions"},
+             "check_suite": {"id": int(run)},
+             "details_url": f"https://github.com/r0w4n/example/actions/runs/{run}/job/{job}"}
+    if id is not None:
+        entry["id"] = id
+    return entry
 
 
 def marker(run="1", event="synchronize", base_sha=BASE, pr="42", **kwargs):
@@ -194,6 +197,106 @@ class EligibilityDecisionTests(unittest.TestCase):
                 marker(run="778", event="synchronize")):
             self.assertIs(decide_promotion(env, valid_rows() + siblings + [bad])[0],
                           True, bad)
+
+    def test_rerun_attempts_resolve_to_the_authoritative_terminal_attempt(self):
+        env = promotion()
+        base = [marker()] + [row(n) for n in NAMES if n != "Browser QA"]
+        attempts = {"21": 1, "22": 2, "23": 3, "24": 4}
+        # Two and three attempts of one job, then a green retry, in arbitrary
+        # API order. Only the terminal attempt is authoritative.
+        rows = [dict(row("Browser QA", "failure", job="21"), id=21),
+                dict(row("Browser QA", "failure", job="22"), id=22),
+                dict(row("Browser QA", "failure", job="23"), id=23),
+                dict(row("Browser QA", job="24"), id=24)]
+        with patch.object(eligibility, "job_attempt",
+                          side_effect=lambda job: attempts.get(str(job), 0)):
+            for order in (rows, list(reversed(rows))):
+                self.assertIs(decide_promotion(env, base + order)[0], False, order)
+            # A distinct unresolved failure in another primary run still blocks.
+            distinct = dict(row("fast", "failure", run="9"), id=1)
+            self.assertIs(decide_promotion(env, base + rows + [distinct])[0], True)
+            # A newer failure after a success also blocks.
+            newer = dict(row("Browser QA", "failure", job="25"), id=99)
+            attempts["25"] = 4
+            self.assertIs(decide_promotion(env, base + rows + [newer])[0], True)
+
+    def test_same_named_distinct_jobs_are_not_collapsed_as_attempts(self):
+        env = promotion()
+        attempts = {"10": 1, "11": 1}
+        rows = ([marker()] + [row(n) for n in NAMES if n != "fast"]
+                + [dict(row("fast", "failure", job="10"), id=10),
+                   dict(row("fast", job="11"), id=11)])
+        with patch.object(eligibility, "job_attempt",
+                          side_effect=lambda job: attempts.get(str(job), 0)):
+            # Two distinct jobs in the same attempt: the red one still blocks.
+            self.assertIs(decide_promotion(env, rows)[0], True)
+            # A genuine retry in a later attempt supersedes the earlier failure.
+            attempts["11"] = 2
+            self.assertIs(decide_promotion(env, rows)[0], False)
+
+    def test_unprovable_attempt_lineage_never_picks_a_row(self):
+        env = promotion()
+        rows = valid_rows() + [row("fast", "failure"), row("fast", id=4)]
+        with patch.object(eligibility, "job_attempt", return_value=0):
+            self.assertIs(decide_promotion(env, rows)[0], True)
+
+    def test_job_attempt_is_read_once_and_fails_closed(self):
+        eligibility._JOB_ATTEMPTS.clear()
+        self.addCleanup(eligibility._JOB_ATTEMPTS.clear)
+        with patch.dict(os.environ, {"REPOSITORY": "r0w4n/example"}), \
+                patch.object(eligibility.subprocess, "check_output",
+                             return_value='{"run_attempt": 2}') as call:
+            self.assertEqual(eligibility.job_attempt(55), 2)
+            self.assertEqual(eligibility.job_attempt(55), 2)
+        # Cached: one subprocess for the same job.
+        self.assertEqual(call.call_count, 1)
+        self.assertIn("actions/jobs/55", call.call_args.args[0][2])
+        eligibility._JOB_ATTEMPTS.clear()
+        with patch.dict(os.environ, {"REPOSITORY": "r0w4n/example"}), \
+                patch.object(eligibility.subprocess, "check_output",
+                             side_effect=eligibility.subprocess.CalledProcessError(1, ["gh"])):
+            # An unreadable attempt is unknown lineage, never an optimistic value.
+            self.assertEqual(eligibility.job_attempt(56), 0)
+
+    def test_a_later_attempt_cannot_conceal_a_distinct_unresolved_job(self):
+        env = promotion()
+        base = [marker()] + [row(n) for n in NAMES if n != "fast"]
+        attempts = {"10": 1, "11": 1, "12": 2}
+
+        def run(rows):
+            with patch.object(eligibility, "job_attempt",
+                              side_effect=lambda job: attempts.get(str(job), 0)):
+                return decide_promotion(env, rows)[0]
+
+        # Two distinct same-named jobs fail in attempt 1; only one succeeds in
+        # attempt 2. The other is still unresolved, so validation is retained.
+        rows = base + [dict(row("fast", "failure", job="10"), id=10),
+                       dict(row("fast", "failure", job="11"), id=11),
+                       dict(row("fast", job="12"), id=12)]
+        self.assertIs(run(rows), True)
+        # One remains pending while another gets a successful later attempt.
+        rows = base + [dict(row("fast", status="in_progress", conclusion=None, job="10"), id=10),
+                       dict(row("fast", "failure", job="11"), id=11),
+                       dict(row("fast", job="12"), id=12)]
+        self.assertIs(run(rows), True)
+
+    def test_unknown_attempt_lineage_is_ineligible_for_reuse(self):
+        env = promotion()
+        base = [marker()] + [row(n) for n in NAMES if n != "fast"]
+        rows = base + [dict(row("fast", job="10"), id=10),
+                       dict(row("fast", job="11"), id=11)]
+        with patch.object(eligibility, "job_attempt", return_value=0):
+            self.assertIs(decide_promotion(env, rows)[0], True)
+        # A single attempt needs no lineage and stays reusable.
+        with patch.object(eligibility, "job_attempt", return_value=0):
+            self.assertIs(decide_promotion(env, valid_rows())[0], False)
+
+    def test_promotion_revalidates_the_base_during_the_evidence_read(self):
+        calls = iter([BASE, "c" * 40])
+        run, reason = decide_promotion(promotion(), valid_rows(),
+                                       fetch_base=lambda env: next(calls))
+        self.assertIs(run, True)
+        self.assertIn("base changed", reason)
 
     def test_promotion_reuse_is_author_agnostic(self):
         # Issue #217: any PR author may reuse proven exact-head/base primary

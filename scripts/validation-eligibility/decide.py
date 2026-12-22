@@ -84,6 +84,23 @@ def check_runs(sha):
     return [row for page in json.loads(raw) for row in page.get("check_runs", [])]
 
 
+_JOB_ATTEMPTS = {}
+
+
+def job_attempt(job_id):
+    """Native run attempt of one job, or 0 when it cannot be proven."""
+    job_id = str(job_id)
+    if job_id not in _JOB_ATTEMPTS:
+        try:
+            raw = subprocess.check_output(
+                ["gh", "api", f"repos/{os.environ['REPOSITORY']}/actions/jobs/{job_id}"],
+                text=True, timeout=30)
+            _JOB_ATTEMPTS[job_id] = int(json.loads(raw).get("run_attempt") or 0)
+        except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            _JOB_ATTEMPTS[job_id] = 0
+    return _JOB_ATTEMPTS[job_id]
+
+
 def required(env):
     raw = env.get("REQUIRED_CHECKS", "")
     if not raw:
@@ -176,11 +193,15 @@ def promotion_evidence(rows, names, env):
     Native eligibility check names encode event metadata at run creation,
     unlike mutable PR associations on the checks API. Unknown rows cannot
     authorize reuse.
+
+    All attempts of a job are resolved to one authoritative terminal attempt
+    per (required name, primary run). A later verified success supersedes that
+    job's earlier failure; a distinct unresolved failure in another run still
+    blocks. Sibling jobs keep their own verified lineage.
     """
     markers = marker_records(rows, env)
     snapshot = (env["PR_NUMBER"], env["PR_BASE_SHA"])
-    proven = set()
-    problems = []
+    grouped = {}
     for row in rows:
         name = row.get("name")
         if name not in names:
@@ -188,19 +209,47 @@ def promotion_evidence(rows, names, env):
         key = check_key(row, env)
         if key and key[0] == env["RUN_ID"]:
             continue
-        records = markers.get(key, [])
-        if (not records or any(meta[:2] != snapshot for meta, _ in records)
+        records = markers.get(key, []) if key else []
+        event = records[0][0][2] if records else None
+        if (key is None or not records
+                or any(meta[:2] != snapshot for meta, _ in records)
                 or len({meta[2] for meta, _ in records}) != 1):
-            problems.append(f"{name}: unproven run or snapshot")
-            continue
-        event = records[0][0][2]
-        if event == "ready_for_review":
-            # Pending or successful siblings are not primary evidence.
-            if not pending_or_green(row) or not all(pending_or_green(m) for _, m in records):
-                problems.append(f"{name}: unsuccessful promotion attempt")
-            continue
-        if event == "synchronize" and green(row) and all(green(m) for _, m in records):
+            event = None
+        identity = (name, key[0] if key else "unknown")
+        job = re.search(r"/job/([0-9]+)", row.get("details_url") or "")
+        grouped.setdefault(identity, []).append(
+            (row, records, event, int(job[1]) if job else 0))
+    proven, problems = set(), []
+    for (name, _), entries in grouped.items():
+        # Attempts of one job are ordered by native run attempt, then check-run
+        # id. Two distinct jobs that merely share a name in one run stay in the
+        # same attempt and must agree; a rerun is a later attempt and is the
+        # only thing that may supersede an earlier failure.
+        if len(entries) > 1:
+            # Attempt lineage must be provable. The number of jobs carrying a
+            # name is stable within one run definition, so exactly one row per
+            # attempt proves the later rows are reruns of the same logical job.
+            # A repeated attempt, or any unknown attempt, is ambiguous and
+            # retains validation - never a pick.
+            attempts = [job_attempt(entry[3]) if entry[3] else 0 for entry in entries]
+            if any(value == 0 for value in attempts) or \
+                    len(attempts) != len(set(attempts)):
+                problems.append(f"{name}: ambiguous attempt lineage")
+                continue
+            newest = max(attempts)
+            top = [entry for entry, attempt in zip(entries, attempts)
+                   if attempt == newest]
+        else:
+            top = entries
+        events = {entry[2] for entry in top}
+        if events == {"synchronize"} and all(
+                green(row) and all(green(m) for _, m in records)
+                for row, records, _, _ in top):
             proven.add(name)
+        elif events == {"ready_for_review"}:
+            if not all(pending_or_green(row) and all(pending_or_green(m) for _, m in records)
+                       for row, records, _, _ in top):
+                problems.append(f"{name}: unsuccessful promotion attempt")
         else:
             problems.append(f"{name}: not successful primary validation")
     problems.extend(f"{name}: no primary evidence" for name in names if name not in proven)
