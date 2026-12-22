@@ -435,13 +435,15 @@ open AI pull request - is **active** unless it is parked awaiting the owner:
   within six hours and has not been released as a dead dispatch.
 
 Continuous branch synchronization (default-branch pushes, schedules and
-completion wake-ups) does not continuously update drafts and skips pull
-requests held with `ai-no-merge` or an owner draft conversion, so held work
-keeps its branch and history. An automation-published draft is still examined
-for a genuine conflict or a native up-to-date requirement, because those are
-real delivery work rather than sync noise. A manual `workflow_dispatch` and the
-explicit ready-for-review handover still synchronise on demand, which keeps the
-landing lane updatable. A manual synchronization is an owner action, so its
+completion wake-ups) does not update a branch merely because main advanced
+additively: the same shared refresh decision defers drafts, ready heads and
+armed heads when the reviewed base remains an ancestor of the live base. It
+also skips pull requests held with `ai-no-merge` or an owner draft conversion,
+so held work keeps its branch and history. A genuine conflict or a native
+up-to-date requirement is still examined and resolved with one expected-head
+guarded update, because those are real delivery work rather than sync noise. A
+manual `workflow_dispatch` and the explicit ready-for-review handover still
+synchronise on demand, which keeps the landing lane updatable. A manual synchronization is an owner action, so its
 refresh of the pull-request timestamp still counts as activity for the idle
 lease above.
 

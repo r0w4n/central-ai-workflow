@@ -890,5 +890,123 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("central-ai-handover-pending", gh.call_args.args[-1])
 
 
+
+class ReadyHeadStability(unittest.TestCase):
+    """#614: compatible additive base movement must not churn a ready PR."""
+
+    def setUp(self):
+        self.tip = patch.object(sync, "base_tip", return_value=NEW)
+        self.tip.start()
+        self.addCleanup(self.tip.stop)
+        worker = patch.object(sync, "busy", return_value=False)
+        worker.start()
+        self.addCleanup(worker.stop)
+        self.ready = {**PR, "draft": False, "mergeable": True,
+                      "mergeable_state": "clean"}
+        self.updated = copy.deepcopy(self.ready)
+        self.updated["head"]["sha"] = NEW
+
+    def run_sync(self, event, pr, api_steps, currents=None):
+        env = {**ENV, "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": ""}
+        with patch.dict(os.environ, env), \
+                patch.object(sync, "current",
+                             side_effect=currents or [pr]), \
+                patch.object(sync.review, "api", side_effect=api_steps), \
+                patch.object(sync.time, "sleep"), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+        return gh
+
+    def test_continuous_additive_advance_defers_a_ready_head(self):
+        # The reviewed base is an ancestor of the live base, so the shared
+        # refresh decision must keep a ready head stable: no update-branch,
+        # CI restart, draft transition or new review obligation.
+        for event in ("push", "schedule", "workflow_run"):
+            with self.subTest(event=event):
+                gh = self.run_sync(event, self.ready,
+                                  [self.ready, {"status": "diverged"},
+                                   {"status": "ahead"}],
+                                  currents=[self.ready] * 4)
+                gh.assert_not_called()
+
+    def test_armed_head_retains_state_across_additive_advances(self):
+        # An armed ready PR keeps its valid arming: the deferral touches
+        # neither the head nor any lifecycle marker, so no re-arm, draft
+        # transition or review request is created.
+        armed = copy.deepcopy(self.ready)
+        armed["auto_merge"] = {"enabled": True, "merge_method": "squash"}
+        gh = self.run_sync("push", armed,
+                           [armed, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[armed] * 4)
+        gh.assert_not_called()
+
+    def test_two_additive_advances_then_a_genuine_change(self):
+        # Two consecutive compatible advances defer; the third wake sees a
+        # force-pushed base that no longer contains the reviewed base and
+        # performs exactly one guarded update.
+        mid, other = "d" * 40, "e" * 40
+        self.tip.return_value = mid
+        gh = self.run_sync("push", self.ready,
+                           [self.ready, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[self.ready] * 4)
+        gh.assert_not_called()
+        self.tip.return_value = NEW
+        gh = self.run_sync("schedule", self.ready,
+                           [self.ready, {"status": "diverged"}, {"status": "ahead"}],
+                           currents=[self.ready] * 4)
+        gh.assert_not_called()
+        self.tip.return_value = other
+        gh = self.run_sync("push", self.ready,
+                           [self.ready, {"status": "diverged"},
+                            {"status": "diverged"},
+                            {"parents": [{"sha": HEAD}, {"sha": other}]},
+                            {"status": "ahead"}],
+                           currents=[self.ready, self.ready, self.updated])
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_head_movement_during_refresh_restarts_the_decision(self):
+        # A head move between the pinned read and the deferral must restart
+        # the loop rather than acting on the stale identity.
+        moved = copy.deepcopy(self.ready)
+        moved["head"]["sha"] = NEW
+        env = {**ENV, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": ""}
+        with patch.dict(os.environ, env), \
+                patch.object(sync, "current", side_effect=[self.ready, moved, moved]), \
+                patch.object(sync.review, "api",
+                             side_effect=[self.ready, {"status": "diverged"},
+                                          {"status": "identical"}]), \
+                patch.object(sync.time, "sleep"), \
+                patch.object(sync.review, "gh") as gh:
+            sync.run()
+        # The moved head contains the new base; nothing is mutated.
+        gh.assert_not_called()
+
+    def test_manual_dispatch_still_updates_a_ready_head_on_request(self):
+        gh = self.run_sync("workflow_dispatch", self.ready,
+                           [self.ready, {"status": "diverged"},
+                            {"status": "ahead"},
+                            {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
+                           currents=[self.ready, self.ready, self.updated])
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_native_up_to_date_rule_still_updates_once(self):
+        behind = {**self.ready, "mergeable_state": "behind"}
+        gh = self.run_sync("push", behind,
+                           [behind, {"status": "diverged"},
+                            {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
+                           currents=[behind, behind, self.updated])
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+    def test_base_divergence_still_updates_once(self):
+        # The live base no longer contains the reviewed base: one guarded
+        # native update is required, not deferral.
+        gh = self.run_sync("push", self.ready,
+                           [self.ready, {"status": "diverged"},
+                            {"status": "diverged"},
+                            {"parents": [{"sha": HEAD}, {"sha": NEW}]}],
+                           currents=[self.ready, self.ready, self.updated])
+        self.assertIn("expected_head_sha=" + HEAD, gh.call_args.args)
+
+
 if __name__ == "__main__":
     unittest.main()

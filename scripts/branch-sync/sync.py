@@ -526,14 +526,17 @@ def run():
             outcome(n, "deferred", "branch state could not be refreshed safely (unknown)")
             return
         required = refresh in ("base-diverged", "native-up-to-date")
-        if (p.get("draft") and not required
+        if (refresh == ""
                 and os.environ.get("GITHUB_EVENT_NAME") in CONTINUOUS_EVENTS):
-            # Automation drafts are not owner holds, but they must not be
-            # continuously rebased merely because main advanced. Review uses
-            # the loose-base contract; a real native up-to-date rule, a
-            # diverged base or a conflict is handled above/below.
-            outcome(n, "deferred", "automation draft; no branch update is required "
-                                   "under the loose-base contract")
+            # #614: neither automation drafts nor ready/armed heads may be
+            # churned merely because main advanced. The shared refresh
+            # decision already proved the movement is additive and compatible,
+            # so an update-branch would only restart CI, invalidate a
+            # successful review and create a fresh obligation. A real native
+            # up-to-date rule, a diverged base or a conflict is handled
+            # above/below; manual dispatch still updates on request.
+            outcome(n, "deferred", "compatible base movement; no branch update "
+                                   "is required under the loose-base contract")
             return
         if os.environ.get("CONTINUOUS_UPDATE", "true") != "true" and not required:
             # ACK-D (#366): stop continuous branch updates while keeping the
