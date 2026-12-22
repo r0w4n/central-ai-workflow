@@ -43,6 +43,7 @@ CHECKS_FAILED='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance"
 CHECKS_GREEN='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"success","details_url":""},{"id":2,"name":"CodeQL static security analysis","status":"completed","conclusion":"success","details_url":""}]}'
 CHECKS_PENDING='{"total_count":2,"check_runs":[{"id":1,"name":"Quality assurance","status":"completed","conclusion":"failure","details_url":""},{"id":2,"name":"Performance regression checks","status":"in_progress","conclusion":null,"details_url":""}]}'
 CHECKS_MIXED='{"total_count":2,"check_runs":[{"id":21,"name":"Unit tests","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/900/job/21"},{"id":22,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/901/job/22"}]}'
+CHECKS_TWO_CANCELLED='{"total_count":3,"check_runs":[{"id":11,"name":"Browser correctness and accessibility","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/11"},{"id":12,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/12"},{"id":13,"name":"Accessibility","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/13"}]}'
 CHECKS_ACTION_REQUIRED='{"total_count":1,"check_runs":[{"id":31,"name":"Deploy approval","status":"completed","conclusion":"action_required","details_url":"https://github.com/r0w4n/example/actions/runs/902/job/31"}]}'
 CHECKS_EXTERNAL_CANCELLED='{"total_count":1,"check_runs":[{"id":41,"name":"External scanner","status":"completed","conclusion":"cancelled","details_url":"https://example.invalid/scanner"}]}'
 CHECKS_INTERRUPTED='{"total_count":2,"check_runs":[{"id":11,"name":"Browser correctness and accessibility","status":"completed","conclusion":"failure","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/11"},{"id":12,"name":"Browser correctness","status":"completed","conclusion":"cancelled","details_url":"https://github.com/r0w4n/example/actions/runs/778/job/12"}]}'
@@ -189,7 +190,7 @@ expect_no_dispatch && ok "a rate-limited check dispatches no remediation" || ko 
 make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
-export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'"}'
+export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'","status":"completed","conclusion":"cancelled"}'
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
@@ -205,6 +206,33 @@ check "the interrupted re-drive is reported as infrastructure" \
 check "an interrupted prerequisite requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 expect_no_dispatch && ok "an interrupted prerequisite dispatches no remediation" || ko "an interrupted prerequisite dispatches no remediation"
+
+# A job id is a hint like the run id: a job that does not belong to the
+# verified run/head is refused.
+export ROUTER_JOB_FIXTURE='{"run_id":999,"head_sha":"'"$SHA"'","status":"completed","conclusion":"cancelled"}'
+make_stub "[${PR48}]" "$PR48" "$CHECKS_INTERRUPTED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+check "a foreign job is refused" "grep -q 'does not belong to verified run' <<<\"\$OUT\""
+check "a foreign job is never re-run" "[ ! -s '$RERUN_LOG' ]"
+
+# One attempt read bounds the pass to one job rerun.
+export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'","status":"completed","conclusion":"cancelled"}'
+make_stub "[${PR48}]" "$PR48" "$CHECKS_TWO_CANCELLED"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
+  TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
+  DRY_RUN= RUN_URL=https://example.invalid/router 2>&1)"
+if [ "$(grep -c 'actions/jobs/' "$RERUN_LOG")" -eq 1 ]; then
+  ok "two cancelled jobs issue exactly one rerun"
+else
+  ko "two cancelled jobs issue exactly one rerun"
+fi
 
 # Restore the rate-limit fixture for the bounded re-drive sequence below.
 make_stub "[${PR48}]" "$PR48" "$CHECKS_RATE_LIMITED"
@@ -241,7 +269,7 @@ check "an exhausted re-drive still requests no code revision" \
   "! grep -q 'opencode-ai-task.yml/dispatches' '$CALL_LOG'"
 check "an exhausted re-drive re-runs nothing" "[ ! -s '$RERUN_LOG' ]"
 # --- 1d. Non-preemptive, bounded infrastructure handling ----------------------
-export ROUTER_JOB_FIXTURE='{"run_id":901,"head_sha":"'"$SHA"'"}'
+export ROUTER_JOB_FIXTURE='{"run_id":901,"head_sha":"'"$SHA"'","status":"completed","conclusion":"cancelled"}'
 make_stub "[${PR48}]" "$PR48" "$CHECKS_MIXED"
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RUN_FIXTURE="$(run_fixture 1)"
@@ -273,7 +301,7 @@ check "an interrupted run at the cap falls through as code evidence" \
 
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$RERUN_LOG"
 export ROUTER_RERUN_FAIL=1 ROUTER_RUN_FIXTURE="$(run_fixture 1)"
-export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'"}'
+export ROUTER_JOB_FIXTURE='{"run_id":778,"head_sha":"'"$SHA"'","status":"completed","conclusion":"cancelled"}'
 OUT="$(run_router \
   EVENT_NAME=workflow_run TRIGGER_CONCLUSION=failure TRIGGER_HEAD_BRANCH=ai/issue-37 \
   TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=46150276705 REMEDIATION_RUN_ID=46150276705 \
@@ -538,3 +566,5 @@ expect_no_dispatch && ok "a dry run dispatches nothing" || ko "a dry run dispatc
 echo
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
+
+[ "${fail}" -eq 0 ]

@@ -147,10 +147,12 @@ dispatch_remediation() {
 redrive_infrastructure() {
   # An interrupted required check (cancelled prerequisite behind a failed
   # aggregate, timeout or startup failure) is an infrastructure failure. Ask
-  # for the narrowest native rerun of its exact-head run; never a coding agent.
+  # for the narrowest native rerun of its exact-head run or affected job;
+  # never a coding agent.
   # REDRIVEN_RUNS records runs actually re-driven so a failure is only treated
   # as explained when its rerun really happened.
   local rows="$1" head="$2" run_ids run_id run_json attempt endpoint reason deferred=0
+  local cancelled_jobs job_id job_json
   REDRIVEN_RUNS="${REDRIVEN_RUNS:-}"
   run_ids="$(awk -F'\t' '{print $5}' <<<"${rows}" \
     | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | sort -u)"
@@ -196,13 +198,15 @@ redrive_infrastructure() {
         continue
       fi
       if ! jq -e --arg head "$head" --argjson run "${run_id}" \
-          '.run_id == $run and .head_sha == $head' >/dev/null <<<"${job_json}"; then
+          '.run_id == $run and .head_sha == $head
+           and .status == "completed" and .conclusion == "cancelled"' \
+          >/dev/null <<<"${job_json}"; then
         echo "::warning::Job ${job_id} does not belong to verified run ${run_id} at this head; refusing to re-drive it." >&2
         deferred=1
         continue
       fi
       if ! gh api -X POST "repos/${REPOSITORY}/actions/jobs/${job_id}/rerun" >/dev/null; then
-        echo "::warning::Re-driving job ${job_id} of run ${run_id} was rejected; the next completed check event retries once, and any remaining failure is handled as code evidence." >&2
+        echo "::warning::Re-driving job ${job_id} of run ${run_id} was rejected; this pass already handles any remaining failure as code evidence and the next completed check event retries once." >&2
         deferred=1
         continue
       fi
