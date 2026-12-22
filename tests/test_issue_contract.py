@@ -73,6 +73,38 @@ class ClaimTests(unittest.TestCase):
                 1, ["gh", "api", path], stderr=b"gh: Not Found (HTTP 404)")
         raise AssertionError((path, args))
 
+    def test_protected_criterion_blocks_an_ordinary_claim(self):
+        self.live["body"] = "Modify .github/workflows/x.yml to add a job"
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "protected-authority"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+        # Refused, but not silently: exactly one durable blocked record.
+        self.assertIn("central-ai-protected-authority-blocked", self.created["body"])
+        self.assertNotIn("central-ai-issue-claim", self.created["body"])
+        # A repeat wake with the same blocked set writes nothing new.
+        marker = self.created["body"].splitlines()[0]
+        with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "protected-authority"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+        blocked = [c for c in self.comments
+                   if "central-ai-protected-authority-blocked" in (c.get("body") or "")]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["body"].splitlines()[0], marker)
+
+    def test_hosted_criterion_is_partitioned_not_silently_dropped(self):
+        record = {"requirements": [
+            {"id": "AC-1", "text": "Add the unit test"},
+            {"id": "AC-2", "text": "Run the hosted drill and attach the receipt"}]}
+        partition = issue_contract.route_requirements(record, REPO)
+        self.assertIn("Add the unit test", partition["checkout"])
+        self.assertIn("Run the hosted drill and attach the receipt", partition["hosted"])
+
+    def test_ambiguous_criterion_blocks_only_with_a_specific_reason(self):
+        record = {"requirements": [
+            {"id": "AC-1", "text": "Update .github/workflows/x.yml, but do not change .github/workflows/x.yml."}]}
+        with self.assertRaisesRegex(ValueError, "protected-authority: 1 criterion"):
+            issue_contract.route_requirements(record, REPO)
+
     def test_claim_is_reused_and_later_edits_do_not_change_contract(self):
         with patch.object(issue_contract, "api", side_effect=self.api), patch.object(issue_contract, "pages", side_effect=self.pages):
             claim_id, checksum, value = issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")

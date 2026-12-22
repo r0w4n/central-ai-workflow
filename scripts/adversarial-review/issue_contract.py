@@ -22,6 +22,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
+
 MARKER = re.compile(r"<!-- central-ai-issue-claim v=1 issue=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 PR_MARKER = re.compile(r"<!-- central-ai-issue-claim id=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 MAX_PAYLOAD = 250_000
@@ -404,6 +405,57 @@ def current_admission(admission_id, comments, issue, repo, number, now,
     return {"id": admission_id, "sha256": module.digest(payload)}, record
 
 
+def route_requirements(record, repository, number=None):
+    """Partition frozen criteria and block ordinary work needing protected authority.
+
+    The classification is deterministic from the frozen record, so it is
+    recomputed wherever it is needed instead of changing the claim schema.
+    Returns the partition for #619; raises for protected or ambiguous parts.
+
+    The module is imported lazily: the trusted script snapshot ships this file
+    for the read/read-pr modes, which never reach this function, so the
+    snapshot needs no new module.
+    """
+    import criterion_authority
+    rows = (record or {}).get("requirements") or []
+    classified = [criterion_authority.classify(row.get("text") or "",
+                                               repository=repository)
+                  for row in rows]
+    partition = criterion_authority.summarise(classified)
+    blocked = sorted(set(partition[criterion_authority.PROTECTED]
+                         + partition[criterion_authority.AMBIGUOUS]))
+    if blocked:
+        message = (f"protected-authority: {len(blocked)} criterion(s) need a "
+                   "protected proposal or owner decision before ordinary implementation")
+        try:
+            record_blocked(repository, number, blocked, message)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"Blocked-claim record unavailable: {type(exc).__name__}")
+        raise ValueError(message)
+    return partition
+
+
+def record_blocked(repo, number, blocked, message):
+    """One deduplicated durable record that this issue needs protected authority.
+
+    Repeated wakes must not spam the issue, and an unchanged blocked set must
+    not write a second comment. Publication failure never blocks the refusal
+    itself.
+    """
+    marker = ("<!-- central-ai-protected-authority-blocked "
+              + f"count={len(blocked)} sha256={digest(sorted(blocked))} -->")
+    path = issue_path(repo, number)
+    comments = comment_pages(path + "/comments?per_page=100")
+    if any(trusted(comment, repo, number)
+           and (comment.get("body") or "").split("\n", 1)[0] == marker
+           for comment in comments):
+        return
+    body = (marker + "\n### Central AI blocked an ordinary claim\n\n"
+            + message + "\n\nBlocked criteria:\n"
+            + "".join(f"- {row[:200]}\n" for row in blocked))
+    api(path + "/comments", "-X", "POST", "-f", "body=" + body)
+
+
 def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
     require(admission_id is None or trigger == "admitted",
             "Admission identity requires an admitted trigger")
@@ -540,6 +592,9 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
             linked=_linked_evidence(repo, issue, frozen_comments, expected_author))
         module.require_effective(requirement_record)
         identity = None
+    # Apply the same routing to admitted and direct-label claims: an ordinary
+    # worker is never dispatched for a part that needs protected authority.
+    route_requirements(requirement_record, repo, number)
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
              "comments": owner_comments(expected_author, frozen_comments),
