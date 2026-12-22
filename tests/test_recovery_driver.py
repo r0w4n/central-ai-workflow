@@ -1790,7 +1790,12 @@ class Convergence(unittest.TestCase):
         row = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
         self.assertNotEqual(row["class"], "revision")
         self.assertEqual(row["class"], "review")
-        self.assertEqual(row["reason"], "review-missing")
+        # A verified snapshot change is supersession, not an unknown
+        # model/transport failure, and it spends no revision attempt.
+        self.assertEqual(row["reason"], "review-superseded")
+        self.assertEqual(row["class"], "review")
+        self.assertNotIn("attempt", row)
+        self.assertEqual(row["mechanism"], "review")
         # Repeating the same stale evidence keeps the identical episode.
         again = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
         self.assertEqual(row["episode"]["key"], again["episode"]["key"])
@@ -1812,6 +1817,83 @@ class Convergence(unittest.TestCase):
                 self.assertEqual(row["class"], forward["class"])
                 self.assertEqual(row["reason"], forward["reason"])
                 self.assertEqual(row["episode"]["key"], forward["episode"]["key"])
+
+    def test_no_progress_chain_escalation_is_not_overridden_by_a_revision(self):
+        # The chain escalated because the same blocking evidence repeated with
+        # unchanged evidence. The driver must honour that terminal decision
+        # instead of dispatching the revision the raw assessment would imply.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),),
+                           findings=(finding(),))]
+        rows[0]["body"] += ("\n\nNo further automatic revision: the same blocking "
+                            "findings or actionable criteria persisted with unchanged "
+                            "evidence.")
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["reason"], "review-no-progress")
+        # The escalation is durable: a duplicate sweep stays a no-op.
+        again = driver.classify(pr(), rows, observation(), NOW,
+                                policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertEqual(again["class"], "escalated")
+        self.assertFalse(again["dispatchable"])
+
+    def test_restart_resumes_the_recorded_episode_without_redispatch(self):
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),))]
+        first = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(first["class"], "revision")
+        self.assertTrue(first["dispatchable"])
+        # A restarted process reloads the durable episode record: same key,
+        # no second dispatch, no new attempt.
+        restarted = driver.classify(pr(), rows, observation(), NOW,
+                                    policy_revision=POLICY,
+                                    recorded={first["episode"]["key"]})
+        self.assertEqual(restarted["episode"]["key"], first["episode"]["key"])
+        self.assertTrue(restarted["episode_recorded"])
+        self.assertFalse(restarted["dispatchable"])
+
+    def test_review_command_while_a_revision_is_active_is_deferred(self):
+        # A /ai review arriving while a branch revision is queued/active is not
+        # a second dispatch: the active worker owns the PR, so the request is
+        # deferred to the next correct-head review after publication.
+        rows = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                assessment(head="f" * 40, claim=650, cid=902),
+                comment("<!-- central-ai-revision comment=7 status=accepted run=11 -->", 960),
+                owner_comment("/ai review", 951)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "in-flight")
+        self.assertFalse(row["dispatchable"])
+
+    def test_owner_review_command_does_not_displace_active_ci_remediation(self):
+        pull = pr(checks=[check(name, "failure") for name in REQUIRED])
+        rows = [remediation(head=HEAD, attempt=1, maximum=3, status="escalated", kind="ci"),
+                owner_comment("/ai review", 950)]
+        row = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertTrue(row["dispatchable"])
+
+    def test_557_replay_after_two_progressing_rounds_dispatches_once(self):
+        # Rounds 1-2 changed the findings; round 3 is still a valid blocking
+        # assessment with CI green and no owner clarification. Exactly one
+        # bounded revision is dispatched and the duplicate sweep is a no-op.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "First criterion"),)),
+                assessment(claim=600, cid=902, verdict="changes_required",
+                           statuses=(("unmet", "Second criterion"),)),
+                assessment(claim=600, cid=903, verdict="changes_required",
+                           statuses=(("unmet", "Third criterion"),),
+                           findings=(finding(),))]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        again = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertFalse(again["dispatchable"])
 
 
 if __name__ == "__main__":

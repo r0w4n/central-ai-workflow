@@ -267,7 +267,8 @@ class Assessments(unittest.TestCase):
                   "issue_url": ISSUE_URL, "html_url": "https://github.com/example/project/pull/42#issuecomment-8",
                   "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}):
-            text = review.final_outcome_reason([claim, record], {"number": 42}, "3", "7")
+            text = review.final_outcome_reason([claim, record], {"number": 42}, "3", "7",
+                                               recovery=True)
         self.assertIn("1 blocking finding", text)
         self.assertIn("HIGH " + FILE + ":12", text)
         self.assertIn("Evidence: https://github.com/example/project/pull/42#issuecomment-8", text)
@@ -278,6 +279,30 @@ class Assessments(unittest.TestCase):
         self.assertIn("bounded automatic recovery", text)
         self.assertNotIn("post /ai review", text)
         self.assertNotIn("unresolved blockers, incomplete/stale evidence", text)
+
+    def test_round_three_no_progress_escalation_does_not_promise_recovery(self):
+        # The chain can turn a round-3 recovery decision into a local
+        # no-progress escalation. The published text must then describe that
+        # terminal outcome, never tell the owner both "escalated" and "no owner
+        # command is required".
+        finding = {"severity": "high", "path": FILE, "line": 12, "evidence": "same evidence",
+                   "impact": "same impact", "correction": "fix it"}
+        obj = {**result(criterion("Advance")), "findings": [finding], "verdict": "changes_required"}
+        body = assessments.record(obj, "7", HEAD, BASE, CTX, POLICY, TREE, FINGERPRINTS)
+        claim = {"id": 7, "body": "<!-- central-ai-advisory-review comment=5 -->\n"
+                                 "### Independent AI review: changes_required\n\n"
+                                 "No further automatic revision: the same blocking findings "
+                                 "or actionable criteria persisted with unchanged evidence.",
+                 "user": {"login": "github-actions[bot]", "type": "Bot"}, "issue_url": ISSUE_URL}
+        record = {"id": 8, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                  "issue_url": ISSUE_URL, "html_url": "https://github.com/example/project/pull/42#issuecomment-8",
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}):
+            text = review.final_outcome_reason([claim, record], {"number": 42}, "3", "7")
+        self.assertIn("No meaningful progress", text)
+        self.assertNotIn("bounded automatic recovery", text)
+        self.assertNotIn("no owner command is required", text)
+        self.assertIn("post /ai review", text)
 
     def test_owner_clarification_is_terminal_and_specific(self):
         row = criterion("Tom 2 sounds like a plausible middle rack tom",

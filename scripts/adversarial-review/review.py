@@ -1100,8 +1100,14 @@ def plain(text, limit=2000):
     return " ".join(str(text).split()).replace("\x60", "'").replace("@", "[at]")[:limit]
 
 
-def final_outcome_reason(comments, p, round_number, claim_id):
-    """Specific, bounded terminal explanation from trusted publication state."""
+def final_outcome_reason(comments, p, round_number, claim_id, recovery=False):
+    """Specific, bounded terminal explanation from trusted publication state.
+
+    ``recovery`` is the effective disposition: only when the chain actually
+    handed the remaining budget to the recovery driver may the text promise
+    automatic recovery. A no-progress round-3 assessment is escalated locally,
+    so it must not simultaneously tell the owner that no command is required.
+    """
     latest = assessments.latest(comments, f"https://api.github.com/{repo()}/issues/{p['number']}")
     if latest and str(latest["claim"]) != str(claim_id):
         # An older round's assessment is not evidence about the final round.
@@ -1152,7 +1158,12 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     if comment and isinstance(comment.get("html_url"), str) and comment["html_url"].startswith("https://github.com/"):
         parts.append("Evidence: " + comment["html_url"] + ".")
     if blocking or unmet:
-        if str(round_number) == "3":
+        if str(round_number) == "3" and no_progress:
+            parts.append("Smallest next step: the bounded rounds made no actionable "
+                         "progress, so the owner must decide whether to decompose the "
+                         "work, amend the issue contract, or authorise another attempt, "
+                         "then post /ai review.")
+        elif str(round_number) == "3" and recovery:
             parts.append("Smallest next step: bounded automatic recovery decides the "
                          "next action from the remaining revision budget; no owner "
                          "command is required while safe recovery remains.")
@@ -1295,7 +1306,7 @@ def final_chain():
                    "The recovery driver owns the remaining revision budget and will "
                    "either dispatch one bounded revision or publish the terminal escalation. "
                    "No owner command is required while safe automatic recovery remains. "
-                   + final_outcome_reason(comments, p, round_number, claim_id))
+                   + final_outcome_reason(comments, p, round_number, claim_id, recovery=True))
     else:
         summary = (("The chain is waiting for hosted verification evidence. " if verify
                     else "The chain stopped without a passing verdict. ")

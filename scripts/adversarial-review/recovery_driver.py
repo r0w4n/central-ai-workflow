@@ -434,11 +434,20 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
                     and not (row.get("correction") or "").strip()]
         covered = set(latest.get("coverage") or []) == \
             set((latest.get("changed_files") or {}).keys())
+        claim_row = next((c for c in rows
+                          if str(c.get("id")) == str((latest or {}).get("claim"))), None)
+        # The chain appends this marker when a repeated assessment made no
+        # actionable progress and it escalated locally. The recovery driver
+        # must not contradict that terminal decision by dispatching another
+        # revision for the same unchanged evidence.
+        no_progress = bool(claim_row and "No further automatic revision:"
+                           in (claim_row.get("body") or ""))
         return {"state": "assessed", "record": record, "assessment": latest,
                 "verdict": latest.get("verdict"), "blocking": blocking,
                 "findings": findings,
                 "owner_clarification": "owner_clarification_required" in statuses,
                 "manual": "manual_required" in statuses,
+                "no_progress": no_progress,
                 # A valid assessment whose only gap is hosted evidence is not a
                 # code verdict against the branch: it must never dispatch a
                 # revision. Repeated sweeps stay a no-op until trusted evidence
@@ -453,10 +462,13 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
                          and not findings and "owner_clarification_required" not in statuses
                          and "manual_required" not in statuses)}
     claims = [c for c in rows if CLAIM.fullmatch(first(c))]
+    superseded_claim = False
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
         reviewed = CLAIM_HEAD.search(body)
         if not reviewed or reviewed[1] != pr["head"]["sha"]:
+            if reviewed and COMPLETED_REVIEW.search(body):
+                superseded_claim = True
             continue
         if COMPLETED_REVIEW.search(body):
             return {"state": ("passed-claim" if PASSED_REVIEW.search(body)
@@ -466,7 +478,8 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
     if info:
         return {"state": "failed", "record": None, "assessment": latest,
                 "failure": info}
-    return {"state": "missing", "record": None, "assessment": latest}
+    return {"state": "missing", "record": None, "assessment": latest,
+            "superseded": superseded_claim}
 
 
 def hold_state(pr, comments, observation):
@@ -806,6 +819,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                            "exact snapshot; reassess it rather than revising blindly.",
                     evidence=[_comment_url(assessment)], blocker_class="unknown")
         if blocking or findings or review.get("verdict") != "pass":
+            if review.get("no_progress"):
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "review-no-progress",
+                    "The bounded chain repeated the same blocking findings or criteria "
+                    "with unchanged evidence and escalated instead of looping.",
+                    "Decompose the remaining work, amend the issue contract, or "
+                    "explicitly authorise another attempt.",
+                    evidence=[_comment_url(assessment)])
             reason = ("revision-clarification" if clarification_after != "none"
                       else "assessment-driven-revision")
             return _base(
@@ -877,6 +899,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      evidence=[info.get("evidence")],
                      blocker_class=info.get("class") or "unknown")
     if state == "missing":
+        if review.get("superseded"):
+            # A completed review pinned to an older head is superseded by the
+            # live snapshot, not an unknown failure: request a fresh exact-head
+            # review without spending a revision or failure attempt.
+            return _base(pr, observation, "review", "review-superseded",
+                         dispatchable=True,
+                         detail="A completed review for an older head was superseded "
+                                "by the current snapshot; request one fresh exact-head review.",
+                         evidence=[_comment_url(assessment)], blocker_class="unknown")
         return _base(pr, observation, "review", "review-missing", dispatchable=True,
                      detail="No independent review exists for this exact head/base.",
                      blocker_class="unknown")
