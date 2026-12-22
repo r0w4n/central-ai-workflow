@@ -120,8 +120,16 @@ def job_blocks(lines, jobs_index):
             current["permissions"] = permissions(lines, i, 4)
         elif indent(line) == 4 and content(line).startswith("uses:"):
             current["uses"] = content(line).partition(":")[2].strip()
-        elif indent(line) == 4 and content(line) in ("with:", "secrets:"):
-            current["section"] = content(line)[:-1]
+        elif indent(line) == 4 and content(line).startswith("with:"):
+            current["section"] = "with"
+            inline = content(line).partition(":")[2].strip()
+            if inline.startswith("{") and inline.endswith("}"):
+                for item in inline[1:-1].split(","):
+                    key = item.partition(":")[0].strip()
+                    if key:
+                        current["inputs"].add(key)
+        elif indent(line) == 4 and content(line) == "secrets:":
+            current["section"] = "secrets"
         elif indent(line) >= 6 and current.get("section") == "with":
             current["inputs"].add(content(line).partition(":")[0])
         elif indent(line) >= 6 and current.get("section") == "secrets":
@@ -184,9 +192,12 @@ def scheduler_dispatch_fields(central_root):
     end = text.index("], None)", start)
     fields, seen = [], set()
     for match in DISPATCH_FIELD.finditer(text[start:end]):
-        if match[1] not in seen:
-            seen.add(match[1])
-            fields.append(match[1])
+        if match[1] in seen:
+            continue
+        seen.add(match[1])
+        tail = text[start + match.end():start + end]
+        value = tail.split('"', 1)[0]
+        fields.append((match[1], value))
     return fields
 
 
@@ -214,20 +225,32 @@ def dispatch_inputs(lines):
         if indent(line) == 6 and ":" in content(line):
             name, _, inline = content(line).partition(":")
             current = name.strip()
-            declared[current] = {"type": "string", "required": False}
+            declared[current] = {"type": "string", "required": False,
+                                 "default": None, "options": []}
             if inline.strip().startswith("{"):
                 for item in inline.strip().strip("{}").split(","):
                     key, _, value = item.partition(":")
-                    if key.strip() == "type":
-                        declared[current]["type"] = value.strip()
-                    elif key.strip() == "required":
-                        declared[current]["required"] = value.strip() == "true"
+                    key, value = key.strip(), value.strip()
+                    if key == "type":
+                        declared[current]["type"] = value
+                    elif key == "required":
+                        declared[current]["required"] = value == "true"
+                    elif key == "default":
+                        declared[current]["default"] = value
         elif indent(line) == 8 and current:
             key, _, value = content(line).partition(":")
             if key.strip() == "type":
                 declared[current]["type"] = value.strip()
             elif key.strip() == "required":
                 declared[current]["required"] = value.strip() == "true"
+            elif key.strip() == "default":
+                declared[current]["default"] = value.strip()
+            elif key.strip() == "options" and value.strip().startswith("["):
+                declared[current]["options"] = [
+                    item.strip() for item in value.strip().strip("[]").split(",")
+                    if item.strip()]
+        elif indent(line) == 10 and current and content(line).startswith("- "):
+            declared[current]["options"].append(content(line)[2:].strip())
     return declared
 
 
@@ -249,29 +272,42 @@ def check_dispatch(central_root, caller):
         return []
     problems = []
     sent = scheduler_dispatch_fields(central_root)
-    for field in sent:
-        if field not in declared:
-            problems.append(f"{caller}::workflow_dispatch: dispatch field {field} "
+    sent_names = [name for name, _ in sent]
+    for name, _ in sent:
+        if name not in declared:
+            problems.append(f"{caller}::workflow_dispatch: dispatch field {name} "
                             "is not declared (GitHub rejects the request with 422)")
     for name, meta in sorted(declared.items()):
-        if meta["required"] and name not in sent:
+        # An omitted input with a default is valid: GitHub applies the default.
+        if meta["required"] and meta["default"] is None and name not in sent_names:
             problems.append(f"{caller}::workflow_dispatch: required input {name} "
                             "is never sent by the scheduler")
-    # A declared field that reaches a Central reusable workflow must also be
-    # forwarded by the job, or the caller silently drops trusted input.
-    if jobs:
-        for job in jobs:
-            match = CENTRAL.fullmatch(job["uses"] or "")
-            if not match:
-                continue
-            target = Path(central_root) / ".github/workflows" / match[1]
-            if not target.exists():
-                continue
-            interface = call_interface(target)
-            for name in sent:
-                if name in declared and name in interface["inputs"] and name not in job["inputs"]:
-                    problems.append(f"{caller}::{job['name']}: dispatch input {name} "
-                                    "is declared but not forwarded")
+    for name, value in sent:
+        meta = declared.get(name)
+        if meta is None or "{" in value:
+            continue  # an expression is resolved at run time, not statically
+        if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
+                            f"is not one of {meta['options']} (422)")
+        if meta["type"] == "boolean" and value not in ("true", "false"):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
+                            f"input {name} (422)")
+    # A sent field must be forwarded by at least one task job; separate
+    # implementation/remediation jobs legitimately forward different fields.
+    task_jobs = [job for job in jobs
+                 if CENTRAL.fullmatch(job["uses"] or "")
+                 and CENTRAL.fullmatch(job["uses"])[1] == "opencode-ai-task.yml"]
+    forwarded = set().union(*(job["inputs"] for job in task_jobs)) if task_jobs else set()
+    for job in task_jobs:
+        target = Path(central_root) / ".github/workflows" / "opencode-ai-task.yml"
+        if not target.exists():
+            continue
+        interface = call_interface(target)
+        for name in sent_names:
+            if (name in declared and name in interface["inputs"]
+                    and name not in forwarded):
+                problems.append(f"{caller}::{job['name']}: dispatch input {name} "
+                                "is declared but not forwarded")
     return problems
 
 
