@@ -176,11 +176,15 @@ def promotion_evidence(rows, names, env):
     Native eligibility check names encode event metadata at run creation,
     unlike mutable PR associations on the checks API. Unknown rows cannot
     authorize reuse.
+
+    All attempts of a job are resolved to one authoritative terminal attempt
+    per (required name, primary run). A later verified success supersedes that
+    job's earlier failure; a distinct unresolved failure in another run still
+    blocks. Sibling jobs keep their own verified lineage.
     """
     markers = marker_records(rows, env)
     snapshot = (env["PR_NUMBER"], env["PR_BASE_SHA"])
-    proven = set()
-    problems = []
+    grouped = {}
     for row in rows:
         name = row.get("name")
         if name not in names:
@@ -188,19 +192,28 @@ def promotion_evidence(rows, names, env):
         key = check_key(row, env)
         if key and key[0] == env["RUN_ID"]:
             continue
-        records = markers.get(key, [])
-        if (not records or any(meta[:2] != snapshot for meta, _ in records)
+        records = markers.get(key, []) if key else []
+        event = records[0][0][2] if records else None
+        if (key is None or not records
+                or any(meta[:2] != snapshot for meta, _ in records)
                 or len({meta[2] for meta, _ in records}) != 1):
-            problems.append(f"{name}: unproven run or snapshot")
-            continue
-        event = records[0][0][2]
-        if event == "ready_for_review":
-            # Pending or successful siblings are not primary evidence.
-            if not pending_or_green(row) or not all(pending_or_green(m) for _, m in records):
-                problems.append(f"{name}: unsuccessful promotion attempt")
-            continue
-        if event == "synchronize" and green(row) and all(green(m) for _, m in records):
+            event = None
+        identity = (name, key[0] if key else "unknown")
+        grouped.setdefault(identity, []).append((row, records, event))
+    proven, problems = set(), []
+    for (name, _), entries in grouped.items():
+        # The newest attempt is authoritative; API order is irrelevant. With
+        # no usable attempt id every tied row must agree, never a lucky pick.
+        newest = max((entry[0].get("id") or 0) for entry in entries)
+        top = [entry for entry in entries if (entry[0].get("id") or 0) == newest]
+        events = {entry[2] for entry in top}
+        if events == {"synchronize"} and all(
+                green(row) and all(green(m) for _, m in records) for row, records, _ in top):
             proven.add(name)
+        elif events == {"ready_for_review"}:
+            if not all(pending_or_green(row) and all(pending_or_green(m) for _, m in records)
+                       for row, records, _ in top):
+                problems.append(f"{name}: unsuccessful promotion attempt")
         else:
             problems.append(f"{name}: not successful primary validation")
     problems.extend(f"{name}: no primary evidence" for name in names if name not in proven)

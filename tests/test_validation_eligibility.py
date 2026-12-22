@@ -48,11 +48,14 @@ def base(**overrides):
     return env
 
 
-def row(name, conclusion="success", status="completed", run="1", head=HEAD):
-    return {"name": name, "status": status, "conclusion": conclusion,
-            "head_sha": head, "app": {"slug": "github-actions"},
-            "check_suite": {"id": int(run)},
-            "details_url": f"https://github.com/r0w4n/example/actions/runs/{run}/job/1"}
+def row(name, conclusion="success", status="completed", run="1", head=HEAD, id=None):
+    entry = {"name": name, "status": status, "conclusion": conclusion,
+             "head_sha": head, "app": {"slug": "github-actions"},
+             "check_suite": {"id": int(run)},
+             "details_url": f"https://github.com/r0w4n/example/actions/runs/{run}/job/1"}
+    if id is not None:
+        entry["id"] = id
+    return entry
 
 
 def marker(run="1", event="synchronize", base_sha=BASE, pr="42", **kwargs):
@@ -194,6 +197,32 @@ class EligibilityDecisionTests(unittest.TestCase):
                 marker(run="778", event="synchronize")):
             self.assertIs(decide_promotion(env, valid_rows() + siblings + [bad])[0],
                           True, bad)
+
+    def test_rerun_attempts_resolve_to_the_authoritative_terminal_attempt(self):
+        env = promotion()
+        base = valid_rows()
+        # Two and three attempts of one job, then a green retry, delivered in
+        # arbitrary API order. Only the terminal success is authoritative.
+        attempts = [dict(row("CodeQL", "failure"), id=2),
+                    dict(row("CodeQL", "failure"), id=3),
+                    dict(row("CodeQL"), id=4),
+                    dict(row("Browser QA", "failure"), id=5),
+                    dict(row("Browser QA"), id=6)]
+        for order in (attempts, list(reversed(attempts))):
+            self.assertIs(decide_promotion(env, base + order)[0], False, order)
+        # A distinct unresolved failure in another primary run still blocks.
+        distinct = dict(row("fast", "failure", run="9"), id=1)
+        self.assertIs(decide_promotion(env, base + attempts + [distinct])[0], True)
+        # A newer failure after a success also blocks.
+        newer = dict(row("Browser QA", "failure"), id=99)
+        self.assertIs(decide_promotion(env, base + attempts + [newer])[0], True)
+
+    def test_promotion_revalidates_the_base_during_the_evidence_read(self):
+        calls = iter([BASE, "c" * 40])
+        run, reason = decide_promotion(promotion(), valid_rows(),
+                                       fetch_base=lambda env: next(calls))
+        self.assertIs(run, True)
+        self.assertIn("base changed", reason)
 
     def test_promotion_reuse_is_author_agnostic(self):
         # Issue #217: any PR author may reuse proven exact-head/base primary
