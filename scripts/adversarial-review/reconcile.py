@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import random
 import re
 import subprocess
 import time
@@ -597,14 +596,25 @@ def reserve_signature(p):
 
 def record_throttle(endpoint, p, signature, now, exc, previous_attempts):
     """Write one durable deferral for this exact identity, idempotently."""
-    attempts = min(previous_attempts + 1, policy.MAX_THROTTLE_ATTEMPTS)
-    retry = policy.retry_at(now, attempts, retry_after=getattr(exc, "retry_after", None),
-                           reset=getattr(exc, "reset", None),
-                           jitter=random.randint(0, 60))
-    body = policy.throttle_body("reserve", p, retry, attempts, signature)
-    marker = body.split("\n", 1)[0]
     comments = [c for page in review.pages(
         f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    existing = policy.throttle_recorded(comments, p, "reserve")
+    if (existing is not None and existing["signature"] == signature
+            and existing["head"] == p["head"]["sha"] and existing["retry"] > now):
+        # A throttle during an existing cooldown adds nothing: same identity,
+        # same durable retry time.
+        return existing["retry"]
+    if existing is not None and existing["signature"] == signature:
+        # Never reset a higher attempt count (and its cooldown) backwards.
+        previous_attempts = max(previous_attempts, existing["attempts"])
+    attempts = min(previous_attempts + 1, policy.MAX_THROTTLE_ATTEMPTS)
+    # Deterministic per-identity jitter spreads PRs without breaking the
+    # idempotency of the marker for identical inputs.
+    jitter = int(hashlib.sha256(signature.encode()).hexdigest()[:4], 16) % 61
+    retry = policy.retry_at(now, attempts, retry_after=getattr(exc, "retry_after", None),
+                           reset=getattr(exc, "reset", None), jitter=jitter)
+    body = policy.throttle_body("reserve", p, retry, attempts, signature)
+    marker = body.split("\n", 1)[0]
     if any(policy.first(c) == marker for c in comments if policy.trusted(c, p)):
         return retry
     row = json.loads(review.gh(f"{endpoint}/issues/{p['number']}/comments", "-X", "POST",

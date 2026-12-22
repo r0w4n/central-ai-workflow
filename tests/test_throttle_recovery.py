@@ -98,6 +98,22 @@ class RetryEvidence(unittest.TestCase):
         self.assertEqual((caught.exception.retry_after, caught.exception.reset),
                          (42, 1800000900))
 
+    def test_gh_reads_headers_from_stderr_and_http_date_retry_after(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
+        error = subprocess.CalledProcessError(
+            1, ["gh"],
+            stderr=(f"HTTP/2.0 403 Forbidden\r\nRetry-After: {when}\r\n\r\n"
+                    "API rate limit exceeded").encode())
+        with patch.object(review.subprocess, "check_output", side_effect=error), \
+                patch.object(review.time, "sleep"), \
+                patch.object(review.random, "uniform", return_value=0):
+            with self.assertRaises(review.RateLimitError) as caught:
+                review.gh("repos/example")
+        self.assertIsNotNone(caught.exception.retry_after)
+        self.assertLessEqual(caught.exception.retry_after, 65)
+
     def test_gh_does_not_inherit_a_stale_global_reset(self):
         review.reset_request_stats()
         review._REQUEST_STATS["reset"] = NOW + 900
@@ -127,6 +143,12 @@ class RetryEvidence(unittest.TestCase):
     def test_backoff_is_bounded(self):
         self.assertEqual(policy.retry_at(NOW, 2), NOW + 120)
         self.assertEqual(policy.retry_at(NOW, 99), NOW + policy.THROTTLE_CAP_SECONDS)
+        self.assertEqual(policy.retry_at(NOW, 99, jitter=60),
+                         NOW + policy.THROTTLE_CAP_SECONDS)
+
+    def test_zero_retry_is_rejected(self):
+        with self.assertRaises(ValueError):
+            policy.throttle_body("reserve", PR, 0, 1, "c" * 64)
 
     def test_jitter_is_bounded_and_deterministic(self):
         self.assertEqual(policy.retry_at(NOW, 1, jitter=7), NOW + 67)

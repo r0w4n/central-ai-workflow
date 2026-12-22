@@ -780,7 +780,7 @@ def retry_at(now, attempts, retry_after=None, reset=None, jitter=0):
         return now + min(int(reset) - now + 5, THROTTLE_CAP_SECONDS)
     delay = min(THROTTLE_BACKOFF_SECONDS * (2 ** max(int(attempts) - 1, 0)),
                 THROTTLE_CAP_SECONDS)
-    return now + delay + max(int(jitter), 0)
+    return now + min(delay + max(int(jitter), 0), THROTTLE_CAP_SECONDS)
 
 
 def throttle_decision(comments, p, now, stage, signature):

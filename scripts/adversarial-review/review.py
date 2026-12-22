@@ -344,8 +344,22 @@ def gh(endpoint, *args):
             if not transient or attempt + 1 == attempts:
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
-                    _, headers, _ = _http_response(getattr(exc, "output", b"") or b"")
+                    headers = {}
+                    for part in (getattr(exc, "output", b""), getattr(exc, "stderr", b"")):
+                        if part:
+                            _, parsed, _ = _http_response(part)
+                            headers.update(parsed)
                     retry_after = headers.get("retry-after")
+                    if retry_after and not str(retry_after).isdigit():
+                        # Retry-After may be an HTTP date; convert to seconds.
+                        from email.utils import parsedate_to_datetime
+                        try:
+                            when = parsedate_to_datetime(retry_after)
+                            if when.tzinfo is None:
+                                when = when.replace(tzinfo=timezone.utc)
+                            retry_after = max(int((when - datetime.now(timezone.utc)).total_seconds()), 0)
+                        except (TypeError, ValueError):
+                            retry_after = None
                     reset = headers.get("x-ratelimit-reset")
                     raise RateLimitError(
                         "GitHub API rate limit exhausted; re-drive after the budget resets",

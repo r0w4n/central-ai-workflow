@@ -748,6 +748,31 @@ class PerPullReservation(unittest.TestCase):
         self.run_reserve(hub, 11)
         self.assertEqual(hub.dispatches, [11])
 
+    def test_throttle_before_identity_is_recoverable_without_a_record(self):
+        hub = self.hub()
+        with patch.dict(os.environ, self.environment(hub, 11)), \
+                patch.object(review, "pr", side_effect=review.RateLimitError("throttled")):
+            with patch.object(reconcile, "datetime") as dates:
+                dates.now.side_effect = lambda _: hub.now
+                reconcile.reserve()  # must not raise
+        self.assertEqual(hub.dispatches, [])
+        self.assertEqual([c for c in hub.comments[11] if "central-ai-throttle" in c["body"]], [])
+
+    def test_record_throttle_is_idempotent_for_identical_inputs(self):
+        hub = self.hub()
+        p = hub.pull(11)
+        exc = review.RateLimitError("throttled", reset=int(hub.now.timestamp()) + 60)
+        with patch.object(review, "api", side_effect=hub.api), \
+                patch.object(review, "pages", side_effect=hub.pages), \
+                patch.object(review, "gh", side_effect=hub.gh):
+            first = reconcile.record_throttle("repos/" + REPO, p, "c" * 64,
+                                              int(hub.now.timestamp()), exc, 0)
+            second = reconcile.record_throttle("repos/" + REPO, p, "c" * 64,
+                                               int(hub.now.timestamp()), exc, 0)
+        records = [c for c in hub.comments[11] if "central-ai-throttle" in c["body"]]
+        self.assertEqual((first, second), (first, first))
+        self.assertEqual(len(records), 1)
+
     def test_two_independent_prs_both_reserve_before_either_review_finishes(self):
         hub = self.hub()
         self.run_reserve(hub, 11)
