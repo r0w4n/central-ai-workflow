@@ -1445,6 +1445,20 @@ class SweepIntegration(unittest.TestCase):
                     self.assertEqual(plan[0]["action"], "sweep")
                     self.assertIsNone(plan[0]["decision"])
 
+    def test_pending_review_without_a_worker_is_sweep_owned_not_owner_action(self):
+        # A review claim in progress whose worker is gone (stale) is still an
+        # outstanding review: the sweep reconciles it. It must not become an
+        # owner decision merely because no worker is currently running.
+        claim = comment("<!-- central-ai-advisory-review comment=60 -->\n"
+                        f"### Independent AI review: in progress\nReviewed commit: `{HEAD}`",
+                        60, minutes_ago=120)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            plan = watchdog.driver_plan(
+                self.observation({**pr(), "comments": [claim]}), NOW, POLICY)
+        self.assertEqual([(row["class"], row["action"]) for row in plan],
+                         [("review", "sweep")])
+        self.assertIsNone(plan[0]["decision"])
+
     def test_liveness_recovery_and_driver_share_one_write_budget(self):
         recovery = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
                      "repository": REPO, "number": 446, "result": "dispatched-verified:1"}]

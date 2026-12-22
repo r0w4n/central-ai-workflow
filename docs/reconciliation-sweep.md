@@ -74,6 +74,17 @@ exposes the same event-scoped arming targets and is the only auto-merge
 discovery used by `reconcile-review.yml`; the schedule, a default-branch push
 and an explicit manual sweep remain the full scans.
 
+A targeted wake still favours its own target, but it is a hint rather than
+proof that every other obligation is handled. On a healthy targeted scan the
+review reconciler also evaluates up to three oldest out-of-scope eligible pull
+requests in durable `updated_at` order and stops after one reservation. A
+cancelled, failed or unreadable final wake therefore cannot strand a green pull
+request until the hourly sweep, while a reserved or held older candidate cannot
+starve the next one. GitHub advances `updated_at` when Central writes a
+reservation or status, so later wakes rediscover the remainder from repository
+state alone; no cursor, timer or parallel dispatcher is added. An unattributable
+event remains a no-op.
+
 Reads use the repository's own `GITHUB_TOKEN`; the shared installation token
 is retained for publication, arming and label paths that must trigger
 downstream workflows. The shared client sends `If-None-Match` for conditional
