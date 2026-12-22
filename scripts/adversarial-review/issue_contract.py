@@ -405,7 +405,7 @@ def current_admission(admission_id, comments, issue, repo, number, now,
     return {"id": admission_id, "sha256": module.digest(payload)}, record
 
 
-def route_requirements(record, repository, repo=None, number=None):
+def route_requirements(record, repository, number=None):
     """Partition frozen criteria and block ordinary work needing protected authority.
 
     The classification is deterministic from the frozen record, so it is
@@ -427,9 +427,8 @@ def route_requirements(record, repository, repo=None, number=None):
     if blocked:
         message = (f"protected-authority: {len(blocked)} criterion(s) need a "
                    "protected proposal or owner decision before ordinary implementation")
-        repo, number = repository, number
         try:
-            record_blocked(repo, number, blocked, message)
+            record_blocked(repository, number, blocked, message)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             print(f"Blocked-claim record unavailable: {type(exc).__name__}")
         raise ValueError(message)
@@ -595,7 +594,7 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
         identity = None
     # Apply the same routing to admitted and direct-label claims: an ordinary
     # worker is never dispatched for a part that needs protected authority.
-    route_requirements(requirement_record, repo, repo, number)
+    route_requirements(requirement_record, repo, number)
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
              "comments": owner_comments(expected_author, frozen_comments),
