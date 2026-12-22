@@ -105,6 +105,23 @@ When a drill deviates from documented behaviour, raise an issue in
 The canary is evidence, not the fix location. Fix Central in Central, then
 re-run the drill on the new pin if needed.
 
+## Drill recipes
+
+Reusable procedures for common questions are in
+[integration-drill-recipes.md](integration-drill-recipes.md). A recipe is not a
+coverage record: it has no result, and each actual drill is recorded on the
+issue or pull request that requested it. The recipe contract is executable:
+`scripts/integration-drills/drills.py` evaluates a recorded observation file
+into an explicit `passed`/`failed`/`skipped`/`blocked` disposition, requires the
+evaluated candidate SHA to match the recorded `candidate_sha`, bounds a
+duplicate invocation by `(scenario, candidate, key)` on the verified SHA
+(in-process by default, or across commands with `--ledger <path>`), and its
+`--self-check` exercises the deterministic fixture matrix:
+
+```sh
+python3 scripts/integration-drills/drills.py --self-check
+```
+
 ## Historical records
 
 [Central Integration #8](https://github.com/r0w4n/central-integration/issues/8)
