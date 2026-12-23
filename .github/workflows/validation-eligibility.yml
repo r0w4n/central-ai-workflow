@@ -27,6 +27,9 @@ jobs:
       contents: read
       # Reading the exact-head check runs proves promotion evidence.
       checks: read
+      # Native job attempt lineage (GET /actions/jobs/{id}) lets a verified
+      # successful rerun supersede an earlier failure (#626). Read-only.
+      actions: read
     outputs:
       run_validation: ${{ steps.decide.outputs.run_validation }}
       reason: ${{ steps.decide.outputs.reason }}
