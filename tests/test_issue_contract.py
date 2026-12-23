@@ -143,6 +143,16 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(len(records), 3)
         self.assertIn("hosted drill X", records[-1]["body"])
 
+    def test_no_checkout_work_blocks_an_ordinary_claim(self):
+        self.live["body"] = "Run the hosted drill and attach the receipt"
+        with patch.object(issue_contract, "api", side_effect=self.api), \
+                patch.object(issue_contract, "pages", side_effect=self.pages):
+            with self.assertRaisesRegex(ValueError, "no independently useful checkout"):
+                issue_contract.claim(REPO, NUMBER, "r0w4n", "status_changed")
+        # The obligation is recorded before the refusal, not silently dropped.
+        self.assertIn("central-ai-authority-partition", self.created["body"])
+        self.assertNotIn("central-ai-issue-claim", self.created["body"])
+
     def test_checkout_only_contract_writes_no_partition(self):
         record = {"requirements": [{"id": "AC-1", "text": "Add the unit test"}]}
         with patch.object(issue_contract, "api", side_effect=self.api), \

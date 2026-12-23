@@ -627,8 +627,14 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
         module.require_effective(requirement_record)
         identity = None
     # Apply the same routing to admitted and direct-label claims: an ordinary
-    # worker is never dispatched for a part that needs protected authority.
-    route_requirements(requirement_record, repo, number)
+    # worker is never dispatched for a part that needs protected authority,
+    # nor when nothing checkout-capable remains to dispatch.
+    partition = route_requirements(requirement_record, repo, number)
+    if not partition.get("checkout"):
+        raise ValueError(
+            "checkout-authority: no independently useful checkout criterion; "
+            "the authority partition is recorded and the hosted, release, device "
+            "or owner obligations need their own route")
     value = {"issue": number, "repository": repo, "title": issue.get("title") or "",
              "body": issue.get("body") or "", "author": issue["user"]["login"],
              "comments": owner_comments(expected_author, frozen_comments),
