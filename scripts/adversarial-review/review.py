@@ -2066,12 +2066,35 @@ def completed_claim(comments, cid, claim_id, sha, base):
 
 
 def same_assessment(durable, obj):
-    """Whether a durable record carries the verdict being published now."""
+    """Whether a durable record carries the verdict being published now.
+
+    Identity alone is not enough: a criteria status, finding severity or
+    verdict difference means the durable record is not this assessment and
+    publication must fail closed rather than finish with a different result.
+    """
+    durable_criteria = sorted((r.get("id"), r.get("status"))
+                              for r in durable.get("criteria") or [])
+    current_criteria = sorted((assessments.requirement_identity(r), r.get("status"))
+                              for r in obj["requirements"])
+    durable_findings = sorted((f.get("id"), f.get("severity"))
+                              for f in durable.get("findings") or [])
+    current_findings = sorted((assessments.finding_id(f), f.get("severity"))
+                              for f in obj["findings"])
     return (durable.get("verdict") == obj.get("verdict")
-            and [r.get("id") for r in durable.get("criteria") or []]
-                == [assessments.requirement_identity(r) for r in obj["requirements"]]
-            and sorted(f.get("id") for f in durable.get("findings") or [])
-                == sorted(assessments.finding_id(f) for f in obj["findings"]))
+            and durable_criteria == current_criteria
+            and durable_findings == current_findings)
+
+
+def durable_history(rows, issue_url, claim_id, sha, base, context):
+    """The already-published assessment for this exact claim, if any.
+
+    Used to finish publication after a lost response or throttle without a
+    second write. Identity includes base and context, so a decoy record for
+    the same claim and head cannot be mistaken for this publication.
+    """
+    return next((r for r in (assessments.parse(c, issue_url) for c in rows)
+                 if r and r["claim"] == claim_id and r["head"] == sha
+                 and r["base"] == base and r["context"] == context), None)
 
 
 def publish():
@@ -2223,10 +2246,8 @@ def publish():
             # before repeating it.
             rows = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
                     for c in page]
-            saved = next((r for r in (assessments.parse(c, issue_url) for c in rows)
-                          if r and r["claim"] == claim_id and r["head"] == sha
-                          and r["base"] == base
-                          and r["context"] == os.environ["REVIEW_CONTEXT_DIGEST"]), None)
+            saved = durable_history(rows, issue_url, claim_id, sha, base,
+                                    os.environ["REVIEW_CONTEXT_DIGEST"])
             if saved is None:
                 raise
             print("Acceptance history POST response was lost; read back the durable record")
