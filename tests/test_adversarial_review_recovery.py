@@ -281,11 +281,23 @@ class Recovery(unittest.TestCase):
                          policy.final_report([failed, escalation, reservation], PR))
         # The recorded scope limit is reported as exhaustion, not as ordinary work.
         many = [comment(
-            f"<!-- central-ai-chain-recovery run={n} attempt=1 head={HEAD} base={BASE} -->",
+            f"<!-- central-ai-chain-recovery run={n} attempt={n} head={HEAD} base={BASE} -->",
             id=600 + n) for n in range(1, policy.MAX_SCOPE_ATTEMPTS + 1)]
         report = policy.final_report([failed] + many, PR)
         self.assertIn("scope attempt limit", report)
+        self.assertIn("terminal-owner-escalation", report)
         self.assertNotIn("ordinary bounded remediation applies", report)
+        # Several first attempts are not exhaustion: budget() sums the newest
+        # attempt per episode/scope, not raw comment count.
+        weak = [comment(
+            f"<!-- central-ai-chain-recovery run={n} attempt=1 head={HEAD} base={BASE} -->",
+            id=700 + n) for n in range(1, policy.MAX_SCOPE_ATTEMPTS + 1)]
+        self.assertNotIn("scope attempt limit", policy.final_report([failed] + weak, PR))
+        # A newer owner-initiated review request supersedes a stale marker.
+        request = comment(f"<!-- central-ai-chain-review run=12 attempt=1 round=1 "
+                          f"head={HEAD} base={BASE} -->", id=800)
+        self.assertNotIn("terminal-owner-escalation",
+                         policy.final_report([failed, escalation, request], PR))
 
     def test_final_report_names_the_typed_failure_not_a_human_gate(self):
         # #557: a recoverable failure must not be reported as "escalated to human".

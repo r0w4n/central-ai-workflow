@@ -1200,13 +1200,18 @@ def final_report(comments, p, base_contains=None):
                    and m[1] == head and (m[2] == base or compatible(m[2], base))]
     newest_escalation = max(escalations, default=0)
     # An escalation is current only until newer recovery activity supersedes it.
+    # Any newer recovery activity supersedes the marker: a reservation, a
+    # recovery start, a fresh review request or an accepted assessment.
     newer_activity = any(
         (c.get("id") or 0) > newest_escalation
         and (RESERVATION.fullmatch(first(c))
-             or "central-ai-chain-recovery-start" in (c.get("body") or ""))
+             or "central-ai-chain-recovery-start" in (c.get("body") or "")
+             or re.fullmatch(r"<!-- central-ai-chain-review run=[1-9][0-9]* "
+                             r"attempt=[1-9][0-9]* round=[1-3] head=[0-9a-f]{40} "
+                             r"base=[0-9a-f]{40} -->", first(c)))
         for c in rows)
     escalated = newest_escalation > 0 and not newer_activity
-    reservations = [c for c in rows
+    reservations = [int(m[2]) for c in rows
                     if (m := RESERVATION.fullmatch(first(c)))
                     and m[3] == head and (m[4] == base or compatible(m[4], base))]
     if escalated:
@@ -1225,11 +1230,16 @@ def final_report(comments, p, base_contains=None):
     if kind == "evidence-pending":
         return (f"[{lifecycle.ACTIVE_REVIEW}] review assessment accepted; hosted verification "
                 "evidence is pending - no owner command is required while authorised verification can run")
-    if len(reservations) >= MAX_SCOPE_ATTEMPTS:
-        return (f"[{lifecycle.RETRY_PENDING}] the scope attempt limit is reached "
-                f"({len(reservations)}/{MAX_SCOPE_ATTEMPTS} recorded reservations); "
-                "bounded recovery is exhausted and an escalation or owner decision follows")
+    # budget() sums the newest attempt per episode/scope; the max attempt is
+    # its conservative stand-in when no work identity is available.
+    if reservations and max(reservations) >= MAX_SCOPE_ATTEMPTS:
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] the scope attempt limit is "
+                f"reached (attempt {max(reservations)}/{MAX_SCOPE_ATTEMPTS}); bounded "
+                "recovery is exhausted and an owner decision follows")
     detail = (reason.get("detail") or "")[:200]
+    if re.search(r"permission|forbidden|not accessible|\b40[13]\b", detail, re.I):
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] permission failure at {stage}: "
+                f"{detail}; an App or repository permission change is required, not code remediation")
     if kind == "deterministic":
         return (f"[{lifecycle.RETRY_PENDING}] deterministic failure at {stage}: {detail}; "
                 "ordinary bounded remediation applies")
