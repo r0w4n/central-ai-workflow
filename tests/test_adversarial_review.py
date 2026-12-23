@@ -1016,6 +1016,30 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("escalated to human", body)
         self.assertIn("bounded recovery path", body)
 
+    def test_worker_failure_preserves_the_typed_reason(self):
+        # publish() must not collapse a worker failure to a generic
+        # "incomplete" that the recovery policy then treats as unknown.
+        env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": "b" * 40,
+               "REVIEW_CLAIM_ID": "456", "REVIEW_JOB_RESULT": "failure",
+               "COMMENT_ID": "123"}
+        claim = self.claim(
+            "<!-- central-ai-advisory-review comment=19 -->\n"
+            f"### Independent AI review: incomplete\nReviewed commit: `{self.sha}`.\n\n"
+            "Review validation failed at review result schema: Invalid review schema.")
+        pull = {**self.p, "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}}}
+        with patch.dict(os.environ, env), \
+             patch.object(review, "pr", return_value=pull), \
+             patch.object(review, "pages", return_value=[[claim]]), \
+             patch.object(review, "review_superseded", return_value=False), \
+             patch.object(review, "completed_claim", return_value=False), \
+             patch.object(review, "finish") as finish:
+            with self.assertRaises(ValueError):
+                review.publish()
+        body = finish.call_args.args[2]
+        self.assertIn("retry-pending", body)
+        self.assertIn("deterministic failure", body)
+        self.assertNotIn("post /ai review", body)
+
     def test_completed_claim_is_not_republished(self):
         # A duplicate delivery or a rerun of the publication job must not post
         # a second assessment or overwrite the verdict of a completed claim.

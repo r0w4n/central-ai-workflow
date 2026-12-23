@@ -2106,9 +2106,11 @@ def publish():
                    "This is a review-workflow timeout, not a code-quality verdict. "
                    "See the workflow log and submit a new /ai review after addressing the timeout.")
             raise ValueError("Review timed out")
+        # Preserve the typed failure instead of collapsing it to "incomplete":
+        # the owner-facing record names the class and the next automatic action.
+        typed = recovery_policy.final_report(comments, p, base_contains)
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               "\n\nThe review job failed before producing a verdict. "
-               "See the workflow log; submit a new /ai review after correcting the failure.")
+               "\n\nThe review job failed before producing a verdict. " + typed)
         raise ValueError("Review execution failed")
     if not snapshot_valid(p, sha, base):
         finish(cid, claim_id, stale)
