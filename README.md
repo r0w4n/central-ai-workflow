@@ -246,7 +246,7 @@ one model label **before** applying `ai-task` to the issue:
 
 | Optional issue label | OpenCode model | Reasoning |
 | --- | --- | --- |
-| *(none)* | `opencode-go/subq-savant-1.4-free` | `high` |
+| *(none)* | `opencode/deepseek-v4.1-flash-free` | `high` |
 | `ai-model:free` | `opencode/deepseek-v4.1-flash-free` | `high` |
 | `ai-model:glm-5.3-flash` | `opencode-go/glm-5.3-flash` | `high` |
 | `ai-model:glm-5.3` | `opencode-go/glm-5.3` | `high` |
@@ -260,8 +260,8 @@ current labels, while the claim's frozen title, body and owner comments remain
 authoritative for the task contract. A label change cannot alter an invocation
 that is already running; the next one resolves the live labels. Historical
 labels in a claim remain audit evidence only. All task complexities
-default to SubQ Savant 1.4 Free on OpenCode Go; use `ai-model:glm-5.3-flash`
-to select the previous default or `ai-model:free` to select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
+default to DeepSeek Free on OpenCode Zen; use `ai-model:glm-5.3-flash`
+to select an alternative or `ai-model:free` to explicitly select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
 or override a model. New agent runs read current issue labels, so changing
 the issue label before a subsequent revision/remediation changes its model.
@@ -285,7 +285,7 @@ closed with an actionable diagnostic.
 
 | Reviewer label | Model |
 | --- | --- |
-| *(none)* | `opencode-go/subq-savant-1.4-free` (central reviewer default) |
+| *(none)* | `opencode/deepseek-v4.1-flash-free` (central reviewer default) |
 | `reviewer:savant` | `opencode-go/subq-savant-1.4-free` |
 | `reviewer:glm` | `opencode-go/glm-5.3` |
 | `reviewer:free` | `opencode/deepseek-v4.1-flash-free` |
@@ -298,7 +298,7 @@ there is no silent model fallback.
 
 Provision the four `ai-model:` labels in each consumer repository using
 **Issues → Labels**. Then optionally choose one label before adding `ai-task`.
-No label is required to use the SubQ Savant 1.4 Free default.
+No label is required to use the DeepSeek Free default.
 
 ## Onboard a repository
 
@@ -587,14 +587,11 @@ blocks, unknown fields, unsupported complexity values and malformed content
 fail closed.
 
 Mappings live in [`config/models.conf`](config/models.conf). All task
-complexities use `opencode-go/subq-savant-1.4-free` unless an approved model label
+complexities use `opencode/deepseek-v4.1-flash-free` unless an approved model label
 selects an alternative. The default must be identical across complexities and
 present in the approved allowlist. Ordinary issues require no additional metadata.
 
-SubQ Savant 1.4 Free is a temporary offer documented in the
-[OpenCode Go catalogue](https://opencode.ai/docs/console/go/). The provider
-retains requests for abuse monitoring; they are not used for model training.
-Verify the offer and provider suitability before use.
+DeepSeek Free is a free OpenCode Zen offering. Verify availability and provider suitability before use.
 The existing API credential is retained; verify access from the pinned CLI
 and GitHub runner before rolling out to consumer repositories. If the free
 model is unavailable or rate limited, the task fails rather than automatically
