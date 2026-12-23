@@ -437,7 +437,8 @@ def route_requirements(record, repository, number=None):
         # release, device or owner obligations stay traceable on the issue.
         try:
             record_partition(repository, number, outstanding)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError) as exc:
             print(f"Authority-partition record unavailable: {type(exc).__name__}")
     return partition
 
@@ -451,13 +452,18 @@ def record_partition(repo, number, outstanding):
               + f" sha256={digest([f'{kind}:{text}' for kind, text in rows])} -->")
     path = issue_path(repo, number)
     comments = comment_pages(path + "/comments?per_page=100")
-    if any(trusted(comment, repo, number)
-           and (comment.get("body") or "").split("\n", 1)[0] == marker
-           for comment in comments):
+    # Compare with the NEWEST trusted partition record: an older identical one
+    # (A -> B -> A) must not hide the current obligation set.
+    prior = [comment for comment in comments
+             if trusted(comment, repo, number)
+             and (comment.get("body") or "").startswith(
+                 "<!-- central-ai-authority-partition ")]
+    newest = max(prior, key=lambda c: c.get("id") or 0, default=None)
+    if newest is not None and (newest.get("body") or "").split("\n", 1)[0] == marker:
         return
     lines = [marker, "### Central AI authority partition", "",
-             "Ordinary checkout work may proceed. These obligations are not",
-             "satisfied by implementation and remain outstanding:", ""]
+             "These obligations are not satisfied by implementation and remain",
+             "outstanding:", ""]
     for kind, text in rows:
         lines.append(f"- {kind}: {text[:200]}")
     api(path + "/comments", "-X", "POST", "-f", "body=" + "\n".join(lines))
