@@ -106,7 +106,7 @@ filenames; the names in `workflow_run.workflows`, `caller_workflow` and
 | --- | --- | --- |
 | `.github/workflows/opencode-ai-task.yml` | `examples/generic-opencode-ai-task.yml` | Issue implementation, revision and remediation execution |
 | `.github/workflows/adversarial-review.yml` | `examples/bounded-review.yml` | Bounded independent review chain (composite; recommended) |
-| `.github/workflows/ai-review-reconciliation.yml` | `examples/reconcile-review.yml` | Missed-event recovery and native statuses |
+| `.github/workflows/ai-review-reconciliation.yml` | `examples/reconcile-and-recover.yml` (or the two-job `examples/reconcile-review.yml` + `examples/delivery-watchdog-recovery.yml` layout) | Missed-event recovery, native statuses and bounded recovery orchestration |
 | `.github/workflows/ai-branch-sync.yml` | `examples/sync-ready-prs.yml` | Base synchronisation and conflict handoff |
 | `.github/workflows/ai-ci-remediation.yml` | `examples/ci-remediation.yml` | CI-failure routing, green-episode closure |
 | `.github/workflows/quality.yml` | your own CI | Required consumer checks |
@@ -116,7 +116,11 @@ composite review caller. Install **one** of them, not both, and keep the same
 display name if you switch. Optional extras: `examples/custom-environment-opencode-ai-task.yml`
 shows a caller with `setup: true` and a local setup action,
 `examples/generic-graphify.yml` installs the standalone Graphify indexing
-workflow, and `examples/ai-policy.yml` adds prompt event-driven publication of
+workflow, `examples/reconcile-and-recover.yml` is the single-caller migration for
+consumers that currently sequence `reconcile-review.yml` and
+`delivery-watchdog-recovery.yml` as two local jobs (same triggers, check
+identities and static scope union; the nested jobs retain their narrower
+permissions and ordering), and `examples/ai-policy.yml` adds prompt event-driven publication of
 the `central-ai/ai-policy` context when the consumer's ruleset requires it (the
 reconciliation caller remains the missed-event sweep). Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
 is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is

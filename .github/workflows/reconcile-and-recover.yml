@@ -1,0 +1,134 @@
+name: Review reconciliation and bounded recovery (reusable)
+# One installed consumer router calls this workflow instead of sequencing
+# reconcile-review.yml and delivery-watchdog-recovery.yml as two local jobs.
+# The ordering and inputs are owned here; the consumer keeps only its native
+# event triggers, required check identities and static permission ceiling.
+#
+# The nested jobs below keep their narrower grants. A caller job must grant
+# the union of the two nested effective permission sets - the same scope union
+# an installed two-job router already granted, with no additional scopes.
+on:
+  workflow_call:
+    inputs:
+      automation_pr_author:
+        description: App identity that authors AI pull requests
+        type: string
+        required: true
+      approved_base:
+        description: Approved base branch for AI pull requests
+        type: string
+        required: true
+      required_checks:
+        description: JSON list of mandatory check names
+        type: string
+        required: true
+      owner:
+        description: Authenticated owner whose obligations recovery may act on
+        type: string
+        required: true
+      review_router:
+        description: Consumer review workflow filename to dispatch
+        type: string
+        default: adversarial-review.yml
+      sync_before_review:
+        description: Defer automated review while a required base refresh is pending
+        type: boolean
+        default: false
+      handover_recovery:
+        description: Retry trusted pending handovers after transient publication failure
+        type: boolean
+        default: false
+      publish_native_statuses:
+        description: Reconcile exact-head review and delivery commit statuses
+        type: boolean
+        default: false
+      completion_policy:
+        description: Release completion policy for closure and merge recovery (merge or deployment)
+        type: string
+        default: ''
+      publish_ai_policy_shadow:
+        description: Publish the advisory AI-policy shadow status on every open PR
+        type: boolean
+        default: false
+      reconcile_reviews:
+        description: Run review and stale-status reconciliation in addition to policy publication
+        type: boolean
+        default: true
+      thresholds:
+        description: JSON overrides for the documented liveness thresholds
+        type: string
+        default: "{}"
+      watchdog_workflow:
+        description: Workflow name whose successful runs are the watchdog heartbeat
+        type: string
+        default: delivery-watchdog.yml
+      reconciler_workflow:
+        description: Workflow name whose successful runs are the reconciler heartbeat
+        type: string
+        default: reconcile-review.yml
+      max_writes:
+        description: Maximum recovery writes per run (1-10)
+        type: number
+        default: 3
+      dispatch_workflow:
+        description: Implementation recovery workflow routes to request for eligible orphaned work
+        type: string
+        default: ''
+      driver_routes:
+        description: Comma-separated mechanism=workflow.yml overrides for the recovery driver
+        type: string
+        default: ''
+    secrets:
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+permissions: {}
+jobs:
+  reconcile:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      checks: read
+      statuses: write
+    uses: ./.github/workflows/reconcile-review.yml
+    with:
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      approved_base: ${{ inputs.approved_base }}
+      required_checks: ${{ inputs.required_checks }}
+      review_router: ${{ inputs.review_router }}
+      sync_before_review: ${{ inputs.sync_before_review }}
+      handover_recovery: ${{ inputs.handover_recovery }}
+      publish_native_statuses: ${{ inputs.publish_native_statuses }}
+      completion_policy: ${{ inputs.completion_policy }}
+      publish_ai_policy_shadow: ${{ inputs.publish_ai_policy_shadow }}
+      reconcile_reviews: ${{ inputs.reconcile_reviews }}
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+  recover:
+    # Installed routers ran recovery after reconciliation even when
+    # reconciliation failed; preserve that ordering and independence. A failed
+    # recovery is retried by the next event or sweep, never silently skipped.
+    needs: reconcile
+    if: always()
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      actions: write
+    uses: ./.github/workflows/delivery-watchdog-recovery.yml
+    with:
+      approved_base: ${{ inputs.approved_base }}
+      owner: ${{ inputs.owner }}
+      automation_pr_author: ${{ inputs.automation_pr_author }}
+      required_checks: ${{ inputs.required_checks }}
+      thresholds: ${{ inputs.thresholds }}
+      watchdog_workflow: ${{ inputs.watchdog_workflow }}
+      reconciler_workflow: ${{ inputs.reconciler_workflow }}
+      max_writes: ${{ inputs.max_writes }}
+      dispatch_workflow: ${{ inputs.dispatch_workflow }}
+      driver_routes: ${{ inputs.driver_routes }}

@@ -170,7 +170,9 @@ branch protection, not in Central.
 2. **Rudiment recovery duplication.** `ai-review-reconciliation.yml` contains a
    `recover` job that calls `delivery-watchdog-recovery.yml` after its
    `reconcile` job. The same recovery obligation can be a Central reconcile
-   outcome, removing one consumer job and its permission block.
+   outcome (`reconcile-and-recover.yml`), removing one consumer job and its
+   permission block; `watchdog_workflow` and `reconciler_workflow` stay
+   explicit where consumers use non-default names.
 3. **Route-name configuration.** `dispatch_workflow`, `driver_routes`,
    `watchdog_workflow` and `reconciler_workflow` are repeated consumer literals.
    Where Central can derive them from the installed caller filenames, do so;
@@ -225,7 +227,7 @@ audit changes neither. No reduction is claimed as delivered.
 | Reduction | Central-side implementation | Equivalence fixture | Held because |
 | --- | --- | --- | --- |
 | Rudiment green-episode handover | `ci-remediation.yml` closes the episode and requests reconciliation itself, removing the consumer's `close_green_episode` and `reconcile_after_remediation` jobs | A fixture caller with only the trigger and `route` job must produce the same episode closure and one reconciliation request | Central reusable workflow change plus consumer `.github/` edit |
-| Rudiment recovery duplication | `reconcile-review.yml` owns the recovery obligation, so `ai-review-reconciliation.yml` drops its `recover` job | Fixture router with one Central call must recover the same PR exactly once | Protected Central wiring plus consumer edit |
+| Rudiment recovery duplication | `review-reconciliation` slice implemented as the Central `reconcile-and-recover.yml` reusable (sequencing `reconcile-review.yml` then `delivery-watchdog-recovery.yml` with nested narrower permissions), plus `examples/reconcile-and-recover.yml` | Fixture callers matching both installed consumer shapes validate statically, and the combined workflow forwards every nested input with identical defaults while recovery still runs after reconciliation with `always()` | Central implementation and regression tests landed; canary validation, consumer caller migration and live delivery evidence remain separate authorised installation work |
 | Route-name configuration | Central derives route filenames from the installed caller filenames where possible | Fixture with non-default filenames must route without new inputs | Needs a Central interface decision; no opt-in switch allowed |
 
 A partial grant cannot cover these: the original criterion stays mapped to the
