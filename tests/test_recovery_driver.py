@@ -2043,5 +2043,26 @@ class Convergence(unittest.TestCase):
                       driver.episode_body(row, ["initial"]))
 
 
+    def test_pending_review_without_a_worker_is_sweep_owned_not_owner_action(self):
+        # A review claim in progress whose worker is gone (stale) is still an
+        # outstanding review: the sweep reconciles it. It must not become an
+        # owner decision merely because no worker is currently running.
+        claim = comment("<!-- central-ai-advisory-review comment=60 -->\n"
+                        f"### Independent AI review: in progress\nReviewed commit: `{HEAD}`",
+                        60, minutes_ago=120)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            observation = {
+                "repository": REPO, "owner": OWNER, "automation_author": AUTHOR,
+                "approved_base": "main", "required_checks": REQUIRED,
+                "policy_context": "central-ai/ai-policy", "now": at(),
+                "pull_requests": [{**pr(), "comments": [claim]}], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+            plan = watchdog.driver_plan(observation, NOW, POLICY)
+        self.assertEqual([(row["class"], row["action"]) for row in plan],
+                         [("review", "sweep")])
+        self.assertIsNone(plan[0]["decision"])
+
+
 if __name__ == "__main__":
     unittest.main()

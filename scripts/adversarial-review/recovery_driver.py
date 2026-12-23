@@ -162,11 +162,25 @@ IMPERATIVE = re.compile(
     r"prevent|restore)\b")
 
 
+NEGATED_REQUEST = re.compile(
+    r"\b(?:don't|do not|no need|no change|keep|leave|without changing|"
+    r"not required|isn't needed)\b")
+DECLARATIVE_REQUEST = re.compile(r"\b(?:should|must|needs? to|ought to)\b")
+
+
 def requests_change(body):
-    """True when an owner answer plainly asks for a concrete code change."""
+    """True when an owner answer plainly asks for a concrete code change.
+
+    Ambiguous intent routes to the bounded revision, never to a review that
+    could approve: only a plainly negated, unmixed request is treated as no
+    change.
+    """
     text = (body or "").strip().lower()
-    return bool(IMPERATIVE.match(text)) or bool(
-        CHANGE_VERB.search(text) and POLITE.search(text))
+    if NEGATED_REQUEST.search(text) and not re.search(r"\b(?:but|however|instead)\b", text):
+        return False
+    return (bool(IMPERATIVE.match(text))
+            or bool(CHANGE_VERB.search(text) and POLITE.search(text))
+            or bool(CHANGE_VERB.search(text) and DECLARATIVE_REQUEST.search(text)))
 
 
 def owner_command(body):
@@ -327,8 +341,19 @@ def no_change_revision(comments, pr, assessment=None):
     revision = latest_revision(comments, pr)
     if not revision or revision[1][2] != "completed":
         return None
-    if assessment and revision[0] <= (assessment.get("id") or 0):
-        return None
+    if assessment:
+        # Status comments are PATCHed in place, so comment id is creation
+        # order, not state order: compare the revision's durable state time
+        # with the assessment's publication time.
+        assessment_row = next((c for c in comments
+                               if c.get("id") == assessment.get("id")), None)
+        assessed_at = (assessment_row or {}).get("created_at") or ""
+        revised_at = revision[2].get("updated_at") or revision[2].get("created_at") or ""
+        if assessed_at and revised_at and revised_at != assessed_at:
+            if revised_at < assessed_at:
+                return None
+        elif revision[0] <= (assessment.get("id") or 0):
+            return None
     body = revision[2].get("body") or ""
     if "without producing code changes" not in body \
             and "No commit was pushed" not in body:
@@ -461,8 +486,11 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
         # actionable progress and it escalated locally. The recovery driver
         # must not contradict that terminal decision by dispatching another
         # revision for the same unchanged evidence.
+        # The marker is appended at the end of the trusted claim body, after
+        # the model-rendered review. Only the tail is authority: a sentence
+        # quoted inside finding evidence must not flip a blocking verdict.
         no_progress = bool(claim_row and "No further automatic revision:"
-                           in (claim_row.get("body") or ""))
+                           in (claim_row.get("body") or "")[-500:])
         return {"state": "assessed", "record": record, "assessment": latest,
                 "verdict": latest.get("verdict"), "blocking": blocking,
                 "findings": findings,
