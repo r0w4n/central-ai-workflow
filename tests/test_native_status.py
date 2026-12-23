@@ -164,26 +164,48 @@ class NativeStatusTests(unittest.TestCase):
                 self.assertIsNone(record)
                 verify.assert_not_called()
 
+    def escalation(self, base=BASE, cid=500):
+        return {"id": cid, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "issue_url": "https://api.github.com/repos/example/repo/issues/42",
+                "created_at": "a", "updated_at": "a",
+                "body": f"<!-- central-ai-chain-recovery-escalated head={HEAD} "
+                        f"base={base} signature={'d' * 64} scope={'e' * 64} "
+                        f"reason=scope -->"}
+
+    def engineering_with(self, comments, base_contains=True, error=None):
+        patches = [patch.object(status.review, "check_pr", return_value={"number": 3}),
+                   patch.object(status.merge, "linked_issue_number", return_value=3),
+                   patch.object(status, "pending_handover", return_value=None),
+                   patch.object(status.assessments, "latest", return_value=None),
+                   patch.object(status.review, "base_contains", return_value=base_contains)]
+        if error is None:
+            patches.append(patch.object(status.recovery_policy, "final_report",
+                                        wraps=status.recovery_policy.final_report))
+        else:
+            patches.append(patch.object(status.recovery_policy, "final_report",
+                                        side_effect=error))
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
+            return status.engineering(PR, comments)
+
     def test_terminal_execution_is_reported_instead_of_pending(self):
-        # Pending is correct while bounded recovery remains; a terminal
-        # disposition must be explicit non-success.
-        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
-             patch.object(status.merge, "linked_issue_number", return_value=3), \
-             patch.object(status, "pending_handover", return_value=None), \
-             patch.object(status.assessments, "latest", return_value=None), \
-             patch.object(status.recovery_policy, "final_report",
-                          return_value="[terminal-owner-escalation] bounded recovery is exhausted") as report:
-            state, description, _ = status.engineering(PR, [])
+        # A real trusted escalation record through the production policy.
+        state, description, _ = self.engineering_with([self.escalation()])
         self.assertEqual(state, "failure")
         self.assertIn("bounded recovery is exhausted", description)
-        report.assert_called_once()
+        # An additive base advance keeps the evidence valid (shared contract).
+        moved = {**PR, "base": {**PR["base"], "sha": "e" * 40}}
         with patch.object(status.review, "check_pr", return_value={"number": 3}), \
              patch.object(status.merge, "linked_issue_number", return_value=3), \
              patch.object(status, "pending_handover", return_value=None), \
              patch.object(status.assessments, "latest", return_value=None), \
-             patch.object(status.recovery_policy, "final_report",
-                          return_value="[retry-pending] transient failure"):
-            self.assertEqual(status.engineering(PR, [])[0], "pending")
+             patch.object(status.review, "base_contains", return_value=True):
+            state, _, _ = status.engineering(moved, [self.escalation()])
+        self.assertEqual(state, "failure")
+        # Without proof of ancestry the evidence is not current: pending.
+        self.assertEqual(self.engineering_with([self.escalation(base="c" * 40)],
+                                               base_contains=False)[0], "pending")
+        # Unreadable evidence fails closed to pending, never success.
+        self.assertEqual(self.engineering_with([], error=OSError("boom"))[0], "pending")
 
     def test_owner_clarification_blocks_engineering(self):
         ambiguous = {**ASSESSMENT, "verdict": "incomplete",
