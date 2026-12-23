@@ -1083,7 +1083,8 @@ def prepare_round():
             require(base_contains(event["inputs"]["expected_base"], base),
                     "Recovery base diverged")
         if terminal_evidence(comments, p, os.environ.get("CENTRAL_SHA"), base_contains,
-                             current_identity=assessments.review_policy_identity()):
+                             current_identity=assessments.review_policy_identity(),
+                             owner=OWNER):
             print("Automatic review suppressed: existing verdict, revision handoff or owner clarification; owner can explicitly restart")
             return
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":

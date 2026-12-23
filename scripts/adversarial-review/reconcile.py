@@ -427,7 +427,7 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             action, attempt = ("active", 0) if active_workers else decide(
                 p, comments, runs, datetime.now(timezone.utc), observed, work,
                 os.environ["CENTRAL_SHA"], review.base_contains,
-                current_identity=policy_identity)
+                current_identity=policy_identity, owner=review.OWNER)
             if action in ("active", "grace"):
                 print(f"PR #{n}: {action}")
                 now = datetime.now(timezone.utc)
