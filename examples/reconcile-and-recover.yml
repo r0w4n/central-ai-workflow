@@ -5,9 +5,13 @@
 # review router, or pin both to the same reviewed full central release SHA and
 # update them together.
 #
-# Keep native consumer triggers, check identities, App author and route
-# filenames explicit. The caller permission block is the static ceiling of the
-# nested jobs and the same scope union the two-job router already granted.
+# Carry your installed consumer values (for example sync_before_review,
+# completion_policy, reconciler_workflow and required_checks) rather than
+# copying this example verbatim. Keep native consumer triggers, App author and
+# route filenames explicit. The caller permission block is the static ceiling
+# of the nested jobs and the same scope union the two-job router already
+# granted. Keep this job unconditional: Central owns the close-run guard on
+# its reconcile job so recovery still runs when reconciliation is skipped.
 name: Reconcile missing AI reviews and recover delivery
 on:
   workflow_run:
@@ -34,13 +38,6 @@ on:
 permissions: {}
 jobs:
   reconcile_and_recover:
-    # Both CI completion and the episode close wake the same controller. The
-    # run title narrows wakeups only; live PR state is authoritative.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      github.event.workflow_run.name != 'OpenCode AI task' ||
-      (github.event.workflow_run.event == 'workflow_dispatch' &&
-       startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #'))
     permissions:
       contents: read
       pull-requests: write
@@ -55,12 +52,9 @@ jobs:
       required_checks: '["CI"]'
       owner: r0w4n
       review_router: adversarial-review.yml
-      sync_before_review: true
       handover_recovery: true
       # Publish only for approved AI PRs; do not make this globally required.
       publish_native_statuses: true
-      # Select merge completion only in a consumer that has wired the policy.
-      completion_policy: merge
       publish_ai_policy_shadow: true
       watchdog_workflow: delivery-watchdog.yml
       reconciler_workflow: ai-review-reconciliation.yml

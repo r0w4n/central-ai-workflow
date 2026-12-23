@@ -86,6 +86,15 @@ on:
 permissions: {}
 jobs:
   reconcile:
+    # Central owns the AI task narrowing guard. Only the green-episode close
+    # run wakes review reconciliation; ordinary task completions skip it while
+    # bounded recovery below still runs (needs + always()). Putting this guard
+    # on the consumer's combined caller job would drop those recovery wakeups.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.name != 'OpenCode AI task' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+       startsWith(github.event.workflow_run.display_title, 'Close AI CI remediation for PR #'))
     permissions:
       contents: read
       pull-requests: write

@@ -116,11 +116,15 @@ composite review caller. Install **one** of them, not both, and keep the same
 display name if you switch. Optional extras: `examples/custom-environment-opencode-ai-task.yml`
 shows a caller with `setup: true` and a local setup action,
 `examples/generic-graphify.yml` installs the standalone Graphify indexing
-workflow, `examples/reconcile-and-recover.yml` is the single-caller migration for
-consumers that currently sequence `reconcile-review.yml` and
-`delivery-watchdog-recovery.yml` as two local jobs (same triggers, check
-identities and static scope union; the nested jobs retain their narrower
-permissions and ordering), and `examples/ai-policy.yml` adds prompt event-driven publication of
+workflow, `examples/reconcile-and-recover.yml` is the single-caller layout for
+reconciliation plus bounded recovery (same required-check names, event wakeups
+including recovery on non-close task completions, and static scope union; the
+nested jobs retain their narrower permissions and ordering, and Central owns
+the close-run guard so recovery is never skipped). `examples/reconcile-review.yml`
+remains the reconciliation-only layout for consumers that sequence
+`examples/delivery-watchdog-recovery.yml` separately. Carry your existing
+consumer values when migrating rather than copying an example verbatim.
+`examples/ai-policy.yml` adds prompt event-driven publication of
 the `central-ai/ai-policy` context when the consumer's ruleset requires it (the
 reconciliation caller remains the missed-event sweep). Delivery-liveness monitoring is opt-in: `examples/delivery-watchdog.yml`
 is the read-only scheduled audit, `examples/delivery-watchdog-observer.yml` is
@@ -134,7 +138,7 @@ also backfills free admission slots from the authorised backlog. See
 base=https://raw.githubusercontent.com/r0w4n/central-ai-workflow/main/examples
 curl -fsSL "$base/generic-opencode-ai-task.yml"   > .github/workflows/opencode-ai-task.yml
 curl -fsSL "$base/bounded-review.yml"             > .github/workflows/adversarial-review.yml
-curl -fsSL "$base/reconcile-review.yml"           > .github/workflows/ai-review-reconciliation.yml
+curl -fsSL "$base/reconcile-and-recover.yml"      > .github/workflows/ai-review-reconciliation.yml
 curl -fsSL "$base/sync-ready-prs.yml"             > .github/workflows/ai-branch-sync.yml
 curl -fsSL "$base/ci-remediation.yml"             > .github/workflows/ai-ci-remediation.yml
 ```
