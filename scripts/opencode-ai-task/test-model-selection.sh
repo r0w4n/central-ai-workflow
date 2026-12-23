@@ -24,21 +24,21 @@ echo 'ordinary issue body' >"$tmp/default.md"
 make_labels "$tmp/empty.json" ai-task
 if run_selection "$tmp/default.md" "$tmp/empty.json" &&
    grep -qx 'complexity=medium' "$tmp/out" &&
-   grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out" &&
+   grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out" &&
    grep -qx 'variant=high' "$tmp/out"; then
-  ok 'ai-task without model label selects SubQ Savant 1.4 Free at high'
+  ok 'ai-task without model label selects DeepSeek Free at high'
 else
-  ko 'ai-task without model label selects SubQ Savant 1.4 Free at high'
+  ko 'ai-task without model label selects DeepSeek Free at high'
 fi
 
 for complexity in simple medium complex; do
   printf '<!-- ai-task-config\ncomplexity: %s\n-->\n' "$complexity" >"$tmp/$complexity.md"
   if run_selection "$tmp/$complexity.md" "$tmp/empty.json" &&
      grep -qx "complexity=$complexity" "$tmp/out" &&
-     grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out"; then
-    ok "unlabelled $complexity task uses SubQ Savant 1.4 Free"
+     grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out"; then
+    ok "unlabelled $complexity task uses DeepSeek Free"
   else
-    ko "unlabelled $complexity task uses SubQ Savant 1.4 Free"
+    ko "unlabelled $complexity task uses DeepSeek Free"
   fi
 done
 
@@ -55,7 +55,7 @@ for entry in 'free opencode/deepseek-v4.1-flash-free' 'glm-5.3-flash opencode-go
 done
 
 make_labels "$tmp/reviewer.json" ai-task reviewer:glm reviewer:ember
-if run_selection "$tmp/default.md" "$tmp/reviewer.json" && grep -qx 'model=opencode-go/subq-savant-1.4-free' "$tmp/out"; then
+if run_selection "$tmp/default.md" "$tmp/reviewer.json" && grep -qx 'model=opencode/deepseek-v4.1-flash-free' "$tmp/out"; then
   ok 'reviewer labels do not affect implementation model selection'
 else
   ko 'reviewer labels do not affect implementation model selection'
@@ -109,14 +109,14 @@ else
   ko 'missing allowlist entry rejects paid label'
 fi
 
-sed 's|complex=opencode-go/subq-savant-1.4-free|complex=opencode/deepseek-v4.1-flash-free|' "$config" >"$tmp/free-default.conf"
+sed 's|complex=opencode/deepseek-v4.1-flash-free|complex=opencode-go/glm-5.3-flash|' "$config" >"$tmp/free-default.conf"
 if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/free-default.conf" && grep -q 'complexity mappings must default' "$tmp/err"; then
   ok 'default cannot silently change for complex tasks'
 else
   ko 'default cannot silently change for complex tasks'
 fi
 
-sed '/^allowed_model=opencode-go\/subq-savant-1\.4-free$/d' "$config" >"$tmp/missing-default.conf"
+sed '/^allowed_model=opencode\/deepseek-v4\.1-flash-free$/d' "$config" >"$tmp/missing-default.conf"
 if ! run_selection "$tmp/default.md" "$tmp/empty.json" "$tmp/missing-default.conf" && grep -q 'not in the approved allowlist' "$tmp/err"; then
   ok 'unapproved configured default fails closed'
 else
