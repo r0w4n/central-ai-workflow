@@ -1,6 +1,7 @@
 """An owner answer to a clarification is not terminal (#558)."""
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,33 @@ class ClarificationAnswer(unittest.TestCase):
                          "owner-clarification")
         answer = comment(21, "It is documented in #529.", "r0w4n", "User")
         self.assertEqual(policy.terminal_evidence(rows + [answer], PR, owner="r0w4n"), "")
+
+
+    def rows(self, verdict="pass"):
+        request = comment(19, f"<!-- central-ai-chain-review run=1 attempt=1 round=1 "
+                              f"head={HEAD} base={BASE} -->")
+        claim = comment(20, "<!-- central-ai-advisory-review comment=19 -->\n"
+                            f"### Independent AI review: {verdict}\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                            "```text\nCoverage: 1 changed file(s) reviewed.\n```\n"
+                            f"<!-- central-ai-owner-clarification head={HEAD} base={BASE} -->")
+        answer = comment(21, "It is documented in #529.", "r0w4n", "User")
+        return [request, claim], answer
+
+    def test_decide_sees_the_owner_answer(self):
+        rows, answer = self.rows()
+        now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(policy.decide(PR, rows, [], now, owner="r0w4n")[0],
+                         "owner-clarification")
+        self.assertNotEqual(policy.decide(PR, rows + [answer], [], now, owner="r0w4n")[0],
+                            "owner-clarification")
+
+    def test_answered_blocking_verdict_keeps_its_path(self):
+        rows, answer = self.rows("changes_required")
+        now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+        # A blocking verdict is not reassessed by an answer: it keeps the
+        # ordinary verdict path instead of dispatching a fresh review.
+        self.assertNotEqual(policy.decide(PR, rows + [answer], [], now, owner="r0w4n")[0],
+                            "dispatch")
 
 
 if __name__ == "__main__":

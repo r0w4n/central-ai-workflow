@@ -937,6 +937,11 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head
            and compatible(m[3], base)}
+    answered_at = max((c.get("id") or 0 for c in rows
+                       if CLAIM.fullmatch(first(c))
+                       and CLARIFICATION.search(c.get("body") or "")
+                       and answered_clarification(comments, c.get("id") or 0, owner)),
+                      default=0)
     for c in rows:
         m = CLAIM.fullmatch(first(c))
         if not m or m[1] not in ids:
@@ -959,10 +964,16 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
                     and len(lines) >= 2 and lines[-2] == "<!-- central-ai-human-acceptance-required -->"
                     and body.startswith(first(c) + "\n### Independent AI review: pass\n")):
                 return "awaiting-human-acceptance"
-            if CLARIFICATION.search(body) and answered_clarification(
-                    comments, c.get("id") or 0, owner):
-                # The owner answered the outstanding question: one bounded
-                # reassessment of this exact head is allowed.
+            if (CLARIFICATION.search(body)
+                    and re.search(r"^### Independent AI review: pass$",
+                                  trusted_prefix(body), re.M)
+                    and answered_clarification(comments, c.get("id") or 0, owner)):
+                # The owner answered the outstanding question on a pass: one
+                # bounded reassessment of this exact head is allowed. A
+                # blocking verdict keeps its ordinary revision path.
+                continue
+            if answered_at > (c.get("id") or 0):
+                # A newer clarification was answered: reassess that head.
                 continue
             return "verdict"
     return ""
@@ -1169,7 +1180,9 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         elif (not m[3] and m[1] == head
               and (m[2] == base or (base_contains and base_contains(m[2], base)))):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p, current_policy, base_contains,
+    # terminal_evidence() filters trusted rows itself; the answered-clarification
+    # check additionally needs the owner's User comments, which trusted() drops.
+    terminal = terminal_evidence(comments, p, current_policy, base_contains,
                                  current_identity, owner)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
