@@ -2064,5 +2064,22 @@ class Convergence(unittest.TestCase):
         self.assertIsNone(plan[0]["decision"])
 
 
+class RequestClassification(unittest.TestCase):
+    """Mixed and inflected owner feedback keeps its genuine request (#558)."""
+
+    def test_mixed_feedback_keeps_the_request(self):
+        self.assertTrue(driver.requests_change(
+            "Please keep the security gate and fix the flaky retry test."))
+        self.assertTrue(driver.requests_change(
+            "Keep the current API and add the missing null check."))
+
+    def test_negated_and_declarative_forms(self):
+        self.assertFalse(driver.requests_change("Please don't change the security gate."))
+        self.assertFalse(driver.requests_change(
+            "Please keep the existing security gate; no change is needed."))
+        self.assertFalse(driver.requests_change("no need to fix"))
+        self.assertTrue(driver.requests_change("The null case should be handled."))
+
+
 if __name__ == "__main__":
     unittest.main()

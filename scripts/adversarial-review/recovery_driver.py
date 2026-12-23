@@ -154,33 +154,40 @@ REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
 CHANGE_VERB = re.compile(
     r"\b(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
     r"rebase|refactor|revert|improve|revise|rework|implement|support|"
-    r"prevent|restore)\b")
+    r"prevent|restore)\w*\b")
 POLITE = re.compile(r"\b(?:please|can you|could you|would you|will you|kindly)\b")
 IMPERATIVE = re.compile(
     r"^(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
     r"rebase|refactor|revert|improve|revise|rework|implement|support|"
-    r"prevent|restore)\b")
+    r"prevent|restore)\w*\b")
 
 
 NEGATED_REQUEST = re.compile(
     r"\b(?:don't|do not|no need|no change|keep|leave|without changing|"
     r"not required|isn't needed)\b")
-DECLARATIVE_REQUEST = re.compile(r"\b(?:should|must|needs? to|ought to)\b")
+DECLARATIVE_REQUEST = re.compile(r"\b(?:should|must|ought to)\b")
 
 
 def requests_change(body):
     """True when an owner answer plainly asks for a concrete code change.
 
-    Ambiguous intent routes to the bounded revision, never to a review that
-    could approve: only a plainly negated, unmixed request is treated as no
-    change.
+    Mixed feedback keeps its genuine request: each clause is judged alone, so
+    "keep X and fix Y" is a change while a plainly negated clause is not.
+    Inflected declarative forms ("should be handled") count; ambiguous intent
+    routes to the bounded revision, never to an approving review.
     """
     text = (body or "").strip().lower()
-    if NEGATED_REQUEST.search(text) and not re.search(r"\b(?:but|however|instead)\b", text):
-        return False
-    return (bool(IMPERATIVE.match(text))
-            or bool(CHANGE_VERB.search(text) and POLITE.search(text))
-            or bool(CHANGE_VERB.search(text) and DECLARATIVE_REQUEST.search(text)))
+    for clause in re.split(r"\b(?:and|but|then|also|;)\b", text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if NEGATED_REQUEST.search(clause) and not DECLARATIVE_REQUEST.search(clause):
+            continue
+        if (IMPERATIVE.match(clause)
+                or CHANGE_VERB.search(clause)
+                or DECLARATIVE_REQUEST.search(clause)):
+            return True
+    return False
 
 
 def owner_command(body):

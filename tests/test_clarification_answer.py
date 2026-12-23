@@ -84,5 +84,23 @@ class ClarificationAnswer(unittest.TestCase):
                             "dispatch")
 
 
+    def test_no_change_revision_converges_after_a_blocking_verdict(self):
+        request = comment(19, f"<!-- central-ai-chain-review run=1 attempt=1 round=1 "
+                              f"head={HEAD} base={BASE} -->")
+        claim = comment(20, "<!-- central-ai-advisory-review comment=19 -->\n"
+                            f"### Independent AI review: changes_required\nReviewed commit: `{HEAD}` (base `{BASE}`).\n\n"
+                            "```text\nCoverage: 1 changed file(s) reviewed.\n```")
+        revision = comment(22, "<!-- central-ai-revision comment=21 status=completed run=5 -->\n"
+                               "### Central AI revision completed\n\nThe agent completed its run "
+                               "without producing code changes. No commit was pushed.", )
+        revision["updated_at"] = "2026-12-20T10:00:00Z"
+        now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(policy.decide(PR, [request, claim], [], now, owner="r0w4n")[0], "verdict")
+        # The diagnostic revision is not a failed attempt: it must not be
+        # re-dispatched forever and must not strand the PR behind the verdict.
+        self.assertNotEqual(policy.decide(PR, [request, claim, revision], [], now,
+                                         owner="r0w4n")[0], "verdict")
+
+
 if __name__ == "__main__":
     unittest.main()
