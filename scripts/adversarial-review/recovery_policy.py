@@ -816,12 +816,35 @@ def throttle_body(stage, p, retry, attempts, signature):
             "round is replayed: an authenticated assessment is reused for publication.")
 
 
-def clarification_terminal(rows, head):
+def answered_clarification(comments, claim_id, owner):
+    """Whether the owner replied after this clarification claim.
+
+    Only an authenticated owner comment counts, and an explicit /ai command is
+    a command, not an answer. The downstream review authorisation still
+    revalidates the exact head, requirements and owner identity.
+    """
+    if not owner:
+        return False
+    for row in comments or []:
+        user = row.get("user") or {}
+        if (user.get("login") != owner or user.get("type") != "User"
+                or type(row.get("id")) is not int or row["id"] <= claim_id):
+            continue
+        body = (row.get("body") or "").strip()
+        if body.startswith("/ai"):
+            continue
+        return True
+    return False
+
+
+def clarification_terminal(rows, head, comments=None, owner=None):
     """An unresolved owner question is terminal for this source.
 
     A later completed review of the same head supersedes it; an older
     clarification for another head is irrelevant. Incomplete retries without a
-    question do not silently clear a still-unanswered clarification.
+    question do not silently clear a still-unanswered clarification. A newer
+    authenticated owner answer makes the question no longer terminal, so one
+    bounded reassessment can run without another owner command.
     """
     claims = [c for c in rows
               if re.fullmatch(r"<!-- central-ai-advisory-review comment=[1-9][0-9]* -->", first(c))]
@@ -831,6 +854,8 @@ def clarification_terminal(rows, head):
         if not reviewed or reviewed[1] != head:
             continue
         if CLARIFICATION.search(body):
+            if answered_clarification(comments, c.get("id") or 0, owner):
+                return False
             return True
         if COMPLETED_REVIEW.search(body) and "\n```text\nCoverage:" in body:
             return False
@@ -838,7 +863,7 @@ def clarification_terminal(rows, head):
 
 
 def terminal_evidence(comments, p, current_policy=None, base_contains=None,
-                      current_identity=None):
+                      current_identity=None, owner=None):
     """Never automatically repeat a chain with a published verdict for this
     snapshot, or any revision handoff (which may already have pushed).
 
@@ -851,7 +876,7 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
     head, base = p["head"]["sha"], p["base"]["sha"]
     # A clarification question is terminal for this source, not for a moving
     # base: republishing the same question after a base advance is noise.
-    if clarification_terminal(rows, head):
+    if clarification_terminal(rows, head, comments, owner):
         return "owner-clarification"
     # Only a matching parsed assessment proves this specific invalidation.
     record = pending_handover(p, rows) if current_policy else None
@@ -912,6 +937,11 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
     ids = {str(c["id"]) for c in rows
            if (m := REQUEST.fullmatch(first(c))) and m[2] == head
            and compatible(m[3], base)}
+    answered_at = max((c.get("id") or 0 for c in rows
+                       if CLAIM.fullmatch(first(c))
+                       and CLARIFICATION.search(c.get("body") or "")
+                       and answered_clarification(comments, c.get("id") or 0, owner)),
+                      default=0)
     for c in rows:
         m = CLAIM.fullmatch(first(c))
         if not m or m[1] not in ids:
@@ -934,6 +964,17 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
                     and len(lines) >= 2 and lines[-2] == "<!-- central-ai-human-acceptance-required -->"
                     and body.startswith(first(c) + "\n### Independent AI review: pass\n")):
                 return "awaiting-human-acceptance"
+            if (CLARIFICATION.search(body)
+                    and re.search(r"^### Independent AI review: pass$",
+                                  trusted_prefix(body), re.M)
+                    and answered_clarification(comments, c.get("id") or 0, owner)):
+                # The owner answered the outstanding question on a pass: one
+                # bounded reassessment of this exact head is allowed. A
+                # blocking verdict keeps its ordinary revision path.
+                continue
+            if answered_at > (c.get("id") or 0):
+                # A newer clarification was answered: reassess that head.
+                continue
             return "verdict"
     return ""
 
@@ -1113,7 +1154,7 @@ def escalation(head, base, work, state, reason, abandoned=False):
 
 
 def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
-           base_contains=None, current_identity=None):
+           base_contains=None, current_identity=None, owner=None):
     if active_for(runs, p):
         return "active", 0
     head, base = p["head"]["sha"], p["base"]["sha"]
@@ -1139,8 +1180,10 @@ def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=
         elif (not m[3] and m[1] == head
               and (m[2] == base or (base_contains and base_contains(m[2], base)))):
             return "escalated", 0
-    terminal = terminal_evidence(rows, p, current_policy, base_contains,
-                                 current_identity)
+    # terminal_evidence() filters trusted rows itself; the answered-clarification
+    # check additionally needs the owner's User comments, which trusted() drops.
+    terminal = terminal_evidence(comments, p, current_policy, base_contains,
+                                 current_identity, owner)
     if terminal:
         # A handoff without a final outcome is ambiguous, never replay it.
         if terminal == "revision-handoff":
