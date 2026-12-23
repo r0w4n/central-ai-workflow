@@ -19,7 +19,7 @@ run() { ISSUE_LABELS_FILE="$tmp/labels.json" REVIEW_MODEL_CONFIG="${1:-$config}"
 
 labels ai-task
 OUT="$(run)"
-grep -qx 'model=opencode-go/subq-savant-1.4-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
+grep -qx 'model=opencode/deepseek-v4.1-flash-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
   && grep -qx 'reviewer_label=none' <<<"$OUT" \
   && ok "no reviewer label selects the central default" \
   || ko "no reviewer label selects the central default [$OUT]"
