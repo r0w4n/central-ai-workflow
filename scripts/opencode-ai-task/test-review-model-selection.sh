@@ -19,7 +19,7 @@ run() { ISSUE_LABELS_FILE="$tmp/labels.json" REVIEW_MODEL_CONFIG="${1:-$config}"
 
 labels ai-task
 OUT="$(run)"
-grep -qx 'model=opencode/deepseek-v4.1-flash-free' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
+grep -qx 'model=opencode-go/beam-contributor' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
   && grep -qx 'reviewer_label=none' <<<"$OUT" \
   && ok "no reviewer label selects the central default" \
   || ko "no reviewer label selects the central default [$OUT]"
@@ -61,11 +61,10 @@ if run >/dev/null 2>"$tmp/err"; then ko "an unapproved reviewer label fails clos
 fi
 
 labels ai-task reviewer:beam
-if run >/dev/null 2>"$tmp/err"; then ko "a reserved model is refused until verified"; else
-  grep -q 'Beam Contributor is reserved but not enabled' "$tmp/err" \
-    && ok "a reserved model is refused until verified" \
-    || ko "a reserved model is refused until verified"
-fi
+OUT="$(run)"
+grep -qx 'model=opencode-go/beam-contributor' <<<"$OUT" && grep -qx 'variant=high' <<<"$OUT" \
+  && ok 'Beam Contributor is selectable explicitly at high effort' \
+  || ko 'Beam Contributor selection failed'
 
 labels ai-task reviewer:ember
 OUT="$(run)"

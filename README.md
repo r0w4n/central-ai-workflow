@@ -246,7 +246,7 @@ one model label **before** applying `ai-task` to the issue:
 
 | Optional issue label | OpenCode model | Reasoning |
 | --- | --- | --- |
-| *(none)* | `opencode/deepseek-v4.1-flash-free` | `high` |
+| *(none)* | `opencode-go/beam-contributor` | `high` |
 | `ai-model:free` | `opencode/deepseek-v4.1-flash-free` | `high` |
 | `ai-model:glm-5.3-flash` | `opencode-go/glm-5.3-flash` | `high` |
 | `ai-model:glm-5.3` | `opencode-go/glm-5.3` | `high` |
@@ -260,7 +260,7 @@ current labels, while the claim's frozen title, body and owner comments remain
 authoritative for the task contract. A label change cannot alter an invocation
 that is already running; the next one resolves the live labels. Historical
 labels in a claim remain audit evidence only. All task complexities
-default to DeepSeek Free on OpenCode Zen; use `ai-model:glm-5.3-flash`
+default to Beam Contributor on OpenCode Go; use `ai-model:glm-5.3-flash`
 to select an alternative or `ai-model:free` to explicitly select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
 or override a model. New agent runs read current issue labels, so changing
@@ -285,20 +285,20 @@ closed with an actionable diagnostic.
 
 | Reviewer label | Model |
 | --- | --- |
-| *(none)* | `opencode/deepseek-v4.1-flash-free` (central reviewer default) |
+| *(none)* | `opencode-go/beam-contributor` (central reviewer default) |
 | `reviewer:savant` | `opencode-go/subq-savant-1.4-free` |
 | `reviewer:glm` | `opencode-go/glm-5.3` |
 | `reviewer:free` | `opencode/deepseek-v4.1-flash-free` |
+| `reviewer:beam` | `opencode-go/beam-contributor` |
 | `reviewer:ember` | `opencode-go/muse-ember-1.1-free` |
 
-`reviewer:beam` and `reviewer:iceman` are reserved and refused because their
-data policies permit training on prompts. The default moves to Muse Ember 1.1
+`reviewer:beam` selects Beam Contributor; `reviewer:iceman` remains reserved because its data policy permits training on prompts. The default moves to Muse Ember 1.1
 High only after a hosted smoke test of the structured review schema is recorded;
 there is no silent model fallback.
 
 Provision the four `ai-model:` labels in each consumer repository using
 **Issues → Labels**. Then optionally choose one label before adding `ai-task`.
-No label is required to use the DeepSeek Free default.
+No label is required to use the Beam Contributor default.
 
 ## Onboard a repository
 
@@ -587,11 +587,11 @@ blocks, unknown fields, unsupported complexity values and malformed content
 fail closed.
 
 Mappings live in [`config/models.conf`](config/models.conf). All task
-complexities use `opencode/deepseek-v4.1-flash-free` unless an approved model label
+complexities use `opencode-go/beam-contributor` unless an approved model label
 selects an alternative. The default must be identical across complexities and
 present in the approved allowlist. Ordinary issues require no additional metadata.
 
-DeepSeek Free is a free OpenCode Zen offering. Verify availability and provider suitability before use.
+Beam Contributor is free on OpenCode Go and permits training on prompts and completions. Enable the workspace privacy setting for training endpoints and verify live high-effort and structured-review compatibility before rollout.
 The existing API credential is retained; verify access from the pinned CLI
 and GitHub runner before rolling out to consumer repositories. If the free
 model is unavailable or rate limited, the task fails rather than automatically
