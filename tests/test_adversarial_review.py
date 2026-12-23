@@ -1060,6 +1060,42 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(write.call_count, 1)
         finish.assert_called_once()
 
+    def test_reuse_requires_the_same_content_not_only_identity(self):
+        durable = {"verdict": self.valid["verdict"],
+                   "criteria": [{"id": review.assessments.requirement_identity(r),
+                                 "status": r["status"]} for r in self.valid["requirements"]],
+                   "findings": [{"id": review.assessments.finding_id(f),
+                                 "severity": f["severity"]} for f in self.valid["findings"]]}
+        self.assertTrue(review.same_assessment(durable, self.valid))
+        durable["criteria"][0]["status"] = (
+            "unmet" if durable["criteria"][0]["status"] != "unmet" else "met")
+        self.assertFalse(review.same_assessment(durable, self.valid))
+        obj = json.loads(json.dumps(self.valid))
+        obj["findings"] = [{"id": "", "severity": "medium", "path": "a.py",
+                            "line": 1, "evidence": "e", "impact": "i",
+                            "correction": "c"}]
+        durable = {"verdict": obj["verdict"],
+                   "criteria": [{"id": review.assessments.requirement_identity(r),
+                                 "status": r["status"]} for r in obj["requirements"]],
+                   "findings": [{"id": review.assessments.finding_id(f),
+                                 "severity": f["severity"]} for f in obj["findings"]]}
+        self.assertTrue(review.same_assessment(durable, obj))
+        durable["findings"][0]["severity"] = "critical"
+        self.assertFalse(review.same_assessment(durable, obj))
+
+    def test_read_back_rejects_a_decoy_record(self):
+        base = "b" * 40
+        history = review.assessments.record(
+            self.valid, "456", self.sha, base, "d" * 64, "c" * 40, "f" * 40,
+            {"a.py": "e" * 40})
+        row = {"id": 900, "user": {"login": "github-actions[bot]", "type": "Bot"},
+               "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+               "created_at": "a", "updated_at": "a", "body": history}
+        url = "https://api.github.com/repos/r0w4n/example/issues/42"
+        self.assertIsNotNone(review.durable_history([row], url, "456", self.sha, base, "d" * 64))
+        self.assertIsNone(review.durable_history([row], url, "456", self.sha, "c" * 40, "d" * 64))
+        self.assertIsNone(review.durable_history([row], url, "456", self.sha, base, "e" * 64))
+
     def test_durable_assessment_is_reused_for_publication(self):
         # A throttle or lost response after the authenticated assessment became
         # durable must finish publication without a second assessment write and
