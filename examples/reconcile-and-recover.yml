@@ -1,0 +1,68 @@
+# Review reconciliation and bounded recovery in one caller. This replaces the
+# installed consumer's ai-review-reconciliation.yml / reconcile-review.yml
+# router that sequenced reconcile-review.yml and delivery-watchdog-recovery.yml
+# as two local jobs. Follow protected central main in both this caller and the
+# review router, or pin both to the same reviewed full central release SHA and
+# update them together.
+#
+# Carry your installed consumer values (for example sync_before_review,
+# completion_policy, reconciler_workflow and required_checks) rather than
+# copying this example verbatim. Keep native consumer triggers, App author and
+# route filenames explicit. The caller permission block is the static ceiling
+# of the nested jobs and the same scope union the two-job router already
+# granted. Keep this job unconditional: Central owns the close-run guard on
+# its reconcile job so recovery still runs when reconciliation is skipped.
+name: Reconcile missing AI reviews and recover delivery
+on:
+  workflow_run:
+    # Consumer-owned mandatory CI workflow display names. At least one must
+    # run on ready_for_review as well as opened/synchronize/reopened, and keep
+    # the AI task caller name and close-run title in sync with its example.
+    workflows: [CI, OpenCode AI task]
+    types: [completed]
+  push:
+    branches: [main]
+  # Hourly missed-event sweep. owner hold/release and ready/draft transitions
+  # converge here; pull_request_target is not usable on public repositories.
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+  # Needed when the green-episode handover calls this workflow directly
+  # (GitHub emits no workflow_run for a bot-dispatched close run).
+  workflow_call:
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+permissions: {}
+jobs:
+  reconcile_and_recover:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: write
+    uses: r0w4n/central-ai-workflow/.github/workflows/reconcile-and-recover.yml@main
+    with:
+      automation_pr_author: central-ai-publisher[bot]
+      approved_base: ${{ github.event.repository.default_branch }}
+      required_checks: '["CI"]'
+      owner: r0w4n
+      review_router: adversarial-review.yml
+      handover_recovery: true
+      # Publish only for approved AI PRs; do not make this globally required.
+      publish_native_statuses: true
+      publish_ai_policy_shadow: true
+      watchdog_workflow: delivery-watchdog.yml
+      reconciler_workflow: ai-review-reconciliation.yml
+      max_writes: 3
+      # Consumer route filenames: Central's default route names do not exist
+      # in every consumer, so keep them explicit where they differ.
+      dispatch_workflow: 'implement=opencode-ai-task.yml,reconcile=adversarial-review.yml'
+      driver_routes: 'remediate=opencode-ai-task.yml,revise=opencode-ai-task.yml'
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

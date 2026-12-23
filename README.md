@@ -712,6 +712,12 @@ pinned OpenCode CLI before releasing a new immutable workflow SHA.
 
 Install `examples/reconcile-review.yml` alongside the review router in
 `examples/bounded-review.yml` (consumer filename `adversarial-review.yml`).
+Consumers that also run the bounded recovery pass can replace the two-job
+reconciliation + recovery sequence with the single
+[`examples/reconcile-and-recover.yml`](examples/reconcile-and-recover.yml)
+caller; it preserves the same wakeups (including recovery on non-close AI task
+completions), inputs, ordering and permission union, with Central owning the
+close-run guard.
 Use protected central `main` for both callers, or pin both to the same reviewed
 full central commit SHA and update them together. Consumer CI workflow
 completions and default-branch pushes discover eligible AI PRs automatically;
