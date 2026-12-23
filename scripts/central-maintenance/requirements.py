@@ -159,11 +159,6 @@ def _mask_literals(text):
     return text
 
 
-def _reference_targets(text):
-    """Map link labels to URLs for reference-style links."""
-    return {match[1].strip().lower(): match[2] for match in REFERENCE_DEF.finditer(text)}
-
-
 def _bind_links(text, repository):
     """Replace markdown/HTML links by their target-aware meaning.
 

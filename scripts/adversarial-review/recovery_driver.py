@@ -155,7 +155,6 @@ CHANGE_VERB = re.compile(
     r"\b(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
     r"rebase|refactor|revert|improve|revise|rework|implement|support|"
     r"prevent|restore)\w*\b")
-POLITE = re.compile(r"\b(?:please|can you|could you|would you|will you|kindly)\b")
 IMPERATIVE = re.compile(
     r"^(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
     r"rebase|refactor|revert|improve|revise|rework|implement|support|"
