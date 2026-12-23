@@ -216,6 +216,8 @@ class UnattendedEvaluator(unittest.TestCase):
         first = result["streak"][0]
         self.assertEqual((first["issue"], first["pr"], first["run"]), (1, 701, 1))
         self.assertEqual(first["sha"], "a" * 40)
+        # Full per-run details are retained for audit, not only the last run.
+        self.assertEqual(result["run_details"][0]["members"][0]["issue"], 1)
 
     def test_cohort_order_is_eligibility_not_merge_order(self):
         rows = [eligible(n, n) for n in range(1, 12)]
