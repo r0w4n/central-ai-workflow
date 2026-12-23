@@ -99,6 +99,58 @@ class ClaimTests(unittest.TestCase):
         self.assertIn("Add the unit test", partition["checkout"])
         self.assertIn("Run the hosted drill and attach the receipt", partition["hosted"])
 
+    def test_hosted_partition_is_recorded_once_and_does_not_block(self):
+        record = {"requirements": [
+            {"id": "AC-1", "text": "Add the unit test"},
+            {"id": "AC-2", "text": "Run the hosted drill and attach the receipt"}]}
+        with patch.object(issue_contract, "api", side_effect=self.api), \
+                patch.object(issue_contract, "pages", side_effect=self.pages):
+            partition = issue_contract.route_requirements(record, REPO, NUMBER)
+            self.assertIn("Run the hosted drill and attach the receipt",
+                          partition["hosted"])
+            self.assertIn("Add the unit test", partition["checkout"])
+            self.assertTrue(self.created["body"].startswith(
+                "<!-- central-ai-authority-partition"))
+            # An unchanged partition writes nothing new.
+            issue_contract.route_requirements(record, REPO, NUMBER)
+        records = [c for c in self.comments
+                   if "central-ai-authority-partition" in (c.get("body") or "")]
+        self.assertEqual(len(records), 1)
+
+    def test_reverted_partition_is_recorded_again(self):
+        first = {"requirements": [{"id": "AC-1", "text": "Run the hosted drill X"}]}
+        second = {"requirements": [{"id": "AC-1", "text": "Run the hosted drill Y"}]}
+        counter = {"id": 100}
+
+        def unique_api(path, *args):
+            # The production API returns a distinct id per comment; the base
+            # fake reuses one, which would make "newest" ambiguous.
+            row = self.api(path, *args)
+            if path.endswith("/comments") and args[:2] == ("-X", "POST"):
+                counter["id"] += 1
+                row = {**row, "id": counter["id"]}
+                self.comments[-1] = row
+            return row
+
+        with patch.object(issue_contract, "api", side_effect=unique_api), \
+                patch.object(issue_contract, "pages", side_effect=self.pages):
+            issue_contract.route_requirements(first, REPO, NUMBER)
+            issue_contract.route_requirements(second, REPO, NUMBER)
+            issue_contract.route_requirements(first, REPO, NUMBER)
+        records = [c for c in self.comments
+                   if "central-ai-authority-partition" in (c.get("body") or "")]
+        # A -> B -> A must not be suppressed by the historical A record.
+        self.assertEqual(len(records), 3)
+        self.assertIn("hosted drill X", records[-1]["body"])
+
+    def test_checkout_only_contract_writes_no_partition(self):
+        record = {"requirements": [{"id": "AC-1", "text": "Add the unit test"}]}
+        with patch.object(issue_contract, "api", side_effect=self.api), \
+                patch.object(issue_contract, "pages", side_effect=self.pages):
+            partition = issue_contract.route_requirements(record, REPO, NUMBER)
+        self.assertEqual(list(partition["hosted"]), [])
+        self.assertIsNone(self.created)
+
     def test_ambiguous_criterion_blocks_only_with_a_specific_reason(self):
         record = {"requirements": [
             {"id": "AC-1", "text": "Update .github/workflows/x.yml, but do not change .github/workflows/x.yml."}]}
