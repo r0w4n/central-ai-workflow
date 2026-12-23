@@ -1183,6 +1183,34 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
+def final_report(comments, p, base_contains=None):
+    """Truthful final status for a non-ready review (#557).
+
+    The finalizer must not call every non-ready outcome a human escalation.
+    The typed reason comes from the immutable claim lines; the text is static
+    and never republishes model prose. It claims no attempt count because the
+    finalizer has no work identity, but it names the next automatic action.
+    """
+    reason = failure(comments, p, base_contains)
+    if reason is None:
+        return ("review execution failed without typed evidence; the existing "
+                "bounded recovery path evaluates the next action")
+    kind = reason.get("class")
+    stage = reason.get("stage") or "review"
+    detail = (reason.get("detail") or "")[:200]
+    if kind == "deterministic":
+        return (f"deterministic failure at {stage}: {detail}; ordinary bounded "
+                "remediation applies")
+    if kind == "transient":
+        return (f"transient failure at {stage}: {detail}; the existing bounded "
+                "recovery path re-drives after backoff")
+    if kind == "stale":
+        return "superseded by a newer snapshot; automatic review re-drives"
+    return (f"review failure ({kind or 'unknown'}) at {stage}: {detail}; the "
+            "existing bounded recovery path evaluates the next action, and no "
+            "owner command is required unless its budget is exhausted")
+
+
 def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
            base_contains=None, current_identity=None, owner=None):
     if active_for(runs, p):

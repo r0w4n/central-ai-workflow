@@ -264,6 +264,22 @@ class Recovery(unittest.TestCase):
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, rows, [], NOW, work=new_scope), ("dispatch", 1))
 
+    def test_final_report_names_the_typed_failure_not_a_human_gate(self):
+        # #557: a recoverable failure must not be reported as "escalated to human".
+        deterministic = claim(
+            "### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
+            "Review validation failed at review result schema: Invalid review schema. "
+            "No code-quality verdict was accepted.")
+        report = policy.final_report([deterministic], PR)
+        self.assertIn("deterministic failure", report)
+        self.assertIn("ordinary bounded remediation", report)
+        self.assertNotIn("escalated to human", report)
+        transient = claim(
+            "### Independent AI review: timed out\nReviewed commit: `" + HEAD + "`.")
+        self.assertIn("transient", policy.final_report([transient], PR))
+        # No typed evidence is still not a human gate.
+        self.assertIn("bounded recovery path", policy.final_report([], PR))
+
     def test_accepted_verdict_closes_the_failed_episode(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
         failed = claim("### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"

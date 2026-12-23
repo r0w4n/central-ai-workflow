@@ -1332,7 +1332,9 @@ def final_chain():
     elif ready:
         status = ("passed; awaiting human acceptance" if manual else "passed; handover pending")
     else:
-        status = "escalated to human"
+        # A non-ready outcome is not automatically a human escalation: name the
+        # typed failure and the next automatic action (#557).
+        status = recovery_policy.final_report(comments, p, base_contains)
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
                f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n"
                if ready and not superseded else "")
