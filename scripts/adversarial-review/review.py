@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recovery_policy
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
                              checkpoint_recovered, remediation_active, trusted,
                              revision_rejection, HANDOVER_PENDING)
@@ -1174,7 +1175,8 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     no_progress = bool(claim and "No further automatic revision:" in (claim.get("body") or ""))
     if latest is None:
         return ("No accepted independent assessment was published for the final round. "
-                "Inspect the review run and post /ai review after correcting the failure.")
+                "The bounded recovery path evaluates the next action; post /ai review "
+                "only if it is exhausted or you want to restart explicitly.")
     blocking = [f for f in latest["findings"] if f["severity"] in ("critical", "high")]
     unmet = [r for r in latest["criteria"]
              if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())]
@@ -1332,7 +1334,9 @@ def final_chain():
     elif ready:
         status = ("passed; awaiting human acceptance" if manual else "passed; handover pending")
     else:
-        status = "escalated to human"
+        # A non-ready outcome is not automatically a human escalation: name the
+        # typed failure and the next automatic action (#557).
+        status = recovery_policy.final_report(comments, p, base_contains)
     pending = (f"<!-- central-ai-handover-pending head={sha} base={base} request={request_id} "
                f"claim={claim_id} round={round_number} digest={digest} merge={int(candidate)} -->\n"
                if ready and not superseded else "")

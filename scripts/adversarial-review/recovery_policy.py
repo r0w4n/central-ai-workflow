@@ -1183,6 +1183,76 @@ def escalation(head, base, work, state, reason, abandoned=False):
     return "\n".join(lines)
 
 
+def final_report(comments, p, base_contains=None):
+    """Truthful final status for a non-ready review (#557).
+
+    The finalizer must not call every non-ready outcome a human escalation,
+    and it must not contradict the durable escalation record. The text is
+    static: model-authored assessment evidence is never republished. It claims
+    no attempt count because the finalizer has no work identity.
+    """
+    import disposition as lifecycle
+    rows = [c for c in comments if trusted(c, p)]
+    head, base = p["head"]["sha"], p["base"]["sha"]
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
+    escalations = [c.get("id") or 0 for c in rows
+                   if (m := ESCALATION.fullmatch(first(c)))
+                   and m[1] == head and (m[2] == base or compatible(m[2], base))]
+    newest_escalation = max(escalations, default=0)
+    # An escalation is current only until newer recovery activity supersedes it.
+    # Any newer recovery activity supersedes the marker: a reservation, a
+    # recovery start, a fresh review request or an accepted assessment.
+    newer_activity = any(
+        (c.get("id") or 0) > newest_escalation
+        and (RESERVATION.fullmatch(first(c))
+             or "central-ai-chain-recovery-start" in (c.get("body") or "")
+             or re.fullmatch(r"<!-- central-ai-chain-review run=[1-9][0-9]* "
+                             r"attempt=[1-9][0-9]* round=[1-3] head=[0-9a-f]{40} "
+                             r"base=[0-9a-f]{40} -->", first(c)))
+        for c in rows)
+    escalated = newest_escalation > 0 and not newer_activity
+    reservations = [int(m[2]) for c in rows
+                    if (m := RESERVATION.fullmatch(first(c)))
+                    and m[3] == head and (m[4] == base or compatible(m[4], base))]
+    if escalated:
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] bounded recovery is exhausted "
+                "and an escalation is recorded; inspect its named reason and evidence")
+    reason = failure(comments, p, base_contains)
+    if reason is None:
+        terminal = terminal_evidence(comments, p, base_contains=base_contains)
+        if terminal == "verdict":
+            return (f"[{lifecycle.ACTIVE_REVIEW}] an independent assessment is published; "
+                    "a bounded revision or owner decision is the next action, not an execution failure")
+        return (f"[{lifecycle.ACTIVE_REVIEW}] no typed failure evidence; the bounded "
+                "recovery path evaluates the next action")
+    kind = reason.get("class")
+    stage = reason.get("stage") or "review"
+    if kind == "evidence-pending":
+        return (f"[{lifecycle.ACTIVE_REVIEW}] review assessment accepted; hosted verification "
+                "evidence is pending - no owner command is required while authorised verification can run")
+    # budget() sums the newest attempt per episode/scope; the max attempt is
+    # its conservative stand-in when no work identity is available.
+    if reservations and max(reservations) >= MAX_SCOPE_ATTEMPTS:
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] the scope attempt limit is "
+                f"reached (attempt {max(reservations)}/{MAX_SCOPE_ATTEMPTS}); bounded "
+                "recovery is exhausted and an owner decision follows")
+    detail = (reason.get("detail") or "")[:200]
+    if re.search(r"permission|forbidden|not accessible|\b40[13]\b", detail, re.I):
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] permission failure at {stage}: "
+                f"{detail}; an App or repository permission change is required, not code remediation")
+    if kind == "deterministic":
+        return (f"[{lifecycle.RETRY_PENDING}] deterministic failure at {stage}: {detail}; "
+                "ordinary bounded remediation applies")
+    if kind == "transient":
+        return (f"[{lifecycle.RETRY_PENDING}] transient failure at {stage}: {detail}; "
+                "the existing bounded recovery path re-drives after backoff")
+    if kind == "stale":
+        return f"[{lifecycle.SUPERSEDED}] superseded by a newer snapshot; automatic review re-drives"
+    return (f"[{lifecycle.RETRY_PENDING}] review failure ({kind or 'unknown'}) at {stage}: "
+            f"{detail}; the existing bounded recovery path evaluates the next action, and no "
+            "owner command is required unless its budget is exhausted")
+
+
 def decide(p, comments, runs, now, handoff_runs=None, work=None, current_policy=None,
            base_contains=None, current_identity=None, owner=None):
     if active_for(runs, p):
