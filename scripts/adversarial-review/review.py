@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recovery_policy
 from recovery_policy import (verify_origin, terminal_evidence, reservation_consumed,
                              checkpoint_recovered, remediation_active, trusted,
                              revision_rejection, HANDOVER_PENDING)

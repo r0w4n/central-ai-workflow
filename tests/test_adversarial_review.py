@@ -992,6 +992,30 @@ class ReviewTests(unittest.TestCase):
                 "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
                 "created_at": "a", "updated_at": "a", "body": body}
 
+    def test_final_chain_reports_a_recoverable_failure_without_crashing(self):
+        # The non-ready branch must run end to end: it previously called an
+        # unbound module name and posted no status at all.
+        env = {**self.env, "FINAL_HEAD": self.sha, "FINAL_BASE": "b" * 40,
+               "FINAL_REQUEST_ID": "600", "FINAL_CLAIM_ID": "601",
+               "FINAL_CONTEXT_DIGEST": "d" * 64, "FINAL_ROUND": "1",
+               "FINAL_DECISION": "", "FINAL_RESULT": "failure",
+               "GITHUB_RUN_ID": "77"}
+        with patch.dict(os.environ, env), \
+             patch.object(review, "pr", return_value={**self.p, "changed_files": 1}), \
+             patch.object(review, "check_pr", return_value=self.issue), \
+             patch.object(review, "manual_acceptance_criteria", return_value=False), \
+             patch.object(review, "assert_chain_origin"), \
+             patch.object(review, "snapshot_valid", return_value=True), \
+             patch.object(review, "review_superseded", return_value=False), \
+             patch.object(review, "review_claim_stale", return_value=False), \
+             patch.object(review, "base_contains", return_value=True), \
+             patch.object(review, "pages", return_value=[[]]), \
+             patch.object(review, "gh") as gh:
+            review.final_chain()
+        body = next(x for x in gh.call_args.args if x.startswith("body="))
+        self.assertNotIn("escalated to human", body)
+        self.assertIn("bounded recovery path", body)
+
     def test_completed_claim_is_not_republished(self):
         # A duplicate delivery or a rerun of the publication job must not post
         # a second assessment or overwrite the verdict of a completed claim.

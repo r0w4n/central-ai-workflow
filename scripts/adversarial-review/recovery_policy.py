@@ -1186,28 +1186,45 @@ def escalation(head, base, work, state, reason, abandoned=False):
 def final_report(comments, p, base_contains=None):
     """Truthful final status for a non-ready review (#557).
 
-    The finalizer must not call every non-ready outcome a human escalation.
-    The typed reason comes from the immutable claim lines; the text is static
-    and never republishes model prose. It claims no attempt count because the
-    finalizer has no work identity, but it names the next automatic action.
+    The finalizer must not call every non-ready outcome a human escalation,
+    and it must not contradict the durable escalation record. The text is
+    static: model-authored assessment evidence is never republished. It claims
+    no attempt count because the finalizer has no work identity.
     """
+    import disposition as lifecycle
+    rows = [c for c in comments if trusted(c, p)]
+    head, base = p["head"]["sha"], p["base"]["sha"]
+    compatible = base_contains or (lambda reviewed, current: reviewed == current)
+    escalated = any(
+        m and m[1] == head and (m[2] == base or compatible(m[2], base))
+        for c in rows if (m := ESCALATION.fullmatch(first(c))))
+    if escalated:
+        return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] bounded recovery is exhausted "
+                "and an escalation is recorded; inspect its named reason and evidence")
     reason = failure(comments, p, base_contains)
     if reason is None:
-        return ("review execution failed without typed evidence; the existing "
-                "bounded recovery path evaluates the next action")
+        terminal = terminal_evidence(comments, p, base_contains=base_contains)
+        if terminal == "verdict":
+            return (f"[{lifecycle.ACTIVE_REVIEW}] an independent assessment is published; "
+                    "a bounded revision or owner decision is the next action, not an execution failure")
+        return (f"[{lifecycle.ACTIVE_REVIEW}] no typed failure evidence; the bounded "
+                "recovery path evaluates the next action")
     kind = reason.get("class")
     stage = reason.get("stage") or "review"
+    if kind == "evidence-pending":
+        return (f"[{lifecycle.ACTIVE_REVIEW}] review assessment accepted; hosted verification "
+                "evidence is pending - no owner command is required while authorised verification can run")
     detail = (reason.get("detail") or "")[:200]
     if kind == "deterministic":
-        return (f"deterministic failure at {stage}: {detail}; ordinary bounded "
-                "remediation applies")
+        return (f"[{lifecycle.RETRY_PENDING}] deterministic failure at {stage}: {detail}; "
+                "ordinary bounded remediation applies")
     if kind == "transient":
-        return (f"transient failure at {stage}: {detail}; the existing bounded "
-                "recovery path re-drives after backoff")
+        return (f"[{lifecycle.RETRY_PENDING}] transient failure at {stage}: {detail}; "
+                "the existing bounded recovery path re-drives after backoff")
     if kind == "stale":
-        return "superseded by a newer snapshot; automatic review re-drives"
-    return (f"review failure ({kind or 'unknown'}) at {stage}: {detail}; the "
-            "existing bounded recovery path evaluates the next action, and no "
+        return f"[{lifecycle.SUPERSEDED}] superseded by a newer snapshot; automatic review re-drives"
+    return (f"[{lifecycle.RETRY_PENDING}] review failure ({kind or 'unknown'}) at {stage}: "
+            f"{detail}; the existing bounded recovery path evaluates the next action, and no "
             "owner command is required unless its budget is exhausted")
 
 
