@@ -357,6 +357,32 @@ jobs:
             with self.assertRaisesRegex(ValueError, "dispatch call not found"):
                 compat.scheduler_dispatch_fields(root)
 
+    def test_multi_target_router_declaring_task_fields_is_validated(self):
+        # Route filenames are consumer-specific: a caller that accepts the
+        # scheduler fields is a dispatch target even if it reaches other
+        # Central workflows too.
+        caller = """name: router
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+  sync:
+    permissions: {contents: read, pull-requests: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/sync-ready-prs.yml@main
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "router.yml"
+            path.write_text(caller)
+            problems = compat.check_dispatch(ROOT, path)
+        self.assertTrue(any("admission_comment_id is not declared" in problem
+                            for problem in problems), problems)
+
     def test_router_with_several_targets_is_not_dispatch_validated(self):
         # A remediation router also calls the task workflow, but it is not the
         # scheduler's dispatch target, so its own input contract is unrelated.

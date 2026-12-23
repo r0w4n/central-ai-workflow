@@ -310,15 +310,15 @@ def check_dispatch(central_root, caller):
     jobs_index = next((i for i, line in enumerate(lines)
                        if indent(line) == 0 and content(line) == "jobs:"), None)
     jobs = job_blocks(lines, jobs_index) if jobs_index is not None else []
-    # Only a dedicated task caller is a scheduler dispatch target: it calls
-    # exactly the task reusable and nothing else. A remediation router that
-    # also calls it has its own, unrelated input contract.
-    targets = {CENTRAL.fullmatch(job["uses"])[1] for job in jobs
-               if CENTRAL.fullmatch(job["uses"] or "")}
-    if targets != {"opencode-ai-task.yml"}:
-        return []
     problems = []
     sent = scheduler_dispatch_fields(central_root)
+    # A dispatch target is identified by what it declares, not by its route
+    # filename: any caller that accepts the scheduler's request fields is a
+    # target, even when it also reaches other Central workflows. A caller that
+    # declares none of them has an unrelated input contract.
+    if not any(name in declared for name in
+               ("task_mode", "issue_number", "admission_comment_id")):
+        return []
     sent_names = [name for name, _ in sent]
     for name, _ in sent:
         if name not in declared:
