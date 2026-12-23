@@ -837,6 +837,31 @@ def answered_clarification(comments, claim_id, owner):
     return False
 
 
+def no_change_after(rows, claim):
+    """A completed no-change revision published after this claim.
+
+    Status comments are PATCHed in place, so the durable state time is used
+    when available and the comment id only as a fallback.
+    """
+    claim_time = claim.get("created_at") or ""
+    claim_id = claim.get("id") or 0
+    for c in rows:
+        m = REVISION_STATUS.fullmatch(first(c))
+        if not m or m[2] != "completed":
+            continue
+        body = c.get("body") or ""
+        if ("without producing code changes" not in body
+                and "No commit was pushed" not in body):
+            continue
+        stamp = c.get("updated_at") or c.get("created_at") or ""
+        if claim_time and stamp:
+            if stamp > claim_time:
+                return True
+        elif (c.get("id") or 0) > claim_id:
+            return True
+    return False
+
+
 def clarification_terminal(rows, head, comments=None, owner=None):
     """An unresolved owner question is terminal for this source.
 
@@ -974,6 +999,11 @@ def terminal_evidence(comments, p, current_policy=None, base_contains=None,
                 continue
             if answered_at > (c.get("id") or 0):
                 # A newer clarification was answered: reassess that head.
+                continue
+            if no_change_after(rows, c):
+                # A completed diagnostic revision pushed no commit: one fresh
+                # exact-head review of the unchanged snapshot converges instead
+                # of stranding the PR behind its blocking verdict.
                 continue
             return "verdict"
     return ""

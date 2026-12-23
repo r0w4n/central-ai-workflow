@@ -385,6 +385,119 @@ class Classification(unittest.TestCase):
         self.assertFalse(row["dispatchable"])
         self.assertIn("Choose whether offline mode is in scope", row["owner_decision"])
 
+    def test_554_owner_answer_requests_reassessment_not_a_coding_revision(self):
+        # The accepted assessment has no blocking findings or criteria, only an
+        # outstanding owner clarification. The owner's answer is new requirement
+        # context: request one fresh independent review on the same head instead
+        # of an automatic revision that churns the head.
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required",
+                                      "Is the existing security decision acceptable?"),))]
+        question = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(question["class"], "escalated")
+        answer = owner_comment(
+            "Yes. Keep the existing security and merge gates; they still satisfy #529.",
+            950)
+        row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+        self.assertTrue(row["dispatchable"])
+        # The same material inputs stay a no-op instead of dispatching twice.
+        again = driver.classify(pr(), rows + [answer], observation(), NOW,
+                                policy_revision=POLICY, recorded={row["episode"]["key"]})
+        self.assertTrue(again["episode_recorded"])
+        self.assertFalse(again["dispatchable"])
+
+    def test_554_clarification_with_objective_blockers_still_revises(self):
+        # Mixed feedback keeps the genuine requested change: a blocking finding
+        # or unmet criterion invokes the bounded revision, never a review-only
+        # disposition.
+        for extra in ({"statuses": (("owner_clarification_required", "Scope?"),
+                                    ("unmet", "Fix the regression"))},
+                      {"statuses": (("owner_clarification_required", "Scope?"),),
+                       "findings": (finding(),)}):
+            with self.subTest(extra=extra):
+                rows = [review_claim(600),
+                        assessment(claim=600, cid=901,
+                                   verdict="changes_required", **extra)]
+                answer = owner_comment("Keep the old scope but address the failure.", 950)
+                row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                                      policy_revision=POLICY)
+                self.assertEqual(row["class"], "revision")
+                self.assertTrue(row["dispatchable"])
+                self.assertEqual(row["reason"], "revision-clarification")
+
+    def test_554_explicit_commands_choose_the_matching_mechanism(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        review = driver.classify(pr(), rows + [owner_comment("/ai review", 950)],
+                                 observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(review["class"], "review")
+        self.assertEqual(review["reason"], "review-clarification-reassessment")
+        revise = driver.classify(pr(), rows + [owner_comment("/ai revise apply #529", 950)],
+                                 observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(revise["class"], "revision")
+        # An unknown or malformed command never silently clears the question.
+        unknown = driver.classify(pr(), rows + [owner_comment("/ai assist", 950)],
+                                  observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(unknown["class"], "escalated")
+        self.assertFalse(unknown["dispatchable"])
+        # A genuine owner hold still wins over either command.
+        held = driver.classify(pr(labels=("ai-no-merge",)),
+                               rows + [owner_comment("/ai review", 950)],
+                               observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(held["class"], "held")
+        self.assertFalse(held["dispatchable"])
+
+    def test_554_malformed_commands_fail_closed_and_prose_changes_revise(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        # A bare, padded, unknown or case/format variant of a command never
+        # clears the outstanding clarification and never spends a revision.
+        for body in ("/ai revise", "/ai revise   ", "/AI review",
+                     "/ai review/please", "/ai"):
+            with self.subTest(body=body):
+                row = driver.classify(pr(), rows + [owner_comment(body, 950)],
+                                      observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(row["class"], "escalated")
+                self.assertFalse(row["dispatchable"])
+        # A plain-language request for a concrete change invokes the bounded
+        # revision instead of a review-only reassessment.
+        for body in ("Please fix the flaky retry test.",
+                     "Fix the flaky retry test.",
+                     "Could you also handle the null case?"):
+            with self.subTest(body=body):
+                row = driver.classify(pr(), rows + [owner_comment(body, 950)],
+                                      observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(row["class"], "revision")
+                self.assertTrue(row["dispatchable"])
+                self.assertEqual(row["reason"], "revision-clarification")
+        # A question without a change request stays a reassessment.
+        row = driver.classify(
+            pr(), rows + [owner_comment("Could you explain why this retriggers?", 950)],
+            observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+
+    def test_owner_hold_wins_before_during_and_after_feedback(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),))]
+        worker = comment("<!-- central-ai-revision comment=7 status=accepted run=11 -->", 960)
+        for extra in ([], [owner_comment("/ai review", 950)],
+                      [owner_comment("Please fix the regression.", 950)],
+                      [owner_comment("/ai revise fix it", 950)],
+                      [worker, owner_comment("/ai review", 951)]):
+            with self.subTest(inputs=len(extra)):
+                held = driver.classify(pr(labels=("ai-no-merge",)), rows + extra,
+                                       observation(), NOW, policy_revision=POLICY)
+                self.assertEqual(held["class"], "held")
+                self.assertFalse(held["dispatchable"])
+
     def test_ambiguous_state_escalates_and_never_dispatches(self):
         pull = pr(checks_unavailable=True)
         row = driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
@@ -1445,20 +1558,6 @@ class SweepIntegration(unittest.TestCase):
                     self.assertEqual(plan[0]["action"], "sweep")
                     self.assertIsNone(plan[0]["decision"])
 
-    def test_pending_review_without_a_worker_is_sweep_owned_not_owner_action(self):
-        # A review claim in progress whose worker is gone (stale) is still an
-        # outstanding review: the sweep reconciles it. It must not become an
-        # owner decision merely because no worker is currently running.
-        claim = comment("<!-- central-ai-advisory-review comment=60 -->\n"
-                        f"### Independent AI review: in progress\nReviewed commit: `{HEAD}`",
-                        60, minutes_ago=120)
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-            plan = watchdog.driver_plan(
-                self.observation({**pr(), "comments": [claim]}), NOW, POLICY)
-        self.assertEqual([(row["class"], row["action"]) for row in plan],
-                         [("review", "sweep")])
-        self.assertIsNone(plan[0]["decision"])
-
     def test_liveness_recovery_and_driver_share_one_write_budget(self):
         recovery = [{"obligation": f"pr:{REPO}:446", "action": "dispatch",
                      "repository": REPO, "number": 446, "result": "dispatched-verified:1"}]
@@ -1658,6 +1757,328 @@ class DeploymentReevaluation(unittest.TestCase):
         terminal = driver.terminal_decision(handover, rows + [passing, accepted], pull)
         self.assertEqual(terminal["outcome"], "handover")
         self.assertEqual(terminal["on_clean"], "bounded-completion")
+
+
+class Convergence(unittest.TestCase):
+    """Round exhaustion, stale pins and replayed events converge on one episode."""
+
+    def test_557_round_three_blocking_assessment_is_one_bounded_revision(self):
+        # A valid changes_required assessment after the bounded chain's last
+        # round is still dispatchable revision work: the recovery episode budget,
+        # not the chain round cap, owns the terminal decision.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),),
+                           findings=(finding(),))]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        self.assertEqual(row["reason"], "assessment-driven-revision")
+        # A duplicate sweep for the same material inputs is a no-op.
+        again = driver.classify(pr(), rows, observation(), NOW,
+                                policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertTrue(again["episode_recorded"])
+        self.assertFalse(again["dispatchable"])
+
+    def test_pinned_review_on_an_old_head_is_superseded_not_a_revision(self):
+        old_head = "f" * 40
+        rows = [review_claim(650, head=old_head, verdict="changes_required"),
+                assessment(head=old_head, claim=650, cid=902,
+                           statuses=(("unmet", "Old finding"),))]
+        pull = pr()
+        row = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertNotEqual(row["class"], "revision")
+        self.assertEqual(row["class"], "review")
+        # A verified snapshot change is supersession, not an unknown
+        # model/transport failure, and it spends no revision attempt.
+        self.assertEqual(row["reason"], "review-superseded")
+        self.assertEqual(row["class"], "review")
+        self.assertNotIn("attempt", row)
+        self.assertEqual(row["mechanism"], "review")
+        # Repeating the same stale evidence keeps the identical episode.
+        again = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["episode"]["key"], again["episode"]["key"])
+        # Materially new owner input is re-evaluated as a fresh episode.
+        fresh = driver.classify(pull, rows + [owner_comment("Yes, keep the scope.", 950)],
+                                observation(), NOW, policy_revision=POLICY)
+        self.assertNotEqual(fresh["episode"]["key"], row["episode"]["key"])
+
+    def test_duplicate_and_out_of_order_events_converge_on_one_episode(self):
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required", "Scope?"),)),
+                owner_comment("Yes, keep the existing gates.", 950)]
+        forward = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        for variant in (list(reversed(rows)), rows + rows):
+            with self.subTest(variant=len(variant)):
+                row = driver.classify(pr(), variant, observation(), NOW,
+                                      policy_revision=POLICY)
+                self.assertEqual(row["class"], forward["class"])
+                self.assertEqual(row["reason"], forward["reason"])
+                self.assertEqual(row["episode"]["key"], forward["episode"]["key"])
+
+    def test_no_progress_chain_escalation_is_not_overridden_by_a_revision(self):
+        # The chain escalated because the same blocking evidence repeated with
+        # unchanged evidence. The driver must honour that terminal decision
+        # instead of dispatching the revision the raw assessment would imply.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),),
+                           findings=(finding(),))]
+        rows[0]["body"] += ("\n\nNo further automatic revision: the same blocking "
+                            "findings or actionable criteria persisted with unchanged "
+                            "evidence.")
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "escalated")
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["reason"], "review-no-progress")
+        # The escalation is durable: a duplicate sweep stays a no-op.
+        again = driver.classify(pr(), rows, observation(), NOW,
+                                policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertEqual(again["class"], "escalated")
+        self.assertFalse(again["dispatchable"])
+        # Exactly one deduplicated escalation is written; a later sweep no-ops.
+        decision = driver.episode_decision(row, rows, pr())
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["body"].splitlines()[0].split("outcome=")[1].split()[0],
+                         "escalated")
+        stored = rows + [comment(decision["body"], 1000)]
+        self.assertEqual(driver.episode_decision(
+            driver.classify_with_ledger(pr(), stored, observation(), NOW,
+                                        policy_revision=POLICY),
+            stored, pr())["action"], "no-op")
+
+    def test_restart_resumes_the_recorded_episode_without_redispatch(self):
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),))]
+        first = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(first["class"], "revision")
+        self.assertTrue(first["dispatchable"])
+        # A restarted process reloads the durable episode record: same key,
+        # no second dispatch, no new attempt.
+        restarted = driver.classify(pr(), rows, observation(), NOW,
+                                    policy_revision=POLICY,
+                                    recorded={first["episode"]["key"]})
+        self.assertEqual(restarted["episode"]["key"], first["episode"]["key"])
+        self.assertTrue(restarted["episode_recorded"])
+        self.assertFalse(restarted["dispatchable"])
+
+    def test_review_command_while_a_revision_is_active_is_deferred(self):
+        # A /ai review arriving while a branch revision is queued/active is not
+        # a second dispatch: the active worker owns the PR, so the request is
+        # deferred to the next correct-head review after publication.
+        rows = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                assessment(head="f" * 40, claim=650, cid=902),
+                comment("<!-- central-ai-revision comment=7 status=accepted run=11 -->", 960),
+                owner_comment("/ai review", 951)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "in-flight")
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(row["disposition"], "deferred")
+        # Once the revision terminates on the published head, the same command
+        # converges on exactly one correct-head review; the old pinned head is
+        # superseded rather than reviewed again.
+        published = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                     assessment(head="f" * 40, claim=650, cid=902),
+                     comment("<!-- central-ai-revision comment=7 status=completed run=11 -->", 960),
+                     owner_comment("/ai review", 951)]
+        pull = pr(head="a" * 40)
+        after = driver.classify(pull, published, observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(after["class"], "review")
+        self.assertTrue(after["dispatchable"])
+        self.assertEqual(after["reason"], "review-superseded")
+        duplicate = driver.classify(pull, published, observation(), NOW,
+                                    policy_revision=POLICY,
+                                    recorded={after["episode"]["key"]})
+        self.assertFalse(duplicate["dispatchable"])
+
+    def test_owner_review_command_does_not_displace_active_ci_remediation(self):
+        pull = pr(checks=[check(name, "failure") for name in REQUIRED])
+        rows = [remediation(head=HEAD, attempt=1, maximum=3, status="escalated", kind="ci"),
+                owner_comment("/ai review", 950)]
+        row = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertTrue(row["dispatchable"])
+
+    def test_557_replay_after_two_progressing_rounds_dispatches_once(self):
+        # Rounds 1-2 changed the findings; round 3 is still a valid blocking
+        # assessment with CI green and no owner clarification. Exactly one
+        # bounded revision is dispatched and the duplicate sweep is a no-op.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "First criterion"),)),
+                assessment(claim=600, cid=902, verdict="changes_required",
+                           statuses=(("unmet", "Second criterion"),)),
+                assessment(claim=600, cid=903, verdict="changes_required",
+                           statuses=(("unmet", "Third criterion"),),
+                           findings=(finding(),))]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+        again = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertFalse(again["dispatchable"])
+
+    def test_557_replay_material_key_is_fresh_across_rounds_and_attempt_is_recorded(self):
+        # A prior round's durable episode must not absorb the round-3
+        # assessment. Progress onto a new head mints a fresh material key and a
+        # fresh attempt that the episode ledger records.
+        old_head = "1" * 40
+        first_rows = [review_claim(600, head=old_head, verdict="changes_required"),
+                      assessment(head=old_head, claim=600, cid=901,
+                                 verdict="changes_required",
+                                 statuses=(("unmet", "First criterion"),))]
+        first = driver.classify(pr(head=old_head), first_rows, observation(), NOW,
+                                policy_revision=POLICY)
+        self.assertEqual(first["class"], "revision")
+        recorded = {first["episode"]["key"]}
+        head = "2" * 40
+        rows = [review_claim(600, head=head, verdict="changes_required"),
+                assessment(head=head, claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "First criterion"),)),
+                assessment(head=head, claim=600, cid=902, verdict="changes_required",
+                           statuses=(("unmet", "Second criterion"),)),
+                assessment(head=head, claim=600, cid=903, verdict="changes_required",
+                           statuses=(("unmet", "Third criterion"),),
+                           findings=(finding(),))]
+        pull = pr(head=head)
+        row = driver.classify(pull, rows, observation(), NOW,
+                              policy_revision=POLICY, recorded=recorded)
+        self.assertNotEqual(row["episode"]["key"], first["episode"]["key"])
+        self.assertTrue(row["dispatchable"])
+        decision = driver.episode_decision(row, rows, pull)
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["attempt"], 1)
+        stored = rows + [comment(decision["body"], 1000)]
+        self.assertEqual(driver.episode_decision(
+            driver.classify_with_ledger(pull, stored, observation(), NOW,
+                                        policy_revision=POLICY),
+            stored, pull)["action"], "no-op")
+
+    def test_no_change_revision_converges_to_one_exact_head_review(self):
+        # A completed diagnostic revision pushed no commit. Re-dispatching the
+        # same revision would be an absorbing loop; one exact-head review of the
+        # unchanged snapshot converges without an artificial commit.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),)),
+                comment("<!-- central-ai-revision comment=7 status=completed run=11 -->\n"
+                        "### Central AI revision completed\n\n"
+                        "The agent completed its diagnostic run against the existing PR "
+                        "head without producing code changes. No commit was pushed and no "
+                        "new CI run was triggered.", 960)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-no-change-revision")
+        self.assertTrue(row["dispatchable"])
+        again = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY,
+                                recorded={row["episode"]["key"]})
+        self.assertFalse(again["dispatchable"])
+        # A later assessment consumes the no-change record: ordinary routing resumes.
+        later = [review_claim(700, verdict="changes_required"),
+                 assessment(claim=700, cid=970, verdict="changes_required",
+                            statuses=(("unmet", "Still failing"),))]
+        later_row = driver.classify(pr(), rows + later, observation(), NOW,
+                                    policy_revision=POLICY)
+        self.assertEqual(later_row["class"], "revision")
+
+    def test_no_change_revision_does_not_swallow_a_newer_owner_request(self):
+        # A completed no-change revision normally converges on one exact-head
+        # review. A newer explicit revise is authoritative input, not part of
+        # that unchanged snapshot, so it must still spend the bounded revision.
+        rows = [review_claim(600, verdict="changes_required"),
+                assessment(claim=600, cid=901, verdict="changes_required",
+                           statuses=(("unmet", "Correct the failing criterion"),)),
+                comment("<!-- central-ai-revision comment=7 status=completed run=11 -->\n"
+                        "The agent completed its diagnostic run against the existing PR "
+                        "head without producing code changes. No commit was pushed.", 960)]
+        baseline = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(baseline["reason"], "review-no-change-revision")
+        rows.append(owner_comment("/ai revise tighten the guard", 970))
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["class"], "revision")
+        self.assertTrue(row["dispatchable"])
+
+    def test_554_answer_that_merely_mentions_merge_gates_is_reassessed(self):
+        # #554's clarification answer mentioned the security and merge gates.
+        # "merge" is not a revision verb (the merge gate owns merging), so a
+        # polite answer about preserving them must not churn the head.
+        rows = [review_claim(600),
+                assessment(claim=600, cid=901, verdict="incomplete",
+                           statuses=(("owner_clarification_required",
+                                      "Is the existing security decision acceptable?"),))]
+        answer = owner_comment(
+            "Please keep the existing security and merge gates; they still satisfy #529.",
+            950)
+        row = driver.classify(pr(), rows + [answer], observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(row["class"], "review")
+        self.assertEqual(row["reason"], "review-clarification-reassessment")
+        self.assertTrue(row["dispatchable"])
+
+    def test_lifecycle_disposition_is_one_reason_coded_outcome(self):
+        cases = {
+            (("review", "review-superseded")): "superseded",
+            (("in-flight", "active-revision")): "deferred",
+            (("escalated", "owner-clarification-required")): "terminal-owner-escalation",
+            (("handover", "handover-ready")): "accepted-assessment",
+            (("review", "review-failed-transport")): "retry-pending",
+            (("review", "review-missing")): "active-review",
+            (("revision", "assessment-driven-revision")): "revision-pending",
+        }
+        for (kind, reason), expected in cases.items():
+            with self.subTest(kind=kind, reason=reason):
+                self.assertEqual(
+                    driver.disposition({"class": kind, "reason": reason}), expected)
+        # The episode telemetry records the same code, not a second taxonomy.
+        rows = [review_claim(650, head="f" * 40, verdict="changes_required"),
+                assessment(head="f" * 40, claim=650, cid=902)]
+        row = driver.classify(pr(), rows, observation(), NOW, policy_revision=POLICY)
+        self.assertEqual(row["disposition"], "superseded")
+        self.assertIn(f"- Disposition: {row['disposition']}",
+                      driver.episode_body(row, ["initial"]))
+
+
+    def test_pending_review_without_a_worker_is_sweep_owned_not_owner_action(self):
+        # A review claim in progress whose worker is gone (stale) is still an
+        # outstanding review: the sweep reconciles it. It must not become an
+        # owner decision merely because no worker is currently running.
+        claim = comment("<!-- central-ai-advisory-review comment=60 -->\n"
+                        f"### Independent AI review: in progress\nReviewed commit: `{HEAD}`",
+                        60, minutes_ago=120)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            observation = {
+                "repository": REPO, "owner": OWNER, "automation_author": AUTHOR,
+                "approved_base": "main", "required_checks": REQUIRED,
+                "policy_context": "central-ai/ai-policy", "now": at(),
+                "pull_requests": [{**pr(), "comments": [claim]}], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+            plan = watchdog.driver_plan(observation, NOW, POLICY)
+        self.assertEqual([(row["class"], row["action"]) for row in plan],
+                         [("review", "sweep")])
+        self.assertIsNone(plan[0]["decision"])
+
+
+class RequestClassification(unittest.TestCase):
+    """Mixed and inflected owner feedback keeps its genuine request (#558)."""
+
+    def test_mixed_feedback_keeps_the_request(self):
+        self.assertTrue(driver.requests_change(
+            "Please keep the security gate and fix the flaky retry test."))
+        self.assertTrue(driver.requests_change(
+            "Keep the current API and add the missing null check."))
+
+    def test_negated_and_declarative_forms(self):
+        self.assertFalse(driver.requests_change("Please don't change the security gate."))
+        self.assertFalse(driver.requests_change(
+            "Please keep the existing security gate; no change is needed."))
+        self.assertFalse(driver.requests_change("no need to fix"))
+        self.assertTrue(driver.requests_change("The null case should be handled."))
 
 
 if __name__ == "__main__":

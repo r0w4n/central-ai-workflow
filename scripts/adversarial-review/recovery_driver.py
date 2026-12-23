@@ -135,7 +135,79 @@ ACTIVE_RUN = liveness.ACTIVE_RUN
 # stable and needs independent review, not another wait.
 REVISION_ACTIVE = frozenset(("accepted",))
 # Owner commands are material input, but they are requests, not clarifications.
-OWNER_COMMAND = re.compile(r"^/ai(?:\s+[a-z][a-z-]*)?(?:\s|$)")
+# A leading "/ai" is a command token: whatever follows it must be an exact
+# recognised command. Case and format variants are malformed commands, never
+# clarification answers, so they fail closed instead of authorising a run.
+OWNER_COMMAND = re.compile(r"^/ai(?=\s|$)", re.IGNORECASE)
+REVIEW_COMMAND = re.compile(r"^/ai review(?:\s|$)")
+REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
+
+# Ordinary-language change requests in an owner answer. The authoritative
+# authorisation classifier (scripts/opencode-ai-task/feedback-classify.sh)
+# decides whether a comment starts a revision run; this narrower mirror only
+# decides whether an answer to an assessment's clarification asks for code to
+# change. It is deliberately conservative: an ambiguous answer is reassessed by
+# independent review (which can still route a real gap to revision) instead of
+# churning the head. "merge" is deliberately not a revision verb: merging is
+# owned by the merge gate (and conflicts by remediation), so "keep the merge
+# gates" in a clarification answer must not be read as a request to change code.
+CHANGE_VERB = re.compile(
+    r"\b(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
+    r"rebase|refactor|revert|improve|revise|rework|implement|support|"
+    r"prevent|restore)\w*\b")
+POLITE = re.compile(r"\b(?:please|can you|could you|would you|will you|kindly)\b")
+IMPERATIVE = re.compile(
+    r"^(?:fix|resolve|update|change|remove|delete|add|adjust|handle|correct|"
+    r"rebase|refactor|revert|improve|revise|rework|implement|support|"
+    r"prevent|restore)\w*\b")
+
+
+NEGATED_REQUEST = re.compile(
+    r"\b(?:don't|do not|no need|no change|keep|leave|without changing|"
+    r"not required|isn't needed)\b")
+DECLARATIVE_REQUEST = re.compile(r"\b(?:should|must|ought to)\b")
+
+
+def requests_change(body):
+    """True when an owner answer plainly asks for a concrete code change.
+
+    Mixed feedback keeps its genuine request: each clause is judged alone, so
+    "keep X and fix Y" is a change while a plainly negated clause is not.
+    Inflected declarative forms ("should be handled") count; ambiguous intent
+    routes to the bounded revision, never to an approving review.
+    """
+    text = (body or "").strip().lower()
+    for clause in re.split(r"\b(?:and|but|then|also|;)\b", text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if NEGATED_REQUEST.search(clause) and not DECLARATIVE_REQUEST.search(clause):
+            continue
+        if (IMPERATIVE.match(clause)
+                or CHANGE_VERB.search(clause)
+                or DECLARATIVE_REQUEST.search(clause)):
+            return True
+    return False
+
+
+def owner_command(body):
+    """Exact command identity: "review", "revise" or "malformed".
+
+    Returns None when the comment is not a command at all. Only the exact
+    lowercase commands the authoritative classifier recognises are valid; a
+    bare "/ai revise" (no feedback), an unknown command and any case or format
+    variant are malformed and must not clear a clarification or spend a
+    revision episode.
+    """
+    text = (body or "").strip()
+    if not OWNER_COMMAND.match(text):
+        return None
+    if REVIEW_COMMAND.match(text):
+        return "review"
+    match = REVISE_COMMAND.match(text)
+    if match and (match[1] or "").strip():
+        return "revise"
+    return "malformed"
 
 
 def clean(text, limit=200):
@@ -232,21 +304,31 @@ def owner_inputs(comments, p, observation):
         user = c.get("user") or {}
         body = (c.get("body") or "").strip()
         if owner and (user.get("login") or "").lower() == owner and user.get("type") == "User":
+            command = owner_command(body)
             rows.append({"id": c["id"],
-                         "kind": "command" if OWNER_COMMAND.match(body) else "clarification",
+                         "kind": "clarification" if command is None else "command",
+                         "command": command or "",
+                         "requests_change": bool(command is None
+                                                 and requests_change(body)),
                          "at": c.get("updated_at") or c.get("created_at") or ""})
         elif trusted(c, p) and CLARIFICATION.fullmatch(first(c)):
-            rows.append({"id": c["id"], "kind": "clarification",
+            rows.append({"id": c["id"], "kind": "clarification", "command": "",
+                         "requests_change": False,
                          "at": c.get("updated_at") or c.get("created_at") or ""})
     return sorted(rows, key=lambda row: row["id"])
 
 
+def latest_input(rows, after=0):
+    """The newest owner input newer than ``after``, or ``None``."""
+    relevant = [row for row in rows if row["id"] > after]
+    return max(relevant, key=lambda item: item["id"]) if relevant else None
+
+
 def input_identity(rows, after=0):
     """Stable identity string for the newest relevant input, or ``none``."""
-    relevant = [row for row in rows if row["id"] > after]
-    if not relevant:
+    row = latest_input(rows, after)
+    if row is None:
         return "none"
-    row = max(relevant, key=lambda item: item["id"])
     return f"{row['kind']}:{row['id']}:{row['at']}"
 
 
@@ -254,6 +336,36 @@ def latest_revision(comments, p):
     rows = [(c["id"], m, c) for c in trusted_rows(comments, p)
             if (m := REVISION_STATUS.fullmatch(first(c)))]
     return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def no_change_revision(comments, pr, assessment=None):
+    """The newest completed revision that produced no code change, if current.
+
+    A diagnostic no-change revision is not a failed attempt and must not be
+    re-dispatched forever: the unchanged head needs one fresh independent
+    review of the agent's decision. A later assessment already consumed it.
+    """
+    revision = latest_revision(comments, pr)
+    if not revision or revision[1][2] != "completed":
+        return None
+    if assessment:
+        # Status comments are PATCHed in place, so comment id is creation
+        # order, not state order: compare the revision's durable state time
+        # with the assessment's publication time.
+        assessment_row = next((c for c in comments
+                               if c.get("id") == assessment.get("id")), None)
+        assessed_at = (assessment_row or {}).get("created_at") or ""
+        revised_at = revision[2].get("updated_at") or revision[2].get("created_at") or ""
+        if assessed_at and revised_at and revised_at != assessed_at:
+            if revised_at < assessed_at:
+                return None
+        elif revision[0] <= (assessment.get("id") or 0):
+            return None
+    body = revision[2].get("body") or ""
+    if "without producing code changes" not in body \
+            and "No commit was pushed" not in body:
+        return None
+    return revision
 
 
 def remediation_records(comments, p):
@@ -375,11 +487,23 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
                     and not (row.get("correction") or "").strip()]
         covered = set(latest.get("coverage") or []) == \
             set((latest.get("changed_files") or {}).keys())
+        claim_row = next((c for c in rows
+                          if str(c.get("id")) == str((latest or {}).get("claim"))), None)
+        # The chain appends this marker when a repeated assessment made no
+        # actionable progress and it escalated locally. The recovery driver
+        # must not contradict that terminal decision by dispatching another
+        # revision for the same unchanged evidence.
+        # The marker is appended at the end of the trusted claim body, after
+        # the model-rendered review. Only the tail is authority: a sentence
+        # quoted inside finding evidence must not flip a blocking verdict.
+        no_progress = bool(claim_row and "No further automatic revision:"
+                           in (claim_row.get("body") or "")[-500:])
         return {"state": "assessed", "record": record, "assessment": latest,
                 "verdict": latest.get("verdict"), "blocking": blocking,
                 "findings": findings,
                 "owner_clarification": "owner_clarification_required" in statuses,
                 "manual": "manual_required" in statuses,
+                "no_progress": no_progress,
                 # A valid assessment whose only gap is hosted evidence is not a
                 # code verdict against the branch: it must never dispatch a
                 # revision. Repeated sweeps stay a no-op until trusted evidence
@@ -394,10 +518,13 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
                          and not findings and "owner_clarification_required" not in statuses
                          and "manual_required" not in statuses)}
     claims = [c for c in rows if CLAIM.fullmatch(first(c))]
+    superseded_claim = False
     for c in sorted(claims, key=lambda row: row["id"], reverse=True):
         body = c.get("body") or ""
         reviewed = CLAIM_HEAD.search(body)
         if not reviewed or reviewed[1] != pr["head"]["sha"]:
+            if reviewed and COMPLETED_REVIEW.search(body):
+                superseded_claim = True
             continue
         if COMPLETED_REVIEW.search(body):
             return {"state": ("passed-claim" if PASSED_REVIEW.search(body)
@@ -407,7 +534,8 @@ def review_state(pr, comments, review_mode, current_policy=None, base_contains=N
     if info:
         return {"state": "failed", "record": None, "assessment": latest,
                 "failure": info}
-    return {"state": "missing", "record": None, "assessment": latest}
+    return {"state": "missing", "record": None, "assessment": latest,
+            "superseded": superseded_claim}
 
 
 def hold_state(pr, comments, observation):
@@ -436,16 +564,18 @@ def snapshot_health(pr, now):
 def _base(pr, observation, kind, reason, *, dispatchable=False, detail="",
           evidence=(), blocker_class="unknown", owner_decision="", hold="",
           snapshot=None):
-    return {"class": kind, "dispatchable": dispatchable,
-            "mechanism": MECHANISMS.get(kind, "none"),
-            "transition": TRANSITIONS.get(kind, "none"),
-            "repository": observation.get("repository") or "",
-            "number": pr.get("number"),
-            "reason": reason, "detail": detail, "owner_decision": owner_decision,
-            "hold": hold, "evidence": [e for e in evidence if e][:5],
-            "blocker": {"class": blocker_class, "reason": reason,
-                        "snapshot": snapshot or {}},
-            "class_is_ambiguous": False}
+    row = {"class": kind, "dispatchable": dispatchable,
+           "mechanism": MECHANISMS.get(kind, "none"),
+           "transition": TRANSITIONS.get(kind, "none"),
+           "repository": observation.get("repository") or "",
+           "number": pr.get("number"),
+           "reason": reason, "detail": detail, "owner_decision": owner_decision,
+           "hold": hold, "evidence": [e for e in evidence if e][:5],
+           "blocker": {"class": blocker_class, "reason": reason,
+                       "snapshot": snapshot or {}},
+           "class_is_ambiguous": False}
+    row["disposition"] = disposition(row)
+    return row
 
 
 def classify(pr, comments, observation, now=None, policy_revision="", work=None,
@@ -511,15 +641,17 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     escalation = _applicable_escalation(comments, pr, rows, owners, work, base_contains)
     if escalation is not None and escalation["applies"]:
         if recorded is None or candidate["episode"]["key"] in set(recorded):
-            return {**candidate, "class": "escalated", "dispatchable": False,
-                    "mechanism": "escalate", "transition": "none",
-                    "reason": "recorded-escalation",
-                    "underlying": candidate["class"],
-                    "owner_decision": _escalation_decision(escalation),
-                    "detail": "A trusted escalation already covers this episode.",
-                    "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
-                    "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
-                    "class_is_ambiguous": False}
+            escalated = {**candidate, "class": "escalated", "dispatchable": False,
+                         "mechanism": "escalate", "transition": "none",
+                         "reason": "recorded-escalation",
+                         "underlying": candidate["class"],
+                         "owner_decision": _escalation_decision(escalation),
+                         "detail": "A trusted escalation already covers this episode.",
+                         "evidence": (candidate["evidence"] + [escalation["url"]])[:5],
+                         "blocker": {**candidate["blocker"], "reason": "recorded-escalation"},
+                         "class_is_ambiguous": False}
+            escalated["disposition"] = disposition(escalated)
+            return escalated
     if recorded is not None and candidate["episode"]["key"] in set(recorded):
         # A dispatchable class whose exact episode is already recorded is not
         # dispatchable again. The class stays truthful; the no-op is explicit.
@@ -549,6 +681,7 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
     # driver must not absorb.
     anchor = (latest_assessment.get("id") if latest_assessment else 0) or newest_mechanism
     owner_after = input_identity(owners, after=anchor)
+    owner_after_row = latest_input(owners, after=anchor)
     clarification_after = input_identity(
         [row for row in owners if row["kind"] == "clarification"], after=anchor)
 
@@ -683,6 +816,20 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      evidence=[_comment_url(review.get("record"))],
                      blocker_class="deterministic")
     if state == "assessed":
+        unchanged = no_change_revision(comments, pr, assessment)
+        if unchanged is not None and latest_input(owners, after=unchanged[0]) is None:
+            # The revision worker examined this snapshot and deliberately made
+            # no code change. Re-dispatching the same revision would be an
+            # absorbing loop; one fresh exact-head review evaluates the decision
+            # without requiring an artificial commit. A newer owner input is not
+            # swallowed by that review: it is handled below with the same
+            # authority as any other feedback (an explicit revise or a concrete
+            # change request still spends the bounded revision).
+            return _base(pr, observation, "review", "review-no-change-revision",
+                         dispatchable=True,
+                         detail="The last revision completed without code changes; "
+                                "re-review this exact snapshot instead of re-dispatching it.",
+                         evidence=[unchanged[2].get("html_url")], blocker_class="unknown")
         if review.get("evidence_pending"):
             info = evidence_pending(comments, pr,
                                     claim=str((assessment or {}).get("claim")),
@@ -712,21 +859,49 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                          hold="Manual acceptance required")
         blocking = review.get("blocking") or []
         findings = review.get("findings") or []
-        if review.get("owner_clarification") and clarification_after == "none":
-            correction = ""
-            for criterion in (assessment or {}).get("criteria") or []:
-                if criterion.get("status") == "owner_clarification_required" \
-                        and criterion.get("correction"):
-                    correction = clean(criterion["correction"], 160)
-                    break
-            return _escalate(
-                pr, comments, observation, policy_revision,
-                "owner-clarification-required",
-                "The assessment requires an owner product decision before revision.",
-                "Answer the assessment's owner clarification"
-                + (f": {correction}" if correction else " and record it on the PR."),
-                evidence=[_comment_url(assessment)])
+        if review.get("owner_clarification"):
+            command = (owner_after_row or {}).get("command") or ""
+            answered = owner_after_row is not None and (
+                owner_after_row.get("kind") == "clarification"
+                or command in ("review", "revise"))
+            if not answered:
+                correction = ""
+                for criterion in (assessment or {}).get("criteria") or []:
+                    if criterion.get("status") == "owner_clarification_required" \
+                            and criterion.get("correction"):
+                        correction = clean(criterion["correction"], 160)
+                        break
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "owner-clarification-required",
+                    "The assessment requires an owner product decision before revision.",
+                    "Answer the assessment's owner clarification"
+                    + (f": {correction}" if correction else " and record it on the PR."),
+                    evidence=[_comment_url(assessment)])
+            # An authorised answer to the outstanding question is new
+            # requirement context, not automatically a coding request. Unless
+            # the owner explicitly asked for a revision or objective blockers
+            # already require one, reassess the exact current snapshot instead
+            # of churning the head. A reassessment that finds a real gap routes
+            # back through the ordinary revision mechanism.
+            if command != "revise" and not blocking and not findings \
+                    and not (owner_after_row or {}).get("requests_change"):
+                return _base(
+                    pr, observation, "review",
+                    "review-clarification-reassessment", dispatchable=True,
+                    detail="The owner answered the outstanding clarification on this "
+                           "exact snapshot; reassess it rather than revising blindly.",
+                    evidence=[_comment_url(assessment)], blocker_class="unknown")
         if blocking or findings or review.get("verdict") != "pass":
+            if review.get("no_progress"):
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "review-no-progress",
+                    "The bounded chain repeated the same blocking findings or criteria "
+                    "with unchanged evidence and escalated instead of looping.",
+                    "Decompose the remaining work, amend the issue contract, or "
+                    "explicitly authorise another attempt.",
+                    evidence=[_comment_url(assessment)])
             reason = ("revision-clarification" if clarification_after != "none"
                       else "assessment-driven-revision")
             return _base(
@@ -798,6 +973,15 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                      evidence=[info.get("evidence")],
                      blocker_class=info.get("class") or "unknown")
     if state == "missing":
+        if review.get("superseded"):
+            # A completed review pinned to an older head is superseded by the
+            # live snapshot, not an unknown failure: request a fresh exact-head
+            # review without spending a revision or failure attempt.
+            return _base(pr, observation, "review", "review-superseded",
+                         dispatchable=True,
+                         detail="A completed review for an older head was superseded "
+                                "by the current snapshot; request one fresh exact-head review.",
+                         evidence=[_comment_url(assessment)], blocker_class="unknown")
         return _base(pr, observation, "review", "review-missing", dispatchable=True,
                      detail="No independent review exists for this exact head/base.",
                      blocker_class="unknown")
@@ -1006,6 +1190,32 @@ def episode_outcome(classification, outcome=None):
     return "escalated" if classification["class"] == "escalated" else "planned"
 
 
+def disposition(classification):
+    """One canonical, reason-coded lifecycle disposition for reporting.
+
+    The delivery report, recovery and finalization all describe the same
+    transition: active review, retry pending, terminal owner escalation or an
+    accepted assessment. Deferred and superseded are explicit non-failure
+    outcomes, so ordinary supersession is never reported as a human failure.
+    """
+    kind = classification.get("class")
+    reason = classification.get("reason") or ""
+    if kind == "escalated":
+        return "terminal-owner-escalation"
+    if reason.endswith("superseded"):
+        return "superseded"
+    if kind == "in-flight":
+        return "deferred"
+    if kind == "revision":
+        return "revision-pending"
+    if kind == "review":
+        return ("retry-pending" if reason.startswith("review-failed")
+                else "active-review")
+    if kind in ("handover", "clean-completion", "completed"):
+        return "accepted-assessment"
+    return "waiting"
+
+
 def episode_body(classification, changed, outcome=None, attempt=1,
                  failure_reason=None):
     """Auditable episode record: trusted marker plus bounded static text.
@@ -1034,6 +1244,7 @@ def episode_body(classification, changed, outcome=None, attempt=1,
              f"- Outcome: {resolved}",
              f"- Attempt: {attempt}",
              f"- Reason: {classification['reason']}",
+             f"- Disposition: {disposition(classification)}",
              f"- Material change: {', '.join(changed) or 'none'}",
              f"- Snapshot: head `{material['head'][:12]}`, base `{material['base'][:12]}`, "
              f"Central revision `{provenance[:12] or 'unknown'}`",
