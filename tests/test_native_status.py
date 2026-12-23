@@ -164,6 +164,27 @@ class NativeStatusTests(unittest.TestCase):
                 self.assertIsNone(record)
                 verify.assert_not_called()
 
+    def test_terminal_execution_is_reported_instead_of_pending(self):
+        # Pending is correct while bounded recovery remains; a terminal
+        # disposition must be explicit non-success.
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=None), \
+             patch.object(status.assessments, "latest", return_value=None), \
+             patch.object(status.recovery_policy, "final_report",
+                          return_value="[terminal-owner-escalation] bounded recovery is exhausted") as report:
+            state, description, _ = status.engineering(PR, [])
+        self.assertEqual(state, "failure")
+        self.assertIn("bounded recovery is exhausted", description)
+        report.assert_called_once()
+        with patch.object(status.review, "check_pr", return_value={"number": 3}), \
+             patch.object(status.merge, "linked_issue_number", return_value=3), \
+             patch.object(status, "pending_handover", return_value=None), \
+             patch.object(status.assessments, "latest", return_value=None), \
+             patch.object(status.recovery_policy, "final_report",
+                          return_value="[retry-pending] transient failure"):
+            self.assertEqual(status.engineering(PR, [])[0], "pending")
+
     def test_owner_clarification_blocks_engineering(self):
         ambiguous = {**ASSESSMENT, "verdict": "incomplete",
                      "criteria": [{"status": "owner_clarification_required"}]}
