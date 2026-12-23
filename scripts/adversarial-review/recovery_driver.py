@@ -1190,30 +1190,7 @@ def episode_outcome(classification, outcome=None):
     return "escalated" if classification["class"] == "escalated" else "planned"
 
 
-def disposition(classification):
-    """One canonical, reason-coded lifecycle disposition for reporting.
-
-    The delivery report, recovery and finalization all describe the same
-    transition: active review, retry pending, terminal owner escalation or an
-    accepted assessment. Deferred and superseded are explicit non-failure
-    outcomes, so ordinary supersession is never reported as a human failure.
-    """
-    kind = classification.get("class")
-    reason = classification.get("reason") or ""
-    if kind == "escalated":
-        return "terminal-owner-escalation"
-    if reason.endswith("superseded"):
-        return "superseded"
-    if kind == "in-flight":
-        return "deferred"
-    if kind == "revision":
-        return "revision-pending"
-    if kind == "review":
-        return ("retry-pending" if reason.startswith("review-failed")
-                else "active-review")
-    if kind in ("handover", "clean-completion", "completed"):
-        return "accepted-assessment"
-    return "waiting"
+from disposition import disposition  # noqa: E402  one shared vocabulary
 
 
 def episode_body(classification, changed, outcome=None, attempt=1,
