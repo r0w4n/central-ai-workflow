@@ -7,10 +7,12 @@ import subprocess
 import sys
 
 import assessments
+import disposition
 import event_scope
 import issue_reference
 import merge
 import review
+import recovery_policy
 from recovery_policy import assessment_state, pending_handover, remediation_active, review_claim_active
 
 ENGINEERING = "central-ai/engineering-review"
@@ -59,6 +61,16 @@ def engineering(p, comments):
                    for row in latest.get("criteria", [])):
                 return "failure", "Owner clarification required for acceptance criteria", None
             return "failure", "Independent review found blockers or incomplete acceptance", None
+        # No assessment at this snapshot: pending is correct while bounded
+        # recovery can still run, but a terminal disposition must be explicit
+        # non-success, never a fabricated pass or an absorbing pending.
+        try:
+            typed = recovery_policy.final_report(comments, p, review.base_contains)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            typed = ""
+        if typed.startswith(f"[{disposition.TERMINAL_OWNER_ESCALATION}]"):
+            return ("failure", typed.split("]", 1)[1].strip()[:140] or
+                    "Bounded recovery is exhausted", None)
         return "pending", "Awaiting an independent review of the current snapshot", None
     os.environ["MERGE_RECOVERY"] = "true"
     os.environ["REQUIRE_AUTO_MERGE"] = "true" if record["merge"] == "1" else "false"
