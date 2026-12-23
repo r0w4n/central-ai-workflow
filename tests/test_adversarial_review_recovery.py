@@ -264,6 +264,29 @@ class Recovery(unittest.TestCase):
         new_scope = policy.work_identity("d" * 40, "3" * 64, "c" * 40)
         self.assertEqual(policy.decide(PR, rows, [], NOW, work=new_scope), ("dispatch", 1))
 
+    def test_final_report_is_grounded_in_recorded_escalation_and_reservations(self):
+        failed = claim(
+            "### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n\n"
+            "Review validation failed at review result schema: Invalid review schema.")
+        escalation = comment(
+            f"<!-- central-ai-chain-recovery-escalated head={HEAD} base={BASE} "
+            f"signature={'d'*64} scope={'e'*64} reason=scope -->", id=500)
+        # A current escalation is terminal ...
+        self.assertIn("terminal-owner-escalation", policy.final_report([failed, escalation], PR))
+        # ... but newer recovery activity supersedes it.
+        reservation = comment(
+            f"<!-- central-ai-chain-recovery run=9 attempt=1 head={HEAD} base={BASE} "
+            f"signature={'d'*64} scope={'e'*64} -->", id=501)
+        self.assertNotIn("terminal-owner-escalation",
+                         policy.final_report([failed, escalation, reservation], PR))
+        # The recorded scope limit is reported as exhaustion, not as ordinary work.
+        many = [comment(
+            f"<!-- central-ai-chain-recovery run={n} attempt=1 head={HEAD} base={BASE} -->",
+            id=600 + n) for n in range(1, policy.MAX_SCOPE_ATTEMPTS + 1)]
+        report = policy.final_report([failed] + many, PR)
+        self.assertIn("scope attempt limit", report)
+        self.assertNotIn("ordinary bounded remediation applies", report)
+
     def test_final_report_names_the_typed_failure_not_a_human_gate(self):
         # #557: a recoverable failure must not be reported as "escalated to human".
         deterministic = claim(

@@ -1195,9 +1195,20 @@ def final_report(comments, p, base_contains=None):
     rows = [c for c in comments if trusted(c, p)]
     head, base = p["head"]["sha"], p["base"]["sha"]
     compatible = base_contains or (lambda reviewed, current: reviewed == current)
-    escalated = any(
-        m and m[1] == head and (m[2] == base or compatible(m[2], base))
-        for c in rows if (m := ESCALATION.fullmatch(first(c))))
+    escalations = [c.get("id") or 0 for c in rows
+                   if (m := ESCALATION.fullmatch(first(c)))
+                   and m[1] == head and (m[2] == base or compatible(m[2], base))]
+    newest_escalation = max(escalations, default=0)
+    # An escalation is current only until newer recovery activity supersedes it.
+    newer_activity = any(
+        (c.get("id") or 0) > newest_escalation
+        and (RESERVATION.fullmatch(first(c))
+             or "central-ai-chain-recovery-start" in (c.get("body") or ""))
+        for c in rows)
+    escalated = newest_escalation > 0 and not newer_activity
+    reservations = [c for c in rows
+                    if (m := RESERVATION.fullmatch(first(c)))
+                    and m[3] == head and (m[4] == base or compatible(m[4], base))]
     if escalated:
         return (f"[{lifecycle.TERMINAL_OWNER_ESCALATION}] bounded recovery is exhausted "
                 "and an escalation is recorded; inspect its named reason and evidence")
@@ -1214,6 +1225,10 @@ def final_report(comments, p, base_contains=None):
     if kind == "evidence-pending":
         return (f"[{lifecycle.ACTIVE_REVIEW}] review assessment accepted; hosted verification "
                 "evidence is pending - no owner command is required while authorised verification can run")
+    if len(reservations) >= MAX_SCOPE_ATTEMPTS:
+        return (f"[{lifecycle.RETRY_PENDING}] the scope attempt limit is reached "
+                f"({len(reservations)}/{MAX_SCOPE_ATTEMPTS} recorded reservations); "
+                "bounded recovery is exhausted and an escalation or owner decision follows")
     detail = (reason.get("detail") or "")[:200]
     if kind == "deterministic":
         return (f"[{lifecycle.RETRY_PENDING}] deterministic failure at {stage}: {detail}; "

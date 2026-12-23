@@ -1175,7 +1175,8 @@ def final_outcome_reason(comments, p, round_number, claim_id):
     no_progress = bool(claim and "No further automatic revision:" in (claim.get("body") or ""))
     if latest is None:
         return ("No accepted independent assessment was published for the final round. "
-                "Inspect the review run and post /ai review after correcting the failure.")
+                "The bounded recovery path evaluates the next action; post /ai review "
+                "only if it is exhausted or you want to restart explicitly.")
     blocking = [f for f in latest["findings"] if f["severity"] in ("critical", "high")]
     unmet = [r for r in latest["criteria"]
              if r["status"] == "unmet" or (r["status"] == "unverified" and r["correction"].strip())]
