@@ -296,7 +296,7 @@ stayed draft and unmerged. The reviewer now reports missing fixed top-level
 schema keys and the count of unexpected keys without logging model fields or
 values. A missing top-level verdict is derived from validated evidence and can
 never default to approval; other fixed keys remain required. The bounded repair
-passes keep the same selected model (currently SubQ Savant 1.4 Free) and are
+passes keep the same selected model (currently DeepSeek Free) and are
 always validated against the original rejected report: there is no
 automatic paid fallback without explicit owner authorisation. Each attempt emits
 `CENTRAL_REVIEW_ATTEMPT`, which `compare-ai-delivery.py` aggregates per model.
