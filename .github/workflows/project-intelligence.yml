@@ -194,7 +194,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/assessment/${{ matrix.item.project }}-${{ matrix.item.event_key }}"
           model="$(sed -n 's/^medium=//p' automation/config/models.conf | head -n 1)"
           test -n "$model"
-          export OPENCODE_CONFIG_CONTENT="$(cat "$CONFIG_CONTENT")"
+          OPENCODE_CONFIG_CONTENT="$(cat "$CONFIG_CONTENT")"
+          export OPENCODE_CONFIG_CONTENT
           source automation/scripts/opencode-ai-task/provider-auth.sh
           prepare_provider "$model"
           set +e
