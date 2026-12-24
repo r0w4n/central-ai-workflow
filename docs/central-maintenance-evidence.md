@@ -139,3 +139,22 @@ deduplication, budget and malformed-input paths are covered by
 `tests/test_intelligence_host.py` and
 `tests/test_central_maintenance_intelligence.py`.
 
+
+## Canary evidence for #626 and #522 slice 2 (2026-12-24)
+
+Hosted validation on `r0w4n/central-integration` at Central main
+`684bc872ccf886a4c2f7da568a4a5bcd6ad828c7` (includes #658 `actions: read` and
+#659 `reconcile-and-recover.yml`; #522 accepted architecture recorded in
+`docs/consumer-footprint.md` via #668):
+
+| Artifact | Evidence |
+| --- | --- |
+| central-integration [#90](https://github.com/r0w4n/central-integration/pull/90) (`944eef7d`) | Consistent re-pin of every cross-repository reusable call and README candidate line to `684bc87`; added `admission_comment_id` dispatch field; compatibility checker OK for 9 workflows; all controlled and required checks green. |
+| central-integration [#91](https://github.com/r0w4n/central-integration/pull/91) (`c79c5d73`) | Canary caller migrated to `reconcile-and-recover.yml` (stale `native_auto_merge` removed; nested `issues: write` grant aligned); compatibility checker OK. |
+| [Run 51568041937](https://github.com/r0w4n/central-integration/actions/runs/51568041937) | `reconcile_and_recover / reconcile` (nested `reconcile-review.yml@684bc87`) and `reconcile_and_recover / recover` (nested `delivery-watchdog-recovery.yml@684bc87`) both succeeded; logs show `Uses: ...@684bc872...`, `CENTRAL_SHA: 684bc872...`, and a passing `test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"` step. |
+| Scratch drill PR [central-integration #93](https://github.com/r0w4n/central-integration/pull/93) (closed, branch deleted) | Native rerun of required `Integration tests` job created attempt 2 ([159381073776](https://github.com/r0w4n/central-integration/actions/runs/51568470299/job/159381073776) `run_attempt: 1` → [159381517244](https://github.com/r0w4n/central-integration/actions/runs/51568470299/job/159381517244) `run_attempt: 2`); real `reopened` eligibility wake [51568716121](https://github.com/r0w4n/central-integration/actions/runs/51568716121) succeeded with `actions: read` declared. Full decision reasoning is recorded in Central #626's close-out comment. |
+
+This is canary evidence only: installed Rudiment and drum-converter callers
+have **not** yet migrated to `reconcile-and-recover.yml`. Those coordinated
+consumer releases remain separate tracked work in
+`docs/consumer-footprint.md` ("Outstanding consumer migrations").
