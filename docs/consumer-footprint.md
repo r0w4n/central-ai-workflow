@@ -9,7 +9,10 @@ belong in the Central reusable workflows.
 This audit records what is actually resident in the two active consumers and
 separates what GitHub forces them to keep from what can move back to Central.
 It is evidence for a reduction, not a claim that every reduction is already
-implemented.
+implemented. The accepted #522 architecture decisions (2026-12-24) are recorded
+under [Accepted decisions](#accepted-decisions-522); consumer migrations that
+remain are tracked separately under
+[Outstanding consumer migrations](#outstanding-consumer-migrations-separate-release-work).
 
 ## Classification
 
@@ -158,34 +161,55 @@ branch protection, not in Central.
 - **Secrets.** The caller passes the model and App credentials; Central cannot
   read a consumer secret by itself.
 
-## What can move
+## Accepted decisions (#522)
 
-1. **Rudiment green-episode handover (highest value).** In
+The owner-approved disposition of the three #522 slices is:
+
+| Slice | Disposition | Why |
+| --- | --- | --- |
+| 1. Rudiment green-episode closure + reconciliation | **Retain** `ai-ci-remediation.yml` as installed | Least privilege, credential isolation and operational continuity take precedence over reducing consumer YAML. |
+| 2. Review reconciliation + bounded recovery | **Centralised** in `reconcile-and-recover.yml` (PR #659, `50f4868`); consumer migrations are separate release work | Central owns the sequencing, inputs, defaults, nested permission narrowing and the close-run guard; the caller's permission union is unchanged. |
+| 3. Route-name configuration | **Retain explicit** `dispatch_workflow`, `driver_routes`, `watchdog_workflow`, `reconciler_workflow` | Auto-discovery from caller filenames is ambiguous and unreliable; dispatch-payload validation is owned by #623. No opt-in switch is introduced. |
+
+## Disposition of candidate reductions
+
+1. **Rudiment green-episode handover - retained by owner decision.** In
    `ai-ci-remediation.yml`, `close_green_episode` calls the AI task workflow in
    remediation mode and `reconcile_after_remediation` calls the local
-   `ai-review-reconciliation.yml`. This is two consumer jobs, a local router and
-   a hand-maintained permission union. Central's `ci-remediation.yml` already
-   owns the green episode; it can close the episode and request reconciliation
-   itself. The consumer would keep only its trigger and the `route` job.
-2. **Rudiment recovery duplication.** `ai-review-reconciliation.yml` contains a
-   `recover` job that calls `delivery-watchdog-recovery.yml` after its
-   `reconcile` job. The same recovery obligation can be a Central reconcile
-   outcome (`reconcile-and-recover.yml`), removing one consumer job and its
-   permission block; `watchdog_workflow` and `reconciler_workflow` stay
-   explicit where consumers use non-default names.
-3. **Route-name configuration.** `dispatch_workflow`, `driver_routes`,
-   `watchdog_workflow` and `reconciler_workflow` are repeated consumer literals.
-   Where Central can derive them from the installed caller filenames, do so;
-   otherwise keep them explicit rather than adding an opt-in switch.
-4. **drum-converter handover.** Its `ci-remediation.yml` is already the minimal
-   shape; keep the green-episode handover commented out until Central owns it.
-   It is the reference for the reduction above, not a reason to add a local
-   close job.
+   `ai-review-reconciliation.yml`. Moving those jobs into Central's
+   `ci-remediation.yml` would require every existing caller to grant
+   `contents`/`issues`/`pull-requests`/`statuses` write and pass model plus App
+   secrets, or add a forbidden opt-in switch; a new lifecycle orchestrator still
+   needs all consumer close and reconciliation values and reaches GitHub's
+   four-level reusable nesting limit; and dispatching `workflow_dispatch` from
+   `GITHUB_TOKEN` is attributed to the bot, so the actor-gated reconciler skips
+   while adding polling races where native `needs:` is deterministic. The
+   closure decisions and review logic remain Central-owned; the consumer keeps
+   native event/needs wiring, project values and static permission ceilings.
+2. **Review reconciliation + bounded recovery - Central implementation landed,
+   consumer migrations pending.** Central `reconcile-and-recover.yml` sequences
+   `reconcile-review.yml` and `delivery-watchdog-recovery.yml` with exact input
+   and default forwarding, nested narrower permissions and the same six-scope
+   union the installed two-job routers already granted. Central owns the
+   green-episode close guard on its nested `reconcile` job so non-close
+   `OpenCode AI task` completions still wake bounded recovery via
+   `needs: reconcile` + `if: always()`; the caller job stays unconditional.
+   Equivalence and interface coverage lives in
+   `tests/test_review_recovery_orchestrator.py`, with
+   `examples/reconcile-and-recover.yml` as the migration shape.
+3. **Route-name configuration - retained explicit.** `dispatch_workflow`,
+   `driver_routes`, `watchdog_workflow` and `reconciler_workflow` are consumer
+   literals because caller filenames are not canonical across consumers:
+   inferring them by filename is ambiguous when multiple callers share a target,
+   and a wrong inference fails closed or routes to the wrong workflow. #623 owns
+   dispatch-payload validation; Central keeps the existing explicit inputs
+   rather than adding discovery logic or an opt-in switch.
+4. **drum-converter handover - retained.** Its `ci-remediation.yml` keeps the
+   green-episode handover disabled under the same least-privilege decision; no
+   local close job is added.
 
-Items 1 and 2 change Central reusable workflows and then consumer callers, so
-they need coordinated Central and consumer pull requests. This audit does not
-change `.github/` here; the central implementation must land first, then each
-consumer removes its local jobs.
+This audit does not change `.github/` here; the Central orchestrator landed
+first, and each consumer migration is a separate coordinated release.
 
 ## Not movable / justified
 
@@ -200,6 +224,20 @@ consumer removes its local jobs.
   publication logic, not the events.
 - Per-caller permission blocks stay, even after reductions, because each
   remaining Central call still needs its static grant.
+- Rudiment's `ai-ci-remediation.yml` (119 lines, three jobs) is retained by
+  owner decision on 2026-12-24. Its `close_green_episode` job calls Central's
+  `opencode-ai-task.yml` with the model and App secrets, and its
+  `reconcile_after_remediation` job calls the local router via
+  `workflow_call` to keep the live event and owner actor context. Consolidating
+  those jobs into Central either expands permissions and secrets for unrelated
+  callers, adds a forbidden opt-in switch, reaches GitHub's four-level reusable
+  nesting limit on hosts that enforce it, or replaces deterministic `needs:`
+  with bot-attributed dispatch and polling. Least privilege, credential
+  isolation and operational continuity take precedence over the line reduction.
+- Explicit route names (`dispatch_workflow`, `driver_routes`,
+  `watchdog_workflow`, `reconciler_workflow`) stay in consumer callers because
+  installed caller filenames are not canonical across consumers. Central
+  validates the dispatch payload (#623) rather than guessing filenames.
 
 ## Live compatibility gaps
 
@@ -220,18 +258,38 @@ chain check matters, because the local permission repair can regress silently.
 
 ## Reduction contract mapping
 
-Each reduction below is a contract, not a delivered change. It needs a
-Central implementation and a consumer caller edit released together; this
-audit changes neither. No reduction is claimed as delivered.
+Each reduction is now dispositioned against its acceptance contract. Central
+code for slice 2 is landed; consumer installation is tracked separately below.
+No consumer migration is claimed as delivered here.
 
-| Reduction | Central-side implementation | Equivalence fixture | Held because |
+| Reduction / criterion | Central-side implementation or decision | Equivalence evidence | Disposition |
 | --- | --- | --- | --- |
-| Rudiment green-episode handover | `ci-remediation.yml` closes the episode and requests reconciliation itself, removing the consumer's `close_green_episode` and `reconcile_after_remediation` jobs | A fixture caller with only the trigger and `route` job must produce the same episode closure and one reconciliation request | Central reusable workflow change plus consumer `.github/` edit |
-| Rudiment recovery duplication | `review-reconciliation` slice implemented as the Central `reconcile-and-recover.yml` reusable (sequencing `reconcile-review.yml` then `delivery-watchdog-recovery.yml` with nested narrower permissions), plus `examples/reconcile-and-recover.yml` | Fixture callers matching both installed consumer shapes validate statically, and the combined workflow forwards every nested input with identical defaults while recovery still runs after reconciliation with `always()` | Central implementation and regression tests landed; canary validation, consumer caller migration and live delivery evidence remain separate authorised installation work |
-| Route-name configuration | Central derives route filenames from the installed caller filenames where possible | Fixture with non-default filenames must route without new inputs | Needs a Central interface decision; no opt-in switch allowed |
+| Rudiment green-episode handover (slice 1) | Retained `ai-ci-remediation.yml` with documented least-privilege, credential-isolation and `needs:` ordering justification | Owner approval on 2026-12-24; assessment in the external repair-programme ledger outside this repository (`~/central-repair-programme/slices/522-slice1-retention-assessment.md`) | **Accepted retention** - no Central or consumer change; not a defect |
+| Review reconciliation + bounded recovery (slice 2) | Central `reconcile-and-recover.yml` (PR #659, `50f4868`) sequencing `reconcile-review.yml` then `delivery-watchdog-recovery.yml` with nested narrower permissions, exact input/default forwarding, close-run guard on the nested `reconcile` job, and `examples/reconcile-and-recover.yml` | `tests/test_review_recovery_orchestrator.py` validates both installed caller shapes, per-job input specs/types/defaults, exact six-scope union, secrets, local refs, guard placement and recovery independence (`needs` + `always()`); independent review APPROVE recorded on PR #659 | **Central implementation delivered**; canary validation, consumer caller migration and live delivery evidence are separate release work |
+| Route-name configuration (slice 3) | Retain explicit `dispatch_workflow`, `driver_routes`, `watchdog_workflow`, `reconciler_workflow`; Central validates dispatch payloads under #623 | Assessment in the external repair-programme ledger outside this repository (`~/central-repair-programme/slices/522-slice3-route-config-assessment.md`); `docs/delivery-liveness.md` documents route overrides and loud failure for unroutable mechanisms | **Accepted retention** - no Central interface change or opt-in switch |
 
-A partial grant cannot cover these: the original criterion stays mapped to the
-held reduction until a valid separate contract exists.
+A partial grant cannot cover the held migrations: each original criterion stays
+mapped to its consumer installation until valid canary and live evidence exist.
+
+## Outstanding consumer migrations (separate release work)
+
+Migrating installed callers to `reconcile-and-recover.yml` is **not** part of
+the accepted-architecture close-out; it is tracked as separate coordinated
+Central + consumer release work:
+
+| Order | Repository / file | Migration scope |
+| --- | --- | --- |
+| 1 (canary) | `r0w4n/central-integration` (`README` pin + `ai-review-reconciliation.yml`) | Bump the Central full-SHA pin consistently across cross-repo reusable calls, replace the two-job reconcile + recover sequence with one `reconcile-and-recover.yml` call carrying installed values, and validate hosted workflow-job/rerun-reuse behaviour before any consumer edit. |
+| 2 | `r0w4n/Rudiment` `.github/workflows/ai-review-reconciliation.yml` | Replace the two local jobs with one Central orchestrator call carrying the installed `sync_before_review`, `publish_ai_policy_shadow`, `required_checks`, `reconciler_workflow`, `dispatch_workflow` and `driver_routes` values, leaving unset inputs at Central's defaults; keep native triggers, `workflow_call`, App secrets and the unchanged six-scope permission union. |
+| 3 | `r0w4n/drum-converter` `.github/workflows/reconcile-review.yml` | Same replacement with its installed values; preserve wakeups for non-close `OpenCode AI task` completions via Central's nested close-run guard, and keep required check identities and permission union unchanged. |
+
+Each migration must be reviewed and tested independently, pass
+`scripts/check-caller-compatibility.py --central-root <central-checkout>` against
+the Central revision being installed and inventory the modified caller with
+`scripts/consumer-config/footprint.py --central-only`, keep application CI and
+native events, add no new consumer logic, permissions, secrets or opt-in
+switches, and record live delivery/recovery evidence after installation before
+its slice is closed.
 
 ## Validation
 
@@ -261,5 +319,7 @@ python3 scripts/consumer-config/footprint.py --central-only \
   Central revision.
 - The inventory classifies structure, not intent. A reviewer still decides
   whether a consumer job is justified.
-- The reduction items are recommendations until the coordinated Central and
-  consumer changes exist. No reduction is claimed as delivered here.
+- The accepted decisions above are architectural dispositions, not installation
+  receipts. The Central slice 2 implementation is landed, but the canary and
+  consumer migrations remain separate release work; no consumer migration is
+  claimed as delivered here.
