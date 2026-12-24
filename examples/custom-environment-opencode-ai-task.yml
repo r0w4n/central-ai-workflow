@@ -113,6 +113,7 @@ jobs:
       # validated checkpoint on a separate branch and resumes automatically.
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       # Required for revision and remediation modes so branch pushes trigger
       # pull_request checks and preview workflows.
       APP_ID: ${{ secrets.APP_ID }}

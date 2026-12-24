@@ -26,7 +26,7 @@ class HostedCallerContract(unittest.TestCase):
         call = self.workflow["on"]["workflow_call"] or {}
         self.assertFalse(call.get("inputs"))
         self.assertEqual(set(call.get("secrets") or {}),
-                         {"OPENCODE_GO_API_KEY"})
+                         {"OPENCODE_GO_API_KEY", "OPENROUTER_API_KEY"})
 
     def test_no_pull_request_target_or_manual_switches(self):
         for document in (self.workflow, self.caller):
@@ -46,7 +46,8 @@ class HostedCallerContract(unittest.TestCase):
         self.assertTrue(job["uses"].startswith(
             "r0w4n/central-ai-workflow/.github/workflows/project-intelligence.yml@"))
         self.assertEqual(job["secrets"],
-                         {"OPENCODE_GO_API_KEY": "${{ secrets.OPENCODE_GO_API_KEY }}"})
+                         {"OPENCODE_GO_API_KEY": "${{ secrets.OPENCODE_GO_API_KEY }}",
+                          "OPENROUTER_API_KEY": "${{ secrets.OPENROUTER_API_KEY }}"})
         permissions = job["permissions"]
         self.assertEqual(permissions["contents"], "read")
         self.assertEqual(permissions["issues"], "write")

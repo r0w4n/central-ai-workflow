@@ -112,10 +112,10 @@ jobs:
       # Optional: bound automatic implementation checkpoint continuations
       # (default 3; the caller's workflow_dispatch inputs are reused).
       # implementation_max_attempts: '3'
-      # Initial PRs always start in draft. The bounded review chain marks
-      # successful work ready after required checks and review pass.
+      # Initial PRs stay draft until mandatory checks and independent review pass.
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       # Required for revision and remediation modes so branch pushes trigger
       # pull_request checks and preview workflows. Also recommended for
       # initial PRs. The App must be installed on this repository with

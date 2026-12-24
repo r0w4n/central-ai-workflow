@@ -8,7 +8,7 @@
 # Usage: redact.sh <dir> [dir...]
 #
 # Redacts, without echoing any secret:
-#   - the values of OPENCODE_API_KEY and OPENAI_API_KEY (literal matches,
+#   - the values of OPENCODE_API_KEY, OPENAI_API_KEY and OPENROUTER_API_KEY (literal matches,
 #     safe for keys containing regex metacharacters),
 #   - Authorization / WWW-Authenticate bearer-style headers,
 #   - GitHub token literals (gho_, ghp_, ghs_, ghu_, github_pat_),
@@ -20,6 +20,7 @@ set -euo pipefail
 
 KEY="${OPENCODE_API_KEY:-}"
 OPENAI_KEY="${OPENAI_API_KEY:-}"
+ROUTER_KEY="${OPENROUTER_API_KEY:-}"
 
 # The key replacement runs through awk index()/substr(), which match literally
 # and are immune to regex metacharacters in the key. The generic patterns use
@@ -27,7 +28,7 @@ OPENAI_KEY="${OPENAI_API_KEY:-}"
 redact_file() {
   local file="$1" tmp
   tmp="${file}.redact-tmp"
-  awk -v key="${KEY}" -v openai_key="${OPENAI_KEY}" -v marker="[REDACTED-OPENCODE-KEY]" '
+  awk -v key="${KEY}" -v openai_key="${OPENAI_KEY}" -v router_key="${ROUTER_KEY}" -v marker="[REDACTED-OPENCODE-KEY]" '
     {
       s = $0
       if (key != "") {
@@ -38,6 +39,11 @@ redact_file() {
       if (openai_key != "") {
         while ((i = index(s, openai_key)) > 0) {
           s = substr(s, 1, i - 1) "[REDACTED-OPENAI-KEY]" substr(s, i + length(openai_key))
+        }
+      }
+      if (router_key != "") {
+        while ((i = index(s, router_key)) > 0) {
+          s = substr(s, 1, i - 1) "[REDACTED-OPENROUTER-KEY]" substr(s, i + length(router_key))
         }
       }
       gsub(/[Aa]uthorization( |:)*[Bb]earer [A-Za-z0-9._~+\/=-]+/, "[REDACTED-BEARER]", s)
@@ -57,6 +63,9 @@ verify_clean() {
     return 1
   fi
   if [ -n "${OPENAI_KEY}" ] && grep -qF -- "${OPENAI_KEY}" "${file}"; then
+    return 1
+  fi
+  if [ -n "${ROUTER_KEY}" ] && grep -qF -- "${ROUTER_KEY}" "${file}"; then
     return 1
   fi
   if grep -Eq -- 'gh[a-z]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}' "${file}"; then

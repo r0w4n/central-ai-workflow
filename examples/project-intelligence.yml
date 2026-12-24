@@ -42,3 +42,4 @@ jobs:
     uses: r0w4n/central-ai-workflow/.github/workflows/project-intelligence.yml@main
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

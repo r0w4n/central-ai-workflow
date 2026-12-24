@@ -15,8 +15,11 @@ on:
     secrets:
       OPENCODE_GO_API_KEY:
         description: OpenCode Go API credential for the read-only assessment
-        required: true
+        required: false
 
+      OPENROUTER_API_KEY:
+        description: OpenRouter credential for the owner-managed Central preset
+        required: false
 permissions: {}
 concurrency:
   # One assessment stream per consumer repository: durable state is a single
@@ -183,6 +186,7 @@ jobs:
         id: agent
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           CONFIG_CONTENT: ${{ runner.temp }}/opencode-permissions.json
           RUNTIME_MINUTES: ${{ steps.plan.outputs.runtime }}
         run: |
@@ -190,6 +194,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/assessment/${{ matrix.item.project }}-${{ matrix.item.event_key }}"
           model="$(sed -n 's/^medium=//p' automation/config/models.conf | head -n 1)"
           test -n "$model"
+          OPENCODE_CONFIG_CONTENT="$(cat "$CONFIG_CONTENT")"
+          export OPENCODE_CONFIG_CONTENT
+          source automation/scripts/opencode-ai-task/provider-auth.sh
+          prepare_provider "$model"
           set +e
           timeout --kill-after=10s "${RUNTIME_MINUTES}m" env -i \
             PATH="$PATH" \
@@ -198,10 +206,11 @@ jobs:
             CENTRAL_AI_WORKFLOW=true \
             AI_TASK_MODE=intelligence \
             OPENCODE_API_KEY="${OPENCODE_API_KEY:-}" \
-            OPENCODE_CONFIG_CONTENT="$(cat "$CONFIG_CONTENT")" \
+            OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-}" \
+            OPENCODE_CONFIG_CONTENT="$OPENCODE_CONFIG_CONTENT" \
             OPENCODE_DISABLE_PROJECT_CONFIG=true \
             OPENCODE_DISABLE_AUTOUPDATE=true \
-            opencode run --archived --format json --model "$model" \
+            opencode run --archived --format json --model "$model#high" \
               "$(cat "$RUNNER_TEMP/assessment-prompt.txt")" \
             >"$RUNNER_TEMP/agent-events.jsonl"
           status=$?
