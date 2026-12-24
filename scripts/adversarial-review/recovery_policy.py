@@ -741,26 +741,50 @@ def reservation_consumed(comments, p, reservation_id):
 
 THROTTLE = re.compile(
     rf"<!-- central-ai-throttle stage=(reserve|publish) head=({SHA}) base=({SHA}) "
-    rf"attempts=({NUM}) retry=({NUM}) signature=({DIGEST}) -->")
+    rf"attempts=({NUM}) retry=({NUM}) signature=({DIGEST})"
+    rf"(?: credential=([a-z0-9-]+) resource=([a-z0-9-]+))? -->")
 MAX_THROTTLE_ATTEMPTS = 5
 THROTTLE_BACKOFF_SECONDS = 60
 THROTTLE_CAP_SECONDS = 3600
+DEFAULT_CREDENTIAL = "workflow"
+DEFAULT_RESOURCE = "core"
 
 
 def throttle_row(comment):
     """Decode one trusted durable throttle record."""
-    match = THROTTLE.fullmatch(first(comment))
+    if not isinstance(comment, dict) or type(comment.get("id")) is not int:
+        return None
+    body = comment.get("body")
+    if not isinstance(body, str):
+        return None
+    match = THROTTLE.fullmatch(body.split("\n", 1)[0])
     if not match:
         return None
     return {"comment": comment, "stage": match[1], "head": match[2],
             "base": match[3], "attempts": int(match[4]), "retry": int(match[5]),
-            "signature": match[6]}
+            "signature": match[6],
+            "credential": match[7] or DEFAULT_CREDENTIAL,
+            "resource": match[8] or DEFAULT_RESOURCE}
 
 
-def throttle_recorded(comments, p, stage):
-    """Newest trusted throttle record for one stage, if any."""
-    rows = [row for c in comments if trusted(c, p)
-            and (row := throttle_row(c)) is not None and row["stage"] == stage]
+def throttle_recorded(comments, p, stage, credential=None, resource=None):
+    """Newest trusted throttle record for one stage and optional budget class.
+
+    A record is bound to one credential/resource class: a separate token's
+    core budget or a different API resource is not covered by its cooldown.
+    """
+    rows = []
+    for c in comments:
+        if not isinstance(c, dict) or not trusted(c, p):
+            continue
+        row = throttle_row(c)
+        if row is None or row["stage"] != stage:
+            continue
+        if credential is not None and row["credential"] != credential:
+            continue
+        if resource is not None and row["resource"] != resource:
+            continue
+        rows.append(row)
     return max(rows, key=lambda row: row["comment"]["id"]) if rows else None
 
 
@@ -773,27 +797,45 @@ def retry_at(now, attempts, retry_after=None, reset=None, jitter=0):
     branch is capped: stale or hostile evidence must not suppress a review
     indefinitely.
     """
+    def epoch(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+            return int(value.strip())
+        return None
+
     now = int(now)
-    if retry_after is not None and int(retry_after) >= 0:
-        return now + min(int(retry_after), THROTTLE_CAP_SECONDS)
-    if reset is not None and int(reset) > now:
-        return now + min(int(reset) - now + 5, THROTTLE_CAP_SECONDS)
-    delay = min(THROTTLE_BACKOFF_SECONDS * (2 ** max(int(attempts) - 1, 0)),
+    retry_after, reset = epoch(retry_after), epoch(reset)
+    if retry_after is not None and retry_after >= 0:
+        return now + min(retry_after, THROTTLE_CAP_SECONDS)
+    if reset is not None and reset > now:
+        return now + min(reset - now + 5, THROTTLE_CAP_SECONDS)
+    attempts = epoch(attempts) or 1
+    jitter = epoch(jitter) or 0
+    delay = min(THROTTLE_BACKOFF_SECONDS * (2 ** max(attempts - 1, 0)),
                 THROTTLE_CAP_SECONDS)
-    return now + min(delay + max(int(jitter), 0), THROTTLE_CAP_SECONDS)
+    return now + min(delay + max(jitter, 0), THROTTLE_CAP_SECONDS)
 
 
-def throttle_decision(comments, p, now, stage, signature):
+def throttle_decision(comments, p, now, stage, signature,
+                      credential=None, resource=None):
     """Resume decision for a throttled stage on this exact evidence identity.
 
-    A record for another head or work signature is history, not a cooldown:
-    the new identity starts fresh. Duplicate wakes during a cooldown read the
-    same record and must not write another one.
+    Identity is the current stage, exact head/base/work signature and, when
+    given, credential/resource class. A record for another identity is
+    history, not a cooldown: the new identity starts fresh. Duplicate wakes
+    during a cooldown read the same record and must not write another one.
+    Untrusted or malformed records never establish a cooldown and never
+    override a trusted one.
     """
-    row = throttle_recorded(comments, p, stage)
-    if row is None or row["signature"] != signature or row["head"] != p["head"]["sha"]:
+    row = throttle_recorded(comments, p, stage, credential, resource)
+    if (row is None or row["signature"] != signature
+            or row["head"] != p["head"]["sha"]
+            or row["base"] != p["base"]["sha"]):
         return {"state": "new", "attempts": 0, "retry": 0, "comment": None,
-                "at_cap": False}
+                "at_cap": False, "credential": credential, "resource": resource}
     if int(now) < row["retry"]:
         return {**row, "state": "deferred", "at_cap": row["attempts"] >= MAX_THROTTLE_ATTEMPTS}
     # A healthy wake always resumes the original operation, even at the attempt
@@ -801,19 +843,40 @@ def throttle_decision(comments, p, now, stage, signature):
     return {**row, "state": "resume", "at_cap": row["attempts"] >= MAX_THROTTLE_ATTEMPTS}
 
 
-def throttle_body(stage, p, retry, attempts, signature):
-    """One durable record; identical inputs produce the identical marker."""
+def throttle_body(stage, p, retry, attempts, signature,
+                  credential=DEFAULT_CREDENTIAL, resource=DEFAULT_RESOURCE):
+    """One durable record; identical inputs produce the identical marker.
+
+    A record names only safe credential/resource *classes* (never a token
+    value), so a cooldown can be scoped to the exhausted budget without
+    persisting secrets.
+    """
     if stage not in ("reserve", "publish"):
         raise ValueError("Invalid throttle stage")
     if type(attempts) is not int or attempts <= 0:
         raise ValueError("Invalid throttle attempts")
     if type(retry) is not int or retry <= 0:
         raise ValueError("Invalid throttle retry")
+    if (not isinstance(p, dict)
+            or not isinstance(p.get("head"), dict)
+            or not isinstance(p.get("base"), dict)):
+        raise ValueError("Invalid throttle snapshot")
+    for value, pattern in ((p["head"].get("sha"), SHA),
+                           (p["base"].get("sha"), SHA),
+                           (signature, DIGEST)):
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError("Invalid throttle identity")
+    for label in (credential, resource):
+        if not isinstance(label, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", label):
+            raise ValueError("Invalid throttle budget class")
     return (f"<!-- central-ai-throttle stage={stage} head={p['head']['sha']} "
             f"base={p['base']['sha']} attempts={attempts} retry={retry} "
-            f"signature={signature} -->\n### Central AI deferred by GitHub API throttling\n\n"
-            "The stage is durable and will resume after the recorded time. No model "
-            "round is replayed: an authenticated assessment is reused for publication.")
+            f"signature={signature} credential={credential} resource={resource} -->\n"
+            f"### Central AI deferred by GitHub API throttling\n\n"
+            f"Stage `{stage}` was deferred as an infrastructure operation for the "
+            f"`{credential}` credential and `{resource}` resource budget. It will resume "
+            "after the earliest recorded retry. No model round is replayed: an "
+            "authenticated assessment is reused for publication.")
 
 
 def answered_clarification(comments, claim_id, owner):

@@ -1,4 +1,6 @@
 """Durable rate-limit deferral (#612): fake clock, no network or model."""
+import copy
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -84,6 +86,30 @@ class ThrottleDecision(unittest.TestCase):
         two = policy.throttle_body("reserve", PR, NOW + 60, 2, "c" * 64)
         self.assertEqual(one, two)
 
+    def test_marker_is_scoped_by_budget_class_without_persisting_secrets(self):
+        body = policy.throttle_body(
+            "publish", PR, NOW + 60, 1, "c" * 64,
+            credential="escalation", resource="search")
+        self.assertIn("credential=escalation resource=search", body)
+        self.assertNotIn("secret-token", body)
+        rows = [comment(1, body)]
+        self.assertEqual(policy.throttle_decision(
+            rows, PR, NOW, "publish", "c" * 64,
+            credential="escalation", resource="search")["state"], "deferred")
+        self.assertEqual(policy.throttle_decision(
+            rows, PR, NOW, "publish", "c" * 64,
+            credential="workflow", resource=None)["state"], "new")
+        self.assertEqual(policy.throttle_decision(
+            rows, PR, NOW, "publish", "c" * 64,
+            credential="escalation", resource="core")["state"], "new")
+
+    def test_throttle_body_rejects_malformed_identity_and_classes(self):
+        with self.assertRaises(ValueError):
+            policy.throttle_body("reserve", PR, NOW + 60, 1, "not-a-digest")
+        with self.assertRaises(ValueError):
+            policy.throttle_body("reserve", PR, NOW + 60, 1, "c" * 64,
+                                 credential="Bearer secret token")
+
 
 class RetryEvidence(unittest.TestCase):
     def test_gh_exposes_retry_after_from_the_failed_response(self):
@@ -153,6 +179,37 @@ class RetryEvidence(unittest.TestCase):
 
     def test_jitter_is_bounded_and_deterministic(self):
         self.assertEqual(policy.retry_at(NOW, 1, jitter=7), NOW + 67)
+
+    def test_malformed_retry_evidence_falls_back_to_bounded_backoff(self):
+        self.assertEqual(policy.retry_at(NOW, 1, retry_after="later", reset="soon"),
+                         NOW + 60)
+
+    def test_rate_limit_403_and_permission_403_are_distinguished(self):
+        limited = subprocess.CalledProcessError(
+            1, ["gh"],
+            stderr=(b"HTTP/2.0 403 Forbidden\r\nRetry-After: 15\r\n"
+                    b"X-RateLimit-Remaining: 0\r\nX-RateLimit-Resource: search\r\n\r\n"
+                    b"API rate limit exceeded"))
+        with patch.object(review.subprocess, "check_output", side_effect=limited) as call, \
+                patch.object(review.time, "sleep"), \
+                patch.object(review.random, "uniform", return_value=0), \
+                patch.dict(os.environ, {"GH_TOKEN": "secret-token"}):
+            with self.assertRaises(review.RateLimitError) as caught:
+                review.gh("search/issues")
+        self.assertEqual((caught.exception.retry_after,
+                          caught.exception.credential,
+                          caught.exception.resource), (15, "workflow", "search"))
+        self.assertEqual(call.call_count, 3)
+        permission = subprocess.CalledProcessError(
+            1, ["gh"],
+            stderr=(b"HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 4999\r\n\r\n"
+                    b"Resource not accessible by integration"))
+        with patch.object(review.subprocess, "check_output", side_effect=permission) as call, \
+                patch.object(review.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                review.gh("repos/example")
+        self.assertEqual(call.call_count, 1)
+        sleep.assert_not_called()
 
     def test_deferral_mode_raises_without_sleeping(self):
         error = subprocess.CalledProcessError(

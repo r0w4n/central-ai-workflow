@@ -323,8 +323,15 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
     failures = 0
     # Retrieve active runs across all relevant states rather than only the newest
     # page, so a long-running review cannot be mistaken for a missing review.
+    runs_cache = {"loaded": False, "rows": []}
+
     def active_runs():
-        return active_review_runs(endpoint, router)
+        # Active-run discovery is reused across the whole pass: neither the
+        # candidate loop nor a catch-up lookup repeats the status fan-out.
+        if not runs_cache["loaded"]:
+            runs_cache["rows"] = active_review_runs(endpoint, router)
+            runs_cache["loaded"] = True
+        return runs_cache["rows"]
     # Trigger payloads are wake-up signals only. Never trust a CI artifact,
     # branch checkout, PR number, or result supplied by the preceding workflow;
     # the event only narrows which live pull requests this run revalidates.
@@ -341,6 +348,9 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
         catch = []
     else:
         prs = event_scope.filter_pulls(inventory, scope)
+        if scope.full:
+            prs.sort(key=lambda p: (str(p.get("updated_at") or p.get("created_at") or ""),
+                                    p.get("number", 0)))
     print(f"Reconciliation scan: {scope.describe()}; {len(prs)} pull request(s)")
     pending = False
     # A targeted wake is a hint, not proof that every other obligation is
@@ -351,13 +361,13 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
     # obligation from being stranded. An unattributable event stays a no-op.
     named = bool(prs) or bool(scope.prs or scope.heads or scope.issues)
     if target is None:
-        needs_runs = bool(prs) or (catch_enabled and not catch_state["spent"]
-                                  and not scope.full and named)
-        runs = active_runs() if needs_runs else []
+        needs_catch = (catch_enabled and not catch_state["spent"]
+                       and not scope.full and named)
+        runs = active_runs() if needs_catch else []
         catch = (catch_up_candidates(inventory, prs, repository, base, author, runs)
-                 if catch_enabled and not catch_state["spent"] and not scope.full and named else [])
+                 if needs_catch else [])
     else:
-        runs = active_runs()
+        catch = []
     catch_numbers = {p["number"] for p in catch}
     targets = list(prs) + catch
     dispatched = False
@@ -375,6 +385,18 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             p = review.pr()
             if not eligible(p, repository, base, author):
                 continue
+            comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
+            # A durable throttle record stops repeated expensive scans for the
+            # exhausted operation; unaffected PRs continue. A healthy wake at
+            # or after the retry time resumes the original operation.
+            throttle = policy.throttle_decision(
+                comments, p, int(datetime.now(timezone.utc).timestamp()),
+                "reserve", reserve_signature(p),
+                credential=review.credential_class(), resource=None)
+            if throttle["state"] == "deferred":
+                print(f"PR #{n}: reservation throttled (deferred); "
+                      f"retry at {throttle['retry']}")
+                continue
             try:
                 issue = review.check_pr(p)
             except review.ReviewPolicyError as exc:
@@ -388,7 +410,6 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
                 if refresh:
                     print(f"PR #{n}: waiting for branch refresh ({refresh})")
                     continue
-            comments = [c for page in review.pages(f"{endpoint}/issues/{n}/comments?per_page=100") for c in page]
             # A handoff's own bounded-review run and the branch-writing
             # revision/remediation workers are authoritative lifecycle signals.
             # Workflow-dispatch runs often have the default branch as their
@@ -425,7 +446,7 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             work = work_identity(issue, comments, endpoint, p, sha, cache,
                                  policy_identity)
             action, attempt = ("active", 0) if active_workers else decide(
-                p, comments, runs, datetime.now(timezone.utc), observed, work,
+                p, comments, active_runs(), datetime.now(timezone.utc), observed, work,
                 os.environ["CENTRAL_SHA"], review.base_contains,
                 current_identity=policy_identity, owner=review.OWNER)
             if action in ("active", "grace"):
@@ -536,8 +557,7 @@ def scan(wait_for_checks=False, cache=None, catch_up=True, target=None):
             # A lost response consumes an attempt and the grace period.
             identity = (f" signature={work['signature']} scope={work['scope']}" if work else "")
             marker = f"<!-- central-ai-chain-recovery run={os.environ['GITHUB_RUN_ID']} attempt={attempt} head={sha} base={base_sha}{identity} -->"
-            row = json.loads(review.gh(f"{endpoint}/issues/{n}/comments", "-X", "POST", "-f",
-                "body=" + marker))
+            row = post_comment_once(endpoint, n, marker, p)
             cid = row.get("id")
             if type(cid) is not int or cid <= 0:
                 raise ValueError("Missing recovery reservation ID")
@@ -594,17 +614,53 @@ def reserve_signature(p):
                           + ":" + os.environ.get("CENTRAL_SHA", "")).encode()).hexdigest()
 
 
-def record_throttle(endpoint, p, signature, now, exc, previous_attempts):
+def post_comment_once(endpoint, number, body, p, marker=None):
+    """POST one comment, reading back the exact record before any repeat.
+
+    A lost response may still have been accepted by GitHub. Only an ambiguous
+    response is read back; a rate limit is surfaced to the caller for durable
+    deferral and ordinary permission errors still fail closed.
+    """
+    try:
+        raw = review.gh(f"{endpoint}/issues/{number}/comments", "-X", "POST",
+                        "-f", "body=" + body)
+        return json.loads(raw)
+    except review.RateLimitError:
+        raise
+    except (review.subprocess.TimeoutExpired, review.subprocess.CalledProcessError):
+        rows = [c for page in review.pages(
+            f"{endpoint}/issues/{number}/comments?per_page=100") for c in page]
+        expected_marker = marker or body.split("\n", 1)[0]
+        row = next((c for c in rows
+                    if policy.trusted(c, p)
+                    and ((c.get("body") or "") == body
+                         or policy.first(c) == expected_marker)), None)
+        if row is None:
+            raise
+        print(f"Comment POST response was lost; read back durable record {row.get('id')}")
+        return row
+
+
+def record_throttle(endpoint, p, signature, now, exc, previous_attempts,
+                    stage="reserve"):
     """Write one durable deferral for this exact identity, idempotently."""
+    credential = (getattr(exc, "credential", None)
+                  or policy.DEFAULT_CREDENTIAL)
+    resource = (getattr(exc, "resource", None)
+                or policy.DEFAULT_RESOURCE)
     comments = [c for page in review.pages(
         f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
-    existing = policy.throttle_recorded(comments, p, "reserve")
+    existing = policy.throttle_recorded(comments, p, stage, credential, resource)
     if (existing is not None and existing["signature"] == signature
-            and existing["head"] == p["head"]["sha"] and existing["retry"] > now):
+            and existing["head"] == p["head"]["sha"]
+            and existing["base"] == p["base"]["sha"]
+            and existing["retry"] > now):
         # A throttle during an existing cooldown adds nothing: same identity,
         # same durable retry time.
         return existing["retry"]
-    if existing is not None and existing["signature"] == signature:
+    if (existing is not None and existing["signature"] == signature
+            and existing["head"] == p["head"]["sha"]
+            and existing["base"] == p["base"]["sha"]):
         # Never reset a higher attempt count (and its cooldown) backwards.
         previous_attempts = max(previous_attempts, existing["attempts"])
     attempts = min(previous_attempts + 1, policy.MAX_THROTTLE_ATTEMPTS)
@@ -613,13 +669,15 @@ def record_throttle(endpoint, p, signature, now, exc, previous_attempts):
     jitter = int(hashlib.sha256(signature.encode()).hexdigest()[:4], 16) % 61
     retry = policy.retry_at(now, attempts, retry_after=getattr(exc, "retry_after", None),
                            reset=getattr(exc, "reset", None), jitter=jitter)
-    body = policy.throttle_body("reserve", p, retry, attempts, signature)
+    body = policy.throttle_body(stage, p, retry, attempts, signature,
+                               credential=credential, resource=resource)
     marker = body.split("\n", 1)[0]
     if any(policy.first(c) == marker for c in comments if policy.trusted(c, p)):
         return retry
-    row = json.loads(review.gh(f"{endpoint}/issues/{p['number']}/comments", "-X", "POST",
-                              "-f", "body=" + body))
-    written = review.api(f"{endpoint}/issues/comments/{row['id']}")
+    row = post_comment_once(endpoint, p["number"], body, p, marker)
+    written = row
+    if not isinstance(row.get("body"), str) or not row.get("body", "").startswith(marker):
+        written = review.api(f"{endpoint}/issues/comments/{row['id']}")
     if (written.get("body") or "").split("\n", 1)[0] != marker:
         raise ValueError("Throttle record was not verified")
     return retry
@@ -641,42 +699,38 @@ def reserve():
     endpoint = review.repo()
     now = int(datetime.now(timezone.utc).timestamp())
     p = None
-    try:
-        p = review.pr()
-        signature = reserve_signature(p)
-        comments = [c for page in review.pages(
-            f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
-        decision = policy.throttle_decision(comments, p, now, "reserve", signature)
-        if decision["state"] == "deferred":
-            print(f"PR #{number}: reservation throttled (deferred); "
-                  f"retry at {decision['retry']}")
-            return
-    except review.RateLimitError as exc:
-        if p is None:
-            # No identity was read, so no durable record can be bound. The next
-            # wake retries from live state; nothing is lost.
-            print(f"PR #{number}: GitHub API throttled before identity; next wake retries")
-            return
+    signature = None
+    decision = {"attempts": 0}
+    pending = failures = None
+    with review.defer_rate_limits():
         try:
-            retry = record_throttle(endpoint, p, reserve_signature(p), now, exc, 0)
-            print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
-        except review.RateLimitError:
-            print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
-        return
-    try:
-        # A short critical section never sleeps on a rate limit: gh raises at
-        # once and this pass records a durable deferral instead.
-        with review.defer_rate_limits():
+            p = review.pr()
+            signature = reserve_signature(p)
+            comments = [c for page in review.pages(
+                f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+            decision = policy.throttle_decision(
+                comments, p, now, "reserve", signature,
+                credential=review.credential_class(), resource=None)
+            if decision["state"] == "deferred":
+                print(f"PR #{number}: reservation throttled (deferred); "
+                      f"retry at {decision['retry']}")
+                return
             pending, failures = scan(wait_for_checks=False, cache={}, catch_up=False,
                                      target=int(number))
-    except review.RateLimitError as exc:
-        try:
-            with review.defer_rate_limits():
-                retry = record_throttle(endpoint, p, signature, now, exc, decision["attempts"])
-            print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
-        except review.RateLimitError:
-            print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
-        return
+        except review.RateLimitError as exc:
+            if p is None:
+                # No identity was read, so no durable record can be bound. The
+                # next wake retries from live state; nothing is lost.
+                print(f"PR #{number}: GitHub API throttled before identity; next wake retries")
+                return
+            try:
+                retry = record_throttle(
+                    endpoint, p, signature or reserve_signature(p), now, exc,
+                    decision["attempts"])
+                print(f"PR #{number}: GitHub API throttled; deferred until {retry}")
+            except review.RateLimitError:
+                print(f"PR #{number}: GitHub API throttled; deferral record not writable yet")
+            return
     if failures:
         raise SystemExit("Reservation scan failed; the next event retries")
     print(f"Reservation pass for PR #{number}: pending={pending}")
@@ -690,8 +744,10 @@ def watch():
     catch_up = {"spent": False}
     while True:
         try:
-            pending, failures = scan(wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS,
-                                     cache=cache, catch_up=catch_up)
+            with review.defer_rate_limits():
+                pending, failures = scan(
+                    wait_for_checks=time.monotonic() - started < CHECK_SETTLE_SECONDS,
+                    cache=cache, catch_up=catch_up)
         except review.RateLimitError as exc:
             # Infrastructure, not a failed scan: stop and let the next event
             # resume from durable state instead of burning the watch window.

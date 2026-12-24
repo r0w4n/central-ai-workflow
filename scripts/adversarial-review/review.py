@@ -151,17 +151,52 @@ class RateLimitError(subprocess.SubprocessError):
 
     Carries the exact retry evidence when GitHub exposed it: ``retry_after``
     seconds from Retry-After, or the epoch ``reset`` of the exhausted budget.
-    Callers use it to record a durable deferral instead of sleeping under a
-    shared lock.
+    ``credential`` and ``resource`` are safe class labels (never token values),
+    so a cooldown is scoped to the exhausted budget rather than assuming every
+    token or API resource shares it. Callers use it to record a durable
+    deferral instead of sleeping under a shared lock.
     """
 
-    def __init__(self, message, retry_after=None, reset=None):
+    def __init__(self, message, retry_after=None, reset=None,
+                 credential="workflow", resource="core"):
         super().__init__(message)
         self.retry_after = retry_after
         self.reset = reset
+        self.credential = credential
+        self.resource = resource
 
 
 _DEFER_RATE_LIMITS = False
+_CREDENTIAL_CLASS = None
+SAFE_CLASS = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def credential_class():
+    """Safe label for the credential currently used by the API helper."""
+    if _CREDENTIAL_CLASS:
+        return _CREDENTIAL_CLASS
+    token = os.environ.get("GH_TOKEN", "")
+    for label, variable in (("escalation", "ESCALATION_TOKEN"),
+                            ("draft", "DRAFT_TOKEN"),
+                            ("handover", "HANDOVER_TOKEN")):
+        value = os.environ.get(variable, "")
+        if value and token == value:
+            return label
+    return "workflow"
+
+
+@contextlib.contextmanager
+def credential_scope(label):
+    """Name a credential class without exposing the credential itself."""
+    if not SAFE_CLASS.fullmatch(label or ""):
+        raise ValueError("Invalid credential class")
+    global _CREDENTIAL_CLASS
+    previous = _CREDENTIAL_CLASS
+    _CREDENTIAL_CLASS = label
+    try:
+        yield
+    finally:
+        _CREDENTIAL_CLASS = previous
 
 
 @contextlib.contextmanager
@@ -180,13 +215,53 @@ def defer_rate_limits():
         _DEFER_RATE_LIMITS = previous
 
 
-def rate_limit_error(exc):
-    """RateLimitError carrying this failed response's exact retry evidence."""
-    headers = {}
+def _failure_details(exc):
+    """Status and headers from one failed gh response only (never globals)."""
+    headers, statuses = {}, []
     for part in (getattr(exc, "output", b""), getattr(exc, "stderr", b"")):
-        if part:
-            _, parsed, _ = _http_response(part)
-            headers.update(parsed)
+        if not part:
+            continue
+        if isinstance(part, str):
+            part = part.encode()
+        code, parsed, _ = _http_response(part)
+        if code is not None:
+            statuses.append(code)
+        headers.update(parsed)
+        for line in part.replace(b"\r\n", b"\n").split(b"\n"):
+            name, sep, value = line.partition(b":")
+            if sep and re.fullmatch(rb"[A-Za-z0-9-]+", name.strip()):
+                key = name.strip().lower().decode("ascii", "ignore")
+                headers.setdefault(key, value.strip().decode("utf-8", "replace"))
+        match = re.search(
+            rb"HTTP(?:/[0-9.]+)?\s+([45][0-9]{2})\b|"
+            rb"status(?: code)?\s*[:=]?\s*\(?([45][0-9]{2})\b",
+            part, re.I)
+        if match:
+            statuses.append(int(match[1] or match[2]))
+        else:
+            leading = re.match(rb"\s*(\(?)([45][0-9]{2})\b", part)
+            if leading:
+                statuses.append(int(leading[2]))
+    return (statuses[0] if statuses else None), headers
+
+
+def _resource_class(endpoint, headers):
+    raw = (headers.get("x-ratelimit-resource") or "").strip().lower()
+    if raw:
+        label = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")[:32]
+        if label and SAFE_CLASS.fullmatch(label):
+            return label
+    payload = endpoint or ""
+    if "/search/" in payload or payload.startswith("search/"):
+        return "search"
+    if payload.rstrip("/") == "graphql":
+        return "graphql"
+    return "core"
+
+
+def rate_limit_error(exc, endpoint="", credential=None, resource=None):
+    """RateLimitError carrying this failed response's exact retry evidence."""
+    _, headers = _failure_details(exc)
     retry_after = headers.get("retry-after")
     if retry_after and not str(retry_after).isdigit():
         from email.utils import parsedate_to_datetime
@@ -203,63 +278,101 @@ def rate_limit_error(exc):
     return RateLimitError(
         "GitHub API rate limit exhausted; re-drive after the budget resets",
         retry_after=int(retry_after) if str(retry_after or "").isdigit() else None,
-        reset=int(reset) if str(reset or "").isdigit() else None)
+        reset=int(reset) if str(reset or "").isdigit() else None,
+        credential=credential or credential_class(),
+        resource=resource or _resource_class(endpoint, headers))
 
 
 # Per-process API accounting. ``remaining`` comes from response headers we
-# already receive, so reporting never spends another request.
+# already receive, so reporting never spends another request. Budget values
+# are kept per credential/resource class: one token's core budget is never
+# evidence for another token or resource.
 _REQUEST_STATS = {"requests": 0, "not_modified": 0, "rate_limited": 0,
                   "remaining": None, "limit": None, "reset": None}
+_BUDGETS = {}
 
 
 def reset_request_stats():
     for key, value in (("requests", 0), ("not_modified", 0), ("rate_limited", 0),
                        ("remaining", None), ("limit", None), ("reset", None)):
         _REQUEST_STATS[key] = value
+    _BUDGETS.clear()
 
 
 def request_stats():
     return dict(_REQUEST_STATS)
 
 
-def _record_budget(headers):
+def _record_budget(headers, credential=None, resource=None, endpoint=""):
+    credential = credential or credential_class()
+    resource = resource or _resource_class(endpoint, headers)
+    values = {}
     for header, key in (("x-ratelimit-remaining", "remaining"),
                         ("x-ratelimit-limit", "limit"),
                         ("x-ratelimit-reset", "reset")):
         value = headers.get(header)
         if value is not None and re.fullmatch(r"[0-9]+", value):
-            _REQUEST_STATS[key] = int(value)
+            values[key] = int(value)
+    if not values:
+        return
+    _BUDGETS.setdefault((credential, resource), {}).update(values)
+    # Preserve the aggregate default-budget view for existing callers. A
+    # different credential never rewrites the default token's observed budget.
+    if credential == "workflow" and resource == "core":
+        for key, value in values.items():
+            _REQUEST_STATS[key] = value
 
 
 def budget_report(stream=sys.stderr, query=False):
-    """Report requests made and the last observed remaining installation budget.
+    """Report requests made and the last observed budget for this credential.
 
     ``query`` may read the free ``/rate_limit`` endpoint when no response header
-    has been seen yet; that endpoint does not consume the primary budget.
+    has been seen for the current credential/resource class. Its answer is
+    recorded only for that class: a separate token's core budget does not
+    prove availability here.
     """
-    if query and _REQUEST_STATS["remaining"] is None:
+    credential, resource = credential_class(), "core"
+    observed = _BUDGETS.get((credential, resource), {})
+    if query and "remaining" not in observed:
         try:
             raw = subprocess.check_output(["gh", "api", "rate_limit"],
                                           timeout=20, stderr=subprocess.DEVNULL)
-            core = (json.loads(raw).get("resources") or {}).get("core") or {}
-            for key in ("remaining", "limit", "reset"):
-                value = core.get(key)
-                if isinstance(value, int):
-                    _REQUEST_STATS[key] = value
+            resources = json.loads(raw).get("resources") or {}
+            for name, row in resources.items():
+                if not isinstance(name, str) or not isinstance(row, dict):
+                    continue
+                label = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:32]
+                if not label or not SAFE_CLASS.fullmatch(label):
+                    continue
+                values = {key: row.get(key) for key in ("remaining", "limit", "reset")
+                          if type(row.get(key)) is int and row.get(key) >= 0}
+                if not values:
+                    continue
+                key = (credential, label)
+                _BUDGETS.setdefault(key, {}).update(values)
+                if credential == "workflow" and key[1] == "core":
+                    for field, value in values.items():
+                        _REQUEST_STATS[field] = value
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass
+
+    def format_budget(name):
+        values = _BUDGETS.get((credential, name), {})
+        if "remaining" not in values:
+            return f"{name}-remaining=unobserved"
+        text = f"{name}-remaining={values['remaining']}"
+        if values.get("limit") is not None:
+            text += f"/{values['limit']}"
+        if values.get("reset") is not None:
+            text += f" reset={values['reset']}"
+        return text
+
+    names = ["core"] + sorted(
+        name for cred, name in _BUDGETS if cred == credential and name != "core")
     stats = request_stats()
-    if stats["remaining"] is None:
-        budget = "remaining=unobserved"
-    else:
-        budget = f"remaining={stats['remaining']}"
-        if stats["limit"] is not None:
-            budget += f"/{stats['limit']}"
-        if stats["reset"] is not None:
-            budget += f" reset={stats['reset']}"
     line = (f"GitHub API budget: requests={stats['requests']} "
             f"not-modified={stats['not_modified']} rate-limited={stats['rate_limited']} "
-            f"core-{budget}")
+            + " ".join(format_budget(name) for name in names))
     print(line, file=stream)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -269,6 +382,86 @@ def budget_report(stream=sys.stderr, query=False):
         except OSError:
             pass
     return line
+
+
+def post_comment_once(endpoint, number, body, p, marker=None):
+    """POST one comment, reading back the exact record before any repeat.
+
+    A lost response may still have been accepted by GitHub. Only an ambiguous
+    response is read back; a rate limit is surfaced to the caller for durable
+    deferral and ordinary permission errors still fail closed.
+    """
+    try:
+        raw = gh(f"{endpoint}/issues/{number}/comments", "-X", "POST",
+                 "-f", "body=" + body)
+        return json.loads(raw)
+    except RateLimitError:
+        raise
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        rows = [c for page in pages(
+            f"{endpoint}/issues/{number}/comments?per_page=100") for c in page]
+        expected_marker = marker or body.split("\n", 1)[0]
+        row = next((c for c in rows if isinstance(c, dict)
+                    and recovery_policy.trusted(c, p)
+                    and ((c.get("body") or "") == body
+                         or recovery_policy.first(c) == expected_marker)), None)
+        if row is None:
+            raise
+        print(f"Comment POST response was lost; read back durable record {row.get('id')}")
+        return row
+
+
+def record_throttle(endpoint, p, signature, now, exc, previous_attempts,
+                    stage="reserve", comments=None):
+    """Write one durable deferral for this exact identity, idempotently.
+
+    ``comments`` may be supplied when the caller already read the live
+    conversation; otherwise it is read back before deciding whether a marker
+    already exists. A marker is verified after writing and is never written
+    concurrently inside one pass.
+    """
+    credential = (getattr(exc, "credential", None)
+                  or recovery_policy.DEFAULT_CREDENTIAL)
+    resource = (getattr(exc, "resource", None)
+                or recovery_policy.DEFAULT_RESOURCE)
+    if comments is None:
+        comments = [c for page in pages(
+            f"{endpoint}/issues/{p['number']}/comments?per_page=100") for c in page]
+    existing = recovery_policy.throttle_recorded(
+        comments, p, stage, credential, resource)
+    if (existing is not None and existing["signature"] == signature
+            and existing["head"] == p["head"]["sha"]
+            and existing["base"] == p["base"]["sha"]
+            and existing["retry"] > now):
+        # A throttle during an existing cooldown adds nothing: same identity,
+        # same durable retry time.
+        return existing["retry"]
+    if (existing is not None and existing["signature"] == signature
+            and existing["head"] == p["head"]["sha"]
+            and existing["base"] == p["base"]["sha"]):
+        # Never reset a higher attempt count (and its cooldown) backwards.
+        previous_attempts = max(previous_attempts, existing["attempts"])
+    attempts = min(previous_attempts + 1, recovery_policy.MAX_THROTTLE_ATTEMPTS)
+    # Deterministic per-identity jitter spreads PRs without breaking the
+    # idempotency of the marker for identical inputs.
+    jitter = int(hashlib.sha256(signature.encode()).hexdigest()[:4], 16) % 61
+    retry = recovery_policy.retry_at(
+        now, attempts, retry_after=getattr(exc, "retry_after", None),
+        reset=getattr(exc, "reset", None), jitter=jitter)
+    body = recovery_policy.throttle_body(
+        stage, p, retry, attempts, signature,
+        credential=credential, resource=resource)
+    marker = body.split("\n", 1)[0]
+    if any(recovery_policy.first(c) == marker for c in comments
+           if isinstance(c, dict) and recovery_policy.trusted(c, p)):
+        return retry
+    row = post_comment_once(endpoint, p["number"], body, p, marker)
+    written = row
+    if not isinstance(row.get("body"), str) or not row.get("body", "").startswith(marker):
+        written = api(f"{endpoint}/issues/comments/{row['id']}")
+    if (written.get("body") or "").split("\n", 1)[0] != marker:
+        raise ValueError("Throttle record was not verified")
+    return retry
 
 
 def _http_cache_dir():
@@ -357,7 +550,7 @@ def gh(endpoint, *args):
             _REQUEST_STATS["requests"] += 1
             if conditional:
                 code, headers, body = _http_response(raw)
-                _record_budget(headers)
+                _record_budget(headers, endpoint=endpoint)
                 if code == 304 and cached:
                     _REQUEST_STATS["not_modified"] += 1
                     return cached["body"]
@@ -381,24 +574,33 @@ def gh(endpoint, *args):
                 _REQUEST_STATS["not_modified"] += 1
                 return cached["body"]
             # Rate-limited reads are infrastructure failures, not review or
-            # implementation failures: retry them with backoff. A plain 403
-            # (permission denied) does not match and still fails immediately.
-            limited = bool(re.search(rb"rate limit|secondary rate|abuse detection",
-                                     detail, re.I))
+            # implementation failures: retry them with backoff. HTTP 429 is a
+            # throttling status even without prose; an ordinary permission
+            # 403 (no throttling evidence) still fails immediately.
+            status, headers = _failure_details(exc)
+            throttled = bool(re.search(rb"rate limit|secondary rate|abuse detection",
+                                       detail, re.I))
+            if status == 429 or (status is None and re.search(rb"\b429\b", detail)):
+                throttled = True
+            elif (status == 403 and (headers.get("retry-after") is not None
+                                     or headers.get("x-ratelimit-remaining") == "0")):
+                throttled = True
+            limited = throttled
             transient = limited or bool(re.search(
-                rb"HTTP (?:429|500|502|503|504)\b|connection reset|i/o timeout|"
-                rb"temporary failure", detail, re.I))
+                rb"(?:HTTP(?:/[0-9.]+)?\s+)?\b(?:429|500|502|503|504)\b|"
+                rb"connection reset|i/o timeout|temporary failure",
+                detail, re.I))
             if transient and _DEFER_RATE_LIMITS:
                 # No sleep in a short critical section: the caller records a
                 # durable deferral and resumes after reset.
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
-                    raise rate_limit_error(exc) from exc
+                    raise rate_limit_error(exc, endpoint) from exc
                 raise
             if not transient or attempt + 1 == attempts:
                 if limited:
                     _REQUEST_STATS["rate_limited"] += 1
-                    raise rate_limit_error(exc) from exc
+                    raise rate_limit_error(exc, endpoint) from exc
                 raise
         # Rate-limited reads need a much longer pause than ordinary transient
         # errors; jitter avoids a synchronised retry burst.
@@ -579,8 +781,25 @@ def claim(cid, sha):
 def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
-    require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
-    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
+    current = api(endpoint)
+    require(trusted_claim(current, cid), "Untrusted review claim")
+    target = marker(cid) + "\n" + body
+    if current.get("body") == target:
+        # A previous PATCH may already have taken effect even when its response
+        # was lost. The exact durable body is the completed record.
+        return
+    try:
+        gh(endpoint, "-X", "PATCH", "-f", "body=" + target)
+    except RateLimitError:
+        raise
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        # The PATCH may have been accepted before the response was lost. Read
+        # back the exact immutable claim before a later wake repeats the write.
+        written = api(endpoint)
+        if (written.get("body") or "") == target:
+            print("Claim PATCH response was lost; read back the finalised claim")
+            return
+        raise
 
 
 def base_tip():
@@ -1914,6 +2133,8 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
             isinstance(page, list) and all(isinstance(item, dict) for item in page)
             for page in inventory), "Invalid follow-up issue inventory")
         items = [item for page in inventory for item in page]
+    except RateLimitError:
+        raise
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         inventory_error = f"publication failed ({diagnostic(exc)})"
     for row in rows:
@@ -1956,15 +2177,43 @@ def escalate_out_of_scope(p, claim_id, sha, base, rows):
             ])
             require(len(body.encode()) <= 50_000, "Follow-up issue body too large")
             original = os.environ.get("GH_TOKEN", "")
-            os.environ["GH_TOKEN"] = token
-            try:
-                saved = json.loads(gh(f"{repo()}/issues", "-X", "POST", "-f", "title=" + title,
-                                      "-f", "body=" + body))
-            finally:
-                os.environ["GH_TOKEN"] = original
+            ambiguous = None
+            saved = None
+            with credential_scope("escalation"):
+                os.environ["GH_TOKEN"] = token
+                try:
+                    saved = json.loads(gh(f"{repo()}/issues", "-X", "POST", "-f", "title=" + title,
+                                          "-f", "body=" + body))
+                except RateLimitError as exc:
+                    ambiguous = exc
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                    ambiguous = exc
+                finally:
+                    os.environ["GH_TOKEN"] = original
+            if ambiguous is not None:
+                if isinstance(ambiguous, RateLimitError):
+                    raise ambiguous
+                # The POST may have been accepted before its response was lost.
+                # Read the repository inventory back before treating it as a
+                # failure or allowing another retry to create a duplicate.
+                inventory = pages(f"{repo()}/issues?state=all&per_page=100")
+                require(isinstance(inventory, list) and all(
+                    isinstance(page, list) and all(isinstance(item, dict) for item in page)
+                    for page in inventory), "Invalid follow-up issue inventory")
+                items = [item for page in inventory for item in page]
+                existing = next((item for item in sorted(
+                    items, key=lambda item: (item.get("state", "open") != "open",
+                                             item.get("number", 0)))
+                    if follow_up_matches(item, row)), None)
+                if existing is None:
+                    raise ambiguous
+                saved = {"id": existing.get("number"),
+                         "html_url": existing.get("html_url")}
             require(type(saved.get("id")) is int and isinstance(saved.get("html_url"), str),
                     "Follow-up issue creation response was uncertain")
             links[ident] = {"url": saved["html_url"], "reason": "created follow-up issue"}
+        except RateLimitError:
+            raise
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             links[ident] = {"url": "", "reason": f"publication failed ({diagnostic(exc)})"}
     return links
@@ -2040,7 +2289,21 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
                   ""]
     body = "\n".join(lines)
     require(len(body.encode()) <= 50_000, "Out-of-scope record too large")
-    gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+    try:
+        gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+    except RateLimitError:
+        raise
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        # Read back before repeating: the POST may already have recorded the
+        # exact trusted comment even though its response was lost.
+        latest = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                  for c in page]
+        marker_line = lines[0]
+        if any(bot_comment(c) and ((c.get("body") or "").split("\n", 1)[0] == marker_line
+                                   or (c.get("body") or "") == body) for c in latest):
+            print("Out-of-scope comment POST response was lost; read back the durable record")
+            return
+        raise
 
 
 def completed_claim(comments, cid, claim_id, sha, base):
@@ -2097,7 +2360,58 @@ def durable_history(rows, issue_url, claim_id, sha, base, context):
                  and r["base"] == base and r["context"] == context), None)
 
 
+def publish_signature(claim_id, sha, base, cid=None):
+    """Exact evidence identity for a publication deferral."""
+    cid = os.environ.get("COMMENT_ID", "") if cid is None else cid
+    payload = "\0".join((
+        "publish", str(cid), str(claim_id), sha, base,
+        os.environ.get("REVIEW_CONTEXT_DIGEST", ""),
+        os.environ.get("CENTRAL_SHA", ""),
+        os.environ.get("REVIEW_JOB_RESULT", "")))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def publish():
+    """Publish one authenticated review on a fresh runner without sleeping.
+
+    The publication job holds a repository-wide concurrency lock. A throttled
+    read or write therefore records a durable stage deferral and returns; the
+    next healthy wake resumes the same exact evidence identity. Quota
+    exhaustion before the PR identity can be read has no durable record yet
+    and is safely retried from live state.
+    """
+    context = {}
+    try:
+        with defer_rate_limits():
+            return _publish_once(context)
+    except RateLimitError as exc:
+        p, comments = context.get("p"), context.get("comments")
+        if p is None or comments is None:
+            print("Publication throttled before durable identity; next wake retries from live state")
+            return
+        signature = context.get("signature")
+        if signature is None:
+            signature = publish_signature(
+                os.environ.get("REVIEW_CLAIM_ID", ""),
+                os.environ.get("REVIEW_SHA", ""),
+                os.environ.get("REVIEW_BASE", ""))
+        now = context.get("now")
+        if now is None:
+            now = int(datetime.now(timezone.utc).timestamp())
+        previous = (context.get("throttle") or {}).get("attempts", 0)
+        try:
+            with defer_rate_limits():
+                retry = record_throttle(
+                    repo(), p, signature, now, exc, previous,
+                    stage="publish", comments=comments)
+            print(f"Publication throttled; deferred until {retry}")
+        except (RateLimitError, subprocess.TimeoutExpired,
+                subprocess.CalledProcessError):
+            print("Publication throttled; deferral record not writable yet")
+        return
+
+
+def _publish_once(context):
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
     mode = assessments.review_policy()
@@ -2108,7 +2422,29 @@ def publish():
              "bounded automatic review will re-drive for the current head. "
              "No owner command is required.")
     p = pr()
+    context["p"] = p
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
+    context["comments"] = comments
+    signature = publish_signature(claim_id, sha, base, cid)
+    now = int(datetime.now(timezone.utc).timestamp())
+    credentials = [credential_class()]
+    if os.environ.get("ESCALATION_TOKEN"):
+        credentials.append("escalation")
+    credentials = list(dict.fromkeys(credentials))
+    decisions = [
+        recovery_policy.throttle_decision(
+            comments, p, now, "publish", signature,
+            credential=credential, resource=None)
+        for credential in credentials]
+    deferred = [d for d in decisions if d["state"] == "deferred"]
+    resumed = [d for d in decisions if d["state"] == "resume"]
+    throttle = (max(deferred, key=lambda d: d["retry"]) if deferred else
+                max(resumed, key=lambda d: d["attempts"]) if resumed else
+                decisions[0])
+    context["signature"], context["now"], context["throttle"] = signature, now, throttle
+    if throttle["state"] == "deferred":
+        print(f"Publication throttled (deferred); retry at {throttle['retry']}")
+        return
     if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
             and completed_claim(comments, cid, claim_id, sha, base)):
         print("Independent review already published for this claim; duplicate event is a no-op")
@@ -2183,6 +2519,8 @@ def publish():
         fingerprints = reviewed_file_fingerprints(p)
         counts = assessments.transition(previous, obj, os.environ["REVIEW_CONTEXT_DIGEST"],
                                         os.environ["CENTRAL_SHA"], fingerprints, sha)
+    except RateLimitError:
+        raise
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         failure = f"{stage}: {diagnostic(exc)}"
         print(f"Review validation failed at {failure}", file=sys.stderr)
@@ -2241,6 +2579,8 @@ def publish():
         try:
             saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST",
                                   "-f", "body=" + history))
+        except RateLimitError:
+            raise
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
             # The write may have been accepted. Read back the exact identity
             # before repeating it.
@@ -2282,7 +2622,19 @@ def publish():
                 require(snapshot_valid(pr(), sha, base), "Review became stale before handoff")
                 payload = json.dumps(work, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
                 body = chain_marker("handoff", auto_round(), sha, base) + "\n" + payload
-                row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body))
+                try:
+                    row = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST",
+                                        "-f", "body=" + body))
+                except RateLimitError:
+                    raise
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                    rows = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                            for c in page]
+                    row = next((c for c in rows if bot_comment(c)
+                                and (c.get("body") or "") == body), None)
+                    if row is None:
+                        raise
+                    print("Revision handoff POST response was lost; read back the durable record")
                 require(type(row.get("id")) is int and row["id"] > 0, "Missing handoff comment ID")
                 output.write(f"handoff_id={row['id']}\n")
             output.write(f"decision={decision}\n")
@@ -2346,7 +2698,24 @@ def publish_revalidated(p, cid, claim_id, sha, base):
                                 chain_ready=True, impact=assessments.impact_report(previous, digest,
                                     os.environ["CENTRAL_SHA"], sha, base, tree, fingerprints,
                                     base_files))
-    saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + record))
+    issue_url = f"https://api.github.com/{repo()}/issues/{p['number']}"
+    existing = durable_history(comments, issue_url, claim_id, sha, base, digest)
+    if existing is not None:
+        saved = existing
+        print("Revalidation record already durable; finishing publication")
+    else:
+        try:
+            saved = json.loads(gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST",
+                                  "-f", "body=" + record))
+        except RateLimitError:
+            raise
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            rows = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100")
+                    for c in page]
+            saved = durable_history(rows, issue_url, claim_id, sha, base, digest)
+            if saved is None:
+                raise
+            print("Revalidation record POST response was lost; read back the durable record")
     require(type(saved.get("id")) is int and saved["id"] > 0, "Revalidation record publication uncertain")
     ready = (f"\n<!-- central-ai-review-ready head={sha} base={base} round={auto_round()} "
              f"digest={digest} merge={int(not manual and os.environ.get('AUTO_MERGE_ENABLED') == 'true')} -->"
