@@ -94,7 +94,8 @@ write token must never be available to the model process.
   can attempt native closure as the merge actor. The separate closure recovery
   token remains Issues-only; no additional permission is granted to the
   consumer Actions token, agent, reviewer or untrusted runner.
-- OpenCode receives `OPENCODE_API_KEY`, but no `GH_TOKEN`, `GITHUB_TOKEN`,
+- OpenCode receives only the selected provider credential (`OPENROUTER_API_KEY`,
+  `OPENCODE_API_KEY` or `OPENAI_API_KEY`), but no `GH_TOKEN`, `GITHUB_TOKEN`,
   persisted checkout credential, or repository write permission.
 - An optional consumer-owned `.github/actions/setup-ai-task` action runs only
   in the read-only implementation job, before the model credential is placed

@@ -312,3 +312,14 @@ pending runs, and prior reruns are rejected. The sticky retry reservation remain
 single-use and records the actual failed run, not the source event's diagnostic ID.
 
 `test-graphify-context.sh` uses a fixture CLI with the real extraction sandbox to check default-off behavior, clean checkout provenance, read-only extraction, model-secret exclusion, bounded query arguments, dirty-tree and changed-commit refusal, checkpoint regeneration and failure invalidation. It does not prove the pinned upstream package runs successfully; exercise an opt-in hosted consumer run and check the Graphify build duration, query count, existing diagnostics and normal QA before release. Compare matched enabled/disabled tasks using provider-reported token usage when available and end-to-end duration; do not treat a graph build alone as proof of agent benefit.
+
+OpenRouter launch and redaction tests run in normal unittest discovery. To also
+verify the real pinned OpenCode CLI against a local streaming HTTP fixture:
+
+```sh
+OPENCODE_TEST_BIN=/absolute/path/to/opencode python3 -m unittest discover -s tests -p test_openrouter_provider.py -v
+```
+
+This exercises preset model IDs, high reasoning, tool-result continuation and
+auxiliary title calls. It does not contact OpenRouter or prove live routing,
+quota fallback, credential validity or model quality.

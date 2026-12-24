@@ -260,7 +260,7 @@ current labels, while the claim's frozen title, body and owner comments remain
 authoritative for the task contract. A label change cannot alter an invocation
 that is already running; the next one resolves the live labels. Historical
 labels in a claim remain audit evidence only. All task complexities
-default to Beam Contributor on OpenCode Go; use `ai-model:glm-5.3-flash`
+default to the owner-managed OpenRouter `@preset/central`; use `ai-model:glm-5.3-flash`
 to select an alternative or `ai-model:free` to explicitly select DeepSeek Free. Older `model:` issue metadata must be replaced with a model label. The live **source issue** controls model choice
 for implementations, revisions and CI remediation; PR comments cannot select
 or override a model. New agent runs read current issue labels, so changing
@@ -285,20 +285,20 @@ closed with an actionable diagnostic.
 
 | Reviewer label | Model |
 | --- | --- |
-| *(none)* | `opencode-go/beam-contributor` (central reviewer default) |
+| *(none)* | `openrouter/@preset/central` (central reviewer default) |
 | `reviewer:savant` | `opencode-go/subq-savant-1.4-free` |
 | `reviewer:glm` | `opencode-go/glm-5.3` |
 | `reviewer:free` | `opencode/deepseek-v4.1-flash-free` |
 | `reviewer:beam` | `opencode-go/beam-contributor` |
 | `reviewer:ember` | `opencode-go/muse-ember-1.1-free` |
 
-`reviewer:beam` selects Beam Contributor; `reviewer:iceman` remains reserved because its data policy permits training on prompts. The default moves to Muse Ember 1.1
-High only after a hosted smoke test of the structured review schema is recorded;
-there is no silent model fallback.
+`reviewer:beam` remains an explicit Go override; `reviewer:iceman` is disabled.
+The preset owns model and provider fallbacks for individual requests. Explicit
+reviewer overrides may use the preset for the final fresh schema-recovery attempt.
 
 Provision the four `ai-model:` labels in each consumer repository using
 **Issues → Labels**. Then optionally choose one label before adding `ai-task`.
-No label is required to use the Beam Contributor default.
+No label is required to use the OpenRouter preset default.
 
 ## Onboard a repository
 
@@ -312,7 +312,7 @@ Copy the generic caller from
 to `.github/workflows/opencode-ai-task.yml` in the target repository, follow
 protected central `main` as shown (or use a reviewed 40-character SHA for a
 coordinated release), and add the
-`OPENCODE_GO_API_KEY` Actions secret.
+`OPENROUTER_API_KEY` Actions secret. Keep `OPENCODE_GO_API_KEY` only for explicit Go overrides.
 
 The target repository owns its source, issues, `AGENTS.md`, development
 instructions, and PR quality gates. The agent reads those instructions and runs
@@ -587,19 +587,24 @@ blocks, unknown fields, unsupported complexity values and malformed content
 fail closed.
 
 Mappings live in [`config/models.conf`](config/models.conf). All task
-complexities use `opencode-go/beam-contributor` unless an approved model label
+complexities use `openrouter/@preset/central` unless an approved model label
 selects an alternative. The default must be identical across complexities and
 present in the approved allowlist. Ordinary issues require no additional metadata.
 
-Beam Contributor is free on OpenCode Go and permits training on prompts and completions. Enable the workspace privacy setting for training endpoints and verify live high-effort and structured-review compatibility before rollout.
-The existing API credential is retained; verify access from the pinned CLI
-and GitHub runner before rolling out to consumer repositories. If the free
-model is unavailable or rate limited, the task fails rather than automatically
-consuming paid allowance. There is no automatic model fallback.
-Maintainers may roll back the default by setting all three complexity mappings
-back to `opencode-go/glm-5.3-flash` (already approved), or change them together
-after validating a model and adding it to `allowed_model`. The reviewer must
-also permit any newly approved model. Runner sizing remains independent of model selection.
+Create `@preset/central` in the same OpenRouter account/workspace as each
+repository key. Set model order and provider routing there, then supply the
+`OPENROUTER_API_KEY` Actions secret to every caller, including review and
+remediation. See [the migration and verification guide](docs/openrouter.md).
+Central registers the preset with the pinned OpenCode CLI and requests explicit
+high reasoning without substituting a physical model. Use text/tool-capable
+reasoning models that support this request contract. Provider/model changes in
+the preset need no Central code edit, but should be smoke-tested.
+
+OpenRouter controls request-error fallback; it does not judge code quality or
+retry failed tests. Existing bounded implementation and review recovery remain
+responsible for task outcomes. Free quotas are shared across account keys and
+free models. Paid fallback consumes the account balance; use per-key limits and
+keep automatic top-ups disabled when a fixed prepaid budget is intended.
 The draft PR records complexity, model, and central automation SHA.
 
 ## Issue lifecycle and manual testing
@@ -644,7 +649,7 @@ delete its branch afterward.
 Required:
 
 - Actions must be enabled and permitted to call this public reusable workflow.
-- Add the `OPENCODE_GO_API_KEY` repository secret.
+- Add the `OPENROUTER_API_KEY` repository secret; retain Go credentials only for deliberate overrides.
 - Set Actions workflow permissions to read/write and enable GitHub Actions to
   create pull requests (Settings > Actions > General > Workflow permissions).
   These are manual repository settings; workflow YAML cannot enable them, and
