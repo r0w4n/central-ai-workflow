@@ -63,7 +63,9 @@ simulate artifact transport. Unauthorised, mismatched, failed and empty-draft
 resumes remain rejected, as do zero-count artifacts carrying patches.
 Hosted validation still requires a real successful unchanged-checkpoint run.
 
-`test-checkpoint.sh` simulates a timed-out agent on a detached checkout with
+`test-checkpoint.sh` covers successful completion on the fifth local attempt,
+exhaustion after five attempts, early success and unchanged-diagnostic stopping.
+It also simulates a timed-out agent on a detached checkout with
 tracked and new files. It verifies that a checkpoint commit exports as a patch
 artifact, passes the fresh-base validator, and refuses an unexpected branch.
 `test-implementation-lifecycle.sh` exercises the early draft PR state machine
@@ -71,7 +73,7 @@ offline: fresh/resume/duplicate/blocked decisions, checkpoint-branch ancestry,
 attempt exhaustion, owner-only retry of a blocked task, revision ownership,
 legacy checkpoint recovery, the initial status facts, checkpoint remaining-work
 reporting, and that review is released only by a completed status on the exact
-head. `test-workflow.sh` checks the 35-minute agent cap, recovery-step ordering,
+head. `test-workflow.sh` checks the 60-minute agent cap, recovery-step ordering,
 the prepare-before-implement ordering, checkpoint-branch isolation, bounded
 continuation dispatch, artifact gating, fresh validation, and forced draft
 status for recovery PRs.

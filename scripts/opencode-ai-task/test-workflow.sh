@@ -486,15 +486,15 @@ assert_in "$workflow" "export runs from the trusted snapshot" \
 assert_in "$workflow" "failed agent work is checkpointed from the trusted snapshot" \
   'bash "\$\{TRUSTED_SCRIPTS\}/checkpoint-on-failure.sh"'
 assert_in "$workflow" "agent execution leaves recovery time" \
-  "inputs.task_mode == 'implementation' && 110 \\|\\| 35"
+  "inputs.task_mode == 'implementation' && 305 \\|\\| 60"
 assert_in "$workflow" "initial implementation job leaves time for final recovery" \
-  "inputs.task_mode == 'implementation' && 140 \\|\\| 60"
+  "inputs.task_mode == 'implementation' && 335 \\|\\| 85"
 assert_in "$workflow" "initial implementations use trusted continuation" \
   'bash "\$\{TRUSTED_SCRIPTS\}/run-implementation-with-retries.sh"'
-assert_in "$here/run-implementation-with-retries.sh" "continuation has a maximum of three attempts" \
-  'for attempt in 1 2 3'
+assert_in "$here/run-implementation-with-retries.sh" "continuation has a maximum of five attempts" \
+  'for attempt in 1 2 3 4 5; do'
 assert_in "$here/run-implementation-with-retries.sh" "each attempt has an actual execution deadline" \
-  'timeout --kill-after=10s 35m bash .*run-snapshot-agent.sh'
+  'timeout --kill-after=10s 60m bash .*run-snapshot-agent.sh'
 assert_in "$workflow" "checkpoint runs after a failed agent step" \
   "steps.agent.outcome == 'failure'"
 assert_in "$workflow" "artifact upload also runs after a checkpoint" \

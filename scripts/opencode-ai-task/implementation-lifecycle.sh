@@ -550,8 +550,8 @@ write_status() {
       echo "| Workflow run | ${run_url} |"
     fi
     echo
-    echo "Timeout: 140 minutes for an implementation run; each agent attempt is limited"
-    echo "to 35 minutes. Retry policy: up to ${max} bounded implementation runs resume"
+    echo "Timeout: 335 minutes for an implementation run; each agent attempt is limited"
+    echo "to 60 minutes, with up to five local agent attempts per run. Retry policy: up to ${max} bounded implementation runs resume"
     echo "automatically from the preserved checkpoint without waiting for CI."
     if [ "${status}" = blocked ]; then
       echo

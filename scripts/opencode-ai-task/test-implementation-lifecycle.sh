@@ -266,8 +266,10 @@ grep -q 'subq-savant-1.4-free#high' "$tmp/capture/comment-body.md" &&
   ok "initial status records the model and effort" || ko "initial status records the model and effort"
 grep -q 'https://example.invalid/run/123' "$tmp/capture/comment-body.md" &&
   ok "initial status records the run link" || ko "initial status records the run link"
-grep -q '140 minutes' "$tmp/capture/comment-body.md" &&
+grep -q '335 minutes' "$tmp/capture/comment-body.md" &&
   ok "initial status records the timeout policy" || ko "initial status records the timeout policy"
+grep -q 'to 60 minutes, with up to five local agent attempts per run' "$tmp/capture/comment-body.md" &&
+  ok "initial status distinguishes local agent retries" || ko "initial status distinguishes local agent retries"
 grep -q 'up to 3 bounded implementation runs' "$tmp/capture/comment-body.md" &&
   ok "initial status records the retry policy" || ko "initial status records the retry policy"
 
