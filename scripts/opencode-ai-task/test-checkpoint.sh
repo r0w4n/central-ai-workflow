@@ -55,13 +55,14 @@ mkdir -p "$tmp/mock-bin" "$tmp/mock-trusted"
 cat >"$tmp/mock-bin/timeout" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
+[ "$1" = --kill-after=10s ] && [ "$2" = 60m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
 count="$(cat "$MOCK_STATE/calls" 2>/dev/null || echo 0)"
 count=$((count + 1))
 echo "$count" >"$MOCK_STATE/calls"
 printf '%s\n' "${!#}" >"$MOCK_STATE/prompt-$count"
 case "$MOCK_SCENARIO" in
   recover) [ "$count" -ge 2 ] && exit 0 || exit 124 ;;
+  recover_last) [ "$count" -ge 5 ] && exit 0 || exit 124 ;;
   timeout|unsafe) exit 124 ;;
   diagnostic) printf "registered\n" >"$AI_GUARD_STATE/loaded"; [ "$count" -ge 2 ] && exit 0 || exit 42 ;;
   diagnostic_limit) printf "registered\n" >"$AI_GUARD_STATE/loaded"; exit 42 ;;
@@ -104,17 +105,18 @@ run_retry_case() {
   [ "$checkpoint_count" -eq "$expected_checkpoints" ]
   if [ "$expected_calls" -gt 1 ]; then
     grep -q 'Implement the original issue' "$state/prompt-2"
-    grep -q 'Continuation attempt 2 of 3' "$state/prompt-2"
+    grep -q 'Continuation attempt 2 of 5' "$state/prompt-2"
     grep -q 'Do not recreate or reset the branch' "$state/prompt-2"
   fi
   echo "PASS: bounded continuation $scenario"
 }
 run_retry_case recover 0 2 1
-run_retry_case timeout 124 3 2
+run_retry_case recover_last 0 5 4
+run_retry_case timeout 124 5 4
 run_retry_case unsafe 124 1 1
 run_retry_case error 42 1 0
 run_retry_case diagnostic 0 2 1
-run_retry_case diagnostic_limit 42 3 2
+run_retry_case diagnostic_limit 42 5 4
 run_retry_case diagnostic_stalled 42 2 1
 
 # Integration: real GNU timeout, real git checkpoint, and a deterministic
@@ -126,7 +128,7 @@ mkdir -p "$tmp/real-bin"
 cat >"$tmp/real-bin/timeout" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$1" = --kill-after=10s ] && [ "$2" = 35m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
+[ "$1" = --kill-after=10s ] && [ "$2" = 60m ] && [ "$3" = bash ] && [[ "$4" == */run-snapshot-agent.sh ]]
 rc=0
 "$REAL_TIMEOUT" --kill-after=0.2s 2s opencode "${@:5}" || rc=$?
 printf '%s\n' "$rc" >>"$REAL_STATE/exit-codes"
@@ -150,7 +152,7 @@ fi
 [ "$(git log -1 --format=%s)" = 'wip: preserve interrupted AI task checkpoint' ]
 [ -z "$(git status --porcelain)" ]
 grep -qx 'interrupted source' source.txt
-[[ "${!#}" == *'Continuation attempt 2 of 3'* ]]
+[[ "${!#}" == *'Continuation attempt 2 of 5'* ]]
 printf 'finished source\n' >>source.txt
 printf 'completed validation\n' >"$PR_SUMMARY_FILE"
 MOCK

@@ -56,8 +56,8 @@ else
   trap 'rmdir "$lock" 2>/dev/null || true' EXIT
 fi
 elapsed=$(( $(date +%s) - AI_GUARD_ATTEMPT_START ))
-remaining=$(( 1800 - elapsed ))
-if (( elapsed >= 1200 && remaining > 0 && validation_check == 0 )); then
+remaining=$(( 3300 - elapsed ))
+if (( elapsed >= 2400 && remaining > 0 && validation_check == 0 )); then
   echo 'Validation reserve is active: run the focused checks already identified, or finalize and report unfinished work.' >&2
   exit 75
 fi

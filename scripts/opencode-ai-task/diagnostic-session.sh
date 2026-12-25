@@ -28,7 +28,7 @@ finish_diagnostic_attempt() {
   if [ -f "$AI_GUARD_STATE/validation-seconds" ]; then
     validation_seconds="$(awk '{if ($1 ~ /^[0-9]+$/) total += $1} END {print total+0}' "$AI_GUARD_STATE/validation-seconds")"
   fi
-  printf 'CENTRAL_VALIDATION_BUDGET {"schema":1,"mode":"%s","reserve_seconds":600,"focused_command_seconds":%s,"attempt_elapsed_seconds":%s}\n' \
+  printf 'CENTRAL_VALIDATION_BUDGET {"schema":1,"mode":"%s","reserve_seconds":900,"focused_command_seconds":%s,"attempt_elapsed_seconds":%s}\n' \
     "${TASK_MODE:-implementation}" "$validation_seconds" "$elapsed"
   for file in "$AI_GUARD_STATE"/*.pending; do
     [ -f "$file" ] || continue

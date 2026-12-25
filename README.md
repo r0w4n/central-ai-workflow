@@ -207,7 +207,7 @@ authorise (trusted API gate) -> prepare (branch + draft PR + status)
    verifies the central runtime (working directory, Git checkout, and required
    orchestration tools) in a trusted preflight before giving the agent only
    `OPENCODE_API_KEY`. The output is a restricted patch artifact—never the
-   working tree or `.git` directory. The agent has a 35-minute execution cap,
+   working tree or `.git` directory. The agent has a 60-minute execution cap per attempt,
    with a reserved finish-and-commit budget. It runs focused consumer checks;
    the consumer PR workflows remain the comprehensive regression gate. If the
    agent step fails or times out, a trusted snapshot commits its remaining
@@ -431,8 +431,19 @@ number and the timeout/retry policy.
   PR stays draft, and the status comment records the precise blocker and
   evidence. Owner attention is requested only there.
 
-The optional `implementation_max_attempts` input (default `3`) bounds
-continuation runs. Existing callers need no change: automatic continuation uses
+Initial implementation jobs allow up to five local agent attempts of 60 minutes
+each (the initial attempt plus four retries), preserving safe checkpoints between
+attempts. A successful attempt ends the loop immediately; unsafe recovery or
+repeated unresolved diagnostic fingerprints can stop it earlier. The agent step
+has a 305-minute limit and its enclosing job has a 335-minute limit, leaving
+time for checkpoint capture and artifact export. Revision and remediation agent
+steps allow 60 minutes within an 85-minute job. Independent review budgets are
+unchanged.
+
+The separate optional `implementation_max_attempts` input (default `3`) bounds
+workflow continuation runs from published checkpoints, not local agent attempts.
+Its limit is unchanged: multiple workflow runs can therefore exceed five hours
+over the issue lifecycle. Existing callers need no change: automatic continuation uses
 the same `workflow_dispatch` inputs as a normal implementation run. Passing CI
 on an incomplete checkpoint is never treated as evidence that the acceptance
 criteria are satisfied.
@@ -689,13 +700,13 @@ After two unsuccessful runs of an identical command in the same shell and direct
 with the same tracked patch, the guard refuses further runs. A specific
 tracked change permits a focused retry; merely committing the same patch or
 continuing after a timeout does not reset the count. The guard preserves
-command output and exit codes. Each attempt allocates 20 minutes to focused
-investigation and implementation, 10 minutes to focused validation, and five
+command output and exit codes. Each attempt allocates 40 minutes to focused
+investigation and implementation, 15 minutes to focused validation, and five
 minutes to summary and checkpoint finalisation. In the validation window,
 shell checks use `# ai-validation: <specific check>` or the existing longer
 `# ai-project-check:` marker; further exploratory shell commands are refused.
-The trusted log records the 600-second reserve and time spent in marked
-focused commands. After 30 minutes of each 35-minute attempt,
+The trusted log records the 900-second reserve and time spent in marked
+focused commands. After 55 minutes of each 60-minute attempt,
 only short, simple Git finalization commands are allowed through the shell;
 write the summary using file editing tools. Mark every check used to verify
 the implementation. Unmarked exploration retains its exit code and retry cap.

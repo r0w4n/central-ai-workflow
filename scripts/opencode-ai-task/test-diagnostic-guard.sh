@@ -42,6 +42,8 @@ expect 75 guard "$cmd" 5000
 printf 'registered\n' >"$AI_GUARD_STATE/loaded"
 expect 0 finish_diagnostic_attempt 0
 expect 124 finish_diagnostic_attempt 124
+finish_diagnostic_attempt 0 >"$tmp/budget.log"
+grep -q '"reserve_seconds":900' "$tmp/budget.log"
 # An actual tracked patch allows a focused retry; committing the same patch
 # does not reset the retry allowance.
 echo fix >>source.txt
@@ -120,14 +122,17 @@ MOCK
 chmod +x "$tmp/mock-bin/timeout"
 [ "$(PATH="$tmp/mock-bin:$PATH" guard 'echo ordinary')" = 58s ]
 [ "$(PATH="$tmp/mock-bin:$PATH" guard $'# ai-project-check: full focused build\necho project-check' 305000)" = 298s ]
-# Reserve the middle ten minutes for the focused commands identified before coding.
-export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 1201 ))"
+# Former cutoffs must now permit useful implementation work.
+export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 1801 ))"
+expect 0 guard 'echo implementation continues beyond the former cutoff'
+# Reserve the next fifteen minutes for the focused commands identified before coding.
+export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 2401 ))"
 expect 75 guard 'echo further exploration'
 expect 0 guard $'# ai-validation: focused regression\ntrue'
 expect 0 guard $'# ai-project-check: focused integration\ntrue'
 echo 'PASS: validation reserve blocks exploration and admits focused checks'
 # Last five minutes: only short finalization commands.
-export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 1801 ))"
+export AI_GUARD_ATTEMPT_START="$(( $(date +%s) - 3301 ))"
 expect 75 guard 'echo more diagnostics'
 expect 0 guard 'git status'
 expect 75 guard 'git status; echo bypass'
