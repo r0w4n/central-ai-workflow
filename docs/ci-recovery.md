@@ -141,7 +141,23 @@ duplicate remediation agents.
 Tests live with the mechanism: `scripts/ci-remediation/test-router.sh` runs the
 real production script against a deterministic API stub covering authorisation,
 forks, humans, stale heads, mixed and pending checks, pagination, API failures,
-cancellation, dry run, manual recovery and the bounded wait.
+cancellation, dry run, manual recovery, the bounded wait and the deliberate
+holds (`ai-no-merge`, owner assignment) that must stop an event-path dispatch.
+
+## Recovery ownership
+
+The router, the remediation gate, the liveness projection and the recovery
+driver share one ownership predicate (`recovery_policy.is_central_owned`):
+the automation author, a generated `ai/issue-<n>` branch, a same-repository
+head, the approved base and the generated-PR marker. A pull request without
+that provenance (for example local-agent work published by the owner) is not
+remediated, receives no recovery episode and is never claimed by Central
+(#677). The driver classifies such pull requests as `not-owned`, and a
+cleanup pass releases any episode recorded before the gate with one
+superseding `outcome=released` terminal record; the originals stay as audit
+history. A dispatched recovery episode is a lease: with no trusted mechanism
+record within 45 minutes the episode retries once within its attempt cap and
+then escalates by name, never a silent no-op.
 
 ## Shared-failure correlation
 

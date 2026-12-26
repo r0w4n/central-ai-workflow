@@ -271,6 +271,44 @@ else
   }
 fi
 
+# --- Deliberate holds stop event-path remediation ------------------------------
+# An owner hold (the ai-no-merge label, or the repository owner assigned to
+# the pull request or its linked issue) must stop this dispatch exactly as it
+# stops the recovery driver and the liveness projection. Labels and assignees
+# are read from live API state: the pulls projection carries neither. An
+# unreadable hold source fails closed - this event is skipped and the next
+# completed check event retries once the read succeeds.
+ISSUE_NUMBER=0
+if [[ "${HEAD_BRANCH}" =~ ^ai/issue-([0-9]+)$ ]]; then
+  ISSUE_NUMBER="${BASH_REMATCH[1]}"
+fi
+held_reason() {
+  local row held=""
+  for endpoint in "issues/${PR_NUMBER}" \
+                  "$([ "${ISSUE_NUMBER}" != 0 ] && [ "${ISSUE_NUMBER}" != "${PR_NUMBER}" ] \
+                      && echo "issues/${ISSUE_NUMBER}")"; do
+    [ -n "${endpoint}" ] || continue
+    if ! row="$(gh api "repos/${REPOSITORY}/${endpoint}" \
+        --jq '{labels: ((.labels // []) | map(.name)), assignees: ((.assignees // []) | map(.login))}')"; then
+      echo "::warning::Could not read ${endpoint} (GET /repos/${REPOSITORY}/${endpoint}) to verify holds; treating this event as held." >&2
+      echo "hold verification unavailable"
+      return 0
+    fi
+    if jq -e --arg owner "${OWNER:-}" \
+        '(.labels | index("ai-no-merge")) != null
+         or ($owner != "" and ((.assignees | index($owner)) != null))' \
+        <<<"${row}" >/dev/null; then
+      held="${held:+${held}, }owner hold on ${endpoint}"
+    fi
+  done
+  printf '%s' "${held}"
+}
+HELD_REASON="$(held_reason)"
+if [ -n "${HELD_REASON}" ]; then
+  echo "::notice::PR #${PR_NUMBER} is held (${HELD_REASON}); no remediation is dispatched."
+  exit 0
+fi
+
 quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
 
 # Re-verify the head after quiescing: a push that lands between the

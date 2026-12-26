@@ -152,7 +152,8 @@ class World:
               "comments": comments, "runs": runs, "checks": checks,
               "behind_base": self.behind_base, "conflict": self.conflict,
               "created_at": stamp(-10), "updated_at": stamp(0),
-              "html_url": f"https://github.com/{REPO}/pull/{NUMBER}"}
+              "html_url": f"https://github.com/{REPO}/pull/{NUMBER}",
+              "body": "<!-- central-ai-generated-pr -->"}
         return {"repository": REPO, "owner": OWNER, "automation_author": AUTOMATION,
                 "approved_base": "main", "base_tip": BASE,
                 "required_checks": ["browser"], "now": stamp(now_minutes),

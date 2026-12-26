@@ -101,6 +101,22 @@ case "$*" in
     fi
     respond "${ROUTER_CHECKS_FIXTURE}" "${jq_expr:-}"
     ;;
+  *"repos/r0w4n/example/issues/48"*)
+    # The issue projection of the PR supplies labels and assignees for the
+    # hold check; the pulls projection carries neither.
+    issue_fixture="${ROUTER_PR_ISSUE_FIXTURE:-${ROUTER_ISSUE_FIXTURE:-}}"
+    [ -n "${issue_fixture}" ] || issue_fixture='{"labels":[],"assignees":[]}'
+    respond "${issue_fixture}" "${jq_expr:-}"
+    ;;
+  *"repos/r0w4n/example/issues/"*)
+    if [ "${ROUTER_ISSUE_READ_FAIL:-0}" = 1 ]; then
+      echo 'HTTP 503: issue read failed' >&2
+      exit 1
+    fi
+    issue_fixture="${ROUTER_ISSUE_FIXTURE:-}"
+    [ -n "${issue_fixture}" ] || issue_fixture='{"labels":[],"assignees":[]}'
+    respond "${issue_fixture}" "${jq_expr:-}"
+    ;;
   *"repos/r0w4n/example/pulls/48"*)
     respond "${ROUTER_PR_FIXTURE}" "${jq_expr:-}"
     ;;
@@ -390,6 +406,69 @@ OUT="$(run_router \
 check "a non-AI branch exits immediately" "grep -q 'not an AI task branch' <<<\"\$OUT\""
 expect_no_dispatch && ok "a non-AI branch triggers no dispatch" || ko "a non-AI branch triggers no dispatch"
 
+# --- 3b. Deliberate holds stop event-path remediation (#677) --------------------
+# An ai-no-merge label or an owner assignment on the PR or its linked issue
+# must stop the dispatch exactly as it stops the recovery driver.
+make_stub "[${PR48}]" "$PR48" "$CHECKS_FAILED"
+export ROUTER_PR_ISSUE_FIXTURE='{"labels":[{"name":"ai-no-merge"}],"assignees":[]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "an ai-no-merge hold is reported" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "an ai-no-merge bot PR receives no event-path remediation dispatch" \
+  || ko "an ai-no-merge bot PR receives no event-path remediation dispatch"
+
+export ROUTER_PR_ISSUE_FIXTURE='{"labels":[],"assignees":[{"login":"r0w4n"}]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "an owner-assignment hold is reported" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "an owner-assigned bot PR receives no event-path remediation dispatch" \
+  || ko "an owner-assigned bot PR receives no event-path remediation dispatch"
+
+# A collaborator assignment is not an owner hold: remediation proceeds.
+export ROUTER_PR_ISSUE_FIXTURE='{"labels":[],"assignees":[{"login":"some-collaborator"}]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "a non-owner assignment still dispatches remediation" \
+  "grep -q 'Dispatched checks-failed remediation for PR #48' <<<\"\$OUT\""
+
+# The linked ai-task issue carries the hold: the PR itself is clean.
+export ROUTER_PR_ISSUE_FIXTURE='{"labels":[],"assignees":[]}'
+export ROUTER_ISSUE_FIXTURE='{"labels":[{"name":"ai-no-merge"}],"assignees":[]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "a hold on the linked issue is reported" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "a linked-issue hold triggers no dispatch" \
+  || ko "a linked-issue hold triggers no dispatch"
+
+# An unreadable hold source fails closed: this event is skipped.
+export ROUTER_PR_ISSUE_FIXTURE= ROUTER_ISSUE_FIXTURE= ROUTER_ISSUE_READ_FAIL=1
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "an unreadable hold source is reported as held" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "an unreadable hold source dispatches nothing" \
+  || ko "an unreadable hold source dispatches nothing"
+unset ROUTER_ISSUE_READ_FAIL ROUTER_ISSUE_FIXTURE ROUTER_PR_ISSUE_FIXTURE
+
 # --- 4. API failures produce explicit diagnostics, never silent no-ops ----------
 make_stub "[]" "$PR48" "$CHECKS_FAILED"
 cat >"$tmp/bin/gh" <<'STUB'
@@ -518,6 +597,14 @@ respond() { printf '%s' "$1" | jq -r "${jq_expr:-.}"; }
 case "$*" in
   *"commits/"*"/pulls"*)
     while IFS= read -r page; do [ -n "$page" ] && respond "$page"; done <<<"${ROUTER_PAGES_FIXTURE}" ;;
+  *"issues/48"*)
+    issue_fixture="${ROUTER_PR_ISSUE_FIXTURE:-${ROUTER_ISSUE_FIXTURE:-}}"
+    [ -n "$issue_fixture" ] || issue_fixture='{"labels":[],"assignees":[]}'
+    respond "$issue_fixture" ;;
+  *"issues/"*)
+    issue_fixture="${ROUTER_ISSUE_FIXTURE:-}"
+    [ -n "$issue_fixture" ] || issue_fixture='{"labels":[],"assignees":[]}'
+    respond "$issue_fixture" ;;
   *"pulls/48"*) respond "${ROUTER_PR_FIXTURE}" ;;
   *"check-runs"*) respond "${ROUTER_CHECKS_FIXTURE}" ;;
   *"dispatches"*) cat >"$DISPATCH_BODY_FILE" ;;

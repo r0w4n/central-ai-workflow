@@ -48,6 +48,53 @@ obligation to acknowledge and answer it even when the PR is not eligible to
 execute automation. Superseded commands are completed with their successor
 recorded; they are never replayed.
 
+## Recovery ownership (#677)
+
+The liveness projection, the recovery driver and the event-path router share
+one ownership predicate (`recovery_policy.is_central_owned`): the automation
+author **and** a generated `ai/issue-<n>` branch **and** a same-repository
+head **and** the approved base **and** the generated-PR marker. The
+remediation gate (`remediation-authorise.sh`) and the review router already
+enforce the same contract; the driver and the sweep now do too. A pull
+request without that provenance — local-agent work, human work, forks,
+spoofed markers — is not Central's to recover:
+
+- the driver classifies it as `not-owned` (an explicit, reported skip) and
+  never writes an episode comment, never dispatches, and never claims its
+  failures;
+- episodes recorded before the ownership gate are released by a cleanup pass
+  with one superseding `outcome=released` terminal record per key, exactly
+  once; the original records are retained as audit history;
+- the liveness `pr`, `ci`, `arm` and `implementation` obligations never
+  project for a non-owned pull request (they already required the automation
+  author and AI branch; the shared predicate adds the approved base and the
+  generated marker so all surfaces agree exactly).
+
+There is no opt-in switch, workflow input, repository variable or label:
+ownership is read from provenance automatically.
+
+### Dispatch lease
+
+A recorded `outcome=dispatched` episode is a lease, not a permanent claim.
+The dispatch gates deny silently (`acknowledge=silent`) with no callback, so
+the only durable evidence that a dispatch was honoured is a trusted mechanism
+record (remediation, revision, reservation, handoff, review request, claim or
+escalation) written after the episode record. If no mechanism record exists
+within `DISPATCH_LEASE_SECONDS` (45 minutes — between the hourly sweep and
+the 7200s remediation staleness bound, so a genuinely queued mechanism is
+never retried underneath), the lease has expired: the episode spends exactly
+one more bounded attempt while the attempt cap allows it, then records one
+named owner escalation. It is never a silent permanent no-op, and without a
+verifiable clock it stays conservative.
+
+### Event-path holds
+
+The event-path CI-remediation router honours the same deliberate holds as the
+driver and the projection: an `ai-no-merge` label, or the repository owner
+assigned to the pull request or its linked issue, stops the dispatch with an
+explicit notice. An unreadable hold source fails closed: the event is skipped
+and the next completed check event retries once the read succeeds.
+
 Durable evidence markers consumed by the projection include the delivery
 status, review claim, acceptance assessment, chain handoff, recovery
 reservation, recovery escalation, remediation, revision status, implementation

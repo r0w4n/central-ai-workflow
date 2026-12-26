@@ -576,16 +576,45 @@ def verification_blocked_body(info, p, work, reason):
     return "\n".join(lines)
 
 
+# The single ownership predicate shared by every recovery surface (#677). A
+# pull request Central owns must carry Central's trusted provenance: the
+# automation author, a generated ai/issue-<n> branch, a same-repository head,
+# the approved base and the generated-PR marker. Local-agent or human work
+# without that provenance is not owned, no matter which branch it names, so
+# Central never claims, dispatches or absorbs its failures.
+AI_BRANCH = re.compile(r"^ai/issue-([1-9][0-9]*)$")
+GENERATED_PR = re.compile(
+    r"<!-- central-ai-generated-pr -->"
+    r"|Created automatically by OpenCode from issue #[0-9]+")
+
+
+def generated_marker(body):
+    """The trusted generated-PR provenance marker, if present."""
+    return GENERATED_PR.search(body or "") is not None
+
+
+def is_central_owned(p, repo, base, author):
+    """Whether trusted provenance proves Central owns this pull request.
+
+    The five ownership conditions every recovery surface must agree on:
+    the automation author, the ``ai/issue-<n>`` branch, a same-repository
+    head, the approved base and the generated-PR marker. Open state and
+    snapshot validity are separate checks callers add on top (``eligible``
+    keeps them for dispatch authorisation).
+    """
+    head = p.get("head") or {}
+    return ((p.get("user") or {}).get("login") == author
+            and AI_BRANCH.fullmatch(head.get("ref") or "") is not None
+            and (head.get("repo") or {}).get("full_name") == repo
+            and (p.get("base") or {}).get("ref") == base
+            and generated_marker(p.get("body")))
+
+
 def eligible(p, repo, base, author):
     return (p.get("state") == "open" and not p.get("merged")
-            and (p.get("user") or {}).get("login") == author
-            and p["base"]["ref"] == base
-            and (p["head"].get("repo") or {}).get("full_name") == repo
-            and re.fullmatch(r"ai/issue-[1-9][0-9]*", p["head"]["ref"]) is not None
+            and is_central_owned(p, repo, base, author)
             and re.fullmatch(SHA, p["head"]["sha"]) is not None
-            and re.fullmatch(SHA, p["base"]["sha"]) is not None
-            and ("<!-- central-ai-generated-pr -->" in (p.get("body") or "")
-                 or re.search(r"Created automatically by OpenCode from issue #[0-9]+", p.get("body") or "") is not None))
+            and re.fullmatch(SHA, p["base"]["sha"]) is not None)
 
 
 def checkpoint_recovered(p, comments):

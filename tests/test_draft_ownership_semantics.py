@@ -367,7 +367,7 @@ class RecoveryDriverDraftOwnershipTests(unittest.TestCase):
     def test_human_draft_is_not_reported_as_sweep_owned_review(self):
         row = self.classify(owner_draft_hold=False,
                             user={"login": "r0w4n", "type": "User"})
-        self.assertEqual(row["class"], "held")
+        self.assertEqual(row["class"], "not-owned")
         self.assertFalse(row["dispatchable"])
 
 
