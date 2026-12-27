@@ -53,6 +53,12 @@ on:
       APP_PRIVATE_KEY:
         description: Optional publication App private key for trusted follow-up issue creation
         required: false
+      CENTRAL_MODEL_APP_ID:
+        description: Optional Central-installed App client ID dedicated to Central model-variable reads
+        required: false
+      CENTRAL_MODEL_APP_PRIVATE_KEY:
+        description: Optional Central-installed App private key dedicated to Central model-variable reads
+        required: false
 concurrency:
   group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}
   cancel-in-progress: false
@@ -99,18 +105,12 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - name: Mint central model-variable read token
-        id: central-vars-token
-        if: ${{ env.APP_ID != '' && env.APP_PRIVATE_KEY != '' }}
+      - name: Read Central model variables
+        id: central-vars
         env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: r0w4n
-          repositories: central-ai-workflow
+          APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
 
       - name: Authorise human review command and snapshot PR
         id: authorise
@@ -118,24 +118,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           REVIEW_INPUT: ${{ runner.temp }}/review-input
+          CENTRAL_AI_REVIEW_MODEL: ${{ steps.central-vars.outputs.central_review_model }}
+          CENTRAL_AI_ESCALATION_MODEL: ${{ steps.central-vars.outputs.central_escalation_model }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          if [ -n "${{ steps.central-vars-token.outputs.token }}" ]; then
-            if ! CENTRAL_AI_REVIEW_MODEL="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_REVIEW_MODEL" --jq '.value' 2>"${RUNNER_TEMP}/central-review-model.err")"; then
-              if ! grep -q "HTTP 404" "${RUNNER_TEMP}/central-review-model.err"; then cat "${RUNNER_TEMP}/central-review-model.err" >&2; exit 1; fi
-              CENTRAL_AI_REVIEW_MODEL=""
-            fi
-          else
-            CENTRAL_AI_REVIEW_MODEL=""
-          fi
-          if [ -n "${{ steps.central-vars-token.outputs.token }}" ]; then
-            if ! CENTRAL_AI_ESCALATION_MODEL="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>"${RUNNER_TEMP}/central-escalation.err")"; then
-              if ! grep -q "HTTP 404" "${RUNNER_TEMP}/central-escalation.err"; then cat "${RUNNER_TEMP}/central-escalation.err" >&2; exit 1; fi
-              CENTRAL_AI_ESCALATION_MODEL=""
-            fi
-          else
-            CENTRAL_AI_ESCALATION_MODEL=""
-          fi
           export CENTRAL_AI_REVIEW_MODEL CENTRAL_AI_ESCALATION_MODEL
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)

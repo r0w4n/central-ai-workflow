@@ -86,3 +86,5 @@ jobs:
             echo "::error::${failures} regression test file(s) failed"
             exit 1
           fi
+          python3 -m unittest discover -s tests -p 'test_central_model_variables.py'
+          python3 -m unittest discover -s tests -p 'test_openrouter_provider.py'

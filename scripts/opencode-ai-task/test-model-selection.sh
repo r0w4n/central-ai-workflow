@@ -143,6 +143,13 @@ fi
 
 
 # Central model variable override coverage.
+if CENTRAL_AI_MODEL= run_selection "$tmp/default.md" "$tmp/empty.json" &&
+   grep -qx 'model=openrouter/@preset/central' "$tmp/out"; then
+  ok 'unset CENTRAL_AI_MODEL retains the configured default'
+else
+  ko 'unset CENTRAL_AI_MODEL retains the configured default'
+fi
+
 if CENTRAL_AI_MODEL=opencode-go/beam-contributor run_selection "$tmp/default.md" "$tmp/empty.json" &&
    grep -qx 'model=opencode-go/beam-contributor' "$tmp/out"; then
   ok 'CENTRAL_AI_MODEL valid override selects the variable model'
@@ -154,6 +161,13 @@ if ! CENTRAL_AI_MODEL=evil/model run_selection "$tmp/default.md" "$tmp/empty.jso
   ok 'invalid CENTRAL_AI_MODEL fails closed'
 else
   ko 'invalid CENTRAL_AI_MODEL fails closed'
+fi
+
+if ! CENTRAL_AI_ESCALATION_MODEL=evil/model run_selection "$tmp/default.md" "$tmp/empty.json" 2>"$tmp/err" &&
+   grep -q 'invalid CENTRAL_AI_ESCALATION_MODEL' "$tmp/err"; then
+  ok 'invalid CENTRAL_AI_ESCALATION_MODEL fails closed'
+else
+  ko 'invalid CENTRAL_AI_ESCALATION_MODEL fails closed'
 fi
 
 if CENTRAL_AI_ESCALATION_MODEL=opencode-go/glm-5.3 run_selection "$tmp/default.md" "$tmp/empty.json" &&

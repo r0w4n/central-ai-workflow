@@ -23,3 +23,7 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      # Required only when Central model variables should override defaults.
+      # The App needs Variables: read on r0w4n/central-ai-workflow.
+      CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+      CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}

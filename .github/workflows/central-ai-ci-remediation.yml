@@ -70,6 +70,8 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CENTRAL_MODEL_APP_ID: ${{ secrets.APP_ID }}
+      CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
   reconcile_after_remediation:
     # GitHub does not emit workflow_run for the bot-dispatched close run.

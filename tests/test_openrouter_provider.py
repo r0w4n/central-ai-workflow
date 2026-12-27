@@ -51,6 +51,18 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("@preset/central", result.stdout)
 
+    def test_direct_openrouter_model_does_not_receive_central_preset_config(self):
+        keys = {"OPENROUTER_API_KEY": "router-test", "OPENCODE_API_KEY": "go-test",
+                "OPENAI_API_KEY": "openai-test"}
+        config = {"permissions": [{"action": "*", "effect": "deny"}],
+                  "providers": {"openrouter": {"models": {"@preset/central": {"modelID": "preset"}}}}}
+        result = self.launch("openrouter/anthropic/claude-sonnet-4", keys, config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout)
+        self.assertEqual(value["keys"], {"OPENROUTER_API_KEY": "router-test"})
+        self.assertEqual(value["config"], config)
+        self.assertEqual(value["args"][:3], ["run", "--model", "openrouter/anthropic/claude-sonnet-4"])
+
     def test_missing_selected_credential_fails_without_running_agent(self):
         for model, name in [("openrouter/@preset/central", "OPENROUTER_API_KEY"),
                             ("opencode-go/glm-5.3", "OPENCODE_GO_API_KEY"),

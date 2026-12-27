@@ -11,8 +11,8 @@ called job may request; the caller must grant at least that level.
 
 | Reusable workflow | Required inputs | Required secrets | Caller job permissions | Main outputs |
 | --- | --- | --- | --- | --- |
-| `adversarial-review.yml` | `pr_number`, `automation_pr_author`, `approved_base` | none (`OPENCODE_GO_API_KEY`, `OPENAI_API_KEY` optional) | `contents: read`, `issues: read`, `pull-requests: write`, `actions: read` | `decision`, `handoff_id`, reviewed head/base/context, `review_claim_id` |
-| `bounded-review.yml` | `pr_number`, `automation_pr_author`, `approved_base`, `required_checks` | `OPENCODE_GO_API_KEY`, `APP_ID`, `APP_PRIVATE_KEY` (`OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | `merge_candidate`, head/base, `handover` |
+| `adversarial-review.yml` | `pr_number`, `automation_pr_author`, `approved_base` | none (`OPENCODE_GO_API_KEY`, `OPENAI_API_KEY`, `APP_ID`, `APP_PRIVATE_KEY`, `CENTRAL_MODEL_APP_ID`, `CENTRAL_MODEL_APP_PRIVATE_KEY` optional) | `contents: read`, `issues: read`, `pull-requests: write`, `actions: read` | `decision`, `handoff_id`, reviewed head/base/context, `review_claim_id` |
+| `bounded-review.yml` | `pr_number`, `automation_pr_author`, `approved_base`, `required_checks` | `OPENCODE_GO_API_KEY`, `APP_ID`, `APP_PRIVATE_KEY` (`OPENAI_API_KEY`, `CENTRAL_MODEL_APP_ID`, `CENTRAL_MODEL_APP_PRIVATE_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | `merge_candidate`, head/base, `handover` |
 | `reconcile-review.yml` | `automation_pr_author`, `approved_base`, `required_checks` | none required (`APP_ID`, `APP_PRIVATE_KEY` optional for handover recovery) | `contents: read`, `issues: read`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | none (status publication) |
 | `reconcile-and-recover.yml` | `automation_pr_author`, `approved_base`, `required_checks`, `owner` | none required (`APP_ID`, `APP_PRIVATE_KEY` optional; required for handover recovery) | `contents: read`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write`, `statuses: write` | none (status publication and bounded recovery) |
 | `ai-policy.yml` | `automation_pr_author`, `approved_base` (`caller_workflow` for a targeted requeue) | none | `contents: read`, `issues: read`, `pull-requests: read`, `actions: write`, `statuses: write` | none (status publication) |
@@ -20,7 +20,7 @@ called job may request; the caller must grant at least that level.
 | `validation-eligibility.yml` | `automation_pr_author` (`required_checks` for ready_for_review callers) | none | `contents: read`, `checks: read`, `actions: read` (native job attempt lineage, #626) | `run_validation`, `reason` |
 | `ci-remediation.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | none | `contents: read`, `pull-requests: read`, `issues: read`, `actions: write`, `checks: read` | `green_pr` |
 | `pr-preview.yml` | `preview_repository_owner`, `preview_repository_name`, `preview_base_url`, `comment_marker` (`artifact_name` for publish) | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `pull-requests: write` | none |
-| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
+| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `CENTRAL_MODEL_APP_ID`, `CENTRAL_MODEL_APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
 | `graphify.yml` | none | none | `contents: read` | graph artifact |
 
 > **Interface change (#677, read-only addition):** the `route` job of
@@ -72,6 +72,32 @@ ruleset JSON where `administration: read` is unavailable. Missing values never
 silently drop a mandatory check: the Central review gate validates the
 `required_checks` input itself and refuses to proceed on an empty or malformed
 list.
+
+## Central model variables
+
+The reusable workflows read these optional repository variables from
+`r0w4n/central-ai-workflow`:
+
+| Variable | Role |
+| --- | --- |
+| `CENTRAL_AI_MODEL` | Implementation, revision, and remediation model |
+| `CENTRAL_AI_REVIEW_MODEL` | Reviewer model |
+| `CENTRAL_AI_ESCALATION_MODEL` | Reserved escalation model; validated but not selected yet |
+
+An absent variable uses the existing allowlisted default. A configured value
+outside that role's allowlist fails closed. The workflow mints an installation
+token restricted to `actions_variables: read`; the GitHub App must be installed
+on `r0w4n/central-ai-workflow` and granted repository **Variables: read** there.
+The owner must approve that installation permission before rollout.
+
+`CENTRAL_MODEL_APP_ID` and `CENTRAL_MODEL_APP_PRIVATE_KEY` are optional and
+separate from publication credentials (`APP_ID` / `APP_PRIVATE_KEY`). Without
+the Central-specific pair, model variables are not read and existing defaults
+remain in effect. A consumer that wants Central variables to override its
+reusable-workflow model must explicitly pass credentials for an App installed
+on Central with Variables: read. These secrets are used only in the trusted
+variable-reader step, never in consumer setup or agent execution. See
+`examples/adversarial-review.yml` for the caller mapping.
 
 Minimal onboarding for a new consumer is therefore: default branch configured,
 one automation App identity, one repository variable (or explicit input) for the
