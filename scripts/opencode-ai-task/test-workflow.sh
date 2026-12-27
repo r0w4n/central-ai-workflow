@@ -786,5 +786,8 @@ done
 
 echo
 echo "Results: $pass passed, $fail failed"
+assert_in "$workflow" "central model variable mint exists in implement job" "Mint central model-variable read token"
+assert_in "$workflow" "revision path consumes central model variable" "CENTRAL_AI_MODEL="
+
 [ "$fail" -eq 0 ]
 
