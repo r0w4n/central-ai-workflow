@@ -772,19 +772,6 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
-      - name: Mint central model-variable read token
-        id: central-vars-token
-        if: ${{ env.APP_ID != '' && env.APP_PRIVATE_KEY != '' }}
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: r0w4n
-          repositories: central-ai-workflow
-
       - name: Resolve implementation model and reasoning effort
         id: model
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode == 'implementation' && inputs.dry_run == false
