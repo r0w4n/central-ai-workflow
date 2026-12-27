@@ -116,7 +116,10 @@ if [ -n "${CENTRAL_AI_MODEL:-}" ]; then
 fi
 # Escalation model is named and read here for a later backlog item, but it
 # does not influence implementation model selection.
-: "${CENTRAL_AI_ESCALATION_MODEL:=}"
+if [ -n "${CENTRAL_AI_ESCALATION_MODEL:-}" ]; then
+  grep -Fxq -- "${CENTRAL_AI_ESCALATION_MODEL}" <<<"${allowed_models}" \
+    || fail "invalid CENTRAL_AI_ESCALATION_MODEL '${CENTRAL_AI_ESCALATION_MODEL}': not in the approved allowlist"
+fi
 
 if ! grep -Fxq -- "${selected_model}" <<<"${allowed_models}"; then
   fail "selected model '${selected_model}' is not in the approved allowlist"

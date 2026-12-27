@@ -79,7 +79,10 @@ if [ -n "${CENTRAL_AI_REVIEW_MODEL:-}" ]; then
 fi
 # Escalation model is named and read here for a later backlog item, but it
 # does not influence reviewer selection.
-: "${CENTRAL_AI_ESCALATION_MODEL:=}"
+if [ -n "${CENTRAL_AI_ESCALATION_MODEL:-}" ]; then
+  grep -Fxq -- "${CENTRAL_AI_ESCALATION_MODEL}" <<<"${allowed_rows}" \
+    || fail "invalid CENTRAL_AI_ESCALATION_MODEL '${CENTRAL_AI_ESCALATION_MODEL}': not in the approved reviewer allowlist"
+fi
 
 [ -n "${selected}" ] || fail "no reviewer model is configured"
 grep -Fxq -- "${selected}" <<<"${allowed_rows}" \
