@@ -46,7 +46,8 @@ def run(rid, minutes_ago, conclusion="failure", status="completed", name="AI rev
 
 
 def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabot/npm/x",
-       comments=(), runs=(), checks=(), created=600, updated=300, **change):
+       comments=(), runs=(), checks=(), created=600, updated=300,
+       body="<!-- central-ai-generated-pr -->", **change):
     return {"number": number, "state": "open", "merged": False, "draft": False,
             "owner_draft_hold": False,
             "user": {"login": login, "type": user_type},
@@ -54,6 +55,7 @@ def pr(number=260, login="dependabot[bot]", user_type="Bot", head_ref="dependabo
             "base": {"ref": "main", "sha": BASE_TIP, "repo": {"full_name": REPO}},
             "labels": [], "comments": list(comments), "runs": list(runs),
             "checks": list(checks), "created_at": at(created), "updated_at": at(updated),
+            "body": body,
             **change}
 
 

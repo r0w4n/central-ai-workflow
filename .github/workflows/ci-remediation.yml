@@ -53,6 +53,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      # Read holds (labels/assignees) on the PR and its linked ai-task issue.
+      issues: read
       # Dispatch the consumer's AI task workflow for bounded remediation.
       actions: write
       # List the check runs of the evaluated head (separate GITHUB_TOKEN scope).
@@ -79,6 +81,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           AUTOMATION_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           APPROVED_BASE_BRANCH: ${{ inputs.approved_base }}
+          # The repository owner's login identifies owner-assignment holds in
+          # the router; it is derived from the event context, not a new input.
+          OWNER: ${{ github.event.repository.owner.login }}
           AI_TASK_WORKFLOW: ${{ inputs.caller_workflow }}
           REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
           QUIESCE_TIMEOUT_SECONDS: ${{ inputs.quiesce_timeout_seconds }}

@@ -24,14 +24,17 @@ from datetime import datetime, timezone
 import assessments
 import liveness
 from recovery_policy import (CLARIFICATION, ESCALATION, REMEDIATION, REQUEST,
+                             RESERVATION, HANDOFF,
                              CLAIM, CLAIM_HEAD, COMPLETED_REVIEW, PASSED_REVIEW,
                              evidence_pending, failure, first, fresh_evidence,
-                             pending_handover, remediation_active,
-                             review_claim_active, trusted, arm_policy_escalation)
+                             is_central_owned, order, pending_handover,
+                             remediation_active, review_claim_active, trusted,
+                             arm_policy_escalation)
 
-# Exactly one of these describes an open AI pull request.
+# Exactly one of these describes an open pull request observed by the driver.
 CLASSES = (
     "completed",          # merged or closed; no obligation
+    "not-owned",          # not Central's work: explicit skip, no episode (#677)
     "held",               # deliberate owner/consumer hold
     "in-flight",          # an active worker or run owns the branch
     "conflict-remediation",
@@ -87,9 +90,30 @@ EPISODE = re.compile(
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
     r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))? -->")
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
-            "ambiguous")
+            "ambiguous", "released")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
 MAX_EPISODE_ATTEMPTS = 3
+# Terminal outcomes that can never spend another attempt. A "released" record
+# supersedes an episode Central claimed on a pull request it does not own
+# (#677): the original stays as audit history and the claim is closed.
+RELEASED_OUTCOME = "released"
+TERMINAL_OUTCOMES = frozenset(("completed", "escalated", "ambiguous", "released"))
+# Outcomes that still claim activity on a pull request and can be released.
+RELEASEABLE_OUTCOMES = frozenset(("planned", "dispatched", "failed"))
+# A dispatched episode is a lease, not a permanent claim (#677). The gate may
+# deny a dispatch silently (acknowledge=silent, no callback): if the dispatched
+# mechanism leaves no durable record on the pull request within this bound, the
+# dispatch was denied or lost, and the lease makes that visible - one more
+# bounded attempt while the cap allows it, then one named owner escalation.
+# The bound sits between the sweep cadence (hourly) and the remediation
+# in-progress staleness bound (7200s), so a genuinely queued mechanism that
+# eventually starts and writes its status record is never retried underneath.
+DISPATCH_LEASE_SECONDS = 45 * 60
+# Trusted first-line markers a dispatched mechanism writes when it honours the
+# request. Any of them recorded after the episode record proves the dispatch
+# reached a mechanism and the episode is no longer the driver's to replay.
+MECHANISM_MARKERS = (REMEDIATION, REVISION_STATUS, RESERVATION, HANDOFF,
+                     REQUEST, CLAIM, ESCALATION)
 
 
 def attempt_cap(classification):
@@ -264,7 +288,14 @@ def digest(value):
 
 
 def issue_url(p):
-    return f"https://api.github.com/repos/{p['base']['repo']['full_name']}/issues/{p['number']}"
+    """The issue endpoint of this pull request, tolerating a partial base.
+
+    A non-owned pull request (#677) may carry an unusual projection; the
+    episode key still needs a stable endpoint identity, never a crash.
+    """
+    repo = ((p.get("base") or {}).get("repo") or {}).get("full_name") \
+        or ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+    return f"https://api.github.com/repos/{repo}/issues/{p['number']}"
 
 
 def trusted_rows(comments, p):
@@ -274,6 +305,19 @@ def trusted_rows(comments, p):
 
 def open_pr(pr):
     return pr.get("state") == "open" and not pr.get("merged")
+
+
+def central_owned(pr, observation):
+    """Whether Central owns this pull request, from the shared predicate.
+
+    The event router and the remediation gate already refuse pull requests
+    without this provenance; the driver must agree with them (#677). A
+    non-owned pull request is never classified into a dispatchable class,
+    never receives an episode comment and is never dispatched.
+    """
+    return is_central_owned(pr, observation.get("repository") or "",
+                            observation.get("approved_base") or "",
+                            observation.get("automation_author") or "")
 
 
 def valid_snapshot(pr):
@@ -597,6 +641,18 @@ def classify(pr, comments, observation, now=None, policy_revision="", work=None,
     if not open_pr(pr):
         row = _base(pr, observation, "completed", "merged-or-closed")
         row["episode"] = episode(pr, comments, observation, row, policy_revision, work)
+        return row
+    if not central_owned(pr, observation):
+        # Not Central's work (#677): local-agent and human pull requests
+        # bypass Central by design. The skip is explicit and reported; no
+        # episode comment, no dispatch and no claim that absorbs a failure.
+        row = _base(pr, observation, "not-owned", "not-central-owned",
+                    detail="The pull request does not carry Central's "
+                           "provenance (automation author, AI branch, "
+                           "same-repository head, approved base or generated "
+                           "marker); Central cannot claim its recovery.")
+        row["episode"] = episode(pr, comments, observation, row,
+                                 policy_revision, work)
         return row
     if not valid_snapshot(pr):
         return _escalate(pr, comments, observation, policy_revision,
@@ -1258,7 +1314,7 @@ def _retry_attempt(classification, latest):
     """
     if classification.get("class") not in DISPATCHABLE:
         return None
-    if latest["outcome"] in ("completed", "escalated", "ambiguous"):
+    if latest["outcome"] in TERMINAL_OUTCOMES:
         return None
     cap = attempt_cap(classification)
     if latest["attempt"] >= cap:
@@ -1269,6 +1325,53 @@ def _retry_attempt(classification, latest):
             and int(classification.get("mechanism_attempt") or 0) > latest["attempt"]):
         return latest["attempt"] + 1
     return None
+
+
+def mechanism_record_after(comments, p, anchor):
+    """The newest trusted mechanism state recorded after ``anchor``.
+
+    ``anchor`` is the durable order of an episode record. Mechanism status
+    comments are reused and PATCHed in place, so the comparison uses the
+    shared durable order (latest state time, then id), never the creation id
+    alone. Any mechanism marker newer than the episode record proves the
+    dispatched mechanism honoured the request.
+    """
+    newest = None
+    for c in trusted_rows(comments, p):
+        marker = first(c)
+        if not any(pattern.fullmatch(marker) for pattern in MECHANISM_MARKERS):
+            continue
+        if newest is None or order(c) > order(newest):
+            newest = c
+    if newest is None or order(newest) <= anchor:
+        return None
+    return newest
+
+
+def dispatch_lease_expired(classification, latest, comments, p, now=None):
+    """True when a dispatched episode's mechanism recorded nothing.
+
+    A recorded ``dispatched`` outcome is a lease, not a permanent no-op
+    (#677). The gate denies silently with no callback, so the only durable
+    evidence that a dispatch was honoured is a mechanism record written after
+    the episode record. Without one, and after the lease bound, the dispatch
+    was denied or lost: the episode must spend one more bounded attempt or
+    escalate by name. Without a verifiable clock the lease cannot be proven
+    expired, so the episode stays conservative.
+    """
+    if latest.get("outcome") != "dispatched" \
+            or classification.get("class") not in DISPATCHABLE:
+        return False
+    if now is None:
+        return False
+    comment = latest.get("comment") or {}
+    recorded_at = liveness.parse_time(comment.get("created_at")) \
+        or liveness.parse_time(comment.get("updated_at"))
+    if recorded_at is None:
+        return True
+    if (now - recorded_at).total_seconds() < DISPATCH_LEASE_SECONDS:
+        return False
+    return mechanism_record_after(comments, p, order(comment)) is None
 
 
 def escalation_classification(classification, reason, owner_decision):
@@ -1305,6 +1408,28 @@ def episode_decision(classification, comments, p, now=None):
         latest = ledger[key]
         attempt = _retry_attempt(classification, latest)
         changed = material_changes(latest, classification)
+        lease_retry = False
+        if attempt is None and dispatch_lease_expired(
+                classification, latest, comments, p, now):
+            # The dispatched mechanism recorded nothing within the lease: a
+            # silent gate denial or a lost dispatch is not a permanent no-op
+            # (#677). Spend one more bounded attempt, or escalate by name
+            # once the cap is reached.
+            if latest["attempt"] >= attempt_cap(classification):
+                escalated = escalation_classification(
+                    classification, "dispatch-lease-expired",
+                    "A dispatched recovery mechanism recorded nothing within "
+                    "its lease and the bounded retry budget is exhausted: "
+                    "decide whether to retry manually, decompose the work, or "
+                    "accept this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "escalation_reason": "escalated-dispatch-lease-expired",
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            attempt = latest["attempt"] + 1
+            lease_retry = True
         if attempt is None:
             # A failed or ambiguous dispatch must not stay a silent no-op: the
             # same episode converts once into an explicit owner escalation
@@ -1337,7 +1462,8 @@ def episode_decision(classification, comments, p, now=None):
             return {"action": "no-op", "key": key, "record": latest}
         return {"action": "create", "key": key, "previous": latest,
                 "changed": changed, "attempt": attempt,
-                "retry_reason": classification["reason"],
+                "retry_reason": ("dispatch-lease-expired" if lease_retry
+                                 else classification["reason"]),
                 "body": episode_body(classification, changed,
                                      outcome=_episode_intent(classification),
                                      attempt=attempt)}
@@ -1567,6 +1693,20 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
     for pr in observation.get("pull_requests") or []:
         if not pr.get("number"):
             continue
+        if open_pr(pr) and not central_owned(pr, observation):
+            # Not Central's work (#677): no episode comment and no dispatch.
+            # Recorded episodes from before the ownership gate are released
+            # with one superseding terminal record each, exactly once.
+            released = release_episodes(
+                pr,
+                lambda pr=pr: read_comments(pr),
+                lambda body, pr=pr: write(pr, body))
+            rows.append({"number": pr["number"], "class": "not-owned",
+                         "action": "release" if released else "skip",
+                         "skip": "" if released else "not-central-owned",
+                         "reason": "not-central-owned", "dispatched": False,
+                         "released": released})
+            continue
         comments = pr.get("comments") or []
         classification = classify_with_ledger(
             pr, comments, observation, now, policy_revision=policy_revision,
@@ -1606,6 +1746,75 @@ def ensure_episode(pr, decision, read_comments, write):
                 "lost_race": True, "key": decision["key"], "winner": winner["id"]}
     return {"created": True, "action": "created", "key": decision["key"],
             "id": mine}
+
+
+def pending_releases(comments, p):
+    """Recorded episodes on this pull request that still claim activity.
+
+    A record whose latest outcome is planned, dispatched or failed claims
+    recovery work. On a pull request Central does not own (#677) that claim
+    is false and must be released; terminal outcomes stay as history.
+    """
+    return [record for record in episode_ledger(comments, p).values()
+            if record["outcome"] in RELEASEABLE_OUTCOMES]
+
+
+def release_body(record):
+    """One superseding terminal record for an episode Central no longer claims.
+
+    The marker keeps the exact episode identity (key, class, snapshot and
+    attempt) and changes only the outcome, so the ledger collapses onto the
+    release and later sweeps prove the key is closed. The original record is
+    never deleted: it stays below as audit history.
+    """
+    original = first(record["comment"])
+    marker = original.replace(f"outcome={record['outcome']}",
+                              f"outcome={RELEASED_OUTCOME}", 1)
+    lines = [marker,
+             "### AI recovery episode released",
+             "",
+             "Central recorded this recovery episode before proving it owns "
+             "the pull request. The pull request does not carry Central's "
+             "provenance (automation author, AI branch, same-repository head, "
+             "approved base or generated marker), so the claim is superseded.",
+             "",
+             f"- Outcome: {RELEASED_OUTCOME}",
+             f"- Attempt: {record['attempt']}",
+             "- Reason: not-central-owned",
+             f"- Episode key: `{record['key'][:16]}`",
+             "- Original record: retained in this thread as audit history",
+             "- Next action: none from Central; no episode comment or "
+             "dispatch is produced for this pull request"]
+    return "\n".join(lines)
+
+
+def release_episodes(pr, read_comments, write, records=None):
+    """Release active recorded episodes on a pull request Central does not own.
+
+    Each release is one durable comment, written once per episode key: a
+    repeated pass reads the released outcome back and writes nothing.
+    ``records`` bounds the pass to a caller-planned subset (the sweep budget
+    drains a larger backlog over successive passes). The caller owns
+    repository scoping and credentials; the original records are never
+    modified or deleted.
+    """
+    pending = pending_releases(read_comments(), pr) if records is None \
+        else [record for record in records
+              if record["outcome"] in RELEASEABLE_OUTCOMES]
+    rows = []
+    for record in pending:
+        created = write(release_body(record))
+        mine = created.get("id") if isinstance(created, dict) else created
+        later = [row for row in episode_records(read_comments(), pr)
+                 if row["key"] == record["key"]
+                 and row["outcome"] == RELEASED_OUTCOME]
+        winner = min(later, key=lambda row: row["id"]) if later else None
+        if winner is not None and mine is not None and winner["id"] != mine:
+            rows.append({"key": record["key"], "released": False,
+                         "duplicate": True, "winner": winner["id"]})
+            continue
+        rows.append({"key": record["key"], "released": True, "id": mine})
+    return rows
 
 
 def classify_with_ledger(pr, comments, observation, now=None, policy_revision="",

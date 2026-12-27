@@ -1049,7 +1049,12 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     comment plus one dispatch (two), an escalation is one comment.
     Sweep-owned classes are reported with ``action="sweep"`` and never consume
     an episode; an armed held or escalated PR is reported for disarm.
+    A pull request Central does not own (#677) is an explicit skip with no
+    episode; episodes recorded before the ownership gate are released with
+    one superseding terminal record per key (one write each).
     """
+    now = now or liveness.parse_time(observation.get("now")) \
+        or datetime.now(timezone.utc)
     classifications = recovery_driver.classify_observation(
         observation, now, policy_revision=policy_revision,
         review_mode=assessments.review_policy(), base_contains=review.base_contains,
@@ -1076,6 +1081,26 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
         comments = pull.get("comments") or []
         if (repository, number) in excluded:
             plan.append(report(row, pull, "skip", "excluded"))
+            continue
+        if row["class"] == "not-owned":
+            # Not Central's work (#677): no episode and no dispatch. Episodes
+            # recorded before the ownership gate are released once, with the
+            # originals retained as audit history. Only the releases that fit
+            # the remaining budget are planned this pass: successive sweeps
+            # drain a larger backlog instead of starving on it forever.
+            pending = recovery_driver.pending_releases(comments, pull)
+            if not pending:
+                plan.append(report(row, pull, "skip", "not-owned"))
+                continue
+            budget_left = max_writes - spent
+            if budget_left <= 0:
+                plan.append(report(row, pull, "skip", "budget"))
+                continue
+            planned = pending[:budget_left]
+            plan.append(report(row, pull, "release",
+                               decision={"pending": planned,
+                                         "deferred": len(pending) - len(planned)}))
+            spent += len(planned)
             continue
         terminal = recovery_driver.terminal_decision(row, comments, pull)
         if pull.get("auto_merge") is not None and (
@@ -1264,6 +1289,37 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
                             "reason": item["reason"], "writes": 0,
                             "disarm_required": True})
             continue
+        if item.get("action") == "release":
+            # A pull request Central does not own (#677): release every
+            # episode recorded before the ownership gate, exactly once.
+            writes = 0
+
+            def write_release(body, number=number):
+                nonlocal writes
+                writes += 1
+                try:
+                    review.gh(f"repos/{repository}/issues/{number}/comments",
+                              "-X", "POST", "-f", "body=" + body)
+                except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+                    raise operation_failure(f"Write comment on #{number}", exc) from exc
+
+            try:
+                released = recovery_driver.release_episodes(
+                    item["pull"], lambda number=number: read_comments(number),
+                    write_release,
+                    records=(item.get("decision") or {}).get("pending"))
+            except (ValueError, KeyError, TypeError, OSError,
+                    review.subprocess.SubprocessError) as exc:
+                results.append({"number": number, "class": item["class"],
+                                "reason": "failed: " + failure_detail(exc),
+                                "writes": writes})
+                continue
+            deferred = (item.get("decision") or {}).get("deferred") or 0
+            results.append({"number": number, "class": item["class"],
+                            "reason": item["reason"], "dispatched": False,
+                            "released": released, "writes": writes,
+                            **({"release_deferred": deferred} if deferred else {})})
+            continue
 
         writes = 0
 
@@ -1301,7 +1357,10 @@ def render_driver_markdown(results):
     for row in results:
         result = row.get("result") or {}
         reason = row.get("reason") or "none"
+        released = row.get("released")
         detail = ("armer disarms before delivery" if row.get("disarm_required")
+                  else f"released {len(released)} claimed episode(s) on a pull request "
+                       "Central does not own" if released is not None
                   else f"reconcile handlers own the transition ({reason})"
                   if row.get("sweep_owned")
                   else f"skipped ({row['skip']}): {reason}" if row.get("skip")

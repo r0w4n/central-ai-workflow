@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import assessments
-from recovery_policy import POLICY_RECOVERY, remediation_active
+from recovery_policy import (POLICY_RECOVERY, is_central_owned, remediation_active)
 
 THRESHOLDS = {
     "command_ack_seconds": 5 * 60,
@@ -328,10 +328,19 @@ def is_open(pr):
 
 
 def is_automation_pr(pr, observation):
-    head = pr.get("head") or {}
-    return (user_login(pr.get("user")) == observation.get("automation_author")
-            and AI_BRANCH.fullmatch(head.get("ref") or "") is not None
-            and (head.get("repo") or {}).get("full_name") == observation.get("repository"))
+    """Whether Central owns this pull request, from the shared predicate.
+
+    Reimplemented on ``recovery_policy.is_central_owned`` (#677) so the
+    watchdog projection, the recovery driver and every dispatch gate agree
+    on one ownership contract: automation author, ``ai/issue-<n>``
+    branch, same-repository head, approved base and generated-PR marker.
+    A pull request without that provenance is not Central's to recover;
+    its obligations are skipped explicitly instead of being absorbed.
+    """
+    return is_central_owned(
+        pr, observation.get("repository"),
+        observation.get("approved_base") or "",
+        observation.get("automation_author") or "")
 
 
 def same_repo(pr, observation):
@@ -1241,6 +1250,14 @@ def audit(observation, thresholds=None, mode="audit"):
         "obligations": obligations,
         "advisories": repository_advisories,
         "unknowns": sorted(set(unknowns)),
+        # Every observed open pull request Central does not own is reported
+        # (#677): the skip is explicit, never a silent omission, and it
+        # carries no obligation or recovery mechanism.
+        "not_owned": sorted(
+            f"{observation.get('repository')}#{row['number']}"
+            for row in observation.get("pull_requests") or []
+            if isinstance(row, dict) and type(row.get("number")) is int
+            and is_open(row) and not is_automation_pr(row, observation)),
     }
 
 
@@ -1378,6 +1395,12 @@ def render_markdown(report):
     if report["unknowns"]:
         rows += ["", "## Unknown / degraded observations", ""]
         rows += [f"- {row}" for row in report["unknowns"]]
+    if report.get("not_owned"):
+        rows += ["", "## Pull requests Central does not own", "",
+                 "Observed open pull requests without Central provenance. They carry "
+                 "no obligation here and no recovery episode; their failures are their "
+                 "owner's to resolve.", ""]
+        rows += [f"- `{row}`" for row in report["not_owned"]]
     rows += ["", "A green report only means this read-only audit saw no actionable obligation "
              "in the observed window. It is not a merge gate or a deployment claim."]
     return "\n".join(rows) + "\n"

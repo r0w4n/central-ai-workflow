@@ -53,13 +53,14 @@ auth_pr_for_commit() {
         --arg repository "${REPOSITORY}" \
         '.user.login == $author and .base.ref == $base
          and .head.repo.full_name == $repository
-         and (.head.ref | test("^ai/issue-[0-9]+$"))' \
+         and (.head.ref | test("^ai/issue-[1-9][0-9]*$"))
+         and ((.body // "") | test("<!-- central-ai-generated-pr -->|Created automatically by OpenCode from issue #[0-9]+"))' \
         <<<"${pr_json}" >/dev/null; then
       printf '%s' "${pr_json}"
       return 0
     fi
   done
-  echo "::notice::The pull request on commit ${sha:0:12} is not an authorised AI pull request (author, base, fork or branch mismatch); nothing to do." >&2
+  echo "::notice::The pull request on commit ${sha:0:12} is not an authorised AI pull request (author, base, fork, branch or provenance marker mismatch); nothing to do." >&2
   return 1
 }
 
@@ -243,14 +244,15 @@ if [ "${EVENT_NAME}" = workflow_dispatch ]; then
       --arg repository "${REPOSITORY}" \
       '.state == "open" and .user.login == $author and .base.ref == $base
        and .head.repo.full_name == $repository
-       and (.head.ref | test("^ai/issue-[0-9]+$"))' \
+       and (.head.ref | test("^ai/issue-[1-9][0-9]*$"))
+       and ((.body // "") | test("<!-- central-ai-generated-pr -->|Created automatically by OpenCode from issue #[0-9]+"))' \
       <<<"${PR_JSON}" >/dev/null; then
     echo "::notice::PR #${PR_NUMBER} is not an open AI pull request; nothing to recover."
     exit 0
   fi
   echo "::notice::Recovering AI PR #${PR_NUMBER} from head ${HEAD_SHA:0:12} (router run: ${RUN_URL:-})."
 else
-  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[0-9]+$ ]] || {
+  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[1-9][0-9]*$ ]] || {
     echo "::notice::Head branch is not an AI task branch; nothing to do."
     exit 0
   }
@@ -271,6 +273,48 @@ else
   }
 fi
 
+# --- Deliberate holds stop event-path remediation ------------------------------
+# An owner hold (the ai-no-merge label, or the repository owner assigned to
+# the pull request or its linked ai-task issue) must stop this dispatch
+# exactly as it stops the recovery driver and the liveness projection. The
+# PR's labels and assignees come from the pulls projection; the linked issue
+# is read from the issues API, which the route job's issues: read scope
+# covers. An unreadable hold source fails closed: this event is skipped and
+# the next completed check event retries once the read succeeds.
+ISSUE_NUMBER=0
+# The same positive-integer pattern as recovery_policy.AI_BRANCH: a nonzero
+# leading digit followed by any digits. ([1-9]+ alone would reject every
+# issue number containing a zero, silently skipping their linked-issue holds.)
+if [[ "${HEAD_BRANCH}" =~ ^ai/issue-([1-9][0-9]*)$ ]]; then
+  ISSUE_NUMBER="${BASH_REMATCH[1]}"
+fi
+held_reason() {
+  local endpoint row held=""
+  for endpoint in "pulls/${PR_NUMBER}" \
+                  "$([ "${ISSUE_NUMBER}" != 0 ] && [ "${ISSUE_NUMBER}" != "${PR_NUMBER}" ] \
+                      && echo "issues/${ISSUE_NUMBER}")"; do
+    [ -n "${endpoint}" ] || continue
+    if ! row="$(gh api "repos/${REPOSITORY}/${endpoint}" \
+        --jq '{labels: ((.labels // []) | map(.name)), assignees: ((.assignees // []) | map(.login))}')"; then
+      echo "::warning::Could not read ${endpoint} (GET /repos/${REPOSITORY}/${endpoint}) to verify holds; treating this event as held." >&2
+      echo "hold verification unavailable"
+      return 0
+    fi
+    if jq -e --arg owner "${OWNER:-}" \
+        '(.labels | index("ai-no-merge")) != null
+         or ($owner != "" and ((.assignees | index($owner)) != null))' \
+        <<<"${row}" >/dev/null; then
+      held="${held:+${held}, }owner hold on ${endpoint}"
+    fi
+  done
+  printf '%s' "${held}"
+}
+HELD_REASON="$(held_reason)"
+if [ -n "${HELD_REASON}" ]; then
+  echo "::notice::PR #${PR_NUMBER} is held (${HELD_REASON}); no remediation is dispatched."
+  exit 0
+fi
+
 quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
 
 # Re-verify the head after quiescing: a push that lands between the
@@ -280,6 +324,14 @@ quiesce_checks "${HEAD_SHA}" "${PR_NUMBER}"
   echo "::notice::PR #${PR_NUMBER} head moved after quiesce; dropping stale event."
   exit 0
 }
+
+# Re-read the holds after quiescing: a hold applied while checks were
+# quiescing must stop the dispatch exactly as one applied before it.
+HELD_REASON="$(held_reason)"
+if [ -n "${HELD_REASON}" ]; then
+  echo "::notice::PR #${PR_NUMBER} is held after quiesce (${HELD_REASON}); no remediation is dispatched."
+  exit 0
+fi
 
 CHECK_ROWS="$(list_check_runs "${HEAD_SHA}")" || exit 1
 # Interrupted jobs (cancelled prerequisite behind a failed aggregate, timeout

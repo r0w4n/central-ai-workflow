@@ -10,7 +10,13 @@
 3. For a changed central interface, merge central first, then update the thin
    consumer caller in its own reviewed PR. Update the AI task, review,
    reconciliation and branch-sync callers together. The consumer retains its
-   own setup, CI, caches and preview workflows.
+   own setup, CI, caches and preview workflows. A caller permission change is
+   part of the interface: grant any newly required scope (for example the
+   `issues: read` addition to `ci-remediation.yml`'s `route` job, #677) in the
+   same reviewed consumer PR that adopts the revision, and run
+   `scripts/check-caller-compatibility.py` against the consumer first — an
+   un-migrated caller either fails GitHub's static permission validation at
+   startup or fails closed at the new read.
 4. Run a controlled live end-to-end trial. Confirm the resolved central SHA,
    exact PR head and base, required consumer checks, passing independent
    review claim, branch ancestry, and native merge outcome. A green Actions

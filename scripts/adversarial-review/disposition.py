@@ -30,6 +30,10 @@ def disposition(classification):
         return TERMINAL_OWNER_ESCALATION
     if reason.endswith("superseded"):
         return SUPERSEDED
+    if kind == "not-owned":
+        # Central defers to whoever owns the work; it is not a wait Central
+        # can resolve (#677).
+        return DEFERRED
     if kind == "in-flight":
         return DEFERRED
     if kind == "revision":

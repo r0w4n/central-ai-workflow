@@ -2,8 +2,13 @@
 
 Fixtures model the three live Rudiment stuck patterns, an owner hold, a clean
 ready PR and a genuine owner-blocked decision, plus ambiguity and idempotency.
+The OwnershipGate, DispatchLease, EpisodeRelease and predicate-parity classes
+cover the #677 ownership regression: the driver never claims remediation on a
+pull request Central does not own, a dispatched episode is a bounded lease,
+and recorded claims on non-owned pull requests are released once.
 """
 import copy
+import json
 import os
 import re
 import sys
@@ -15,8 +20,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import assessments  # noqa: E402
+import liveness  # noqa: E402
 import recovery_driver as driver  # noqa: E402
 import recovery_policy as policy  # noqa: E402
+from recovery_policy import first  # noqa: E402
 import watchdog  # noqa: E402
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -133,13 +140,14 @@ def assessment(head=HEAD, base=BASE, claim=80, policy=POLICY,
 
 
 def remediation(number=42, head=HEAD, attempt=1, maximum=3, status="escalated",
-                kind=None, identity=None, run=50174652867, cid=500, reason=""):
+                kind=None, identity=None, run=50174652867, cid=500, reason="",
+                minutes_ago=10):
     marker = (f"<!-- central-ai-remediation pr={number} episode={head} "
               f"attempt={attempt} max={maximum} status={status} run={run} head={head}")
     if kind:
         marker += f" kind={kind} identity={identity or '0' * 64}"
     return comment(marker + " -->" + (f"\n{reason}" if reason else ""),
-                   cid, number=number)
+                   cid, minutes_ago=minutes_ago, number=number)
 
 
 def paused(number=42, head=HEAD, cid=501):
@@ -504,7 +512,9 @@ class Classification(unittest.TestCase):
         self.assertEqual(row["class"], "escalated")
         self.assertFalse(row["dispatchable"])
         self.assertTrue(row["class_is_ambiguous"])
-        bad = {**pr(), "head": {"sha": "not-a-sha"}}
+        # An owned PR with an invalid snapshot escalates; the ownership gate
+        # runs first, so the head ref must stay present in the fixture.
+        bad = {**pr(), "head": {**pr()["head"], "sha": "not-a-sha"}}
         row = driver.classify(bad, [], observation(), NOW, policy_revision=POLICY)
         self.assertEqual(row["class"], "escalated")
         self.assertFalse(row["dispatchable"])
@@ -739,9 +749,14 @@ class EpisodeLedger(unittest.TestCase):
         worked = driver.classify(pull, rows, observation(), NOW, policy_revision=POLICY,
                                  work={"signature": "f" * 64, "scope": "0" * 64})
         self.assertIn("work", driver.episode_decision(worked, rows, pull)["changed"])
+        # A repository change is now stronger than a material input (#677):
+        # the pull request lives in another repository, so it is not owned
+        # and no episode is claimed or created for it at all.
         other_repo = driver.classify(pull, rows, observation(repository="r0w4n/other"),
                                      NOW, policy_revision=POLICY)
-        self.assertIn("repo", driver.episode_decision(other_repo, rows, pull)["changed"])
+        self.assertEqual(other_repo["class"], "not-owned")
+        self.assertEqual(driver.episode_decision(other_repo, rows, pull)["action"],
+                         "skip")
 
     def test_malformed_trusted_record_cannot_no_op_an_episode(self):
         pull = pr()
@@ -2079,6 +2094,501 @@ class RequestClassification(unittest.TestCase):
             "Please keep the existing security gate; no change is needed."))
         self.assertFalse(driver.requests_change("no need to fix"))
         self.assertTrue(driver.requests_change("The null case should be handled."))
+
+
+class OwnershipGate(unittest.TestCase):
+    """Central never claims remediation on PRs it does not own (#677).
+
+    Regression: watchdog.collect() reads every open PR and the driver
+    dispatch-classified failed checks with no ownership check, so an
+    owner-authored PR with a failing required check received a recovery
+    episode (outcome=dispatched) whose silent gate denial was then a
+    permanent no-op. Every case here fails against the previous code.
+    """
+
+    def failing_required_check(self, **change):
+        return pr(checks=[check(name, "failure") for name in REQUIRED], **change)
+
+    def classify(self, pull):
+        return driver.classify(pull, [], observation(), NOW, policy_revision=POLICY)
+
+    def test_owner_authored_pr_with_a_failing_required_check_is_not_claimed(self):
+        row = self.classify(self.failing_required_check(
+            user={"login": OWNER, "type": "User"}))
+        self.assertEqual(row["class"], "not-owned")
+        self.assertEqual(row["reason"], "not-central-owned")
+        self.assertFalse(row["dispatchable"])
+        self.assertIsNone(driver.dispatch_request(row))
+        self.assertEqual(driver.episode_decision(row, [], pr()), {"action": "skip",
+                                                                  "key": row["episode"]["key"],
+                                                                  "reason": "not-owned"})
+
+    def test_wrong_branch_bot_pr_is_not_claimed(self):
+        pull = self.failing_required_check()
+        pull["head"]["ref"] = "feature/coach-clue"
+        row = self.classify(pull)
+        self.assertEqual(row["class"], "not-owned")
+        self.assertFalse(row["dispatchable"])
+
+    def test_spoofed_marker_without_automation_author_is_not_claimed(self):
+        # A human cannot gain ownership by pasting the generated marker.
+        row = self.classify(self.failing_required_check(
+            user={"login": OWNER, "type": "User"},
+            body="<!-- central-ai-generated-pr -->"))
+        self.assertEqual(row["class"], "not-owned")
+
+    def test_fork_head_ai_branch_is_not_claimed(self):
+        pull = self.failing_required_check()
+        pull["head"]["repo"]["full_name"] = "mallory/fork"
+        row = self.classify(pull)
+        self.assertEqual(row["class"], "not-owned")
+
+    def test_missing_marker_bot_ai_branch_is_not_claimed(self):
+        row = self.classify(self.failing_required_check(body="A plain PR body."))
+        self.assertEqual(row["class"], "not-owned")
+
+    def test_wrong_base_is_not_claimed(self):
+        pull = self.failing_required_check()
+        pull["base"]["ref"] = "develop"
+        row = self.classify(pull)
+        self.assertEqual(row["class"], "not-owned")
+
+    def test_dispatch_observation_writes_nothing_and_dispatches_nothing(self):
+        pull = self.failing_required_check(user={"login": OWNER, "type": "User"})
+        pull = {**pull, "comments": []}
+        store, calls = [], []
+
+        def read_comments(target):
+            return list(store)
+
+        def write(target, body):
+            store.append(comment(body, 1000 + len(store), number=target["number"]))
+            return store[-1]
+
+        def dispatch(request):
+            calls.append(request)
+            return {"ok": True}
+
+        rows = driver.dispatch_observation(
+            {**observation(), "pull_requests": [pull]}, read_comments, write,
+            dispatch, now=NOW, policy_revision=POLICY)
+        self.assertEqual(rows[0]["class"], "not-owned")
+        self.assertFalse(rows[0]["dispatched"])
+        self.assertEqual(store, [])
+        self.assertEqual(calls, [])
+
+    def test_held_bot_pr_receives_no_event_path_remediation_dispatch(self):
+        # An ai-no-merge hold on an owned bot PR blocks classification before
+        # the CI remediation the failing check would otherwise request; the
+        # event router (scripts/ci-remediation/test-router.sh, section 3b)
+        # enforces the same gate on the event path.
+        pull = self.failing_required_check(labels=("ai-no-merge",))
+        row = self.classify(pull)
+        self.assertEqual(row["class"], "held")
+        self.assertFalse(row["dispatchable"])
+        self.assertEqual(driver.episode_decision(row, [], pull)["action"], "skip")
+
+    def test_owner_assigned_bot_pr_is_held(self):
+        row = self.classify(self.failing_required_check(
+            assignees=[{"login": OWNER}]))
+        self.assertEqual(row["class"], "held")
+        self.assertFalse(row["dispatchable"])
+
+    def test_bot_authored_pr_with_owner_head_commit_stays_owned(self):
+        # The ownership evidence is the PR author and provenance, never the
+        # head commit's author or committer: the Rudiment #698 evidence is a
+        # bot-published ai/issue-<n> PR whose head commit was authored by the
+        # owner's local agent (committer and author "r0w4n"), while the PR
+        # itself carries the automation author and generated marker. Such a
+        # PR stays owned and dispatchable; the #677 incident PR had no
+        # automation author on the PR itself.
+        owner_committed = self.failing_required_check(head_committed_at=at(30))
+        owner_committed["head_commit"] = {
+            "sha": owner_committed["head"]["sha"],
+            "commit": {"author": {"name": "Rowan", "email": "r0w4n@users.noreply.github.com",
+                                  "date": at(30)},
+                       "committer": {"name": "Rowan",
+                                     "email": "r0w4n@users.noreply.github.com",
+                                     "date": at(30)}},
+            "author": {"login": OWNER, "type": "User"},
+            "committer": {"login": OWNER, "type": "User"}}
+        row = self.classify(owner_committed)
+        self.assertEqual(row["class"], "ci-remediation")
+        self.assertTrue(row["dispatchable"])
+        request = driver.dispatch_request(row)
+        self.assertIsNotNone(request)
+        # The predicate is author/marker/branch/base provenance: commit
+        # authorship is not part of it, so an owner-authored head commit on
+        # an owned PR cannot flip ownership either way.
+        self.assertTrue(policy.is_central_owned(owner_committed, REPO, "main", AUTHOR))
+
+    def test_owned_pr_with_failing_check_is_still_dispatchable(self):
+        row = self.classify(self.failing_required_check())
+        self.assertEqual(row["class"], "ci-remediation")
+        request = driver.dispatch_request(row)
+        self.assertEqual(request["mechanism"], "remediate")
+        self.assertEqual(request["inputs"]["pr_number"], "42")
+
+    def test_liveness_reports_the_non_owned_pr_without_obligations(self):
+        # The audit names every non-owned pull request explicitly instead of
+        # silently omitting it, and projects no obligation for it (#677).
+        import liveness
+        pull = {**self.failing_required_check(
+            user={"login": OWNER, "type": "User"}), "comments": []}
+        seen = {**observation(), "pull_requests": [pull], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {"watchdog_last_success": at(5),
+                              "reconciler_last_success": at(5)}}
+        report = liveness.audit(seen)
+        self.assertEqual(report["obligations"], [])
+        self.assertIn(f"{REPO}#42", report["not_owned"])
+        markdown = liveness.render_markdown(report)
+        self.assertIn("Pull requests Central does not own", markdown)
+        self.assertIn(f"`{REPO}#42`", markdown)
+
+
+class DispatchLease(unittest.TestCase):
+    """A dispatched episode is a lease, never a permanent no-op (#677)."""
+
+    def setUp(self):
+        # A clean owned PR with green checks and no mechanism records: the
+        # classification is a missing exact-head review, the same transition
+        # the incident PR was denied.
+        self.pull = pr()
+        self.rows = []
+        self.seen = observation()
+        self.classification = driver.classify(self.pull, self.rows, self.seen, NOW,
+                                              policy_revision=POLICY)
+        self.assertEqual(self.classification["class"], "review")
+
+    def record(self, body, cid, minutes_ago=10):
+        return comment(body, cid, minutes_ago=minutes_ago,
+                       number=self.pull["number"])
+
+    def dispatched_record(self, cid=1000, minutes_ago=10, attempt=1):
+        body = driver.episode_body(self.classification, ["initial"],
+                                   outcome="dispatched", attempt=attempt)
+        return self.record(body, cid, minutes_ago=minutes_ago)
+
+    def test_fresh_dispatched_episode_within_the_lease_is_a_no_op(self):
+        rows = self.rows + [self.dispatched_record(minutes_ago=5)]
+        decision = driver.episode_decision(self.classification, rows, self.pull, NOW)
+        self.assertEqual(decision["action"], "no-op")
+
+    def test_dispatched_episode_with_a_mechanism_record_is_a_no_op(self):
+        # The remediation mechanism wrote its status record after the episode:
+        # the dispatch was honoured, so the episode never retries underneath.
+        remediation_row = remediation(number=self.pull["number"],
+                                      head=self.pull["head"]["sha"],
+                                      attempt=1, maximum=3, status="in_progress",
+                                      cid=1010, minutes_ago=30)
+        rows = self.rows + [self.dispatched_record(minutes_ago=90),
+                            remediation_row]
+        decision = driver.episode_decision(self.classification, rows, self.pull, NOW)
+        self.assertEqual(decision["action"], "no-op")
+
+    def test_aged_dispatched_episode_with_no_mechanism_record_retries_once(self):
+        # This is the #677 incident: outcome=dispatched was recorded, the gate
+        # denied silently with no callback, and the recorded key stayed a
+        # permanent no-op for 6+ hours. The lease converts it into exactly one
+        # more bounded attempt while the cap allows.
+        rows = self.rows + [self.dispatched_record(minutes_ago=90)]
+        decision = driver.episode_decision(self.classification, rows, self.pull, NOW)
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["attempt"], 2)
+        self.assertEqual(decision["retry_reason"], "dispatch-lease-expired")
+
+    def test_aged_dispatched_episode_without_a_clock_stays_conservative(self):
+        rows = self.rows + [self.dispatched_record(minutes_ago=90)]
+        # No verifiable "now": the lease cannot be proven expired, so the
+        # episode is not replayed blindly.
+        decision = driver.episode_decision(self.classification, rows, self.pull)
+        self.assertEqual(decision["action"], "no-op")
+
+    def test_aged_dispatched_episode_at_the_cap_escalates_by_name(self):
+        body = driver.episode_body(self.classification, ["initial"],
+                                   outcome="dispatched", attempt=3)
+        rows = self.rows + [self.record(body, 1000, minutes_ago=90)]
+        decision = driver.episode_decision(self.classification, rows, self.pull, NOW)
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-lease-expired")
+        self.assertIn("recorded nothing within its lease", decision["body"])
+        # Writing the escalation ends the episode: a later sweep is a no-op.
+        store = [self.record(body, 1000, minutes_ago=90)]
+
+        def write(escalation_body):
+            store.append(self.record(escalation_body, 1001, minutes_ago=1))
+            return store[-1]
+
+        result = driver.execute_episode(
+            self.pull, self.classification, decision, lambda: list(store), write,
+            lambda request: self.fail("an expired-lease cap must not dispatch"))
+        self.assertEqual(result["reason"], "escalated-dispatch-lease-expired")
+        after = driver.episode_decision(
+            driver.classify(self.pull, self.rows + store, self.seen, NOW,
+                            policy_revision=POLICY),
+            self.rows + store, self.pull, NOW)
+        self.assertEqual(after["action"], "no-op")
+
+    def test_leased_retry_never_exceeds_the_attempt_cap(self):
+        rows = self.rows + [self.dispatched_record(minutes_ago=90)]
+        first = driver.episode_decision(self.classification, rows, self.pull, NOW)
+        self.assertEqual((first["action"], first["attempt"]), ("create", 2))
+        # Recording the lease retry and aging it again reaches the cap:
+        # escalation, never a third or fourth attempt.
+        second_body = driver.episode_body(self.classification, ["initial"],
+                                          outcome="dispatched", attempt=2)
+        aged = rows + [self.record(second_body, 1001, minutes_ago=90)]
+        second = driver.episode_decision(self.classification, aged, self.pull, NOW)
+        self.assertEqual((second["action"], second["attempt"]), ("create", 3))
+        third_body = driver.episode_body(self.classification, ["initial"],
+                                         outcome="dispatched", attempt=3)
+        capped = aged + [self.record(third_body, 1002, minutes_ago=90)]
+        third = driver.episode_decision(self.classification, capped, self.pull, NOW)
+        self.assertEqual(third["action"], "escalate")
+        self.assertEqual(third["escalation_reason"],
+                         "escalated-dispatch-lease-expired")
+
+
+class EpisodeRelease(unittest.TestCase):
+    """Recorded episodes on PRs Central does not own are released once (#677)."""
+
+    def setUp(self):
+        self.pull = pr(user={"login": OWNER, "type": "User"},
+                       body="An owner-authored change.")
+        self.store = []
+
+    def write_classification(self, pull=None, classification=None, outcome="dispatched"):
+        """Simulate an episode recorded by the previous implementation."""
+        pull = pull or pr()
+        if classification is None:
+            classification = driver.classify(pull, [], observation(), NOW,
+                                             policy_revision=POLICY)
+        self.store.append(comment(driver.episode_body(classification, ["initial"],
+                                                       outcome=outcome),
+                                  1000 + len(self.store), number=pull["number"]))
+        return classification
+
+    def read(self):
+        return list(self.store)
+
+    def write(self, body):
+        self.store.append(comment(body, 1000 + len(self.store),
+                                  number=self.pull["number"]))
+        return self.store[-1]
+
+    def test_recorded_dispatched_episode_is_released_exactly_once(self):
+        recorded = self.write_classification()
+        released = driver.release_episodes(self.pull, self.read, self.write)
+        self.assertEqual(len(released), 1)
+        self.assertTrue(released[0]["released"])
+        marker = first(self.store[-1])
+        self.assertIn("outcome=released", marker)
+        self.assertIn(f"key={recorded['episode']['key']}", marker)
+        self.assertIn("Central recorded this recovery episode before proving "
+                      "it owns the pull request", self.store[-1]["body"])
+        # The original stays as audit history.
+        self.assertEqual(len(self.store), 2)
+        self.assertIn("outcome=dispatched", first(self.store[0]))
+        # Idempotent: a repeated pass writes nothing.
+        again = driver.release_episodes(self.pull, self.read, self.write)
+        self.assertEqual(again, [])
+        self.assertEqual(len(self.store), 2)
+
+    def test_terminal_outcomes_are_history_not_claims(self):
+        classification = driver.classify(pr(), [], observation(), NOW,
+                                         policy_revision=POLICY)
+        for outcome in ("escalated", "completed", "ambiguous"):
+            self.store.append(comment(
+                driver.episode_body(classification, ["initial"], outcome=outcome),
+                1000 + len(self.store), number=self.pull["number"]))
+        self.assertEqual(driver.release_episodes(self.pull, self.read, self.write), [])
+        self.assertEqual(len(self.store), 3)
+
+    def test_released_episode_records_terminate_in_the_ledger(self):
+        recorded = self.write_classification()
+        driver.release_episodes(self.pull, self.read, self.write)
+        ledger = driver.episode_ledger(self.store, self.pull)
+        self.assertEqual(ledger[recorded["episode"]["key"]]["outcome"], "released")
+        self.assertEqual(driver.pending_releases(self.store, self.pull), [])
+        # The driver classifies the non-owned PR as not-owned and never
+        # re-creates the released episode.
+        row = driver.classify(self.pull, self.store, observation(), NOW,
+                              policy_revision=POLICY)
+        self.assertEqual(row["class"], "not-owned")
+        self.assertEqual(driver.episode_decision(row, self.store, self.pull)["action"],
+                         "skip")
+
+    def test_concurrent_releases_converge_on_one_record(self):
+        recorded = self.write_classification()
+
+        def racy_write(body):
+            # A concurrent pass lands its release first.
+            self.store.append(comment(body, 900, number=self.pull["number"]))
+            mine = comment(body, 1001, number=self.pull["number"])
+            self.store.append(mine)
+            return mine
+
+        released = driver.release_episodes(self.pull, self.read, racy_write)
+        self.assertEqual(len(released), 1)
+        self.assertTrue(released[0]["duplicate"])
+        self.assertEqual(released[0]["winner"], 900)
+        keys = {row["key"] for row in driver.episode_records(self.store, self.pull)
+                if row["outcome"] == "released"}
+        self.assertEqual(keys, {recorded["episode"]["key"]})
+
+
+class DriverReleasePass(unittest.TestCase):
+    """The sweep releases claimed episodes on pull requests it does not own."""
+
+    def test_ownership_gate_in_driver_plan_and_pass(self):
+        pull = pr(user={"login": OWNER, "type": "User"},
+                  body="An owner-authored change.",
+                  checks=[check(name, "failure") for name in REQUIRED])
+        recorded = driver.classify(pr(), [], observation(), NOW,
+                                   policy_revision=POLICY)
+        episode_comment = comment(
+            driver.episode_body(recorded, ["initial"], outcome="dispatched"),
+            1000, number=pull["number"])
+        pull = {**pull, "comments": [episode_comment]}
+        seen = {**observation(), "pull_requests": [pull], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+        store = [episode_comment]
+
+        def fake_gh(endpoint, *args):
+            method = args[args.index("-X") + 1] if "-X" in args else "GET"
+            if method == "GET":
+                return json.dumps([store])
+            store.append(comment(args[[i + 1 for i, a in enumerate(args)
+                                       if a == "-f"][0]][5:],
+                                  2000 + len(store), number=42))
+            return json.dumps({"id": store[-1]["id"]})
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                patch.object(watchdog.review, "gh", fake_gh), \
+                patch.object(watchdog.review, "pages",
+                             lambda endpoint: [list(store)]):
+            plan = watchdog.driver_plan(seen, NOW, POLICY)
+            self.assertEqual([(row["class"], row["action"]) for row in plan],
+                             [("not-owned", "release")])
+            results = watchdog.drive_live(
+                seen, {"remediate": "central-ai-task.yml",
+                       "revise": "central-ai-task.yml"}, max_actions=3)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["class"], "not-owned")
+        released = results[0]["released"]
+        self.assertEqual(len(released), 1)
+        self.assertTrue(released[0]["released"])
+        self.assertIn("outcome=released", first(store[-1]))
+        markdown = watchdog.render_driver_markdown(results)
+        self.assertIn("Central does not own", markdown)
+
+    def test_not_owned_pr_without_claims_is_an_explicit_skip(self):
+        pull = pr(user={"login": OWNER, "type": "User"},
+                  body="An owner-authored change.")
+        pull = {**pull, "comments": []}
+        seen = {**observation(), "pull_requests": [pull], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            plan = watchdog.driver_plan(seen, NOW, POLICY)
+        self.assertEqual([(row["class"], row["action"], row["skip"]) for row in plan],
+                         [("not-owned", "skip", "not-owned")])
+        markdown = watchdog.render_driver_markdown(
+            [{"number": 42, "class": "not-owned", "reason": "not-central-owned",
+              "skip": "not-owned", "writes": 0}])
+        self.assertIn("skipped (not-owned): not-central-owned", markdown)
+
+    def test_more_pending_releases_than_the_budget_drain_over_passes(self):
+        # A non-owned PR with more claimed episodes than one pass's write
+        # budget must not be starved forever: each pass releases what fits,
+        # and successive passes drain the backlog (#677 review finding).
+        pull = pr(user={"login": OWNER, "type": "User"},
+                  body="An owner-authored change.")
+        store = []
+        for index in range(4):
+            classification = driver.classify(pr(), [], observation(), NOW,
+                                             policy_revision=POLICY)
+            body = driver.episode_body(classification, ["initial"],
+                                       outcome="dispatched")
+            # Four distinct episode keys on the same PR.
+            marker = body.split("\n", 1)[0].replace(
+                f"key={classification['episode']['key']}",
+                f"key={index:064x}", 1)
+            store.append(comment(marker + "\n" + body.split("\n", 1)[1],
+                                 1000 + index, number=pull["number"]))
+        self.assertEqual(len(driver.pending_releases(store, pull)), 4)
+        pull = {**pull, "comments": list(store)}
+        seen = {**observation(), "pull_requests": [pull], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first_pass = watchdog.driver_plan(seen, NOW, POLICY, max_writes=3)
+            self.assertEqual([(row["class"], row["action"]) for row in first_pass],
+                             [("not-owned", "release")])
+            planned = first_pass[0]["decision"]["pending"]
+            deferred = first_pass[0]["decision"]["deferred"]
+            self.assertEqual((len(planned), deferred), (3, 1))
+            # The bounded subset releases three keys; one remains.
+
+            def write_release(body):
+                store.append(comment(body, 2000 + len(store), number=42))
+                return store[-1]
+
+            released = driver.release_episodes(pull, lambda: list(store),
+                                               write_release, records=planned)
+            self.assertEqual([row["released"] for row in released], [True] * 3)
+            self.assertEqual(len(driver.pending_releases(store, pull)), 1)
+            # The next pass plans the remaining key without starvation.
+            second_pass = watchdog.driver_plan(
+                {**seen, "pull_requests": [{**pull, "comments": list(store)}]},
+                NOW, POLICY, max_writes=3)
+            self.assertEqual((len(second_pass[0]["decision"]["pending"]),
+                              second_pass[0]["decision"]["deferred"]), (1, 0))
+
+
+class OwnershipPredicateParity(unittest.TestCase):
+    """Every ownership surface agrees on one predicate (#677)."""
+
+    def pr_variant(self, *, author=AUTHOR, head_ref="ai/issue-42",
+                   head_repo=REPO, base_ref="main", body="<!-- central-ai-generated-pr -->"):
+        pull = pr(user={"login": author, "type": "Bot"}, body=body)
+        pull["head"]["ref"] = head_ref
+        pull["head"]["repo"]["full_name"] = head_repo
+        pull["base"]["ref"] = base_ref
+        return pull
+
+    def test_predicate_parity_fixture(self):
+        owned = self.pr_variant()
+        not_owned = {
+            "wrong author": self.pr_variant(author="someone-else"),
+            "wrong branch": self.pr_variant(head_ref="feature/x"),
+            "fork head": self.pr_variant(head_repo="mallory/fork"),
+            "wrong base": self.pr_variant(base_ref="develop"),
+            "spoofed or missing marker": self.pr_variant(body="no marker"),
+        }
+        # The shared predicate, the liveness projection and the dispatch
+        # authorisation contract all agree on every fixture.
+        for name, pull in not_owned.items():
+            with self.subTest(case=name):
+                self.assertFalse(policy.is_central_owned(
+                    pull, REPO, "main", AUTHOR))
+                self.assertFalse(liveness.is_automation_pr(pull, observation()))
+                self.assertFalse(policy.eligible(pull, REPO, "main", AUTHOR))
+        with self.subTest(case="owned"):
+            self.assertTrue(policy.is_central_owned(owned, REPO, "main", AUTHOR))
+            self.assertTrue(liveness.is_automation_pr(owned, observation()))
+            self.assertTrue(policy.eligible(owned, REPO, "main", AUTHOR))
+        # The recovery driver consumes the same predicate: a non-owned pull
+        # request never reaches a dispatchable class.
+        for name, pull in not_owned.items():
+            with self.subTest(driver_case=name):
+                row = driver.classify(pull, [], observation(), NOW,
+                                      policy_revision=POLICY)
+                self.assertEqual(row["class"], "not-owned")
+                self.assertFalse(row["dispatchable"])
 
 
 if __name__ == "__main__":
