@@ -792,7 +792,9 @@ jobs:
           live_labels="${RUNNER_TEMP}/implementation-live-labels.json"
           REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
             OUTPUT_FILE="${live_labels}" bash automation/scripts/opencode-ai-task/live-issue-labels.sh
-          selection="$(SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
+          central_model="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_MODEL" --jq '.value' 2>/dev/null || true)"
+          central_escalation="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
+          selection="$(CENTRAL_AI_MODEL="${central_model}" CENTRAL_AI_ESCALATION_MODEL="${central_escalation}" SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
             MODEL_CONFIG=automation/config/models.conf \
             bash automation/scripts/opencode-ai-task/select-model.sh)"
           model="$(sed -n 's/^model=//p' <<<"${selection}")"

@@ -71,6 +71,16 @@ if [ "${count}" -eq 1 ]; then
   [ -n "${selected}" ] || fail "unapproved reviewer label 'reviewer:${label}'; enabled aliases: ${enabled}"
 fi
 
+# Central-owned reviewer model variable override. Unset restores the default.
+if [ -n "${CENTRAL_AI_REVIEW_MODEL:-}" ]; then
+  grep -Fxq -- "${CENTRAL_AI_REVIEW_MODEL}" <<<"${allowed_rows}" \
+    || fail "invalid CENTRAL_AI_REVIEW_MODEL '${CENTRAL_AI_REVIEW_MODEL}': not in the approved reviewer allowlist"
+  selected="${CENTRAL_AI_REVIEW_MODEL}"
+fi
+# Escalation model is named and read here for a later backlog item, but it
+# does not influence reviewer selection.
+: "${CENTRAL_AI_ESCALATION_MODEL:=}"
+
 [ -n "${selected}" ] || fail "no reviewer model is configured"
 grep -Fxq -- "${selected}" <<<"${allowed_rows}" \
   || fail "configured reviewer model '${selected}' is not in the approved reviewer allowlist"
