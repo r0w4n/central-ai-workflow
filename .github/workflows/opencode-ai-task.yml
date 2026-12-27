@@ -1064,18 +1064,6 @@ jobs:
           set -euo pipefail
           bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
           TRUSTED_SCRIPTS="${RUNNER_TEMP}/trusted-opencode-ai-task"
-      - name: Mint central model-variable read token
-        id: central-vars-token
-        if: ${{ env.APP_ID != '' && env.APP_PRIVATE_KEY != '' }}
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: r0w4n
-          repositories: central-ai-workflow"
           rm -rf "${TRUSTED_SCRIPTS}"
           cp -R automation/scripts/opencode-ai-task "${TRUSTED_SCRIPTS}"
           cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
@@ -1097,6 +1085,19 @@ jobs:
             echo "ISSUE_TITLE_FILE=${RUNNER_TEMP}/opencode-issue-title.txt"
             echo "ARTIFACT_DIR=${RUNNER_TEMP}/opencode-implementation"
           } >>"${GITHUB_ENV}"
+
+      - name: Mint central model-variable read token
+        id: central-vars-token
+        if: ${{ env.APP_ID != '' && env.APP_PRIVATE_KEY != '' }}
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: r0w4n
+          repositories: central-ai-workflow
 
       - name: Configure target git identity
         working-directory: ${{ github.workspace }}
