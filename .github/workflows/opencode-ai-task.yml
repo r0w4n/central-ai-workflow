@@ -783,7 +783,6 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           repositories: central-ai-workflow
-          permission-actions: read
 
       - name: Resolve implementation model and reasoning effort
         id: model
@@ -933,7 +932,6 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: r0w4n
           repositories: central-ai-workflow
-          permission-actions: read
       - name: Mint early pull request token
         id: app-token
         env:

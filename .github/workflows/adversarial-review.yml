@@ -111,7 +111,6 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: r0w4n
           repositories: central-ai-workflow
-          permission-actions: read
 
       - name: Authorise human review command and snapshot PR
         id: authorise
