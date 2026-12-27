@@ -772,6 +772,15 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Mint central model-variable read token
+        id: central-vars-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: central-ai-workflow
+          permission-variables: read
+
       - name: Resolve implementation model and reasoning effort
         id: model
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode == 'implementation' && inputs.dry_run == false
@@ -792,8 +801,8 @@ jobs:
           live_labels="${RUNNER_TEMP}/implementation-live-labels.json"
           REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
             OUTPUT_FILE="${live_labels}" bash automation/scripts/opencode-ai-task/live-issue-labels.sh
-          central_model="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_MODEL" --jq '.value' 2>/dev/null || true)"
-          central_escalation="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
+          central_model="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_MODEL" --jq '.value' 2>/dev/null || true)"
+          central_escalation="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
           selection="$(CENTRAL_AI_MODEL="${central_model}" CENTRAL_AI_ESCALATION_MODEL="${central_escalation}" SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
             MODEL_CONFIG=automation/config/models.conf \
             bash automation/scripts/opencode-ai-task/select-model.sh)"
@@ -1292,7 +1301,9 @@ jobs:
               echo "::error::The authorised implementation model is missing"; exit 1;
             }
           else
-            SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+            central_model="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_MODEL" --jq '.value' 2>/dev/null || true)"
+            central_escalation="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
+            SELECTION="$(CENTRAL_AI_MODEL="${central_model}" CENTRAL_AI_ESCALATION_MODEL="${central_escalation}" SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
             MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
             COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
             MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"

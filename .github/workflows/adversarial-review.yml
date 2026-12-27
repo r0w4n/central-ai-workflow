@@ -99,6 +99,15 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
+      - name: Mint central model-variable read token
+        id: central-vars-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: central-ai-workflow
+          permission-variables: read
+
       - name: Authorise human review command and snapshot PR
         id: authorise
         env:
@@ -107,8 +116,8 @@ jobs:
           REVIEW_INPUT: ${{ runner.temp }}/review-input
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
-          CENTRAL_AI_REVIEW_MODEL="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_REVIEW_MODEL" --jq '.value' 2>/dev/null || true)"
-          CENTRAL_AI_ESCALATION_MODEL="$(gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
+          CENTRAL_AI_REVIEW_MODEL="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_REVIEW_MODEL" --jq '.value' 2>/dev/null || true)"
+          CENTRAL_AI_ESCALATION_MODEL="$(GH_TOKEN="${{ steps.central-vars-token.outputs.token }}" gh api "repos/${{ job.workflow_repository }}/actions/variables/CENTRAL_AI_ESCALATION_MODEL" --jq '.value' 2>/dev/null || true)"
           export CENTRAL_AI_REVIEW_MODEL CENTRAL_AI_ESCALATION_MODEL
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
