@@ -223,7 +223,7 @@ jobs:
           model="$(cat "$REVIEW_WORKSPACE/../review-input/model.txt")"
           # Exact approved references; aliases resolve in the trusted authorise job.
           case "$model" in
-            openrouter/@preset/central#high|openai/gpt-5.3-codex#high|opencode-go/subq-savant-1.4-free#high|opencode-go/glm-5.3-flash#high|opencode-go/glm-5.3#high|opencode/deepseek-v4.1-flash-free#high|opencode-go/beam-contributor#high|opencode-go/muse-ember-1.1-free#high) ;;
+            openrouter/@preset/central#high|openai/gpt-5.3-codex#high|opencode-go/subq-savant-1.4-free#high|opencode-go/subq-savant-1.5#high|opencode-go/glm-5.3-flash#high|opencode-go/glm-5.3#high|opencode/deepseek-v4.1-flash-free#high|opencode-go/beam-contributor#high|opencode-go/muse-ember-1.1-free#high) ;;
             *) exit 1 ;;
           esac
           mkdir -p "$REVIEW_OUT" "$RUNNER_TEMP/reviewer-home"
