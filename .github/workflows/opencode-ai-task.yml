@@ -145,10 +145,16 @@ on:
         description: Optional OpenAI API credential, required only for the Codex model label
         required: false
       APP_ID:
-        description: Optional GitHub App client ID; required for revision and remediation modes
+        description: GitHub App client ID; required for revision and remediation task modes
         required: false
       APP_PRIVATE_KEY:
-        description: Optional GitHub App private key; required for revision and remediation modes
+        description: GitHub App private key; required for revision and remediation task modes
+        required: false
+      CENTRAL_MODEL_APP_ID:
+        description: Optional Central-installed GitHub App client ID dedicated to Central model-variable reads
+        required: false
+      CENTRAL_MODEL_APP_PRIVATE_KEY:
+        description: Optional Central-installed GitHub App private key dedicated to Central model-variable reads
         required: false
 
 permissions:
@@ -772,6 +778,15 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Read Central model variables
+        id: central-vars
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
+
       - name: Resolve implementation model and reasoning effort
         id: model
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode == 'implementation' && inputs.dry_run == false
@@ -780,6 +795,8 @@ jobs:
           ISSUE_NUMBER: ${{ steps.decision.outputs.issue_number }}
           ISSUE_CLAIM_ID: ${{ steps.decision.outputs.issue_claim_id }}
           ISSUE_CLAIM_SHA256: ${{ steps.decision.outputs.issue_claim_sha256 }}
+          CENTRAL_AI_MODEL: ${{ steps.central-vars.outputs.central_model }}
+          CENTRAL_AI_ESCALATION_MODEL: ${{ steps.central-vars.outputs.central_escalation_model }}
         run: |
           set -euo pipefail
           issue_file="${RUNNER_TEMP}/implementation-issue.json"
@@ -792,7 +809,7 @@ jobs:
           live_labels="${RUNNER_TEMP}/implementation-live-labels.json"
           REPOSITORY="${GITHUB_REPOSITORY}" ISSUE_NUMBER="${ISSUE_NUMBER}" \
             OUTPUT_FILE="${live_labels}" bash automation/scripts/opencode-ai-task/live-issue-labels.sh
-          selection="$(SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
+          selection="$(CENTRAL_AI_MODEL="${CENTRAL_AI_MODEL}" CENTRAL_AI_ESCALATION_MODEL="${CENTRAL_AI_ESCALATION_MODEL}" SPEC_FILE="${spec_file}" ISSUE_LABELS_FILE="${live_labels}" \
             MODEL_CONFIG=automation/config/models.conf \
             bash automation/scripts/opencode-ai-task/select-model.sh)"
           model="$(sed -n 's/^model=//p' <<<"${selection}")"
@@ -1059,6 +1076,15 @@ jobs:
             echo "ARTIFACT_DIR=${RUNNER_TEMP}/opencode-implementation"
           } >>"${GITHUB_ENV}"
 
+      - name: Read Central model variables
+        id: central-vars
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I "${TRUSTED_SCRIPTS}/read-central-model-variables.py"
+
       - name: Configure target git identity
         working-directory: ${{ github.workspace }}
         run: |
@@ -1131,6 +1157,8 @@ jobs:
         id: task_context
         env:
           GH_TOKEN: ${{ github.token }}
+          CENTRAL_AI_MODEL: ${{ steps.central-vars.outputs.central_model }}
+          CENTRAL_AI_ESCALATION_MODEL: ${{ steps.central-vars.outputs.central_escalation_model }}
         run: |
           set -euo pipefail
           ISSUE_DATA_FILE="${RUNNER_TEMP}/issue.json"
@@ -1290,7 +1318,7 @@ jobs:
               echo "::error::The authorised implementation model is missing"; exit 1;
             }
           else
-            SELECTION="$(SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+            SELECTION="$(CENTRAL_AI_MODEL="${CENTRAL_AI_MODEL}" CENTRAL_AI_ESCALATION_MODEL="${CENTRAL_AI_ESCALATION_MODEL}" SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
             MODEL="$(sed -n 's/^model=//p' <<<"${SELECTION}")"
             COMPLEXITY="$(sed -n 's/^complexity=//p' <<<"${SELECTION}")"
             MODEL_VARIANT="$(sed -n 's/^variant=//p' <<<"${SELECTION}")"

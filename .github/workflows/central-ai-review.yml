@@ -55,6 +55,8 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CENTRAL_MODEL_APP_ID: ${{ secrets.APP_ID }}
+      CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
   advisory:
     # `/ai review <full SHA>` stays advisory-only, exactly as documented.
     if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && startsWith(github.event.comment.body, '/ai review ')
@@ -74,6 +76,10 @@ jobs:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CENTRAL_MODEL_APP_ID: ${{ secrets.APP_ID }}
+      CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
   wake_policy:
     # This review chain is the trusted producer of the final handover, but it
     # executes on the default branch: the completion event's head SHA is not the

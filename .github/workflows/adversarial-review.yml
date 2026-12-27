@@ -53,6 +53,12 @@ on:
       APP_PRIVATE_KEY:
         description: Optional publication App private key for trusted follow-up issue creation
         required: false
+      CENTRAL_MODEL_APP_ID:
+        description: Optional Central-installed App client ID dedicated to Central model-variable reads
+        required: false
+      CENTRAL_MODEL_APP_PRIVATE_KEY:
+        description: Optional Central-installed App private key dedicated to Central model-variable reads
+        required: false
 concurrency:
   group: advisory-review-${{ github.repository }}-${{ inputs.pr_number }}
   cancel-in-progress: false
@@ -99,14 +105,26 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
+      - name: Read Central model variables
+        id: central-vars
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
+
       - name: Authorise human review command and snapshot PR
         id: authorise
         env:
           GH_TOKEN: ${{ github.token }}
           CENTRAL_SHA: ${{ job.workflow_sha }}
           REVIEW_INPUT: ${{ runner.temp }}/review-input
+          CENTRAL_AI_REVIEW_MODEL: ${{ steps.central-vars.outputs.central_review_model }}
+          CENTRAL_AI_ESCALATION_MODEL: ${{ steps.central-vars.outputs.central_escalation_model }}
         run: |
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
+          export CENTRAL_AI_REVIEW_MODEL CENTRAL_AI_ESCALATION_MODEL
           python3 automation/scripts/adversarial-review/review.py authorise
       - name: Package trusted event parser (no PR code)
         run: |

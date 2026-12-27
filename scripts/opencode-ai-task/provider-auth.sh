@@ -4,12 +4,24 @@ prepare_provider() {
   local selected="$1" helper_dir base_config
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   case "$selected" in
-    openrouter/@preset/central|openrouter/@preset/central#high)
+    openrouter/*)
       [ -n "${OPENROUTER_API_KEY:-}" ] || { echo '::error::Missing OPENROUTER_API_KEY' >&2; return 1; }
-      export OPENCODE_CONFIG_CONTENT
-      base_config="${OPENCODE_CONFIG_CONTENT:-}"
-      [ -n "$base_config" ] || base_config='{}'
-      OPENCODE_CONFIG_CONTENT="$(printf '%s' "$base_config" | python3 "$helper_dir/provider-config.py")" || return 1
+      case "$selected" in
+        openrouter/@preset/*)
+          case "$selected" in
+            openrouter/@preset/central|openrouter/@preset/central#*) ;;
+            *) echo '::error::Unapproved model provider' >&2; return 1 ;;
+          esac
+          ;;
+      esac
+      case "$selected" in
+        openrouter/@preset/central|openrouter/@preset/central#*)
+          export OPENCODE_CONFIG_CONTENT
+          base_config="${OPENCODE_CONFIG_CONTENT:-}"
+          [ -n "$base_config" ] || base_config='{}'
+          OPENCODE_CONFIG_CONTENT="$(printf '%s' "$base_config" | python3 "$helper_dir/provider-config.py")" || return 1
+          ;;
+      esac
       unset OPENCODE_API_KEY OPENAI_API_KEY
       export OPENROUTER_API_KEY
       ;;

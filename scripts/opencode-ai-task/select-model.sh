@@ -107,6 +107,20 @@ while IFS= read -r model_label; do
   esac
 done < <(jq -r '.labels[] | .name | strings | select(startswith("ai-model:"))' "${ISSUE_LABELS_FILE}")
 
+# Central-owned model variable override. An unset variable restores the
+# configured default; an invalid value fails closed before any model spend.
+if [ -n "${CENTRAL_AI_MODEL:-}" ]; then
+  grep -Fxq -- "${CENTRAL_AI_MODEL}" <<<"${allowed_models}" \
+    || fail "invalid CENTRAL_AI_MODEL '${CENTRAL_AI_MODEL}': not in the approved allowlist"
+  selected_model="${CENTRAL_AI_MODEL}"
+fi
+# Escalation model is named and read here for a later backlog item, but it
+# does not influence implementation model selection.
+if [ -n "${CENTRAL_AI_ESCALATION_MODEL:-}" ]; then
+  grep -Fxq -- "${CENTRAL_AI_ESCALATION_MODEL}" <<<"${allowed_models}" \
+    || fail "invalid CENTRAL_AI_ESCALATION_MODEL '${CENTRAL_AI_ESCALATION_MODEL}': not in the approved allowlist"
+fi
+
 if ! grep -Fxq -- "${selected_model}" <<<"${allowed_models}"; then
   fail "selected model '${selected_model}' is not in the approved allowlist"
 fi

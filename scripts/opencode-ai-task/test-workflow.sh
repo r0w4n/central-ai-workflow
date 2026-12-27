@@ -784,7 +784,70 @@ for s in authorise.sh authorise-revision.sh dedup-check.sh revision-gate.sh revi
   if [ -x "$here/$s" ]; then ok "gate script executable: $s"; else ko "gate script executable: $s"; fi
 done
 
+# --- Central model-variable credential and task-mode wiring -------------------
+job_has() { # $1 job, $2 scenario, $3 pattern
+  local block start end contents
+  block="$(job_block "$1")"
+  start="${block%% *}"
+  end="${block##* }"
+  contents="$(sed -n "${start},${end}p" "$workflow")"
+  if [ "$start" -gt 0 ] && grep -E -- "$3" <<<"$contents" >/dev/null; then
+    ok "$2"
+  else
+    ko "$2"
+  fi
+}
+job_has authorise "authorise reads Central variables with the trusted helper" \
+  'id: central-vars'
+job_has authorise "implementation selection consumes the authorise model output" \
+  'CENTRAL_AI_MODEL:.*steps.central-vars.outputs.central_model'
+step_has() { # $1 step, $2 scenario, $3 pattern
+  local range start end contents
+  range="$(step_range "$1")"
+  start="${range%% *}"
+  end="${range##* }"
+  contents="$(sed -n "${start},${end}p" "$workflow")"
+  if [ "$start" -gt 0 ] && grep -E -- "$3" <<<"$contents" >/dev/null; then
+    ok "$2"
+  else
+    ko "$2"
+  fi
+}
+step_has "Read Central model variables" "model-variable reader accepts existing publication credentials" \
+  'APP_PRIVATE_KEY: \$\{\{ secrets\.APP_PRIVATE_KEY \}\}'
+step_has "Read Central model variables" "model-variable reader supports dedicated Central credentials" \
+  'CENTRAL_MODEL_APP_PRIVATE_KEY: \$\{\{ secrets\.CENTRAL_MODEL_APP_PRIVATE_KEY \}\}'
+job_has implement "revision/remediation reads Central variables in its own job" \
+  'id: central-vars'
+job_has implement "revision/remediation selection consumes its job-local model output" \
+  'CENTRAL_AI_MODEL:.*steps.central-vars.outputs.central_model'
+prepare_block="$(job_block prepare)"
+prepare_start="${prepare_block%% *}"
+prepare_end="${prepare_block##* }"
+if sed -n "${prepare_start},${prepare_end}p" "$workflow" | grep -q 'central-vars-token'; then
+  ko "prepare does not mint an unused Central-variable token"
+else
+  ok "prepare does not mint an unused Central-variable token"
+fi
+assert_in "$root/scripts/opencode-ai-task/read-central-model-variables.py" \
+  "Central variable token requests only Variables read" \
+  '"permissions": \{"actions_variables": "read"\}'
+assert_not_in "$workflow" "no broad central-vars create-github-app-token mint remains" \
+  'id: central-vars-token'
+review_workflow="$root/.github/workflows/adversarial-review.yml"
+assert_in "$review_workflow" "reviewer workflow reads Central variables through the trusted helper" \
+  'run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py'
+assert_in "$review_workflow" "reviewer selection receives the Central reviewer variable output" \
+  'CENTRAL_AI_REVIEW_MODEL: \$\{\{ steps\.central-vars\.outputs\.central_review_model \}\}'
+assert_in "$root/.github/workflows/central-ai-review.yml" \
+  "Central advisory review passes optional App credentials" \
+  'APP_PRIVATE_KEY: \$\{\{ secrets\.APP_PRIVATE_KEY \}\}'
+assert_in "$root/examples/adversarial-review.yml" \
+  "consumer review example exposes the Central App secret mapping" \
+  'CENTRAL_MODEL_APP_PRIVATE_KEY'
+
 echo
 echo "Results: $pass passed, $fail failed"
+
 [ "$fail" -eq 0 ]
 

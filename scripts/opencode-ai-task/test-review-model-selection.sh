@@ -95,6 +95,44 @@ if run "$tmp/dup.conf" >/dev/null 2>"$tmp/err"; then ko "duplicate reviewer alia
   grep -q 'duplicate reviewer alias' "$tmp/err" && ok "duplicate reviewer aliases fail" \
     || ko "duplicate reviewer aliases fail"
 fi
+labels ai-task
+if CENTRAL_AI_REVIEW_MODEL= run >/dev/null 2>"$tmp/rr-empty.err"; then
+  ok 'unset CENTRAL_AI_REVIEW_MODEL retains the configured default'
+else
+  ko 'unset CENTRAL_AI_REVIEW_MODEL retains the configured default'
+fi
+
+labels ai-task
+if CENTRAL_AI_REVIEW_MODEL=opencode-go/beam-contributor run >$tmp/rr.out 2>$tmp/rr.err; then
+  OUT="$(cat $tmp/rr.out)"
+  grep -qx 'model=opencode-go/beam-contributor' <<<"$OUT" && ok 'CENTRAL_AI_REVIEW_MODEL valid override selects variable model' || ko 'CENTRAL_AI_REVIEW_MODEL valid override selects variable model'
+else
+  ko 'CENTRAL_AI_REVIEW_MODEL valid override selects variable model'
+fi
+
+labels ai-task
+if CENTRAL_AI_ESCALATION_MODEL=evil/model run >/dev/null 2>"$tmp/rr4.err"; then
+  ko 'invalid CENTRAL_AI_ESCALATION_MODEL fails closed for review'
+else
+  grep -q 'invalid CENTRAL_AI_ESCALATION_MODEL' "$tmp/rr4.err" \
+    && ok 'invalid CENTRAL_AI_ESCALATION_MODEL fails closed for review' \
+    || ko 'invalid CENTRAL_AI_ESCALATION_MODEL fails closed for review'
+fi
+
+labels ai-task
+if CENTRAL_AI_REVIEW_MODEL=evil/model run >/dev/null 2>$tmp/rr2.err; then
+  ko 'invalid CENTRAL_AI_REVIEW_MODEL fails closed'
+else
+  grep -q 'invalid CENTRAL_AI_REVIEW_MODEL' $tmp/rr2.err && ok 'invalid CENTRAL_AI_REVIEW_MODEL fails closed' || ko 'invalid CENTRAL_AI_REVIEW_MODEL fails closed'
+fi
+
+labels ai-task
+if CENTRAL_AI_ESCALATION_MODEL=opencode-go/glm-5.3 run >$tmp/rr3.out 2>/dev/null; then
+  OUT="$(cat $tmp/rr3.out)"
+  grep -qx 'model=openrouter/@preset/central' <<<"$OUT" && ok 'escalation variable is read but unused for review' || ko 'escalation variable is read but unused for review'
+else
+  ko 'escalation variable is read but unused for review'
+fi
 
 echo
 echo "Results: $pass passed, $fail failed"
