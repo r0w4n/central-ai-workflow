@@ -95,7 +95,7 @@ in Rudiment #492.
 | --- | ---: | ---: | ---: | ---: | --- | --- |
 | `adversarial-review.yml` | 66 | 2 | 2 | 0 | actions:w, checks:r, contents:w, issues:w, pull-requests:w, statuses:w | thin |
 | `ai-policy.yml` | 56 | 1 | 1 | 0 | actions:w, contents:r, issues:r, pull-requests:r, statuses:w | thin |
-| `ci-remediation.yml` | 50 | 1 | 1 | 0 | actions:w, checks:r, contents:r, pull-requests:r | thin |
+| `ci-remediation.yml` | 50 | 1 | 1 | 0 | actions:w, checks:r, contents:r, issues:r, pull-requests:r | thin |
 | `delivery-watchdog-observer.yml` | 26 | 1 | 1 | 0 | actions:r, contents:r, issues:w | thin |
 | `delivery-watchdog-recovery.yml` | 38 | 1 | 1 | 0 | actions:w, checks:r, contents:r, issues:w, pull-requests:r | thin |
 | `delivery-watchdog.yml` | 28 | 1 | 1 | 0 | actions:r, contents:r, issues:r, pull-requests:r | thin |

@@ -502,6 +502,25 @@ expect_no_dispatch && ok "a linked-issue owner assignment triggers no dispatch" 
   || ko "a linked-issue owner assignment triggers no dispatch"
 unset ROUTER_ISSUE_FIXTURE
 
+# A linked issue number containing a zero still resolves (regression: the
+# original capture ([1-9]+) rejected every issue number with a zero digit,
+# silently skipping the linked-issue hold for those PRs).
+PR48_ZERO_ISSUE="$(jq -c '.head.ref = "ai/issue-40"' <<<"$PR48_CLEAN")"
+make_stub "[${PR48_ZERO_ISSUE}]" "$PR48_ZERO_ISSUE" "$CHECKS_FAILED"
+export ROUTER_ISSUE_FIXTURE='{"labels":[{"name":"ai-no-merge"}],"assignees":[]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-40 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "a zero-digit issue number resolves its linked issue for holds" \
+  "grep -q 'issues/40' '$CALL_LOG'"
+check "a hold on issue #40 is reported" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "a zero-digit linked-issue hold triggers no dispatch" \
+  || ko "a zero-digit linked-issue hold triggers no dispatch"
+unset ROUTER_ISSUE_FIXTURE
+
 # A clean PR and a clean linked issue dispatch normally.
 export ROUTER_ISSUE_FIXTURE='{"labels":[],"assignees":[]}'
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"

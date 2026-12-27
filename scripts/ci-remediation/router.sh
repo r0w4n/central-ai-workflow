@@ -53,7 +53,7 @@ auth_pr_for_commit() {
         --arg repository "${REPOSITORY}" \
         '.user.login == $author and .base.ref == $base
          and .head.repo.full_name == $repository
-         and (.head.ref | test("^ai/issue-[0-9]+$"))
+         and (.head.ref | test("^ai/issue-[1-9][0-9]*$"))
          and ((.body // "") | test("<!-- central-ai-generated-pr -->|Created automatically by OpenCode from issue #[0-9]+"))' \
         <<<"${pr_json}" >/dev/null; then
       printf '%s' "${pr_json}"
@@ -244,7 +244,7 @@ if [ "${EVENT_NAME}" = workflow_dispatch ]; then
       --arg repository "${REPOSITORY}" \
       '.state == "open" and .user.login == $author and .base.ref == $base
        and .head.repo.full_name == $repository
-       and (.head.ref | test("^ai/issue-[0-9]+$"))
+       and (.head.ref | test("^ai/issue-[1-9][0-9]*$"))
        and ((.body // "") | test("<!-- central-ai-generated-pr -->|Created automatically by OpenCode from issue #[0-9]+"))' \
       <<<"${PR_JSON}" >/dev/null; then
     echo "::notice::PR #${PR_NUMBER} is not an open AI pull request; nothing to recover."
@@ -252,7 +252,7 @@ if [ "${EVENT_NAME}" = workflow_dispatch ]; then
   fi
   echo "::notice::Recovering AI PR #${PR_NUMBER} from head ${HEAD_SHA:0:12} (router run: ${RUN_URL:-})."
 else
-  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[0-9]+$ ]] || {
+  [[ "${TRIGGER_HEAD_BRANCH}" =~ ^ai/issue-[1-9][0-9]*$ ]] || {
     echo "::notice::Head branch is not an AI task branch; nothing to do."
     exit 0
   }
@@ -282,7 +282,10 @@ fi
 # covers. An unreadable hold source fails closed: this event is skipped and
 # the next completed check event retries once the read succeeds.
 ISSUE_NUMBER=0
-if [[ "${HEAD_BRANCH}" =~ ^ai/issue-([1-9]+)$ ]]; then
+# The same positive-integer pattern as recovery_policy.AI_BRANCH: a nonzero
+# leading digit followed by any digits. ([1-9]+ alone would reject every
+# issue number containing a zero, silently skipping their linked-issue holds.)
+if [[ "${HEAD_BRANCH}" =~ ^ai/issue-([1-9][0-9]*)$ ]]; then
   ISSUE_NUMBER="${BASH_REMATCH[1]}"
 fi
 held_reason() {
