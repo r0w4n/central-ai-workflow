@@ -921,6 +921,19 @@ jobs:
           AUTOMATION_SHA: ${{ job.workflow_sha }}
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
+      - name: Mint central model-variable read token
+        id: central-vars-token
+        if: ${{ env.APP_ID != '' && env.APP_PRIVATE_KEY != '' }}
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: r0w4n
+          repositories: central-ai-workflow
+          permission-actions: read
       - name: Mint early pull request token
         id: app-token
         env:
