@@ -146,18 +146,27 @@ holds (`ai-no-merge`, owner assignment) that must stop an event-path dispatch.
 
 ## Recovery ownership
 
-The router, the remediation gate, the liveness projection and the recovery
-driver share one ownership predicate (`recovery_policy.is_central_owned`):
-the automation author, a generated `ai/issue-<n>` branch, a same-repository
-head, the approved base and the generated-PR marker. A pull request without
+The router's authorisation paths, the remediation gate, the liveness
+projection and the recovery driver share one ownership contract
+(`recovery_policy.is_central_owned`): the automation author, a generated
+`ai/issue-<n>` branch, a same-repository head, the approved base and the
+generated-PR marker (both accepted marker forms). A pull request without
 that provenance (for example local-agent work published by the owner) is not
 remediated, receives no recovery episode and is never claimed by Central
 (#677). The driver classifies such pull requests as `not-owned`, and a
 cleanup pass releases any episode recorded before the gate with one
-superseding `outcome=released` terminal record; the originals stay as audit
-history. A dispatched recovery episode is a lease: with no trusted mechanism
-record within 45 minutes the episode retries once within its attempt cap and
-then escalates by name, never a silent no-op.
+superseding `outcome=released` terminal record per key, bounded by the pass
+write budget so a larger backlog drains over successive passes; the
+originals stay as audit history. A dispatched recovery episode is a lease:
+with no trusted mechanism record within 45 minutes the episode retries once
+within its attempt cap and then escalates by name, never a silent no-op.
+
+Deliberate holds stop the event path within its existing read scope: the
+router reads the pull request's `ai-no-merge` label and owner assignment from
+the pulls projection (never the issues API - the route job has no `issues`
+scope) before the bounded quiesce wait and again after it, and fails closed
+on an unreadable source. A hold on the linked ai-task issue is enforced by
+the recovery driver and the liveness projection before their dispatches.
 
 ## Shared-failure correlation
 

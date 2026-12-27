@@ -1085,18 +1085,22 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
         if row["class"] == "not-owned":
             # Not Central's work (#677): no episode and no dispatch. Episodes
             # recorded before the ownership gate are released once, with the
-            # originals retained as audit history.
+            # originals retained as audit history. Only the releases that fit
+            # the remaining budget are planned this pass: successive sweeps
+            # drain a larger backlog instead of starving on it forever.
             pending = recovery_driver.pending_releases(comments, pull)
             if not pending:
                 plan.append(report(row, pull, "skip", "not-owned"))
                 continue
-            cost = len(pending)
-            if spent + cost > max_writes:
+            budget_left = max_writes - spent
+            if budget_left <= 0:
                 plan.append(report(row, pull, "skip", "budget"))
                 continue
+            planned = pending[:budget_left]
             plan.append(report(row, pull, "release",
-                               decision={"pending": pending}))
-            spent += cost
+                               decision={"pending": planned,
+                                         "deferred": len(pending) - len(planned)}))
+            spent += len(planned)
             continue
         terminal = recovery_driver.terminal_decision(row, comments, pull)
         if pull.get("auto_merge") is not None and (
@@ -1302,16 +1306,19 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
             try:
                 released = recovery_driver.release_episodes(
                     item["pull"], lambda number=number: read_comments(number),
-                    write_release)
+                    write_release,
+                    records=(item.get("decision") or {}).get("pending"))
             except (ValueError, KeyError, TypeError, OSError,
                     review.subprocess.SubprocessError) as exc:
                 results.append({"number": number, "class": item["class"],
                                 "reason": "failed: " + failure_detail(exc),
                                 "writes": writes})
                 continue
+            deferred = (item.get("decision") or {}).get("deferred") or 0
             results.append({"number": number, "class": item["class"],
                             "reason": item["reason"], "dispatched": False,
-                            "released": released, "writes": writes})
+                            "released": released, "writes": writes,
+                            **({"release_deferred": deferred} if deferred else {})})
             continue
 
         writes = 0

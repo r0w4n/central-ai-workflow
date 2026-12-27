@@ -55,8 +55,10 @@ one ownership predicate (`recovery_policy.is_central_owned`): the automation
 author **and** a generated `ai/issue-<n>` branch **and** a same-repository
 head **and** the approved base **and** the generated-PR marker. The
 remediation gate (`remediation-authorise.sh`) and the review router already
-enforce the same contract; the driver and the sweep now do too. A pull
-request without that provenance — local-agent work, human work, forks,
+enforce the same contract; the driver, the sweep and the CI-remediation
+router's authorisation paths now do too (the router checks the same five
+conditions inline in `jq`, including both accepted generated-marker forms).
+A pull request without that provenance — local-agent work, human work, forks,
 spoofed markers — is not Central's to recover:
 
 - the driver classifies it as `not-owned` (an explicit, reported skip) and
@@ -90,10 +92,16 @@ verifiable clock it stays conservative.
 ### Event-path holds
 
 The event-path CI-remediation router honours the same deliberate holds as the
-driver and the projection: an `ai-no-merge` label, or the repository owner
-assigned to the pull request or its linked issue, stops the dispatch with an
-explicit notice. An unreadable hold source fails closed: the event is skipped
-and the next completed check event retries once the read succeeds.
+driver and the projection, within its existing read scope: an `ai-no-merge`
+label, or the repository owner assigned to the pull request, stops the
+dispatch with an explicit notice. Both are read from the pulls projection
+(the route job's token has no `issues` scope, so the router never reads the
+issues API); a hold on the linked ai-task issue is enforced by the recovery
+driver and the liveness projection, which do read it, before their own
+dispatches. Holds are checked before the bounded quiesce wait and re-read
+after it, so a hold applied while checks were pending still stops the
+dispatch. An unreadable hold source fails closed: the event is skipped and
+the next completed check event retries once the read succeeds.
 
 Durable evidence markers consumed by the projection include the delivery
 status, review claim, acceptance assessment, chain handoff, recovery

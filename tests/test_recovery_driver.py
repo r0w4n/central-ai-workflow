@@ -2195,13 +2195,32 @@ class OwnershipGate(unittest.TestCase):
         self.assertFalse(row["dispatchable"])
 
     def test_bot_authored_pr_with_owner_head_commit_stays_owned(self):
-        # The ownership evidence is the PR author and provenance, not the
-        # committer identity: an owner-authored head commit (for example a
-        # locally-authored change pushed by the owner) does not make a
-        # bot-published ai/issue-<n> PR unowned.
-        row = self.classify(self.failing_required_check())
+        # The ownership evidence is the PR author and provenance, never the
+        # head commit's author or committer: the Rudiment #698 evidence is a
+        # bot-published ai/issue-<n> PR whose head commit was authored by the
+        # owner's local agent (committer and author "r0w4n"), while the PR
+        # itself carries the automation author and generated marker. Such a
+        # PR stays owned and dispatchable; the #677 incident PR had no
+        # automation author on the PR itself.
+        owner_committed = self.failing_required_check(head_committed_at=at(30))
+        owner_committed["head_commit"] = {
+            "sha": owner_committed["head"]["sha"],
+            "commit": {"author": {"name": "Rowan", "email": "r0w4n@users.noreply.github.com",
+                                  "date": at(30)},
+                       "committer": {"name": "Rowan",
+                                     "email": "r0w4n@users.noreply.github.com",
+                                     "date": at(30)}},
+            "author": {"login": OWNER, "type": "User"},
+            "committer": {"login": OWNER, "type": "User"}}
+        row = self.classify(owner_committed)
         self.assertEqual(row["class"], "ci-remediation")
         self.assertTrue(row["dispatchable"])
+        request = driver.dispatch_request(row)
+        self.assertIsNotNone(request)
+        # The predicate is author/marker/branch/base provenance: commit
+        # authorship is not part of it, so an owner-authored head commit on
+        # an owned PR cannot flip ownership either way.
+        self.assertTrue(policy.is_central_owned(owner_committed, REPO, "main", AUTHOR))
 
     def test_owned_pr_with_failing_check_is_still_dispatchable(self):
         row = self.classify(self.failing_required_check())
@@ -2481,6 +2500,53 @@ class DriverReleasePass(unittest.TestCase):
             [{"number": 42, "class": "not-owned", "reason": "not-central-owned",
               "skip": "not-owned", "writes": 0}])
         self.assertIn("skipped (not-owned): not-central-owned", markdown)
+
+    def test_more_pending_releases_than_the_budget_drain_over_passes(self):
+        # A non-owned PR with more claimed episodes than one pass's write
+        # budget must not be starved forever: each pass releases what fits,
+        # and successive passes drain the backlog (#677 review finding).
+        pull = pr(user={"login": OWNER, "type": "User"},
+                  body="An owner-authored change.")
+        store = []
+        for index in range(4):
+            classification = driver.classify(pr(), [], observation(), NOW,
+                                             policy_revision=POLICY)
+            body = driver.episode_body(classification, ["initial"],
+                                       outcome="dispatched")
+            # Four distinct episode keys on the same PR.
+            marker = body.split("\n", 1)[0].replace(
+                f"key={classification['episode']['key']}",
+                f"key={index:064x}", 1)
+            store.append(comment(marker + "\n" + body.split("\n", 1)[1],
+                                 1000 + index, number=pull["number"]))
+        self.assertEqual(len(driver.pending_releases(store, pull)), 4)
+        pull = {**pull, "comments": list(store)}
+        seen = {**observation(), "pull_requests": [pull], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            first_pass = watchdog.driver_plan(seen, NOW, POLICY, max_writes=3)
+            self.assertEqual([(row["class"], row["action"]) for row in first_pass],
+                             [("not-owned", "release")])
+            planned = first_pass[0]["decision"]["pending"]
+            deferred = first_pass[0]["decision"]["deferred"]
+            self.assertEqual((len(planned), deferred), (3, 1))
+            # The bounded subset releases three keys; one remains.
+
+            def write_release(body):
+                store.append(comment(body, 2000 + len(store), number=42))
+                return store[-1]
+
+            released = driver.release_episodes(pull, lambda: list(store),
+                                               write_release, records=planned)
+            self.assertEqual([row["released"] for row in released], [True] * 3)
+            self.assertEqual(len(driver.pending_releases(store, pull)), 1)
+            # The next pass plans the remaining key without starvation.
+            second_pass = watchdog.driver_plan(
+                {**seen, "pull_requests": [{**pull, "comments": list(store)}]},
+                NOW, POLICY, max_writes=3)
+            self.assertEqual((len(second_pass[0]["decision"]["pending"]),
+                              second_pass[0]["decision"]["deferred"]), (1, 0))
 
 
 class OwnershipPredicateParity(unittest.TestCase):

@@ -1788,16 +1788,21 @@ def release_body(record):
     return "\n".join(lines)
 
 
-def release_episodes(pr, read_comments, write):
-    """Release every active recorded episode on a pull request Central does not own.
+def release_episodes(pr, read_comments, write, records=None):
+    """Release active recorded episodes on a pull request Central does not own.
 
     Each release is one durable comment, written once per episode key: a
-    repeated pass reads the released outcome back and writes nothing. The
-    caller owns repository scoping and credentials; the original records are
-    never modified or deleted.
+    repeated pass reads the released outcome back and writes nothing.
+    ``records`` bounds the pass to a caller-planned subset (the sweep budget
+    drains a larger backlog over successive passes). The caller owns
+    repository scoping and credentials; the original records are never
+    modified or deleted.
     """
+    pending = pending_releases(read_comments(), pr) if records is None \
+        else [record for record in records
+              if record["outcome"] in RELEASEABLE_OUTCOMES]
     rows = []
-    for record in pending_releases(read_comments(), pr):
+    for record in pending:
         created = write(release_body(record))
         mine = created.get("id") if isinstance(created, dict) else created
         later = [row for row in episode_records(read_comments(), pr)
