@@ -19,6 +19,9 @@ called job may request; the caller must grant at least that level.
 | `sync-ready-prs.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `issues: read`, `pull-requests: write`, `actions: write` | conflict reservation |
 | `validation-eligibility.yml` | `automation_pr_author` (`required_checks` for ready_for_review callers) | none | `contents: read`, `checks: read`, `actions: read` (native job attempt lineage, #626) | `run_validation`, `reason` |
 | `ci-remediation.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | none | `contents: read`, `pull-requests: read`, `issues: read`, `actions: write`, `checks: read` | `green_pr` |
+| `pr-preview.yml` | `preview_repository_owner`, `preview_repository_name`, `preview_base_url`, `comment_marker` (`artifact_name` for publish) | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `pull-requests: write` | none |
+| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
+| `graphify.yml` | none | none | `contents: read` | graph artifact |
 
 > **Interface change (#677, read-only addition):** the `route` job of
 > `ci-remediation.yml` now also requires `issues: read`. This is a
@@ -32,9 +35,6 @@ called job may request; the caller must grant at least that level.
 > to the reviewed SHA (or `@main`) with the added permission, and run the
 > controlled live trial. `scripts/check-caller-compatibility.py` reports the
 > missing scope for an un-migrated caller.
-| `pr-preview.yml` | `preview_repository_owner`, `preview_repository_name`, `preview_base_url`, `comment_marker` (`artifact_name` for publish) | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `pull-requests: write` | none |
-| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
-| `graphify.yml` | none | none | `contents: read` | graph artifact |
 
 Optional inputs and their defaults are declared in each workflow's
 `on.workflow_call` block; a consumer must not assume an input that is not
