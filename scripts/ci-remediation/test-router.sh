@@ -117,9 +117,6 @@ case "$*" in
     [ -n "${issue_fixture}" ] || issue_fixture='{"labels":[],"assignees":[]}'
     respond "${issue_fixture}" "${jq_expr:-}"
     ;;
-  *"repos/r0w4n/example/pulls/48"*)
-    respond "${ROUTER_PR_FIXTURE}" "${jq_expr:-}"
-    ;;
   *"repos/r0w4n/example/commits/"*"/pulls"*)
     respond "${ROUTER_COMMIT_PULLS_FIXTURE}" "${jq_expr:-}"
     ;;
@@ -473,48 +470,49 @@ OUT="$(run_router \
 check "a non-owner assignment still dispatches remediation" \
   "grep -q 'Dispatched checks-failed remediation for PR #48' <<<\"\$OUT\""
 
-# The route job's token cannot read the linked issue (no issues scope), so
-# the linked-issue hold is enforced by the recovery driver and the liveness
-# projection, not by this event path: the router must NOT read the issues
-# API. The stub fails loudly on any issues read, proving none happens.
+# The route job reads the linked ai-task issue with its issues: read scope,
+# so a hold on the linked issue stops the event path exactly as it stops the
+# recovery driver and the liveness projection (#677 review round 2).
 PR48_CLEAN="$(jq -c '.body = "<!-- central-ai-generated-pr -->" | .labels = [] | .assignees = []' <<<"$PR48")"
-cat >"$tmp/bin/gh" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$CALL_LOG"
-jq_expr=""; prev=""
-for arg in "$@"; do [ "$prev" = "--jq" ] && jq_expr="$arg"; prev="$arg"; done
-respond() { if [ -n "${2:-}" ]; then printf '%s' "$1" | jq -r "$2"; else printf '%s' "$1"; fi; }
-case "$*" in
-  *"repos/r0w4n/example/issues/"*)
-    echo "::error::The router must not read the issues API (the route job has no issues scope)" >&2
-    exit 1 ;;
-  *"repos/r0w4n/example/pulls/48"*)
-    respond "${ROUTER_PR_FIXTURE}" "${jq_expr:-}" ;;
-  *"repos/r0w4n/example/commits/"*"/pulls"*)
-    respond "${ROUTER_COMMIT_PULLS_FIXTURE}" "${jq_expr:-}" ;;
-  *"check-runs"*)
-    respond "${ROUTER_CHECKS_FIXTURE}" "${jq_expr:-}" ;;
-  *"actions/workflows/"*"/dispatches"*)
-    cat >"$DISPATCH_BODY_FILE" ;;
-  *"actions/runs/"* | *"actions/jobs/"*)
-    respond '{
-      "run_attempt": 1, "status": "completed", "head_sha": "'"${SHA}"'",
-      "repository": {"full_name": "r0w4n/example"},
-      "head_repository": {"full_name": "r0w4n/example"}}' "${jq_expr:-}" ;;
-  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
-esac
-STUB
-chmod +x "$tmp/bin/gh"
 make_stub "[${PR48_CLEAN}]" "$PR48_CLEAN" "$CHECKS_FAILED"
+export ROUTER_ISSUE_FIXTURE='{"labels":[{"name":"ai-no-merge"}],"assignees":[]}'
 rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
 OUT="$(run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
   TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
   OWNER=r0w4n 2>&1)"
-check "the hold check never reads the issues API" "! grep -q 'issues/' '$CALL_LOG'"
-check "a clean PR still dispatches remediation without the issues API" \
+check "a hold on the linked issue is reported" "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "a linked-issue hold triggers no dispatch" \
+  || ko "a linked-issue hold triggers no dispatch"
+check "the linked issue hold read uses the issues API" "grep -q 'issues/37' '$CALL_LOG'"
+unset ROUTER_ISSUE_FIXTURE
+
+# An owner assignment on the linked issue is also a hold.
+export ROUTER_ISSUE_FIXTURE='{"labels":[],"assignees":[{"login":"r0w4n"}]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "an owner assignment on the linked issue is reported as a hold" \
+  "grep -q 'is held' <<<\"\$OUT\""
+expect_no_dispatch && ok "a linked-issue owner assignment triggers no dispatch" \
+  || ko "a linked-issue owner assignment triggers no dispatch"
+unset ROUTER_ISSUE_FIXTURE
+
+# A clean PR and a clean linked issue dispatch normally.
+export ROUTER_ISSUE_FIXTURE='{"labels":[],"assignees":[]}'
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(run_router \
+  EVENT_NAME=workflow_run \
+  TRIGGER_CONCLUSION=failure \
+  TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
+  OWNER=r0w4n 2>&1)"
+check "a clean PR and linked issue still dispatch remediation" \
   "grep -q 'Dispatched checks-failed remediation for PR #48' <<<\"\$OUT\""
+unset ROUTER_ISSUE_FIXTURE
 
 # An unreadable hold source fails closed: this event is skipped. The PR
 # resolves normally (first pulls read), then the hold read fails.
@@ -552,9 +550,11 @@ expect_no_dispatch && ok "an unreadable hold source dispatches nothing" \
 
 # A hold applied while checks are quiescing must still stop the dispatch:
 # holds are re-read after the bounded wait, before any redrive or dispatch.
-# The stub serves the clean PR until the hold latch file appears (the test
-# creates it right after the router starts quiescing), then serves the
-# held PR: the owner added ai-no-merge while checks were pending.
+# The stub latches itself after serving the pre-quiesce hold read (so the
+# first read is always the clean PR, regardless of scheduling) and then
+# serves the held PR: the owner added ai-no-merge while checks were pending.
+# The test does not race on a fixed sleep; the stub's own signal file
+# synchronises the state change.
 cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$CALL_LOG"
@@ -565,9 +565,10 @@ case "$*" in
   *"actions/workflows/opencode-ai-task.yml/dispatches"*)
     cat >"$DISPATCH_BODY_FILE" ;;
   *"repos/r0w4n/example/pulls/48"*)
-    if [ -f "${HOLD_DURING_QUIESCE_FLAG:?}" ]; then
+    if [ -f "${HOLD_DURING_QUIESCE_DIR:?}/hold-applied" ]; then
       respond "${ROUTER_PR_LATE_HOLD}" "${jq_expr:-}"
     else
+      touch "${HOLD_DURING_QUIESCE_DIR}/pr-read"
       respond "${ROUTER_PR_FIXTURE}" "${jq_expr:-}"
     fi ;;
   *"repos/r0w4n/example/issues/"*)
@@ -575,9 +576,12 @@ case "$*" in
   *"repos/r0w4n/example/commits/"*"/pulls"*)
     respond "${ROUTER_COMMIT_PULLS_FIXTURE}" "${jq_expr:-}" ;;
   *"check-runs"*)
-    if [ -f "${HOLD_DURING_QUIESCE_FLAG:?}" ]; then
+    if [ -f "${HOLD_DURING_QUIESCE_DIR:?}/hold-applied" ]; then
       respond "${ROUTER_CHECKS_FIXTURE}" "${jq_expr:-}"
     else
+      # The first pending listing inside the quiesce loop is the moment the
+      # owner applies the hold: latch it from the stub, not from the test.
+      touch "${HOLD_DURING_QUIESCE_DIR}/hold-applied"
       respond '{"total_count":1,"check_runs":[{"id":1,"name":"Quality assurance","status":"in_progress","conclusion":null,"details_url":""}]}' "${jq_expr:-}"
     fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
@@ -587,18 +591,16 @@ chmod +x "$tmp/bin/gh"
 export ROUTER_PR_LATE_HOLD="$(jq -c '.labels = [{"name":"ai-no-merge"}]' <<<"$PR48_CLEAN")"
 export ROUTER_PR_FIXTURE="$PR48_CLEAN" ROUTER_COMMIT_PULLS_FIXTURE="[$PR48_CLEAN]" \
   ROUTER_CHECKS_FIXTURE="$CHECKS_FAILED"
-rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG" "$tmp/hold-flag"
-OUT="$(HOLD_DURING_QUIESCE_FLAG="$tmp/hold-flag" \
+HOLD_DURING_QUIESCE_DIR="$(mktemp -d)"
+rm -f "$DISPATCH_BODY_FILE" "$CALL_LOG"
+OUT="$(HOLD_DURING_QUIESCE_DIR="$HOLD_DURING_QUIESCE_DIR" \
   QUIESCE_TIMEOUT_SECONDS=5 QUIESCE_POLL_SECONDS=1 \
   run_router \
   EVENT_NAME=workflow_run \
   TRIGGER_CONCLUSION=failure \
   TRIGGER_HEAD_BRANCH=ai/issue-37 TRIGGER_HEAD_SHA="$SHA" TRIGGER_RUN_ID=1 \
-  OWNER=r0w4n 2>&1 &
-  router_pid=$!
-  sleep 1
-  touch "$tmp/hold-flag"
-  wait "$router_pid")"
+  OWNER=r0w4n 2>&1)"
+rm -rf "$HOLD_DURING_QUIESCE_DIR"
 check "a hold applied during quiesce is reported" "grep -q 'is held after quiesce' <<<\"\$OUT\""
 expect_no_dispatch && ok "a hold applied during quiesce stops the dispatch" \
   || ko "a hold applied during quiesce stops the dispatch"

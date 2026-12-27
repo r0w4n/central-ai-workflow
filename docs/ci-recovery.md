@@ -161,12 +161,11 @@ originals stay as audit history. A dispatched recovery episode is a lease:
 with no trusted mechanism record within 45 minutes the episode retries once
 within its attempt cap and then escalates by name, never a silent no-op.
 
-Deliberate holds stop the event path within its existing read scope: the
-router reads the pull request's `ai-no-merge` label and owner assignment from
-the pulls projection (never the issues API - the route job has no `issues`
-scope) before the bounded quiesce wait and again after it, and fails closed
-on an unreadable source. A hold on the linked ai-task issue is enforced by
-the recovery driver and the liveness projection before their dispatches.
+Deliberate holds stop the event path: the router reads the pull request's
+`ai-no-merge` label and owner assignment from the pulls projection, and the
+linked ai-task issue's hold with the route job's `issues: read` scope
+(callers grant it to the reusable `route` job), before the bounded quiesce
+wait and again after it, and fails closed on an unreadable source.
 
 ## Shared-failure correlation
 

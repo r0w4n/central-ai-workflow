@@ -92,16 +92,15 @@ verifiable clock it stays conservative.
 ### Event-path holds
 
 The event-path CI-remediation router honours the same deliberate holds as the
-driver and the projection, within its existing read scope: an `ai-no-merge`
-label, or the repository owner assigned to the pull request, stops the
-dispatch with an explicit notice. Both are read from the pulls projection
-(the route job's token has no `issues` scope, so the router never reads the
-issues API); a hold on the linked ai-task issue is enforced by the recovery
-driver and the liveness projection, which do read it, before their own
-dispatches. Holds are checked before the bounded quiesce wait and re-read
-after it, so a hold applied while checks were pending still stops the
-dispatch. An unreadable hold source fails closed: the event is skipped and
-the next completed check event retries once the read succeeds.
+driver and the projection: an `ai-no-merge` label, or the repository owner
+assigned to the pull request or its linked ai-task issue, stops the dispatch
+with an explicit notice. The PR's labels and assignees are read from the
+pulls projection; the linked issue is read with the route job's
+`issues: read` scope (callers grant it to the reusable `route` job). Holds
+are checked before the bounded quiesce wait and re-read after it, so a hold
+applied while checks were pending still stops the dispatch. An unreadable
+hold source fails closed: the event is skipped and the next completed check
+event retries once the read succeeds.
 
 Durable evidence markers consumed by the projection include the delivery
 status, review claim, acceptance assessment, chain handoff, recovery

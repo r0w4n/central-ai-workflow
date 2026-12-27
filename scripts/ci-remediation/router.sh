@@ -275,31 +275,36 @@ fi
 
 # --- Deliberate holds stop event-path remediation ------------------------------
 # An owner hold (the ai-no-merge label, or the repository owner assigned to
-# the pull request) must stop this dispatch exactly as it stops the recovery
-# driver and the liveness projection. The PR's labels and assignees are read
-# from the pulls projection, which the job's existing pull-requests: read
-# scope already covers: the issues API is NOT readable with this token, so a
-# hold on the linked ai-task issue is not re-checked on this path. The
-# recovery driver and the liveness projection, which do read the linked
-# issue, enforce that hold before their own dispatches. An unreadable hold
-# source fails closed: this event is skipped and the next completed check
-# event retries once the read succeeds.
+# the pull request or its linked ai-task issue) must stop this dispatch
+# exactly as it stops the recovery driver and the liveness projection. The
+# PR's labels and assignees come from the pulls projection; the linked issue
+# is read from the issues API, which the route job's issues: read scope
+# covers. An unreadable hold source fails closed: this event is skipped and
+# the next completed check event retries once the read succeeds.
+ISSUE_NUMBER=0
+if [[ "${HEAD_BRANCH}" =~ ^ai/issue-([1-9]+)$ ]]; then
+  ISSUE_NUMBER="${BASH_REMATCH[1]}"
+fi
 held_reason() {
-  local row
-  if ! row="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" \
-      --jq '{labels: ((.labels // []) | map(.name)), assignees: ((.assignees // []) | map(.login))}')"; then
-    echo "::warning::Could not read PR #${PR_NUMBER} (GET /repos/${REPOSITORY}/pulls/${PR_NUMBER}) to verify holds; treating this event as held." >&2
-    echo "hold verification unavailable"
-    return 0
-  fi
-  if jq -e --arg owner "${OWNER:-}" \
-      '(.labels | index("ai-no-merge")) != null
-       or ($owner != "" and ((.assignees | index($owner)) != null))' \
-      <<<"${row}" >/dev/null; then
-    printf '%s' "owner hold on PR #${PR_NUMBER}"
-    return 0
-  fi
-  printf '%s' ""
+  local endpoint row held=""
+  for endpoint in "pulls/${PR_NUMBER}" \
+                  "$([ "${ISSUE_NUMBER}" != 0 ] && [ "${ISSUE_NUMBER}" != "${PR_NUMBER}" ] \
+                      && echo "issues/${ISSUE_NUMBER}")"; do
+    [ -n "${endpoint}" ] || continue
+    if ! row="$(gh api "repos/${REPOSITORY}/${endpoint}" \
+        --jq '{labels: ((.labels // []) | map(.name)), assignees: ((.assignees // []) | map(.login))}')"; then
+      echo "::warning::Could not read ${endpoint} (GET /repos/${REPOSITORY}/${endpoint}) to verify holds; treating this event as held." >&2
+      echo "hold verification unavailable"
+      return 0
+    fi
+    if jq -e --arg owner "${OWNER:-}" \
+        '(.labels | index("ai-no-merge")) != null
+         or ($owner != "" and ((.assignees | index($owner)) != null))' \
+        <<<"${row}" >/dev/null; then
+      held="${held:+${held}, }owner hold on ${endpoint}"
+    fi
+  done
+  printf '%s' "${held}"
 }
 HELD_REASON="$(held_reason)"
 if [ -n "${HELD_REASON}" ]; then
