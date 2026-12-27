@@ -145,10 +145,10 @@ on:
         description: Optional OpenAI API credential, required only for the Codex model label
         required: false
       APP_ID:
-        description: Optional GitHub App client ID for task publication
+        description: GitHub App client ID; required for revision and remediation task modes
         required: false
       APP_PRIVATE_KEY:
-        description: Optional GitHub App private key for task publication
+        description: GitHub App private key; required for revision and remediation task modes
         required: false
       CENTRAL_MODEL_APP_ID:
         description: Optional Central-installed GitHub App client ID dedicated to Central model-variable reads
@@ -781,8 +781,10 @@ jobs:
       - name: Read Central model variables
         id: central-vars
         env:
-          APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
         run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
 
       - name: Resolve implementation model and reasoning effort
@@ -1077,8 +1079,10 @@ jobs:
       - name: Read Central model variables
         id: central-vars
         env:
-          APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
         run: python3 -I "${TRUSTED_SCRIPTS}/read-central-model-variables.py"
 
       - name: Configure target git identity

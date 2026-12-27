@@ -801,8 +801,22 @@ job_has authorise "authorise reads Central variables with the trusted helper" \
   'id: central-vars'
 job_has authorise "implementation selection consumes the authorise model output" \
   'CENTRAL_AI_MODEL:.*steps.central-vars.outputs.central_model'
-job_has authorise "model-variable credentials are separate from publication credentials" \
-  'APP_PRIVATE_KEY: \$\{\{ secrets\.CENTRAL_MODEL_APP_PRIVATE_KEY \}\}'
+step_has() { # $1 step, $2 scenario, $3 pattern
+  local range start end contents
+  range="$(step_range "$1")"
+  start="${range%% *}"
+  end="${range##* }"
+  contents="$(sed -n "${start},${end}p" "$workflow")"
+  if [ "$start" -gt 0 ] && grep -E -- "$3" <<<"$contents" >/dev/null; then
+    ok "$2"
+  else
+    ko "$2"
+  fi
+}
+step_has "Read Central model variables" "model-variable reader accepts existing publication credentials" \
+  'APP_PRIVATE_KEY: \$\{\{ secrets\.APP_PRIVATE_KEY \}\}'
+step_has "Read Central model variables" "model-variable reader supports dedicated Central credentials" \
+  'CENTRAL_MODEL_APP_PRIVATE_KEY: \$\{\{ secrets\.CENTRAL_MODEL_APP_PRIVATE_KEY \}\}'
 job_has implement "revision/remediation reads Central variables in its own job" \
   'id: central-vars'
 job_has implement "revision/remediation selection consumes its job-local model output" \

@@ -20,7 +20,7 @@ called job may request; the caller must grant at least that level.
 | `validation-eligibility.yml` | `automation_pr_author` (`required_checks` for ready_for_review callers) | none | `contents: read`, `checks: read`, `actions: read` (native job attempt lineage, #626) | `run_validation`, `reason` |
 | `ci-remediation.yml` | `automation_pr_author`, `approved_base`, `caller_workflow` | none | `contents: read`, `pull-requests: read`, `issues: read`, `actions: write`, `checks: read` | `green_pr` |
 | `pr-preview.yml` | `preview_repository_owner`, `preview_repository_name`, `preview_base_url`, `comment_marker` (`artifact_name` for publish) | `APP_ID`, `APP_PRIVATE_KEY` | `contents: read`, `pull-requests: write` | none |
-| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY` (`APP_ID`, `APP_PRIVATE_KEY`, `CENTRAL_MODEL_APP_ID`, `CENTRAL_MODEL_APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
+| `opencode-ai-task.yml` | task-specific (`task_mode`, issue or PR identity) | `OPENCODE_GO_API_KEY`; `APP_ID`, `APP_PRIVATE_KEY` required for revision/remediation (`CENTRAL_MODEL_APP_ID`, `CENTRAL_MODEL_APP_PRIVATE_KEY`, `OPENAI_API_KEY` optional) | `contents: write`, `issues: write`, `pull-requests: write`, `checks: read`, `actions: write` | task and publication results |
 | `graphify.yml` | none | none | `contents: read` | graph artifact |
 
 > **Interface change (#677, read-only addition):** the `route` job of
@@ -91,13 +91,20 @@ on `r0w4n/central-ai-workflow` and granted repository **Variables: read** there.
 The owner must approve that installation permission before rollout.
 
 `CENTRAL_MODEL_APP_ID` and `CENTRAL_MODEL_APP_PRIVATE_KEY` are optional and
-separate from publication credentials (`APP_ID` / `APP_PRIVATE_KEY`). Without
-the Central-specific pair, model variables are not read and existing defaults
-remain in effect. A consumer that wants Central variables to override its
-reusable-workflow model must explicitly pass credentials for an App installed
-on Central with Variables: read. These secrets are used only in the trusted
-variable-reader step, never in consumer setup or agent execution. See
-`examples/adversarial-review.yml` for the caller mapping.
+separate from publication credentials (`APP_ID` / `APP_PRIVATE_KEY`). If the
+dedicated pair is absent, the trusted reader uses the existing `APP_ID` /
+`APP_PRIVATE_KEY` pair, so existing callers need no new secret mapping. The App
+used for the read must be installed on Central with Variables: read; the owner
+must grant and approve that permission. Without either credential pair, model
+variables are not read and existing defaults remain in effect. These secrets
+are used only in trusted variable-reader and publication steps, never in
+consumer setup or agent execution. See `examples/adversarial-review.yml` for
+the dedicated-secret mapping.
+
+`APP_ID` and `APP_PRIVATE_KEY` are conditionally required by
+`opencode-ai-task.yml` for revision and remediation modes, because those modes
+must publish a revision that retriggers consumer checks. They remain optional
+for ordinary implementation-mode callers.
 
 Minimal onboarding for a new consumer is therefore: default branch configured,
 one automation App identity, one repository variable (or explicit input) for the

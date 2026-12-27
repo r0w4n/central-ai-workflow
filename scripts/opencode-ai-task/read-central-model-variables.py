@@ -74,8 +74,19 @@ def main() -> None:
     if not output:
         raise RuntimeError("GITHUB_OUTPUT is required")
     values = {key: "" for key in VARIABLES.values()}
-    app_id = os.environ.get("APP_ID", "")
-    private_key = os.environ.get("APP_PRIVATE_KEY", "")
+    central_app_id = os.environ.get("CENTRAL_MODEL_APP_ID", "")
+    central_private_key = os.environ.get("CENTRAL_MODEL_APP_PRIVATE_KEY", "")
+    if bool(central_app_id) != bool(central_private_key):
+        raise RuntimeError(
+            "CENTRAL_MODEL_APP_ID and CENTRAL_MODEL_APP_PRIVATE_KEY must be provided together"
+        )
+    if central_app_id:
+        app_id, private_key = central_app_id, central_private_key
+    else:
+        # Keep existing callers working without a new secret migration. The
+        # publication App must also be installed on Central with Variables: read.
+        app_id = os.environ.get("APP_ID", "")
+        private_key = os.environ.get("APP_PRIVATE_KEY", "")
     if bool(app_id) != bool(private_key):
         raise RuntimeError("APP_ID and APP_PRIVATE_KEY must be provided together")
     if app_id:

@@ -108,8 +108,10 @@ jobs:
       - name: Read Central model variables
         id: central-vars
         env:
-          APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
         run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
 
       - name: Authorise human review command and snapshot PR
