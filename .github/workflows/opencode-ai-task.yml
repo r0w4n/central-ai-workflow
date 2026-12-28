@@ -997,6 +997,7 @@ jobs:
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
+      failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
     env:
       TASK_MODE: ${{ needs.authorise.outputs.task_mode }}
       PROPOSAL: ${{ needs.authorise.outputs.proposal }}
@@ -1084,6 +1085,12 @@ jobs:
           CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
           CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
         run: python3 -I "${TRUSTED_SCRIPTS}/read-central-model-variables.py"
+
+      - name: Require Central model-variable wiring
+        if: steps.central-vars.outputs.central_models_status != 'available'
+        run: |
+          echo "::error::Central model variables were not read because no GitHub App credentials were supplied (missing CENTRAL_MODEL_APP_ID/CENTRAL_MODEL_APP_PRIVATE_KEY or APP_ID/APP_PRIVATE_KEY). Refusing to select a model from a silent config default."
+          exit 1
 
       - name: Configure target git identity
         working-directory: ${{ github.workspace }}
@@ -1595,6 +1602,23 @@ jobs:
         timeout-minutes: 5
         working-directory: ${{ github.workspace }}
         run: bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"
+
+      - name: Record typed agent failure evidence
+        id: failure_evidence
+        if: always() && steps.agent.outcome == 'failure'
+        env:
+          AGENT_EXIT_CODE: ${{ steps.agent.outputs.agent_exit_code }}
+        run: |
+          set -euo pipefail
+          evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
+            --mode "${TASK_MODE:-implementation}" \
+            --attempt "${IMPLEMENTATION_ATTEMPT:-1}" \
+            --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" \
+            --outcome failed --exit-code "${AGENT_EXIT_CODE:-1}" \
+            --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+            --output "${RUNNER_TEMP}/agent-failure-evidence.json")"
+          echo "failure_evidence=${evidence}" >>"${GITHUB_OUTPUT}"
+          echo "::notice::Typed failure evidence: ${evidence}"
 
       - name: Preserve a no-change remediation diagnosis
         id: diagnosis
@@ -2276,6 +2300,10 @@ jobs:
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
       REMEDIATION_RUN_ID: ${{ inputs.remediation_run_id }}
       REMEDIATION_EVENT: ${{ inputs.remediation_event }}
+      MODEL: ${{ needs.authorise.outputs.model }}
+      MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+      AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+      FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
       # A known-good recovery run must dispatch its successors at the same
       # validated tag; every other run keeps the approved base branch.
@@ -2351,6 +2379,14 @@ jobs:
           [[ "$ISOLATED_CHECKPOINT_HEAD" =~ ^[0-9a-f]{40}$ ]]
           [ "$ISOLATED_CHECKPOINT_BRANCH" = "ai/checkpoint/pr-${PR_NUMBER}/${TASK_MODE}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]
           reason="Incomplete work preserved on branch \`$ISOLATED_CHECKPOINT_BRANCH\` at [\`${ISOLATED_CHECKPOINT_HEAD:0:12}\`](https://github.com/${REPOSITORY}/commit/${ISOLATED_CHECKPOINT_HEAD}). The PR branch was not updated. Local validation is unverified. Inspect the checkpoint and request a new owner-authorised revision if appropriate; do not merge the checkpoint directly."
+          if [ -n "${MODEL:-}" ]; then
+            reason="${reason}"$'\n\n'"Model: \`${MODEL}${MODEL_VARIANT:+#${MODEL_VARIANT}}\`"
+          fi
+          if [ -n "${FAILURE_EVIDENCE:-}" ]; then
+            reason="${reason}"$'\n'"Failure evidence: ${FAILURE_EVIDENCE}"
+          elif [ -n "${AGENT_EXIT_CODE:-}" ]; then
+            reason="${reason}"$'\n'"Failure evidence: outcome=failed exit_code=${AGENT_EXIT_CODE}"
+          fi
           if [ "$TASK_MODE" = revision ]; then
             STATUS=failed FAILURE_REASON="$reason" bash automation/scripts/opencode-ai-task/revision-status.sh
           elif [ "$TASK_MODE" = remediation ]; then
@@ -2479,6 +2515,10 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           STATUS: failed
           FAILURE_REASON: ${{ needs.implement.outputs.handoff_failure }}
+          MODEL: ${{ needs.authorise.outputs.model }}
+          MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
+          FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
+          AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh

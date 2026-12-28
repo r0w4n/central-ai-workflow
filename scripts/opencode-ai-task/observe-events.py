@@ -174,6 +174,13 @@ def main():
     result["stream_seconds"] = round(duration, 3) if number(duration) else None
     record = json.dumps(result, sort_keys=True, allow_nan=False)
     print("CENTRAL_AGENT_METRICS " + record, flush=True)
+    metrics_file = os.environ.get("CENTRAL_METRICS_FILE")
+    if metrics_file:
+        try:
+            with open(metrics_file, "a", encoding="utf-8") as f:
+                f.write("CENTRAL_AGENT_METRICS " + record + "\n")
+        except OSError:
+            pass
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         try:

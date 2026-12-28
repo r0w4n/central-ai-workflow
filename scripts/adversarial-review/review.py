@@ -576,11 +576,80 @@ def claim(cid, sha):
     return claim_id
 
 
+MODEL_ID = re.compile(r"[A-Za-z0-9_.@:/#-]{1,128}")
+
+
+def review_model():
+    """The reviewer model that actually ran; never a guessed default."""
+    for name in ("REVIEW_MODEL", "REVIEW_SELECTED_MODEL"):
+        value = os.environ.get(name, "")
+        if MODEL_ID.fullmatch(value or ""):
+            return value
+    return "unknown"
+
+
+def model_notice():
+    """Trusted model identity plus any visible model-variable wiring warning."""
+    notice = f"Model: `{review_model()}`."
+    warning = " ".join((os.environ.get("REVIEW_MODEL_WARNING") or "").split())
+    warning = "".join(ch for ch in warning if ch.isprintable())[:400]
+    if warning:
+        notice += f"\nModel wiring warning: {warning}"
+    return notice
+
+
+def failure_evidence_text():
+    """Typed failure evidence from the trusted review failure record."""
+    data = {}
+    path = os.environ.get("REVIEW_FAILURE_EVIDENCE", "")
+    if path:
+        try:
+            value = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                data = value
+        except (OSError, ValueError, TypeError):
+            data = {}
+    fields = []
+    model = data.get("model") if MODEL_ID.fullmatch(str(data.get("model") or "")) else review_model()
+    fields.append(f"model={model}")
+    for key in ("outcome", "exit_reason", "exit_code", "error_events",
+                "stream_complete", "step_starts", "step_finishes"):
+        value = data.get(key)
+        if value is not None:
+            text = " ".join(str(value).split())
+            text = "".join(ch for ch in text if ch.isprintable())[:80]
+            if text:
+                fields.append(f"{key}={text}")
+    if len(fields) == 1:
+        exit_code = os.environ.get("REVIEW_EXIT_CODE", "")
+        if exit_code:
+            fields.append(f"exit_code={exit_code}")
+        fields.append("outcome=failed")
+        fields.append("stream_state=unobserved")
+    return "Failure evidence: " + " ".join(fields) + ""
+
+
+def add_model_evidence(body):
+    """Insert the model identity into the trusted prefix of a review comment."""
+    notice = model_notice()
+    lines = body.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("Reviewed commit:"):
+            if index + 1 < len(lines) and lines[index + 1].startswith("Model:"):
+                return body
+            lines[index + 1:index + 1] = notice.split("\n")
+            return "\n".join(lines)
+    if len(lines) >= 2 and (lines[1].startswith("Model:") or lines[1].startswith("Model wiring warning:")):
+        return body
+    lines[1:1] = notice.split("\n")
+    return "\n".join(lines)
+
+
 def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
     require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
-    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
+    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + add_model_evidence(body))
 
 
 def base_tip():
@@ -1438,10 +1507,17 @@ def authorise():
             (out / "fallback-model.txt").write_text(selected["fallback"] + "#high")
         (out / "issue.json").unlink()
         (out / "issue.md").unlink()
+        model_warning = ""
+        if os.environ.get("CENTRAL_MODELS_STATUS", "") == "unavailable":
+            model_warning = " ".join((os.environ.get("CENTRAL_MODELS_WARNING") or (
+                "Central model variables were not read because no GitHub App credentials were supplied; "
+                "the configured default model is used.")).split())
+            print(f"::warning::{model_warning}", file=sys.stderr)
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             f.write(f"sha={sha}\nbase={base}\nclaim_id={claim_id}\ncontext_digest={context_digest(context)}\n"
                     f"previous_id={previous['id'] if previous else 0}\nreuse={'true' if reuse else 'false'}\n"
-                    f"reuse_mode={reuse_mode or 'none'}\n")
+                    f"reuse_mode={reuse_mode or 'none'}\nmodel={selected['model']}\n"
+                    f"model_warning={model_warning}\n")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         finish(cid, claim_id, f"### Independent AI review: incomplete\nRequested commit: `{sha}`\n\n"
                "Evidence preparation failed or the PR changed. See the workflow log; post a new review command to retry.")
@@ -2123,17 +2199,20 @@ def publish():
     # Execution failures take precedence over staleness: no review verdict exists.
     # In particular a timeout must not be mislabeled because discussion moved.
     if os.environ["REVIEW_JOB_RESULT"] != "success":
+        notice = failure_evidence_text()
         if os.environ.get("REVIEW_EXIT_CODE") == "124":
             finish(cid, claim_id, "### Independent AI review: timed out\n" + heading +
                    "\n\nThe AI reviewer exceeded its 30-minute execution limit without producing a verdict. "
                    "This is a review-workflow timeout, not a code-quality verdict. "
+                   + notice + "\n\n"
                    "See the workflow log and submit a new /ai review after addressing the timeout.")
             raise ValueError("Review timed out")
         # Preserve the typed failure instead of collapsing it to "incomplete":
         # the owner-facing record names the class and the next automatic action.
         typed = recovery_policy.final_report(comments, p, base_contains)
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               "\n\nThe review job failed before producing a verdict. " + typed)
+               "\n\nThe review job failed before producing a verdict. " + typed +
+               "\n\n" + notice)
         raise ValueError("Review execution failed")
     if not snapshot_valid(p, sha, base):
         finish(cid, claim_id, stale)
@@ -2191,7 +2270,8 @@ def publish():
         return
     if failure is not None:
         finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only.")
+               f"\n\nReview validation failed at {failure}. No code-quality verdict was accepted. See the workflow log and retry the review only." +
+               "\n\n" + failure_evidence_text())
         raise ReviewPolicyError("Review validation failed")
     lines = [f"Coverage: {len(obj['coverage'])} changed file(s) reviewed."]
     for criterion in obj["requirements"]:
