@@ -101,7 +101,15 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
   retry loop still uses the workhorse model.
 - Not verified: live provider submission on the escalation model (checkout tests only).
 
-## Slice 6 — Review-loop cost cap (#683) — pending
+## Slice 6 — Review-loop cost cap (#683) — DONE (stacked PR)
+
+- The bounded review chain already capped rounds at three; this slice pins that
+  contract with an explicit `MAX_REVIEW_ROUNDS = 3` constant used by
+  `chain_decision`, plus regression tests for round-3 escalation, the single
+  bounded chain in `bounded-review.yml`, and recovery-policy attempt caps.
+- Tests: `tests/test_review_loop_cost_cap.py` (no behaviour change beyond the
+  named constant; existing review/recovery suites still pass).
+- Not verified: live multi-round review cost (checkout tests only).
 
 ## Slice 7 — Model-ID telemetry (#687) — DONE (stacked PR)
 
@@ -115,4 +123,18 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
   review MODEL_ID, diagnostic-session forwarding).
 - Not verified: live provider submission telemetry (local fixtures only).
 
-## Slice 8 — Spend guardrails (#685) — pending
+## Slice 8 — Spend guardrails (#685) — DONE (stacked PR, partial scope)
+
+- New `spend-guard.py` reads trusted `CENTRAL_AGENT_METRICS` records and
+  enforces a per-run reported-cost ceiling (default $5, overridable with
+  `CENTRAL_RUN_COST_CEILING_USD`, invalid values fail closed) and a
+  no-progress stop on two consecutive attempts with identical usage/tool
+  telemetry. Missing cost telemetry reports `unknown`, never zero spend.
+- Enforced in both retry loops: initial-implementation continuation
+  (`run-implementation-with-retries.sh`) and revision redrive in
+  `opencode-ai-task.yml`; the stop reason is recorded on the PR through
+  `revision-status.sh` (`Spend guard: ...`).
+- Tests: `tests/test_spend_guard.py`, `test-workflow.sh`, `test-revision.sh`,
+  `test-checkpoint.sh`.
+- Limitation: guard runs between attempts (not mid-attempt kill); telemetry
+  with no reported cost stays `unknown` and does not block. Not verified live.
