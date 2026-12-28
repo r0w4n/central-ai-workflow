@@ -105,6 +105,21 @@ if [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
 fi
 export GATE_AUTO_HANDOFF_VERIFIED
 DECISION="$(bash "$(dirname "$0")/authorise-revision.sh")"
+REDRIVE_ATTEMPT=""
+COMMENT_BODY_TRIMMED="$(jq -r '.body // ""' <<<"${COMMENT_DATA}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+if grep -q '^proceed=true' <<<"$DECISION" && [ "${COMMENT_BODY_TRIMMED}" = '/ai redrive' ]; then
+  REDRIVE_SCRIPT="$(dirname "$0")/../adversarial-review/redrive.py"
+  [ -f "${REDRIVE_SCRIPT}" ] || REDRIVE_SCRIPT="$(dirname "$0")/redrive.py"
+  REDRIVE_OUT="$(REPOSITORY="$REPOSITORY" PR_NUMBER="$PR_NUMBER" COMMENT_ID="$COMMENT_ID" \
+    APPROVED_BASE="$APPROVED_BASE_BRANCH" EXPECTED_PR_AUTHOR="$EXPECTED_PR_AUTHOR" \
+    TRIGGER_ACTOR="$TRIGGER_ACTOR" python3 "${REDRIVE_SCRIPT}" owner --pr "$PR_NUMBER" --comment "$COMMENT_ID")"
+  if ! grep -q '^proceed=true' <<<"${REDRIVE_OUT}"; then
+    printf '%s\n' "${REDRIVE_OUT}"
+    exit 0
+  fi
+  REDRIVE_ATTEMPT="$(sed -n 's/^redrive_attempt=//p' <<<"${REDRIVE_OUT}" | tail -n 1)"
+  DECISION="$(grep '^proceed=true' <<<"${REDRIVE_OUT}" | head -n 1)"
+fi
 echo "$DECISION"
 if grep -q '^proceed=true' <<<"$DECISION"; then
   echo "issue_number=${ISSUE_NUMBER}"
@@ -113,4 +128,5 @@ if grep -q '^proceed=true' <<<"$DECISION"; then
   echo "branch=${BRANCH}"
   echo "base_sha=$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
   echo "comment_sha256=$(jq -j .body <<<"${COMMENT_DATA}" | sha256sum | cut -d ' ' -f 1)"
+  [ -z "${REDRIVE_ATTEMPT}" ] || echo "redrive_attempt=${REDRIVE_ATTEMPT}"
 fi

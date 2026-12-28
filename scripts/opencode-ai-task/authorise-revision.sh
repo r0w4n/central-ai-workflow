@@ -19,7 +19,20 @@ expected_repository="${GATE_EXPECTED_REPOSITORY:?GATE_EXPECTED_REPOSITORY is req
 approved_base="${GATE_APPROVED_BASE:?GATE_APPROVED_BASE is required}"
 
 here="$(dirname "$0")"
-deny() { echo "proceed=false reason=$1 acknowledge=${2:-silent}"; exit 0; }
+is_redrive=false
+[ "$(printf '%s' "${GATE_COMMENT_BODY:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" = '/ai redrive' ] && is_redrive=true
+deny() {
+  local ack="${2:-silent}"
+  # An owner's redrive command on non-Central work is refused visibly, never
+  # silently. Non-owner commands stay silent, consistent with /ai revise.
+  if [ "${is_redrive}" = true ] && [ "${ack}" = silent ] &&
+     [ "$(lowercase "${GATE_COMMENT_AUTHOR:-}")" = "$(lowercase "$required_author")" ] &&
+     [ "${GATE_COMMENT_USER_TYPE:-}" = User ] &&
+     [ "$(lowercase "${GATE_TRIGGER_ACTOR:-}")" = "$(lowercase "$required_author")" ]; then
+    ack=public
+  fi
+  echo "proceed=false reason=$1 acknowledge=${ack}"; exit 0
+}
 allow() { echo "proceed=true reason=$1 acknowledge=public"; exit 0; }
 lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # Deny reasons are consumed line-based by the workflow (key=value protocol), so
@@ -64,13 +77,15 @@ FEEDBACK="$(jq -r '.feedback // ""' <<<"${CLASSIFICATION}")"
 case "${CLASS}" in
   revise)
     : ;;
+  redrive)
+    : ;;
   feedback)
     : ;;
   revise-empty)
     deny "the /ai revise command must be followed by feedback describing the requested change" public
     ;;
   unknown-command)
-    deny "the /ai command '$(single_line "${comment_body}")' is not recognised; use '/ai revise <feedback>' or write the requested change as an ordinary comment" public
+    deny "the /ai command '$(single_line "${comment_body}")' is not recognised; use '/ai revise <feedback>', '/ai redrive' or write the requested change as an ordinary comment" public
     ;;
   clarify)
     deny "the comment does not describe a concrete change; reply with the specific change you want, or use '/ai revise <feedback>'" public
@@ -83,8 +98,10 @@ case "${CLASS}" in
     ;;
 esac
 
-[ -n "${FEEDBACK}" ] && printf '%s' "${FEEDBACK}" | grep -q '[^[:space:]]' ||
-  deny "revision feedback is empty" public
+[ "${CLASS}" = redrive ] || {
+  [ -n "${FEEDBACK}" ] && printf '%s' "${FEEDBACK}" | grep -q '[^[:space:]]' ||
+    deny "revision feedback is empty" public
+}
 
 fi
 

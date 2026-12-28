@@ -15,13 +15,14 @@
 #
 # Classes:
 #   revise          explicit "/ai revise <feedback>" command
+#   redrive         explicit "/ai redrive" command (same task, fresh bounded attempt)
 #   revise-empty    "/ai revise" without feedback (malformed, needs a reply)
 #   unknown-command "/ai <anything-else>" (e.g. "/ai assist"; needs a reply)
 #   feedback        ordinary actionable feedback; treated as a revision request
 #   clarify         actionable-looking but too vague or a bare question
 #   non-actionable  pleasantries, emoji reactions and automation markers
 #
-# Only "revise" and "feedback" start an agent run. "revise-empty",
+# Only "revise", "redrive" and "feedback" start an agent run. "revise-empty",
 # "unknown-command" and "clarify" get an acknowledgement reply. An authorised
 # user must never be answered with silence for a recognised command.
 
@@ -57,6 +58,7 @@ fi
 # Explicit commands: "/ai ..." is always acknowledged, never silently ignored.
 case "${body}" in
   '/ai review'|'/ai review '*) emit non-actionable ;;
+  '/ai redrive') emit redrive ;;
   '/ai revise') emit revise-empty ;;
   '/ai revise'*)
     if [[ "${body}" =~ ^/ai[[:space:]]revise[[:space:]] ]]; then
