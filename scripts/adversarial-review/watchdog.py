@@ -1026,6 +1026,12 @@ def driver_inputs(request):
         match = re.fullmatch(r"[a-z]+:([1-9][0-9]*):.*", raw.get("owner_evidence") or "")
         if match:
             values["comment_id"] = match[1]
+        for key in ("comment_id", "continuation_handoff_id"):
+            value = raw.get(key)
+            if isinstance(value, (str, int)) and re.fullmatch(r"[1-9][0-9]*", str(value)):
+                values[key] = str(value)
+        if values.get("continuation_handoff_id") and not values.get("comment_id"):
+            values["comment_id"] = values["continuation_handoff_id"]
     else:
         values = {}
     return {key: value for key, value in values.items() if value not in (None, "")}

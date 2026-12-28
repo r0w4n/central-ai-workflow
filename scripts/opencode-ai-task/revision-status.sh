@@ -76,6 +76,9 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|publi
       if grep -q 'attempt=' <<<"${FAILURE_EVIDENCE:-}${FAILURE_REASON:-}"; then
         printf 'Automatic revision redrive stopped after the bounded attempt limit; the failure history above is preserved.\n\n'
       fi
+      if [ -n "${CHECKPOINT_VALIDATION:-}" ] && ! grep -q '^Checkpoint validation:' <<<"${FAILURE_REASON:-}"; then
+        printf '%s\n\n' "${CHECKPOINT_VALIDATION}"
+      fi
       echo "The revision run did not complete successfully. Review the workflow log and current PR head, then retry with the caller workflow's manual \`revision\` mode using PR \`${PR_NUMBER}\` and comment \`${COMMENT_ID}\`. Publication refuses an unexpected head, so a retry cannot silently overwrite another update."
       ;;
     rejected)
