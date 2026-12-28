@@ -577,6 +577,8 @@ def claim(cid, sha):
 
 
 MODEL_ID = re.compile(r"[A-Za-z0-9_.@:/#,-]{1,128}")
+# Hard cap on automatic review/revision rounds per pull request snapshot.
+MAX_REVIEW_ROUNDS = 3
 
 
 def review_model():
@@ -2447,7 +2449,7 @@ def publish_revalidated(p, cid, claim_id, sha, base):
 
 
 def chain_decision(obj, expected_paths, round_number, mode=None):
-    require(round_number in (1, 2, 3), "Invalid round")
+    require(round_number in tuple(range(1, MAX_REVIEW_ROUNDS + 1)), "Invalid round")
     priority = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
     findings = [{**{key: f[key] for key in FINDING_KEYS}, "priority": priority[f["severity"]]}
                 for f in assessments.blocking_findings(obj["findings"], mode)]
@@ -2463,7 +2465,7 @@ def chain_decision(obj, expected_paths, round_number, mode=None):
               for c in obj["requirements"]
               if c["status"] == "unverified" and c["correction"].strip()]
     if findings or unmet:
-        if round_number < 3 and obj["verdict"] in ("changes_required", "incomplete"):
+        if round_number < MAX_REVIEW_ROUNDS and obj["verdict"] in ("changes_required", "incomplete"):
             return "revise", {"findings": findings, "requirements": unmet}
         return "escalate", {}
     # A complete read that leaves only non-actionable unverified criteria or
