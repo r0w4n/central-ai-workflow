@@ -28,7 +28,7 @@ class Observer:
     def __init__(self, mode, attempt, model=None):
         self.mode = mode
         self.attempt = attempt
-        self.model = model if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9_.#/-]{1,128}', model) else None
+        self.model = model if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9_.#/@:,-]{1,128}', model) else None
         self.shell = collections.Counter()
         self.started = 0
         self.finished = 0

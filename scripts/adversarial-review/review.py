@@ -576,7 +576,7 @@ def claim(cid, sha):
     return claim_id
 
 
-MODEL_ID = re.compile(r"[A-Za-z0-9_.@:/#-]{1,128}")
+MODEL_ID = re.compile(r"[A-Za-z0-9_.@:/#,-]{1,128}")
 
 
 def review_model():
