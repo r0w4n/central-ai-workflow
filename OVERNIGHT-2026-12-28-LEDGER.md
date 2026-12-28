@@ -84,7 +84,22 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
 - Not verified: live `workflow_dispatch` continuation from the recovery sweep
   (static/checkout tests only).
 
-## Slice 5 — Escalation model (#682) — pending
+## Slice 5 — Escalation model (#682) — DONE (stacked PR)
+
+- `select-model.sh` accepts an explicit `ESCALATE_WORKHORSE=true` policy input:
+  it validates `CENTRAL_AI_ESCALATION_MODEL` against the allowlist and selects
+  it, or reports `escalation=unset` without silently changing the model.
+- Revision redrive runs three bounded workhorse attempts, then one escalation
+  attempt on `CENTRAL_AI_ESCALATION_MODEL` with the same checkpoint and failure
+  history handoff. Provider credentials are re-prepared for the escalation model.
+- When the variable is unset, the workflow warns and the failed-revision status
+  on the PR states plainly that no escalation model was attempted because
+  `CENTRAL_AI_ESCALATION_MODEL` is unset.
+- Tests: `tests/test_escalation_model.py`, `test-model-selection.sh`,
+  `test-workflow.sh`, `test-revision.sh`.
+- Scope note: escalation is wired for revision/redrive paths; the implementation
+  retry loop still uses the workhorse model.
+- Not verified: live provider submission on the escalation model (checkout tests only).
 
 ## Slice 6 — Review-loop cost cap (#683) — pending
 

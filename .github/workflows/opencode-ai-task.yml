@@ -1003,6 +1003,7 @@ jobs:
       agent_attempts: ${{ steps.agent.outputs.agent_attempts }}
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
+      escalation_status: ${{ steps.agent.outputs.escalation_status }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1357,8 +1358,25 @@ jobs:
             echo "MODEL_VARIANT=${MODEL_VARIANT}"
             echo "COMPLEXITY=${COMPLEXITY}"
           } >>"${GITHUB_ENV}"
+          ESCALATION_MODEL=""
+          ESCALATION_STATUS="not-requested"
+          if [ "${TASK_MODE}" != implementation ]; then
+            escalation_selection="$(CENTRAL_AI_MODEL="${CENTRAL_AI_MODEL}" CENTRAL_AI_ESCALATION_MODEL="${CENTRAL_AI_ESCALATION_MODEL}" ESCALATE_WORKHORSE=true SPEC_FILE="${ISSUE_SPEC_FILE}" ISSUE_LABELS_FILE="${ISSUE_LIVE_LABELS_FILE}" MODEL_CONFIG="${MODEL_CONFIG}" bash "${TRUSTED_SCRIPTS}/select-model.sh")"
+            ESCALATION_MODEL="$(sed -n 's/^model=//p' <<<"${escalation_selection}")"
+            ESCALATION_STATUS="$(sed -n 's/^escalation=//p' <<<"${escalation_selection}")"
+            if [ "${ESCALATION_STATUS}" = unset ]; then
+              echo "::warning title=Escalation model unset::CENTRAL_AI_ESCALATION_MODEL is unset; after bounded workhorse failures no escalation model will be attempted."
+            fi
+          fi
+          {
+            echo "escalation_model=${ESCALATION_MODEL}"
+            echo "escalation_status=${ESCALATION_STATUS}"
+          } >>"${GITHUB_OUTPUT}"
           echo "::notice title=Selected AI model::${MODEL}#${MODEL_VARIANT} (complexity: ${COMPLEXITY})"
           printf '### Selected AI model\n\n%s#%s (complexity: %s)\n' "${MODEL}" "${MODEL_VARIANT}" "${COMPLEXITY}" >>"${GITHUB_STEP_SUMMARY}"
+          if [ "${ESCALATION_STATUS}" = unset ]; then
+            printf '\nEscalation model: unset (CENTRAL_AI_ESCALATION_MODEL not configured); bounded failed attempts will stop visibly without escalation.\n' >>"${GITHUB_STEP_SUMMARY}"
+          fi
           rm -f "${PR_SUMMARY_FILE}"
 
       # github.sha is the immutable caller revision (the approved base for
@@ -1426,6 +1444,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           CENTRAL_GRAPHIFY_ENABLED: ${{ steps.task_context.outputs.graphify_enabled }}
+          ESCALATION_MODEL: ${{ steps.task_context.outputs.escalation_model }}
+          ESCALATION_STATUS: ${{ steps.task_context.outputs.escalation_status }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -1558,10 +1578,13 @@ jobs:
             exit "$rc"
           elif [ "${TASK_MODE}" = revision ]; then
             # A failed revision redrives automatically, bounded at three total
-            # attempts, carrying typed failure history into the next attempt.
+            # workhorse attempts, carrying typed failure history into the next
+            # attempt. After those, one escalation attempt uses the separately
+            # configured CENTRAL_AI_ESCALATION_MODEL when it is set.
             attempts=0
             rc=1
             history_text=""
+            current_model="${MODEL}"
             for attempt in 1 2 3; do
               attempts="$attempt"
               start_diagnostic_attempt
@@ -1573,8 +1596,9 @@ jobs:
               if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
                 prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
               fi
+              prepare_provider "${current_model}"
               attempt_rc=0
-              run_observed_agent "$attempt" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
+              run_observed_agent "$attempt" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
               guard_rc=0
               finish_diagnostic_attempt "$attempt_rc" || guard_rc=$?
               rc="$guard_rc"
@@ -1588,12 +1612,12 @@ jobs:
               fi
               evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
                 --mode revision --attempt "$attempt" \
-                --model "${MODEL}#${MODEL_VARIANT}" --outcome failed \
+                --model "${current_model}#${MODEL_VARIANT}" --outcome failed \
                 --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
                 --output "${RUNNER_TEMP}/revision-attempt-${attempt}-evidence.json" || true)"
-              history_text+="- Attempt ${attempt}: ${evidence:-model=${MODEL}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
+              history_text+="- Attempt ${attempt}: ${evidence:-model=${current_model}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
               if [ "${attempt}" -eq 3 ]; then
-                echo "::warning::Automatic revision redrive stopped after 3 attempts (exit ${rc}); preserving the checkpoint and reporting the reason."
+                echo "::warning::Workhorse revision attempts 1-3 failed (exit ${rc}); checking escalation policy."
                 break
               fi
               echo "::warning::Revision attempt ${attempt} of 3 failed (exit ${rc}); redriving attempt $((attempt + 1)) of 3."
@@ -1603,8 +1627,51 @@ jobs:
               fi
               rm -f "${PR_SUMMARY_FILE}"
             done
+            if [ "${rc}" -ne 0 ] && [ "${ESCALATION_STATUS:-not-requested}" = applied ] && [ -n "${ESCALATION_MODEL:-}" ]; then
+              echo "::notice::Workhorse model ${MODEL} failed ${attempts} bounded attempt(s); redriving on escalation model ${ESCALATION_MODEL}."
+              if bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"; then
+                rm -f "${PR_SUMMARY_FILE}"
+                workhorse_attempts="${attempts}"
+                attempts=$((attempts + 1))
+                start_diagnostic_attempt
+                current_model="${ESCALATION_MODEL}"
+                prompt="$(cat "${INSTRUCTIONS_FILE}")"
+                prompt+=$'\n\n'
+                prompt+="Escalation attempt after ${MODEL} failed ${workhorse_attempts} of 3 workhorse attempts. Prior failure history (trusted):\n${history_text}\nYou are running on the configured escalation model ${ESCALATION_MODEL}. Use the preserved checkpoint state, diagnose why the previous attempts failed, and complete the same authorised task contract. Do not blindly repeat the same failing steps."
+                if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
+                  prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
+                fi
+                prepare_provider "${current_model}"
+                attempt_rc=0
+                run_observed_agent "${attempts}" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
+                guard_rc=0
+                finish_diagnostic_attempt "$attempt_rc" || guard_rc=$?
+                rc="$guard_rc"
+                if [ "${attempt_rc}" -eq 0 ] && [ "${guard_rc}" -eq 0 ]; then
+                  rc=0
+                  echo "::notice::Escalation revision attempt ${attempts} succeeded on ${current_model}."
+                else
+                  if [ "${attempt_rc}" -eq 0 ] && [ "${guard_rc}" -eq 42 ] && [ -s "${AI_GUARD_STATE}/loaded" ]; then
+                    echo "diagnostic_incomplete=true" >>"${GITHUB_OUTPUT}"
+                  fi
+                  evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
+                    --mode revision --attempt "$attempts" \
+                    --model "${current_model}#${MODEL_VARIANT}" --outcome failed \
+                    --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+                    --output "${RUNNER_TEMP}/revision-attempt-${attempts}-evidence.json" || true)"
+                  history_text+="- Escalation attempt ${attempts} (${current_model}): ${evidence:-model=${current_model}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
+                  echo "::warning::Escalation revision attempt failed on ${current_model} (exit ${rc}); preserving the checkpoint and reporting the reason."
+                fi
+              else
+                echo "::warning::No safe checkpoint was available for the escalation revision attempt."
+              fi
+            fi
+            if [ "${ESCALATION_STATUS:-not-requested}" = unset ] && [ "${rc}" -ne 0 ]; then
+              echo "::warning::CENTRAL_AI_ESCALATION_MODEL is unset; no escalation revision attempt was made after ${attempts} failed workhorse attempt(s)."
+            fi
             echo "agent_exit_code=${rc}" >>"${GITHUB_OUTPUT}"
             echo "agent_attempts=${attempts}" >>"${GITHUB_OUTPUT}"
+            echo "escalation_status=${ESCALATION_STATUS:-not-requested}" >>"${GITHUB_OUTPUT}"
             exit "${rc}"
           else
             start_diagnostic_attempt
@@ -2608,6 +2675,7 @@ jobs:
           MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
           FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
           CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
+          ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
