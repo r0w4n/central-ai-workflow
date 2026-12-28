@@ -337,7 +337,7 @@ def _http_response(raw):
     return code, headers, body
 
 
-def gh(endpoint, *args):
+def gh(endpoint, *args, input_data=None):
     # Only replay reads or an identical PATCH; never blindly replay a POST.
     method = args[args.index("-X") + 1] if "-X" in args else "GET"
     attempts = 3 if method in ("GET", "PATCH") else 1
@@ -352,8 +352,10 @@ def gh(endpoint, *args):
     for attempt in range(attempts):
         limited = False
         try:
-            raw = subprocess.check_output(["gh", "api", endpoint, *request_args],
-                                          timeout=40, stderr=subprocess.PIPE)
+            input_options = {"input": input_data} if input_data is not None else {}
+            raw = subprocess.check_output(
+                ["gh", "api", endpoint, *request_args], timeout=40,
+                stderr=subprocess.PIPE, **input_options)
             _REQUEST_STATS["requests"] += 1
             if conditional:
                 code, headers, body = _http_response(raw)
@@ -459,6 +461,30 @@ def check_pr(p, require_active=True):
     return issue
 
 
+def is_manual_pr(p):
+    return (auto_round() == 0
+            and (p.get("user") or {}).get("login", "").lower() == OWNER)
+
+
+def check_manual_pr(p):
+    """Authorise advisory review without enrolling the PR in owned delivery."""
+    require(p.get("state") == "open" and not p.get("merged"), "PR not open")
+    require((p.get("base") or {}).get("ref") == os.environ["APPROVED_BASE"],
+            "Unapproved base")
+    require(((p.get("head") or {}).get("repo") or {}).get("full_name")
+            == os.environ["GITHUB_REPOSITORY"], "Fork PR")
+    require((p.get("user") or {}).get("login", "").lower() == OWNER,
+            "Only owner-authored manual PRs may request advisory review")
+    return {"body": p.get("body") or "", "html_url": p.get("html_url"),
+            "_manual_pr": True}
+
+
+def check_review_pr(p):
+    if is_manual_pr(p):
+        return check_manual_pr(p)
+    return check_pr(p)
+
+
 def owner_draft_hold_events(events, owner=None):
     """Whether the latest owner draft/ready transition left the PR in draft.
 
@@ -533,7 +559,7 @@ def assert_chain_origin(p):
                 live.get("body", "").strip() == "/ai review", "Invalid owner review command")
 
 
-def assert_comment(p):
+def assert_comment(p, manual=False):
     cid = os.environ["COMMENT_ID"]
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
     c = api(f"{repo()}/issues/comments/{cid}")
@@ -550,6 +576,10 @@ def assert_comment(p):
     require(c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"]), "Comment belongs to different PR")
     require(c["created_at"] == c["updated_at"], "Edited review commands are not supported")
     command = c["body"].strip()
+    if manual:
+        require(command == "/ai review " + head(p),
+                "Manual PR reviews require /ai review followed by the current full head SHA")
+        return cid
     require(command in ("/ai review", "/ai review " + head(p)), "Use /ai review or /ai review followed by the current full head SHA")
     return cid
 
@@ -717,8 +747,33 @@ def review_context(p, issue, cid):
     issue for a claimed AI delivery fails closed instead of silently hashing
     different requirements.
     """
-    issue_number = int(re.fullmatch(r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
-    claim = issue_contract.marker_from_pr(p.get("body"))
+    manual = issue.get("_manual_pr") is True
+    if manual:
+        references = set(re.findall(
+            r"(?:https://github\.com/" + re.escape(os.environ["GITHUB_REPOSITORY"])
+            + r"/issues/([1-9][0-9]*)|(?<![\w/])#([1-9][0-9]*))",
+            p.get("body") or "", flags=re.IGNORECASE))
+        issue_numbers = {int(url_number or short_number)
+                         for url_number, short_number in references}
+        require(len(issue_numbers) <= 1,
+                "Manual PR description links to multiple issues; review context is ambiguous")
+        issue_number = next(iter(issue_numbers), None)
+        if issue_number is not None:
+            linked_issue = api(f"{repo()}/issues/{issue_number}")
+            if linked_issue.get("pull_request"):
+                issue_number = None
+                issue = {**issue, "body": p.get("body") or "",
+                         "html_url": p.get("html_url")}
+            else:
+                issue = linked_issue
+        else:
+            issue = {**issue, "body": p.get("body") or "",
+                     "html_url": p.get("html_url")}
+        claim = None
+    else:
+        issue_number = int(re.fullmatch(
+            r"ai/issue-([1-9][0-9]*)", p["head"]["ref"])[1])
+        claim = issue_contract.marker_from_pr(p.get("body"))
     if claim is not None:
         require(issue.get("_claim_id") == claim[0],
                 "Requirements context is not the verified frozen claim")
@@ -732,13 +787,16 @@ def review_context(p, issue, cid):
         "issue": issue["body"],
         "issue_number": issue_number,
         "issue_url": issue.get("html_url"),
-        "issue_comments": (issue["_claim_comments"] if "_claim_comments" in issue
+        "issue_comments": ([] if manual and issue_number is None else
+                           issue["_claim_comments"] if "_claim_comments" in issue
                            else discussion(f"{repo()}/issues/{issue_number}/comments")),
         "pr_description": p.get("body"),
         "pr_comments": discussion(f"{repo()}/issues/{n}/comments", cid),
         "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews"),
         "pr_review_comments": discussion(f"{repo()}/pulls/{n}/comments"),
         "requirements_owner": OWNER,
+        **({"issue_author": (issue.get("user") or {}).get("login")}
+           if manual and issue_number is not None else {}),
     }
     if effective is not None:
         # One reconciled contract, carried by the frozen claim, shared by
@@ -1374,8 +1432,9 @@ def final_chain():
 
 def authorise():
     p = pr()
-    cid = assert_comment(p)
-    issue = check_pr(p)
+    manual_review = is_manual_pr(p)
+    issue = check_review_pr(p)
+    cid = assert_comment(p, manual=manual_review)
     sha, base = head(p), p["base"]["sha"]
     claim_id = claim(cid, sha)
     try:
@@ -1390,7 +1449,9 @@ def authorise():
         impact = assessments.impact_report(previous, digest, os.environ["CENTRAL_SHA"],
                                            sha, base, tree, files, base_files)
         reuse_mode = ""
-        if previous and previous["head"] != sha:
+        if manual_review:
+            reuse = False
+        if not manual_review and previous and previous["head"] != sha:
             if assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
                                                     tree, files):
                 reuse_mode = "exact"
@@ -2043,6 +2104,14 @@ def publish_out_of_scope(p, claim_id, sha, base, rows, links=None):
     gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
 
 
+def publish_out_of_scope_findings(p, claim_id, sha, base, rows, manual_review):
+    if manual_review:
+        publish_out_of_scope(p, claim_id, sha, base, rows, {})
+        return
+    links = escalate_out_of_scope(p, claim_id, sha, base, rows)
+    publish_out_of_scope(p, claim_id, sha, base, rows, links)
+
+
 def completed_claim(comments, cid, claim_id, sha, base):
     """Whether this immutable claim already carries a final verdict.
 
@@ -2063,6 +2132,135 @@ def completed_claim(comments, cid, claim_id, sha, base):
             and lines[1] in ("### Independent AI review: pass",
                              "### Independent AI review: changes_required")
             and lines[2] == f"Reviewed commit: `{sha}` (base `{base}`).")
+
+
+def changed_new_lines(patch):
+    """Line numbers present in GitHub's new-side unified diff hunks."""
+    if not isinstance(patch, str):
+        return set()
+    lines, new_line = set(), None
+    for row in patch.splitlines():
+        match = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", row)
+        if match:
+            new_line = int(match[1])
+        elif new_line is not None and row.startswith("+") and not row.startswith("+++"):
+            lines.add(new_line)
+            new_line += 1
+        elif new_line is not None and row.startswith(" ") and not row.startswith("\\"):
+            lines.add(new_line)
+            new_line += 1
+        elif new_line is not None and row.startswith("-") and not row.startswith("---"):
+            continue
+        elif row.startswith("\\"):
+            continue
+        else:
+            new_line = None
+    return lines
+
+
+def native_review_content(sha, cid, obj, file_rows):
+    """Build a review body and only diff-valid inline comments."""
+    files = {row.get("filename"): row for row in file_rows
+             if isinstance(row, dict) and isinstance(row.get("filename"), str)}
+    anchors = {}
+    for finding in obj["findings"]:
+        file_row = files.get(finding["path"])
+        if finding["line"] in changed_new_lines((file_row or {}).get("patch")):
+            anchors[id(finding)] = {
+                "path": finding["path"], "line": finding["line"], "side": "RIGHT",
+                "body": (f"**{finding['severity'].upper()}** — "
+                         + plain(finding["evidence"]) + "\n\n"
+                         + "**Impact:** " + plain(finding["impact"]) + "\n\n"
+                         + "**Suggested correction:** " + plain(finding["correction"]))
+            }
+    unanchored = [finding for finding in obj["findings"] if id(finding) not in anchors]
+    lines = [
+        f"<!-- central-ai-manual-review comment={cid} head={sha} -->",
+        f"### Independent AI review: {obj['verdict']}",
+        f"Reviewed commit: `{sha}`.",
+        "",
+        "### Requirements assessment",
+    ]
+    for criterion in obj["requirements"]:
+        lines += ["", f"**{criterion['status'].upper()}:** {plain(criterion['requirement'])}",
+                  f"Source: {plain(criterion['source'])}",
+                  f"Evidence: {plain(criterion['evidence'])}"]
+        if criterion["correction"]:
+            lines.append(f"Correction: {plain(criterion['correction'])}")
+    if obj["limitations"]:
+        lines += ["", "### Review limitations"]
+        lines.extend("- " + plain(limitation) for limitation in obj["limitations"])
+    if unanchored:
+        lines += ["", "### Findings not anchored to a changed diff line"]
+        for finding in unanchored:
+            lines += ["", f"**{finding['severity'].upper()}:** "
+                      f"{finding['path']}:{finding['line']}",
+                      "Evidence: " + plain(finding["evidence"]),
+                      "Impact: " + plain(finding["impact"]),
+                      "Suggested correction: " + plain(finding["correction"])]
+    if obj["findings"] and not unanchored:
+        lines += ["", "See the inline review threads for findings."]
+    elif not obj["findings"] and not obj["limitations"]:
+        lines += ["", "No findings reported."]
+    comments = [anchors[id(finding)] for finding in obj["findings"]
+                if id(finding) in anchors]
+    return "\n".join(lines), comments
+
+
+def manual_review_record(reviews, marker, sha, event):
+    expected_state = "CHANGES_REQUESTED" if event == "REQUEST_CHANGES" else "COMMENTED"
+    return next((row for row in reviews
+                 if (row.get("user") or {}).get("login") == "github-actions[bot]"
+                 and row.get("commit_id") == sha and row.get("state") == expected_state
+                 and marker in (row.get("body") or "")), None)
+
+
+def native_review_event(obj):
+    return "REQUEST_CHANGES" if obj["verdict"] == "changes_required" else "COMMENT"
+
+
+def publish_manual_review(p, issue, cid, sha, base, obj, file_rows, context_digest_value):
+    """Submit one idempotent native review for the exact advisory snapshot."""
+    live = pr()
+    if not snapshot_valid(live, sha, base):
+        return False
+    check_manual_pr(live)
+    assert_comment(live, manual=True)
+    current_context = review_context(live, issue, cid)
+    require(context_matches(current_context, context_digest_value),
+            "Issue or PR discussion changed before native review publication")
+    event = native_review_event(obj)
+    body, comments = native_review_content(sha, cid, obj, file_rows)
+    payload = {"commit_id": sha, "event": event, "body": body, "comments": comments}
+    marker = f"<!-- central-ai-manual-review comment={cid} head={sha} -->"
+    endpoint = f"{repo()}/pulls/{live['number']}/reviews"
+    prior = [row for page in pages(endpoint + "?per_page=100") for row in page]
+    latest = pr()
+    if not snapshot_valid(latest, sha, base):
+        return False
+    check_manual_pr(latest)
+    marked = [row for row in prior
+              if marker in (row.get("body") or "") and row.get("commit_id") == sha]
+    if marked:
+        require(manual_review_record(marked, marker, sha, event) is not None,
+                "Existing native review marker has a conflicting state")
+        return snapshot_valid(pr(), sha, base)
+    if not snapshot_valid(pr(), sha, base):
+        return False
+    try:
+        saved = json.loads(gh(
+            endpoint, "-X", "POST", "--input", "-",
+            input_data=json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+        if manual_review_record([saved], marker, sha, event):
+            return snapshot_valid(pr(), sha, base)
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+        # A lost response is ambiguous for POST. Read the durable native review
+        # identity before considering the transition failed; never replay it.
+        pass
+    refreshed = [row for page in pages(endpoint + "?per_page=100") for row in page]
+    if manual_review_record(refreshed, marker, sha, event):
+        return snapshot_valid(pr(), sha, base)
+    raise ReviewPolicyError("Native review submission could not be verified")
 
 
 def same_assessment(durable, obj):
@@ -2103,10 +2301,16 @@ def publish():
     mode = assessments.review_policy()
     require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
+    manual_review = is_manual_pr(pr())
     stale = ("### Independent AI review: stale\n" + heading +
-             "\n\nThe PR changed or closed during review. This review is superseded; "
-             "bounded automatic review will re-drive for the current head. "
-             "No owner command is required.")
+             ("\n\nThe PR changed or closed during review. No native review was submitted "
+              "against the current head; any submission for this command remains pinned "
+              "to the reviewed SHA above. To review the current tree, post a fresh "
+              "`/ai review <full SHA>` command."
+              if manual_review else
+              "\n\nThe PR changed or closed during review. This review is superseded; "
+              "bounded automatic review will re-drive for the current head. "
+              "No owner command is required."))
     p = pr()
     comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
     if (re.fullmatch(r"[1-9][0-9]*", cid) and re.fullmatch(r"[1-9][0-9]*", claim_id)
@@ -2142,18 +2346,24 @@ def publish():
     stage = "PR authorisation"
     failure = None
     try:
-        issue = check_pr(p)
+        manual_review = is_manual_pr(p)
+        issue = check_review_pr(p)
         stage = "review request authorisation"
-        assert_comment(p)
+        assert_comment(p, manual=manual_review)
         stage = "context verification"
         if not context_matches(review_context(p, issue, cid), os.environ["REVIEW_CONTEXT_DIGEST"]):
             finish(cid, claim_id, "### Independent AI review: stale\n" + heading +
-                   "\n\nIssue or PR discussion changed during review. This review is "
-                   "superseded; bounded automatic review will re-drive for the current "
-                   "head. No owner command is required.")
+                   ("\n\nIssue or PR discussion changed during review. No native review "
+                    "was submitted. Post a fresh `/ai review <full SHA>` command to review "
+                    "the current context." if manual_review else
+                    "\n\nIssue or PR discussion changed during review. This review is "
+                    "superseded; bounded automatic review will re-drive for the current "
+                    "head. No owner command is required."))
             return
         stage = "changed-file inventory"
-        expected = [f["filename"] for page in pages(f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
+        file_rows = [f for page in pages(
+            f"{repo()}/pulls/{p['number']}/files?per_page=100") for f in page]
+        expected = [f["filename"] for f in file_rows]
         require(len(expected) == p["changed_files"], "Incomplete current file inventory")
         stage = "acceptance history"
         comments = [c for page in pages(f"{repo()}/issues/{p['number']}/comments?per_page=100") for c in page]
@@ -2252,9 +2462,25 @@ def publish():
                 raise
             print("Acceptance history POST response was lost; read back the durable record")
         require(type(saved.get("id")) is int and saved["id"] > 0, "Acceptance history publication uncertain")
-    publish_out_of_scope(p, claim_id, sha, base, obj.get("out_of_scope", []),
-                         escalate_out_of_scope(p, claim_id, sha, base,
-                                               obj.get("out_of_scope", [])))
+    if manual_review:
+        publish_out_of_scope_findings(
+            p, claim_id, sha, base, obj.get("out_of_scope", []), manual_review=True)
+        try:
+            submitted = publish_manual_review(
+                p, issue, cid, sha, base, obj, file_rows,
+                os.environ["REVIEW_CONTEXT_DIGEST"])
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
+                   "\n\nNative GitHub review publication failed: " + diagnostic(exc)
+                   + ". The advisory assessment was not submitted as a native review; "
+                   "post a new exact-head /ai review command to retry.")
+            raise ReviewPolicyError("Native review publication failed") from exc
+        if not submitted:
+            finish(cid, claim_id, stale)
+            return
+    else:
+        publish_out_of_scope_findings(
+            p, claim_id, sha, base, obj.get("out_of_scope", []), manual_review=False)
     print("Acceptance assessments: " + json.dumps(counts, sort_keys=True))
     manual = bool(manual_acceptance_criteria(issue))
     clarification = any(c["status"] == CLARIFICATION_STATUS for c in obj["requirements"])
