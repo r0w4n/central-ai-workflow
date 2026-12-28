@@ -475,8 +475,26 @@ def check_manual_pr(p):
             == os.environ["GITHUB_REPOSITORY"], "Fork PR")
     require((p.get("user") or {}).get("login", "").lower() == OWNER,
             "Only owner-authored manual PRs may request advisory review")
+    references = set(re.findall(
+        r"(?:https://github\.com/" + re.escape(os.environ["GITHUB_REPOSITORY"])
+        + r"/issues/([1-9][0-9]*)|(?<![\w/])#([1-9][0-9]*))",
+        p.get("body") or "", flags=re.IGNORECASE))
+    issue_numbers = {int(url_number or short_number)
+                     for url_number, short_number in references}
+    require(len(issue_numbers) <= 1,
+            "Manual PR description links to multiple issues; review context is ambiguous")
+    issue_number = next(iter(issue_numbers), None)
+    if issue_number is not None:
+        issue = api(f"{repo()}/issues/{issue_number}")
+        if not issue.get("pull_request"):
+            author = issue.get("user") or {}
+            require(author.get("login", "").lower() == OWNER
+                    and author.get("type") == "User",
+                    "Linked requirements issue must be owner-authored")
+            return {**issue, "_manual_pr": True,
+                    "_manual_issue_number": issue_number}
     return {"body": p.get("body") or "", "html_url": p.get("html_url"),
-            "_manual_pr": True}
+            "_manual_pr": True, "_manual_issue_number": None}
 
 
 def check_review_pr(p):
@@ -582,6 +600,38 @@ def assert_comment(p, manual=False):
         return cid
     require(command in ("/ai review", "/ai review " + head(p)), "Use /ai review or /ai review followed by the current full head SHA")
     return cid
+
+
+def report_manual_review_refusal(p, cid, exc):
+    """Publish one bounded refusal for an authenticated owner review command."""
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    comment = event.get("comment") or {}
+    require(os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+            and event.get("action") == "created"
+            and event.get("sender", {}).get("login", "").lower() == OWNER
+            and event.get("sender", {}).get("type") == "User"
+            and event.get("issue", {}).get("number") == p.get("number")
+            and event.get("issue", {}).get("pull_request")
+            and type(comment.get("id")) is int
+            and str(comment["id"]) == cid,
+            "Refusal is not bound to an owner PR command")
+    live = api(f"{repo()}/issues/comments/{cid}")
+    require((live.get("user") or {}).get("login", "").lower() == OWNER
+            and (live.get("user") or {}).get("type") == "User"
+            and live.get("issue_url", "").endswith("/issues/" + str(p["number"]))
+            and live.get("created_at") == live.get("updated_at")
+            and live.get("body") == comment.get("body"),
+            "Owner review command changed before refusal publication")
+    marker = f"<!-- central-ai-review-refused comment={cid} -->"
+    comments = [row for page in pages(
+        f"{repo()}/issues/{p['number']}/comments?per_page=100") for row in page]
+    if any(bot_comment(row) and marker in (row.get("body") or "") for row in comments):
+        return
+    body = (marker + "\n### Central AI review request refused\n\n"
+            + plain(diagnostic(exc), 300)
+            + "\n\nNo review claim or verdict was created, and no delivery or merge action was taken.")
+    gh(f"{repo()}/issues/{p['number']}/comments", "-X", "POST", "-f", "body=" + body)
+
 
 def marker(cid):
     require(re.fullmatch(r"[1-9][0-9]*", cid), "Invalid comment id")
@@ -705,7 +755,7 @@ def advisory_status_comment(c):
     """Review-status bot messages are not requirements and may finish mid-review."""
     user = c.get("user") or {}
     return (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
-            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-start|recovery-escalated) [^>\n]+) -->\n",
+            and bool(re.match(r"<!-- central-ai-(?:advisory-review comment=[1-9][0-9]*|review-refused comment=[1-9][0-9]*|chain-(?:review|status|recovery|recovery-start|recovery-escalated) [^>\n]+) -->\n",
                               c.get("body") or "")))
 
 
@@ -749,26 +799,7 @@ def review_context(p, issue, cid):
     """
     manual = issue.get("_manual_pr") is True
     if manual:
-        references = set(re.findall(
-            r"(?:https://github\.com/" + re.escape(os.environ["GITHUB_REPOSITORY"])
-            + r"/issues/([1-9][0-9]*)|(?<![\w/])#([1-9][0-9]*))",
-            p.get("body") or "", flags=re.IGNORECASE))
-        issue_numbers = {int(url_number or short_number)
-                         for url_number, short_number in references}
-        require(len(issue_numbers) <= 1,
-                "Manual PR description links to multiple issues; review context is ambiguous")
-        issue_number = next(iter(issue_numbers), None)
-        if issue_number is not None:
-            linked_issue = api(f"{repo()}/issues/{issue_number}")
-            if linked_issue.get("pull_request"):
-                issue_number = None
-                issue = {**issue, "body": p.get("body") or "",
-                         "html_url": p.get("html_url")}
-            else:
-                issue = linked_issue
-        else:
-            issue = {**issue, "body": p.get("body") or "",
-                     "html_url": p.get("html_url")}
+        issue_number = issue.get("_manual_issue_number")
         claim = None
     else:
         issue_number = int(re.fullmatch(
@@ -790,7 +821,10 @@ def review_context(p, issue, cid):
         "issue_comments": ([] if manual and issue_number is None else
                            issue["_claim_comments"] if "_claim_comments" in issue
                            else discussion(f"{repo()}/issues/{issue_number}/comments")),
-        "pr_description": p.get("body"),
+        "pr_description": (p.get("body") if not manual or issue_number is not None
+                           else None),
+        "requirements_source": ("linked owner-authored issue" if issue_number is not None
+                                else "PR description") if manual else "issue",
         "pr_comments": discussion(f"{repo()}/issues/{n}/comments", cid),
         "pr_reviews": discussion(f"{repo()}/pulls/{n}/reviews"),
         "pr_review_comments": discussion(f"{repo()}/pulls/{n}/comments"),
@@ -888,6 +922,8 @@ def readable_context(context):
     Keep issue text and all comments intact; distinguish who can amend scope.
     Source lines are prefixed so untrusted content cannot impersonate headings.
     """
+    manual_description_requirements = (
+        context.get("requirements_source") == "PR description")
     lines = [
         "ADVISORY REVIEW: REQUIREMENTS AND DISCUSSION",
         "The canonical snapshot is context.json; this file is a readable view.",
@@ -895,8 +931,9 @@ def readable_context(context):
         "The effective owner requirements record is the authoritative contract.",
         "Superseded criteria in the frozen original are history; do not re-raise them.",
         "Owner PR feedback can clarify but not silently replace that scope.",
-        "Bot/other PR comments and PR descriptions are contextual claims.",
     ]
+    if not manual_description_requirements:
+        lines.append("Bot/other PR comments and PR descriptions are contextual claims.")
 
     def section(title, body, metadata=None):
         lines.extend(["", "=== " + title + " ==="])
@@ -930,12 +967,21 @@ def readable_context(context):
         for row in effective.get("decisions") or []:
             lines.append(f"- [OWNER DECISION {row.get('id')}] {row.get('outcome')}: "
                          f"{row.get('rationale') or ''}")
-    section("FROZEN ORIGINAL ISSUE - HISTORY" if effective is not None
-            else "ORIGINAL ISSUE - REQUIREMENTS", context["issue"], {
+    if context.get("requirements_source") == "linked owner-authored issue":
+        source_title = "LINKED OWNER ISSUE - REQUIREMENTS"
+    elif manual_description_requirements:
+        source_title = "MANUAL PR DESCRIPTION - REQUIREMENTS"
+    else:
+        source_title = ("FROZEN ORIGINAL ISSUE - HISTORY" if effective is not None
+                        else "ORIGINAL ISSUE - REQUIREMENTS")
+    source_metadata = {
         "issue_number": context.get("issue_number"),
         "source_url": context.get("issue_url"),
         "requirements_owner": owner,
-    })
+    }
+    if "issue_author" in context:
+        source_metadata["issue_author"] = context["issue_author"]
+    section(source_title, context["issue"], source_metadata)
     for key, label in (
         ("issue_comments", "ISSUE COMMENT"),
         ("pr_comments", "PR CONVERSATION COMMENT"),
@@ -966,7 +1012,8 @@ def readable_context(context):
                 "path": entry.get("path"),
                 "line": entry.get("line"),
             })
-    section("PR DESCRIPTION - CONTEXT ONLY", context.get("pr_description"))
+    if context.get("pr_description") is not None:
+        section("PR DESCRIPTION - CONTEXT ONLY", context.get("pr_description"))
     return "\n".join(lines) + "\n"
 
 
@@ -1433,8 +1480,19 @@ def final_chain():
 def authorise():
     p = pr()
     manual_review = is_manual_pr(p)
-    issue = check_review_pr(p)
-    cid = assert_comment(p, manual=manual_review)
+    cid = os.environ.get("COMMENT_ID", "")
+    try:
+        issue = check_review_pr(p)
+        cid = assert_comment(p, manual=manual_review)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if manual_review:
+            try:
+                report_manual_review_refusal(p, cid, exc)
+            except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as report_error:
+                raise ReviewPolicyError(
+                    f"{diagnostic(exc)}; refusal comment could not be published: "
+                    f"{diagnostic(report_error)}") from exc
+        raise
     sha, base = head(p), p["base"]["sha"]
     claim_id = claim(cid, sha)
     try:
@@ -1449,8 +1507,6 @@ def authorise():
         impact = assessments.impact_report(previous, digest, os.environ["CENTRAL_SHA"],
                                            sha, base, tree, files, base_files)
         reuse_mode = ""
-        if manual_review:
-            reuse = False
         if not manual_review and previous and previous["head"] != sha:
             if assessments.exact_tree_revalidation(previous, digest, os.environ["CENTRAL_SHA"],
                                                     tree, files):
@@ -1512,10 +1568,10 @@ def authorise():
 def manual_acceptance_criteria(issue):
     """Only owner-authored, explicit checklist declarations authorize manual acceptance.
 
-    check_pr authenticates the linked issue before publication. Match exact
-    criterion text, never a reviewer-created paraphrase or PR description. A
-    reconciled claim also excludes a criterion an owner decision superseded or
-    withdrew, so stale manual scope cannot outlive the effective contract.
+    check_review_pr authenticates the linked issue before publication. Match
+    exact criterion text, never a reviewer-created paraphrase. A reconciled
+    claim also excludes a criterion an owner decision superseded or withdrew,
+    so stale manual scope cannot outlive the effective contract.
     """
     rows = {m.group(1).strip() for line in (issue.get("body") or "").splitlines()
             if (m := re.fullmatch(r"\s*- \[ \] \[manual\] (\S.*)", line))}
@@ -2139,21 +2195,33 @@ def changed_new_lines(patch):
     if not isinstance(patch, str):
         return set()
     lines, new_line = set(), None
+    old_remaining = new_remaining = 0
     for row in patch.splitlines():
-        match = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", row)
+        match = re.match(r"@@ -[0-9]+(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@", row)
         if match:
-            new_line = int(match[1])
-        elif new_line is not None and row.startswith("+") and not row.startswith("+++"):
+            new_line = int(match[2])
+            old_remaining = int(match[1] or "1")
+            new_remaining = int(match[3] or "1")
+            if old_remaining == new_remaining == 0:
+                new_line = None
+        elif row.startswith("diff --git "):
+            new_line = None
+        elif new_line is not None and row.startswith("+") and new_remaining:
             lines.add(new_line)
             new_line += 1
-        elif new_line is not None and row.startswith(" ") and not row.startswith("\\"):
+            new_remaining -= 1
+        elif new_line is not None and row.startswith(" ") and old_remaining and new_remaining:
             lines.add(new_line)
             new_line += 1
-        elif new_line is not None and row.startswith("-") and not row.startswith("---"):
-            continue
+            old_remaining -= 1
+            new_remaining -= 1
+        elif new_line is not None and row.startswith("-") and old_remaining:
+            old_remaining -= 1
         elif row.startswith("\\"):
             continue
         else:
+            new_line = None
+        if old_remaining == new_remaining == 0:
             new_line = None
     return lines
 
@@ -2260,7 +2328,7 @@ def publish_manual_review(p, issue, cid, sha, base, obj, file_rows, context_dige
     refreshed = [row for page in pages(endpoint + "?per_page=100") for row in page]
     if manual_review_record(refreshed, marker, sha, event):
         return snapshot_valid(pr(), sha, base)
-    raise ReviewPolicyError("Native review submission could not be verified")
+    raise ReviewPolicyError("Native review submission outcome could not be confirmed")
 
 
 def same_assessment(durable, obj):
@@ -2471,10 +2539,11 @@ def publish():
                 os.environ["REVIEW_CONTEXT_DIGEST"])
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
-                   "\n\nNative GitHub review publication failed: " + diagnostic(exc)
-                   + ". The advisory assessment was not submitted as a native review; "
-                   "post a new exact-head /ai review command to retry.")
-            raise ReviewPolicyError("Native review publication failed") from exc
+                   "\n\nNative GitHub review submission could not be confirmed ("
+                   + diagnostic(exc) + "). The outcome is ambiguous; check the PR review "
+                   "timeline before retrying. Do not retry until you confirm no matching "
+                   "review was posted.")
+            raise ReviewPolicyError("Native review publication outcome could not be confirmed") from exc
         if not submitted:
             finish(cid, claim_id, stale)
             return
