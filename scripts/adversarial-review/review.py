@@ -126,6 +126,10 @@ class ReviewPolicyError(ValueError):
     """A diagnostic from a trusted, static policy check, not model text."""
 
 
+class ReviewPreSubmissionError(ReviewPolicyError):
+    """Trusted validation failed before a native review POST was attempted."""
+
+
 def require(condition, message):
     if not condition:
         raise ReviewPolicyError(message)
@@ -602,11 +606,12 @@ def assert_comment(p, manual=False):
     return cid
 
 
-def report_manual_review_refusal(p, cid, exc):
+def report_review_refusal(p, cid, exc):
     """Publish one bounded refusal for an authenticated owner review command."""
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     comment = event.get("comment") or {}
     require(os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+            and os.environ.get("TRIGGER_ACTOR", "").lower() == OWNER
             and event.get("action") == "created"
             and event.get("sender", {}).get("login", "").lower() == OWNER
             and event.get("sender", {}).get("type") == "User"
@@ -1485,9 +1490,9 @@ def authorise():
         issue = check_review_pr(p)
         cid = assert_comment(p, manual=manual_review)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        if manual_review:
+        if auto_round() == 0:
             try:
-                report_manual_review_refusal(p, cid, exc)
+                report_review_refusal(p, cid, exc)
             except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as report_error:
                 raise ReviewPolicyError(
                     f"{diagnostic(exc)}; refusal comment could not be published: "
@@ -2287,34 +2292,38 @@ def native_review_event(obj):
     return "REQUEST_CHANGES" if obj["verdict"] == "changes_required" else "COMMENT"
 
 
-def publish_manual_review(p, issue, cid, sha, base, obj, file_rows, context_digest_value):
+def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value):
     """Submit one idempotent native review for the exact advisory snapshot."""
-    live = pr()
-    if not snapshot_valid(live, sha, base):
-        return False
-    check_manual_pr(live)
-    assert_comment(live, manual=True)
-    current_context = review_context(live, issue, cid)
-    require(context_matches(current_context, context_digest_value),
-            "Issue or PR discussion changed before native review publication")
-    event = native_review_event(obj)
-    body, comments = native_review_content(sha, cid, obj, file_rows)
-    payload = {"commit_id": sha, "event": event, "body": body, "comments": comments}
-    marker = f"<!-- central-ai-manual-review comment={cid} head={sha} -->"
-    endpoint = f"{repo()}/pulls/{live['number']}/reviews"
-    prior = [row for page in pages(endpoint + "?per_page=100") for row in page]
-    latest = pr()
-    if not snapshot_valid(latest, sha, base):
-        return False
-    check_manual_pr(latest)
-    marked = [row for row in prior
-              if marker in (row.get("body") or "") and row.get("commit_id") == sha]
-    if marked:
-        require(manual_review_record(marked, marker, sha, event) is not None,
-                "Existing native review marker has a conflicting state")
-        return snapshot_valid(pr(), sha, base)
-    if not snapshot_valid(pr(), sha, base):
-        return False
+    try:
+        live = pr()
+        if not snapshot_valid(live, sha, base):
+            return False
+        event = native_review_event(obj)
+        body, comments = native_review_content(sha, cid, obj, file_rows)
+        payload = {"commit_id": sha, "event": event, "body": body, "comments": comments}
+        marker = f"<!-- central-ai-manual-review comment={cid} head={sha} -->"
+        endpoint = f"{repo()}/pulls/{live['number']}/reviews"
+        check_manual_pr(live)
+        assert_comment(live, manual=True)
+        prior = [row for page in pages(endpoint + "?per_page=100") for row in page]
+        latest = pr()
+        if not snapshot_valid(latest, sha, base):
+            return False
+        resolved = check_manual_pr(latest)
+        assert_comment(latest, manual=True)
+        current_context = review_context(latest, resolved, cid)
+        require(context_matches(current_context, context_digest_value),
+                "Issue or PR discussion changed before native review publication")
+        marked = [row for row in prior
+                  if marker in (row.get("body") or "") and row.get("commit_id") == sha]
+        if marked:
+            require(manual_review_record(marked, marker, sha, event) is not None,
+                    "Existing native review marker has a conflicting state")
+            return snapshot_valid(pr(), sha, base)
+        if not snapshot_valid(pr(), sha, base):
+            return False
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise ReviewPreSubmissionError(diagnostic(exc)) from exc
     try:
         saved = json.loads(gh(
             endpoint, "-X", "POST", "--input", "-",
@@ -2535,8 +2544,14 @@ def publish():
             p, claim_id, sha, base, obj.get("out_of_scope", []), manual_review=True)
         try:
             submitted = publish_manual_review(
-                p, issue, cid, sha, base, obj, file_rows,
-                os.environ["REVIEW_CONTEXT_DIGEST"])
+                cid, sha, base, obj, file_rows, os.environ["REVIEW_CONTEXT_DIGEST"])
+        except ReviewPreSubmissionError as exc:
+            finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
+                   "\n\nNative review was not submitted; no review POST was attempted because "
+                   "pre-submission validation failed: " + diagnostic(exc)
+                   + ". Correct the command or changed review context, then post a fresh "
+                   "exact-head `/ai review <full SHA>` command.")
+            raise ReviewPolicyError("Native review was not submitted after pre-submission validation failed") from exc
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
                    "\n\nNative GitHub review submission could not be confirmed ("

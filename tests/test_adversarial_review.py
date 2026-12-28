@@ -1061,6 +1061,69 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("Advisory only", finish.call_args.args[2])
         self.assertFalse(output_path.exists())
 
+    def test_publish_reports_changed_pre_submission_context_as_not_posted(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}},
+                  "body": "Original requirements", "changed_files": 1}
+        changed = {**manual, "body": "Edited requirements"}
+        command = {**self.comment, "id": 123, "body": "/ai review " + self.sha}
+        file_row = {"filename": "a.py", "sha": "e" * 40,
+                    "patch": "@@ -0,0 +1 @@\n+content\n"}
+        claim = self.claim(
+            review.marker("123") + "\n### Independent AI review: in progress\n"
+            + f"Requested commit: `{self.sha}`.")
+        def api(endpoint):
+            if endpoint.endswith("/issues/comments/123"):
+                return command
+            raise AssertionError(f"Unexpected API read: {endpoint}")
+
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/files?per_page=100"):
+                return [[file_row]]
+            if endpoint.endswith("/issues/42/comments?per_page=100"):
+                return [[claim]]
+            return [[]]
+
+        pull_reads = []
+        def pr():
+            pull_reads.append(True)
+            return changed if len(pull_reads) >= 5 else manual
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "result.json"
+            result_path.write_text(json.dumps(self.valid))
+            env = {
+                **self.env, "AUTO_ROUND": "0", "REVIEW_SHA": self.sha,
+                "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
+                "REVIEW_JOB_RESULT": "success", "REVIEW_RESULT": str(result_path),
+                "CENTRAL_SHA": "c" * 40, "PREVIOUS_ASSESSMENT_ID": "0",
+            }
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages):
+                initial_issue = review.check_manual_pr(manual)
+                env["REVIEW_CONTEXT_DIGEST"] = review.context_digest(
+                    review.review_context(manual, initial_issue, "123"))
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "pr", side_effect=pr), \
+                    patch.object(review, "review_superseded", return_value=False), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages), \
+                    patch.object(review, "gh", return_value=json.dumps({"id": 789})) as write, \
+                    patch.object(review, "commit_tree", return_value="f" * 40), \
+                    patch.object(review, "finish") as finish:
+                with self.assertRaisesRegex(ValueError, "pre-submission validation failed"):
+                    review.publish()
+
+        self.assertEqual(write.call_count, 1)
+        self.assertNotIn("/pulls/42/reviews", write.call_args.args[0])
+        body = finish.call_args.args[2]
+        self.assertIn("no review POST was attempted", body)
+        self.assertIn("post a fresh exact-head", body)
+        self.assertNotIn("outcome is ambiguous", body)
+        self.assertNotIn("Do not retry until", body)
+
     def publish_with_claim(self, claim, extra=(), env_extra=None):
         base = "b" * 40
         env = {**self.env, "REVIEW_SHA": self.sha, "REVIEW_BASE": base,
@@ -1464,6 +1527,33 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("central-ai-advisory-review comment=123", posted)
         self.assertNotIn("claim_id=", posted)
 
+    def test_authorise_refuses_public_and_dependabot_prs_visibly(self):
+        event = {"action": "created", "sender": {"login": "r0w4n", "type": "User"},
+                 "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
+                 "comment": {"id": 123, "body": "/ai review " + self.sha}}
+        command = {**self.comment, "id": 123, "body": event["comment"]["body"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            event_path = Path(tmp) / "event.json"
+            event_path.write_text(json.dumps(event))
+            env = {**self.env, "AUTO_ROUND": "0", "GITHUB_EVENT_NAME": "issue_comment",
+                   "GITHUB_EVENT_PATH": str(event_path)}
+            for author, author_type in (("public-author", "User"), ("dependabot[bot]", "Bot")):
+                pull = {**self.p, "user": {"login": author, "type": author_type}}
+                with self.subTest(author=author), \
+                        patch.dict(os.environ, env), \
+                        patch.object(review, "pr", return_value=pull), \
+                        patch.object(review, "api", return_value=command), \
+                        patch.object(review, "pages", return_value=[[]]), \
+                        patch.object(review, "gh") as write:
+                    with self.assertRaisesRegex(ValueError, "Unexpected PR author"):
+                        review.authorise()
+                write.assert_called_once()
+                posted = next(value for value in write.call_args.args
+                              if value.startswith("body="))
+                self.assertIn("central-ai-review-refused comment=123", posted)
+                self.assertIn("Unexpected PR author", posted)
+                self.assertNotIn("central-ai-advisory-review comment=123", posted)
+
     def test_native_review_anchors_only_hunk_lines_and_demotes_others(self):
         finding = {"severity": "high", "path": "a.py", "line": 2,
                    "evidence": "changed line is unsafe", "impact": "operation fails",
@@ -1523,7 +1613,7 @@ class ReviewTests(unittest.TestCase):
                 patch.object(review, "gh", return_value=json.dumps(saved_review)) as write:
             digest = review.context_digest(review.review_context(manual, issue, "123"))
             self.assertTrue(review.publish_manual_review(
-                manual, issue, "123", self.sha, "b" * 40, blocking,
+                "123", self.sha, "b" * 40, blocking,
                 [{"filename": "a.py", "patch":
                     "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}], digest))
         payload = json.loads(write.call_args.kwargs["input_data"])
@@ -1542,7 +1632,7 @@ class ReviewTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(review, "pr", return_value=moved), \
                 patch.object(review, "gh") as write:
             self.assertFalse(review.publish_manual_review(
-                manual, issue, "123", self.sha, "b" * 40, self.valid, [], digest))
+                "123", self.sha, "b" * 40, self.valid, [], digest))
         write.assert_not_called()
 
     def test_native_review_requests_changes_only_for_blocking_verdict(self):
@@ -1580,9 +1670,50 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(
                     review.ReviewPolicyError, "submission outcome could not be confirmed") as caught:
                 review.publish_manual_review(
-                    manual, issue, "123", self.sha, "b" * 40, self.valid, [], digest)
+                    "123", self.sha, "b" * 40, self.valid, [], digest)
         self.assertNotIn("not submitted", str(caught.exception).lower())
         self.assertIn("outcome could not be confirmed", str(caught.exception))
+
+    def test_native_review_rechecks_changed_requirements_before_post(self):
+        comment = {**self.comment, "body": "/ai review " + self.sha}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        cases = (
+            ("PR description", "Original requirements", "Changed requirements", None),
+            ("linked issue", "Original linked requirements", "Changed linked requirements", 17),
+        )
+        for label, old_body, new_body, issue_number in cases:
+            with self.subTest(source=label):
+                old_pr = {**self.p, "user": {"login": "r0w4n"},
+                          "head": {**self.p["head"], "ref": "local/topic"},
+                          "body": ("Implements #17" if issue_number else old_body)}
+                live_pr = {**old_pr, "body": old_pr["body"] if issue_number else new_body}
+                old_issue = {
+                    "body": old_body, "html_url": "https://github.com/r0w4n/example/issues/17",
+                    "user": {"login": "r0w4n", "type": "User"},
+                }
+                new_issue = {**old_issue, "body": new_body}
+                def initial_api(endpoint):
+                    return old_issue if endpoint.endswith("/issues/17") else comment
+                with patch.dict(os.environ, env), \
+                        patch.object(review, "api", side_effect=initial_api), \
+                        patch.object(review, "pages", return_value=[[]]):
+                    issue = review.check_manual_pr(old_pr)
+                    digest = review.context_digest(
+                        review.review_context(old_pr, issue, "123"))
+
+                def changed_api(endpoint):
+                    return new_issue if endpoint.endswith("/issues/17") else comment
+                with patch.dict(os.environ, env), \
+                        patch.object(review, "pr", return_value=live_pr), \
+                        patch.object(review, "api", side_effect=changed_api), \
+                        patch.object(review, "pages", return_value=[[]]), \
+                        patch.object(review, "gh") as write:
+                    with self.assertRaisesRegex(
+                            review.ReviewPreSubmissionError,
+                            "Issue or PR discussion changed before native review publication"):
+                        review.publish_manual_review(
+                            "123", self.sha, "b" * 40, self.valid, [], digest)
+                write.assert_not_called()
 
     def test_native_review_recovers_lost_post_without_replaying(self):
         manual = {**self.p, "user": {"login": "r0w4n"},
@@ -1609,7 +1740,7 @@ class ReviewTests(unittest.TestCase):
             issue = review.check_manual_pr(manual)
             digest = review.context_digest(review.review_context(manual, issue, "123"))
             self.assertTrue(review.publish_manual_review(
-                manual, issue, "123", self.sha, "b" * 40, self.valid, [], digest))
+                "123", self.sha, "b" * 40, self.valid, [], digest))
         write.assert_called_once()
 
     def test_manual_out_of_scope_reports_never_create_follow_up_issues(self):
