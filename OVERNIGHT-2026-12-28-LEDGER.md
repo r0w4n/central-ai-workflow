@@ -155,3 +155,20 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
   #690, so this branch does not include those earlier slice commits.
 - Not verified: live hosted review comment rendering on GitHub (local tests
   only); not merged.
+
+## Slice 10 — Advisory review of stacked PRs — DONE (PR opened)
+
+- `review.py` adds `manual_base_allowed()` used only by `check_manual_pr`
+  (advisory/manual review): it accepts `APPROVED_BASE` or a base branch that
+  is the head of another open PR in the same repository and base repo. The
+  lookup is a head-filtered open-PR query and fails closed on invalid names
+  or API errors.
+- Owned delivery `check_pr` and auto-merge paths are unchanged and still
+  require the exact `APPROVED_BASE`.
+- Tests run: `tests/test_stacked_base.py` (5 OK — stacked-base accept,
+  direct approved base, arbitrary base refusal, closed/foreign/self/other-ref
+  refusal, owned `check_pr` refusal), `tests/test_review_run_link.py`,
+  `tests/test_adversarial_review.py` (all OK); `py_compile` and
+  `git diff --check` green.
+- Not verified: live stacked-PR review against Rudiment PR #786 (local API
+  fixtures only); not merged.

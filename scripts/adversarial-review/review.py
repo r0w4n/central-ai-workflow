@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -470,11 +471,42 @@ def is_manual_pr(p):
             and (p.get("user") or {}).get("login", "").lower() == OWNER)
 
 
+def manual_base_allowed(p):
+    """Advisory review base: approved base or head of another open PR."""
+    base_ref = (p.get("base") or {}).get("ref")
+    if base_ref == os.environ["APPROVED_BASE"]:
+        return True
+    if (not isinstance(base_ref, str)
+            or not re.fullmatch(r"[A-Za-z0-9._/-]+", base_ref)
+            or ".." in base_ref or base_ref.startswith("/")
+            or base_ref.endswith("/")):
+        return False
+    repository = os.environ["GITHUB_REPOSITORY"]
+    owner = repository.split("/", 1)[0]
+    endpoint = (f"{repo()}/pulls?state=open&per_page=100&head="
+                + urllib.parse.quote(owner + ":" + base_ref, safe=""))
+    try:
+        open_pulls = pages(endpoint)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+    for page in open_pulls:
+        for row in page if isinstance(page, list) else []:
+            if not isinstance(row, dict):
+                continue
+            head_row, base_row = row.get("head") or {}, row.get("base") or {}
+            if (row.get("state") == "open"
+                    and row.get("number") != p.get("number")
+                    and head_row.get("ref") == base_ref
+                    and (head_row.get("repo") or {}).get("full_name") == repository
+                    and (base_row.get("repo") or {}).get("full_name") == repository):
+                return True
+    return False
+
+
 def check_manual_pr(p):
     """Authorise advisory review without enrolling the PR in owned delivery."""
     require(p.get("state") == "open" and not p.get("merged"), "PR not open")
-    require((p.get("base") or {}).get("ref") == os.environ["APPROVED_BASE"],
-            "Unapproved base")
+    require(manual_base_allowed(p), "Unapproved base")
     require(((p.get("head") or {}).get("repo") or {}).get("full_name")
             == os.environ["GITHUB_REPOSITORY"], "Fork PR")
     require((p.get("user") or {}).get("login", "").lower() == OWNER,
