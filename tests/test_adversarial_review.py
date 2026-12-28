@@ -1651,7 +1651,9 @@ class ReviewTests(unittest.TestCase):
                 "123", self.sha, "b" * 40, self.valid, [], digest))
         write.assert_not_called()
 
-    def publish_manual_review_with_thread(self, finding, thread, fail_resolution=False):
+    def publish_manual_review_with_thread(self, finding, thread, fail_resolution=False,
+                                          fail_inventory=False, fail_dismissal=False,
+                                          prior_reviews=None):
         manual = {**self.p, "user": {"login": "r0w4n"},
                   "head": {**self.p["head"], "ref": "local/topic"},
                   "body": "Requirements for the change.",
@@ -1661,6 +1663,7 @@ class ReviewTests(unittest.TestCase):
         obj = {**self.valid, "findings": findings,
                "verdict": "changes_required" if findings else "pass"}
         thread_rows = [thread] if thread is not None else []
+        prior_reviews = prior_reviews or []
         events = []
         report = {"failure_count": 0, "details": [], "notices": []}
         saved_review = {
@@ -1672,6 +1675,8 @@ class ReviewTests(unittest.TestCase):
 
         def graphql(query, fields):
             if "resolveReviewThread" not in query:
+                if fail_inventory:
+                    raise review.ReviewPolicyError("GitHub GraphQL request failed")
                 return {"repository": {"pullRequest": {"reviewThreads": {
                     "nodes": thread_rows,
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -1687,12 +1692,23 @@ class ReviewTests(unittest.TestCase):
             if endpoint.endswith("/pulls/42/reviews"):
                 events.append("post")
                 return json.dumps(saved_review)
+            if endpoint.endswith("/dismissals"):
+                events.append("dismiss")
+                if fail_dismissal:
+                    raise subprocess.CalledProcessError(1, ["gh"])
+                review_id = int(endpoint.split("/reviews/")[1].split("/")[0])
+                return json.dumps({"id": review_id, "state": "DISMISSED"})
             self.fail(f"Unexpected GitHub write: {endpoint}")
+
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/reviews?per_page=100"):
+                return [prior_reviews]
+            return [[]]
 
         with patch.dict(os.environ, env), \
                 patch.object(review, "pr", return_value=manual), \
                 patch.object(review, "api", return_value=self.comment), \
-                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "pages", side_effect=pages), \
                 patch.object(review, "review_graphql", side_effect=graphql), \
                 patch.object(review, "gh", side_effect=gh) as write:
             issue = review.check_manual_pr(manual)
@@ -1702,7 +1718,9 @@ class ReviewTests(unittest.TestCase):
                 [{"filename": "a.py", "patch":
                     "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}],
                 digest, report)
-        payload = json.loads(write.call_args.kwargs["input_data"])
+        post = next(call for call in write.call_args_list
+                    if call.args[0].endswith("/pulls/42/reviews"))
+        payload = json.loads(post.kwargs["input_data"])
         return submitted, report, events, payload
 
     @staticmethod
@@ -1786,9 +1804,80 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(submitted)
         self.assertEqual(events, ["resolve", "post"])
         self.assertEqual(report["failure_count"], 1)
-        self.assertIn("failed", review.manual_thread_resolution_report(report))
+        self.assertIn("failed", review.manual_review_reconciliation_report(report))
         self.assertIn("did not block native review publication",
-                      review.manual_thread_resolution_report(report))
+                      review.manual_review_reconciliation_report(report))
+
+    def test_passing_manual_review_dismisses_only_its_prior_blocking_review(self):
+        manual_marker = f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->"
+        prior_reviews = [
+            {"id": 55, "state": "CHANGES_REQUESTED",
+             "user": {"login": "github-actions[bot]"}, "body": manual_marker},
+            {"id": 56, "state": "CHANGES_REQUESTED",
+             "user": {"login": "r0w4n"}, "body": "Human review"},
+            {"id": 57, "state": "CHANGES_REQUESTED",
+             "user": {"login": "github-actions[bot]"}, "body": "Other bot review"},
+        ]
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, None, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "dismiss"])
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(report["failure_count"], 0)
+
+    def test_nonpassing_manual_review_does_not_dismiss_prior_change_request(self):
+        prior_reviews = [{
+            "id": 55, "state": "CHANGES_REQUESTED",
+            "user": {"login": "github-actions[bot]"},
+            "body": f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->",
+        }]
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, None, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["event"], "REQUEST_CHANGES")
+
+    def test_review_dismissal_failure_is_reported_but_does_not_block_comment_review(self):
+        prior_reviews = [{
+            "id": 55, "state": "CHANGES_REQUESTED",
+            "user": {"login": "github-actions[bot]"},
+            "body": f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->",
+        }]
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, None, fail_dismissal=True, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "dismiss"])
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(report["failure_count"], 1)
+        rendered = review.manual_review_reconciliation_report(report)
+        self.assertIn("dismiss prior blocking manual review", rendered)
+        self.assertIn("did not block native review publication", rendered)
+
+    def test_manual_review_inventory_failure_is_reported_but_nonblocking(self):
+        submitted, report, events, _ = self.publish_manual_review_with_thread(
+            None, None, fail_inventory=True)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(report["failure_count"], 1)
+        self.assertIn("fetch review threads",
+                      review.manual_review_reconciliation_report(report))
+
+    def test_manual_review_reports_outdated_finding_without_a_new_diff_anchor(self):
+        finding = {"severity": "high", "path": "missing.py", "line": 90,
+                   "evidence": "finding persists", "impact": "operation fails",
+                   "correction": "fix it"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["comments"], [])
+        self.assertEqual(len(report["notices"]), 1)
+        self.assertIn("outdated thread stays open",
+                      review.manual_review_reconciliation_report(report))
 
     def test_manual_review_thread_inventory_paginates(self):
         first = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"}}

@@ -2329,6 +2329,8 @@ mutation($threadId:ID!) {
 
 MANUAL_FINDING_MARKER = re.compile(
     r"^<!-- central-ai-finding id=(F-[0-9a-f]{12}) head=[0-9a-f]{40} -->")
+MANUAL_REVIEW_MARKER = re.compile(
+    r"<!-- central-ai-manual-review comment=[1-9][0-9]* head=[0-9a-f]{40} -->")
 MAX_REVIEW_THREAD_PAGES = 50
 
 
@@ -2429,16 +2431,16 @@ def manual_review_thread_plan(threads, obj, anchors):
     }
 
 
-def note_thread_resolution_failure(report, action, thread_id, exc):
+def note_manual_review_reconciliation_failure(report, action, item_id, exc):
     report["failure_count"] += 1
     if len(report["details"]) < 5:
-        detail = plain(f"{action} {thread_id}: {diagnostic(exc)}", 300)
+        detail = plain(f"{action} {item_id}: {diagnostic(exc)}", 300)
         report["details"].append(detail)
-        print("::warning::Manual review thread reconciliation failed: " + detail,
+        print("::warning::Manual review reconciliation failed: " + detail,
               file=sys.stderr)
     elif len(report["details"]) == 5:
-        report["details"].append("Further thread failures omitted from this report.")
-        print("::warning::Additional manual review thread reconciliation failures omitted.",
+        report["details"].append("Further reconciliation failures omitted from this report.")
+        print("::warning::Additional manual review reconciliation failures omitted.",
               file=sys.stderr)
 
 
@@ -2457,16 +2459,48 @@ def resolve_manual_threads(thread_ids, action, report):
         try:
             resolve_manual_review_thread(thread_id)
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            note_thread_resolution_failure(report, action, thread_id, exc)
+            note_manual_review_reconciliation_failure(report, action, thread_id, exc)
 
 
-def manual_thread_resolution_report(report):
+def dismiss_manual_review(review_id, number):
+    """Dismiss one superseded bot review without emitting an approval."""
+    path = f"{repo()}/pulls/{number}/reviews/{review_id}/dismissals"
+    response = json.loads(gh(
+        path, "-X", "PUT",
+        "-f", "message=Superseded by a passing exact-head manual AI review."))
+    require(isinstance(response, dict) and response.get("id") == review_id
+            and response.get("state") == "DISMISSED",
+            "GitHub did not confirm manual review dismissal")
+
+
+def dismiss_superseded_manual_reviews(reviews, number, obj, report):
+    if obj["verdict"] != "pass":
+        return
+    for row in reviews:
+        if ((row.get("user") or {}).get("login") != "github-actions[bot]"
+                or row.get("state") != "CHANGES_REQUESTED"
+                or not MANUAL_REVIEW_MARKER.search(row.get("body") or "")):
+            continue
+        review_id = row.get("id")
+        if type(review_id) is not int or review_id <= 0:
+            note_manual_review_reconciliation_failure(
+                report, "dismiss prior blocking manual review",
+                "unknown ID", ReviewPolicyError("Invalid review ID"))
+            continue
+        try:
+            dismiss_manual_review(review_id, number)
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            note_manual_review_reconciliation_failure(
+                report, "dismiss prior blocking manual review", review_id, exc)
+
+
+def manual_review_reconciliation_report(report):
     if not report["failure_count"] and not report["notices"]:
         return ""
-    lines = ["", "### Non-blocking review-thread reconciliation"]
+    lines = ["", "### Non-blocking manual review reconciliation"]
     if report["failure_count"]:
         lines.append(f"{report['failure_count']} operation(s) failed. "
-                     "Thread reconciliation did not block native review publication.")
+                     "Reconciliation failures did not block native review publication.")
         lines.extend("- " + item for item in report["details"])
     if report["notices"]:
         lines.append("Some outdated threads could not be superseded automatically:")
@@ -2512,7 +2546,7 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
         try:
             threads = manual_review_threads(latest["number"])
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            note_thread_resolution_failure(
+            note_manual_review_reconciliation_failure(
                 resolution_report, "fetch review threads for", latest["number"], exc)
             threads = []
         anchors = native_review_anchors(sha, obj, file_rows)
@@ -2537,6 +2571,10 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
             resolve_manual_threads(
                 plan["resolve_after"], "resolve superseded finding thread",
                 resolution_report)
+            if not snapshot_valid(pr(), sha, base):
+                return False
+            dismiss_superseded_manual_reviews(
+                prior, latest["number"], obj, resolution_report)
             return snapshot_valid(pr(), sha, base)
         if not snapshot_valid(pr(), sha, base):
             return False
@@ -2554,6 +2592,10 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
             resolve_manual_threads(
                 plan["resolve_after"], "resolve superseded finding thread",
                 resolution_report)
+            if not snapshot_valid(pr(), sha, base):
+                return False
+            dismiss_superseded_manual_reviews(
+                prior, latest["number"], obj, resolution_report)
             return snapshot_valid(pr(), sha, base)
     except (ValueError, TypeError, OSError, subprocess.SubprocessError):
         # A lost response is ambiguous for POST. Read the durable native review
@@ -2566,6 +2608,10 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
         resolve_manual_threads(
             plan["resolve_after"], "resolve superseded finding thread",
             resolution_report)
+        if not snapshot_valid(pr(), sha, base):
+            return False
+        dismiss_superseded_manual_reviews(
+            prior, latest["number"], obj, resolution_report)
         return snapshot_valid(pr(), sha, base)
     raise ReviewPolicyError("Native review submission outcome could not be confirmed")
 
@@ -2783,7 +2829,7 @@ def publish():
                    "pre-submission validation failed: " + diagnostic(exc)
                    + ". Correct the command or changed review context, then post a fresh "
                    "exact-head `/ai review <full SHA>` command."
-                   + manual_thread_resolution_report(thread_report))
+                   + manual_review_reconciliation_report(thread_report))
             raise ReviewPolicyError("Native review was not submitted after pre-submission validation failed") from exc
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
@@ -2791,10 +2837,10 @@ def publish():
                    + diagnostic(exc) + "). The outcome is ambiguous; check the PR review "
                    "timeline before retrying. Do not retry until you confirm no matching "
                    "review was posted."
-                   + manual_thread_resolution_report(thread_report))
+                   + manual_review_reconciliation_report(thread_report))
             raise ReviewPolicyError("Native review publication outcome could not be confirmed") from exc
         if not submitted:
-            finish(cid, claim_id, stale + manual_thread_resolution_report(thread_report))
+            finish(cid, claim_id, stale + manual_review_reconciliation_report(thread_report))
             return
     else:
         publish_out_of_scope_findings(
@@ -2820,7 +2866,7 @@ def publish():
               "or revision is requested while authorised verification can run."
               if decision == "verify" else "")
            + manual_record + clarification_record + ready_record
-           + manual_thread_resolution_report(thread_report))
+           + manual_review_reconciliation_report(thread_report))
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":
