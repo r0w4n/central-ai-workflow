@@ -1004,6 +1004,7 @@ jobs:
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
       escalation_status: ${{ steps.agent.outputs.escalation_status }}
+      spend_guard: ${{ steps.agent.outputs.spend_guard_note }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1616,6 +1617,16 @@ jobs:
                 --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
                 --output "${RUNNER_TEMP}/revision-attempt-${attempt}-evidence.json" || true)"
               history_text+="- Attempt ${attempt}: ${evidence:-model=${current_model}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
+              spend_rc=0
+              spend_out="$(python3 "${TRUSTED_SCRIPTS}/spend-guard.py" \
+                --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+                --attempt "$attempt")" || spend_rc=$?
+              if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+                spend_note="$(sed -n 's/^note=//p' <<<"${spend_out}" | head -n 1)"
+                echo "::warning::${spend_note:-Spend guard stopped revision redrive.}"
+                echo "spend_guard_note=${spend_note}" >>"${GITHUB_OUTPUT}"
+                break
+              fi
               if [ "${attempt}" -eq 3 ]; then
                 echo "::warning::Workhorse revision attempts 1-3 failed (exit ${rc}); checking escalation policy."
                 break
@@ -2676,6 +2687,7 @@ jobs:
           FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
           CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
           ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
+          SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

@@ -82,6 +82,9 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|publi
       if [ "${ESCALATION_STATUS:-}" = unset ]; then
         printf 'Escalation note: CENTRAL_AI_ESCALATION_MODEL is unset on the Central repository variables, so no escalation model was attempted after the bounded workhorse attempts failed.\n\n'
       fi
+      if [ -n "${SPEND_GUARD:-}" ]; then
+        printf 'Spend guard: %s\n\n' "${SPEND_GUARD}"
+      fi
       echo "The revision run did not complete successfully. Review the workflow log and current PR head, then retry with the caller workflow's manual \`revision\` mode using PR \`${PR_NUMBER}\` and comment \`${COMMENT_ID}\`. Publication refuses an unexpected head, so a retry cannot silently overwrite another update."
       ;;
     rejected)
