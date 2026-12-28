@@ -643,6 +643,23 @@ def marker(cid):
     return f"<!-- central-ai-advisory-review comment={cid} -->"
 
 
+def run_url():
+    """Trusted workflow run URL for the owner to watch this review."""
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not (re.fullmatch(r"https://[A-Za-z0-9.-]+", server)
+            and re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+            and re.fullmatch(r"[1-9][0-9]*", run_id)):
+        return ""
+    return f"{server}/{repository}/actions/runs/{run_id}"
+
+
+def run_link():
+    url = run_url()
+    return f"\n\nWorkflow run: {url}" if url else ""
+
+
 def trusted_claim(c, cid):
     return (c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot"
             and c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"])
@@ -653,7 +670,8 @@ def claim(cid, sha):
     require(not any(trusted_claim(c, cid)
                     for page in pages(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments?per_page=100")
                     for c in page), "Review command already processed; post a new comment to retry")
-    body = f"{marker(cid)}\n### Independent AI review: in progress\nRequested commit: `{sha}`."
+    body = (f"{marker(cid)}\n### Independent AI review: in progress\n"
+            f"Requested commit: `{sha}`.{run_link()}")
     row = json.loads(gh(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments",
                         "-X", "POST", "-f", "body=" + body))
     claim_id = str(row["id"])
@@ -665,6 +683,8 @@ def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
     require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
+    if run_url() and not re.search(r"^Workflow run: ", body, re.M):
+        body += run_link()
     gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
 
 
@@ -2291,6 +2311,8 @@ def native_review_content(sha, cid, obj, file_rows, suppressed_finding_ids=None,
                        else "Existing inline review threads for these findings remain open.")]
     elif not obj["findings"] and not obj["limitations"]:
         lines += ["", "No findings reported."]
+    if run_url():
+        lines += ["", f"Workflow run: {run_url()}"]
     comments = [{key: value for key, value in anchors[id(finding)].items()
                  if key != "finding_id"}
                 for finding in obj["findings"]
