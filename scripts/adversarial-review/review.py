@@ -2231,21 +2231,34 @@ def changed_new_lines(patch):
     return lines
 
 
-def native_review_content(sha, cid, obj, file_rows):
-    """Build a review body and only diff-valid inline comments."""
+def native_review_anchors(sha, obj, file_rows):
+    """Build diff-valid inline comments with stable assessment identities."""
     files = {row.get("filename"): row for row in file_rows
              if isinstance(row, dict) and isinstance(row.get("filename"), str)}
     anchors = {}
     for finding in obj["findings"]:
         file_row = files.get(finding["path"])
         if finding["line"] in changed_new_lines((file_row or {}).get("patch")):
+            finding_id = assessments.finding_identity(finding)
             anchors[id(finding)] = {
-                "path": finding["path"], "line": finding["line"], "side": "RIGHT",
-                "body": (f"**{finding['severity'].upper()}** — "
+                "finding_id": finding_id,
+                "path": finding["path"],
+                "line": finding["line"],
+                "side": "RIGHT",
+                "body": (f"<!-- central-ai-finding id={finding_id} head={sha} -->\n"
+                         f"**{finding['severity'].upper()}** — "
                          + plain(finding["evidence"]) + "\n\n"
                          + "**Impact:** " + plain(finding["impact"]) + "\n\n"
                          + "**Suggested correction:** " + plain(finding["correction"]))
             }
+    return anchors
+
+
+def native_review_content(sha, cid, obj, file_rows, suppressed_finding_ids=None,
+                          anchors=None):
+    """Build a review body and only diff-valid inline comments."""
+    anchors = anchors if anchors is not None else native_review_anchors(sha, obj, file_rows)
+    suppressed = suppressed_finding_ids or set()
     unanchored = [finding for finding in obj["findings"] if id(finding) not in anchors]
     lines = [
         f"<!-- central-ai-manual-review comment={cid} head={sha} -->",
@@ -2272,12 +2285,193 @@ def native_review_content(sha, cid, obj, file_rows):
                       "Impact: " + plain(finding["impact"]),
                       "Suggested correction: " + plain(finding["correction"])]
     if obj["findings"] and not unanchored:
-        lines += ["", "See the inline review threads for findings."]
+        lines += ["", ("See the inline review threads for findings."
+                       if any(anchors[id(f)]["finding_id"] not in suppressed
+                              for f in obj["findings"])
+                       else "Existing inline review threads for these findings remain open.")]
     elif not obj["findings"] and not obj["limitations"]:
         lines += ["", "No findings reported."]
-    comments = [anchors[id(finding)] for finding in obj["findings"]
-                if id(finding) in anchors]
+    comments = [{key: value for key, value in anchors[id(finding)].items()
+                 if key != "finding_id"}
+                for finding in obj["findings"]
+                if (id(finding) in anchors
+                    and anchors[id(finding)]["finding_id"] not in suppressed)]
     return "\n".join(lines), comments
+
+
+MANUAL_REVIEW_THREADS_QUERY = """
+query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      reviewThreads(first:100, after:$cursor) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          comments(first:1) {
+            nodes { author { login } body }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+RESOLVE_REVIEW_THREAD_MUTATION = """
+mutation($threadId:ID!) {
+  resolveReviewThread(input:{threadId:$threadId}) {
+    thread { id isResolved }
+  }
+}
+"""
+
+MANUAL_FINDING_MARKER = re.compile(
+    r"^<!-- central-ai-finding id=(F-[0-9a-f]{12}) head=[0-9a-f]{40} -->")
+MAX_REVIEW_THREAD_PAGES = 50
+
+
+def review_graphql(query, fields):
+    args = ["-X", "POST", "-f", "query=" + query]
+    for key, value in fields.items():
+        args += ["-F", f"{key}={value}"]
+    try:
+        response = json.loads(gh("graphql", *args))
+    except (ValueError, TypeError) as exc:
+        raise ReviewPolicyError("Invalid GitHub GraphQL response") from exc
+    require(isinstance(response, dict) and not response.get("errors"),
+            "GitHub GraphQL request failed")
+    data = response.get("data")
+    require(isinstance(data, dict), "GitHub GraphQL response has no data")
+    return data
+
+
+def manual_review_threads(number):
+    """Read every review thread on one manual PR using bounded pagination."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)),
+            "Invalid review repository")
+    owner, name = repository.split("/", 1)
+    threads, cursor, seen_cursors = [], None, set()
+    for _ in range(MAX_REVIEW_THREAD_PAGES):
+        fields = {"owner": owner, "name": name, "number": number}
+        if cursor is not None:
+            fields["cursor"] = cursor
+        data = review_graphql(MANUAL_REVIEW_THREADS_QUERY, fields)
+        pull = (data.get("repository") or {}).get("pullRequest")
+        connection = (pull or {}).get("reviewThreads")
+        require(isinstance(connection, dict), "Invalid review thread inventory")
+        nodes, page_info = connection.get("nodes"), connection.get("pageInfo")
+        require(isinstance(nodes, list) and isinstance(page_info, dict)
+                and type(page_info.get("hasNextPage")) is bool,
+                "Invalid review thread page")
+        for thread in nodes:
+            require(isinstance(thread, dict) and isinstance(thread.get("id"), str)
+                    and type(thread.get("isResolved")) is bool
+                    and type(thread.get("isOutdated")) is bool,
+                    "Invalid review thread")
+            comments = thread.get("comments")
+            require(isinstance(comments, dict) and isinstance(comments.get("nodes"), list),
+                    "Invalid review thread comments")
+        threads.extend(nodes)
+        if not page_info["hasNextPage"]:
+            return threads
+        cursor = page_info.get("endCursor")
+        require(isinstance(cursor, str) and cursor and cursor not in seen_cursors,
+                "Invalid review thread cursor")
+        seen_cursors.add(cursor)
+    raise ReviewPolicyError("Review thread inventory exceeds safe pagination limit")
+
+
+def resolve_manual_review_thread(thread_id):
+    data = review_graphql(RESOLVE_REVIEW_THREAD_MUTATION, {"threadId": thread_id})
+    result = data.get("resolveReviewThread") or {}
+    thread = result.get("thread") or {}
+    require(thread.get("id") == thread_id and thread.get("isResolved") is True,
+            "GitHub did not confirm review thread resolution")
+
+
+def manual_review_thread_finding(thread):
+    comments = (thread.get("comments") or {}).get("nodes") or []
+    if not comments:
+        return None
+    first = comments[0]
+    if (first.get("author") or {}).get("login") != "github-actions[bot]":
+        return None
+    match = MANUAL_FINDING_MARKER.match(first.get("body") or "")
+    return match.group(1) if match else None
+
+
+def manual_review_thread_plan(threads, obj, anchors):
+    """Select stale threads to resolve and active threads that should stay open."""
+    active_ids = {assessments.finding_identity(f) for f in obj["findings"]}
+    anchored_ids = {anchor["finding_id"] for anchor in anchors.values()}
+    suppress, resolve_before, resolve_after, unanchored_outdated = set(), [], [], []
+    for thread in threads:
+        finding_id = manual_review_thread_finding(thread)
+        if finding_id is None or thread["isResolved"]:
+            continue
+        if finding_id not in active_ids:
+            resolve_before.append(thread["id"])
+        elif thread["isOutdated"]:
+            if finding_id in anchored_ids:
+                resolve_after.append(thread["id"])
+            else:
+                unanchored_outdated.append(finding_id)
+        else:
+            suppress.add(finding_id)
+    return {
+        "suppressed_finding_ids": suppress,
+        "resolve_before": resolve_before,
+        "resolve_after": resolve_after,
+        "unanchored_outdated": sorted(set(unanchored_outdated)),
+    }
+
+
+def note_thread_resolution_failure(report, action, thread_id, exc):
+    report["failure_count"] += 1
+    if len(report["details"]) < 5:
+        detail = plain(f"{action} {thread_id}: {diagnostic(exc)}", 300)
+        report["details"].append(detail)
+        print("::warning::Manual review thread reconciliation failed: " + detail,
+              file=sys.stderr)
+    elif len(report["details"]) == 5:
+        report["details"].append("Further thread failures omitted from this report.")
+        print("::warning::Additional manual review thread reconciliation failures omitted.",
+              file=sys.stderr)
+
+
+def note_thread_resolution_notice(report, message):
+    if len(report["notices"]) < 5:
+        detail = plain(message, 300)
+        report["notices"].append(detail)
+        print("::warning::Manual review thread reconciliation: " + detail,
+              file=sys.stderr)
+    elif len(report["notices"]) == 5:
+        report["notices"].append("Further thread notices omitted from this report.")
+
+
+def resolve_manual_threads(thread_ids, action, report):
+    for thread_id in thread_ids:
+        try:
+            resolve_manual_review_thread(thread_id)
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            note_thread_resolution_failure(report, action, thread_id, exc)
+
+
+def manual_thread_resolution_report(report):
+    if not report["failure_count"] and not report["notices"]:
+        return ""
+    lines = ["", "### Non-blocking review-thread reconciliation"]
+    if report["failure_count"]:
+        lines.append(f"{report['failure_count']} operation(s) failed. "
+                     "Thread reconciliation did not block native review publication.")
+        lines.extend("- " + item for item in report["details"])
+    if report["notices"]:
+        lines.append("Some outdated threads could not be superseded automatically:")
+        lines.extend("- " + item for item in report["notices"])
+    return "\n".join(lines)
 
 
 def manual_review_record(reviews, marker, sha, event):
@@ -2292,15 +2486,16 @@ def native_review_event(obj):
     return "REQUEST_CHANGES" if obj["verdict"] == "changes_required" else "COMMENT"
 
 
-def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value):
+def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
+                          resolution_report=None):
     """Submit one idempotent native review for the exact advisory snapshot."""
+    resolution_report = resolution_report or {
+        "failure_count": 0, "details": [], "notices": []}
     try:
         live = pr()
         if not snapshot_valid(live, sha, base):
             return False
         event = native_review_event(obj)
-        body, comments = native_review_content(sha, cid, obj, file_rows)
-        payload = {"commit_id": sha, "event": event, "body": body, "comments": comments}
         marker = f"<!-- central-ai-manual-review comment={cid} head={sha} -->"
         endpoint = f"{repo()}/pulls/{live['number']}/reviews"
         check_manual_pr(live)
@@ -2314,14 +2509,39 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value):
         current_context = review_context(latest, resolved, cid)
         require(context_matches(current_context, context_digest_value),
                 "Issue or PR discussion changed before native review publication")
+        try:
+            threads = manual_review_threads(latest["number"])
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            note_thread_resolution_failure(
+                resolution_report, "fetch review threads for", latest["number"], exc)
+            threads = []
+        anchors = native_review_anchors(sha, obj, file_rows)
+        plan = manual_review_thread_plan(threads, obj, anchors)
+        for finding_id in plan["unanchored_outdated"]:
+            note_thread_resolution_notice(
+                resolution_report,
+                f"{finding_id} persists but has no current diff anchor; its outdated thread stays open.")
+        body, comments = native_review_content(
+            sha, cid, obj, file_rows, plan["suppressed_finding_ids"], anchors)
+        payload = {"commit_id": sha, "event": event, "body": body, "comments": comments}
         marked = [row for row in prior
                   if marker in (row.get("body") or "") and row.get("commit_id") == sha]
         if marked:
             require(manual_review_record(marked, marker, sha, event) is not None,
                     "Existing native review marker has a conflicting state")
+            if not snapshot_valid(pr(), sha, base):
+                return False
+            resolve_manual_threads(
+                plan["resolve_before"], "resolve fixed finding thread",
+                resolution_report)
+            resolve_manual_threads(
+                plan["resolve_after"], "resolve superseded finding thread",
+                resolution_report)
             return snapshot_valid(pr(), sha, base)
         if not snapshot_valid(pr(), sha, base):
             return False
+        resolve_manual_threads(
+            plan["resolve_before"], "resolve fixed finding thread", resolution_report)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         raise ReviewPreSubmissionError(diagnostic(exc)) from exc
     try:
@@ -2329,6 +2549,11 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value):
             endpoint, "-X", "POST", "--input", "-",
             input_data=json.dumps(payload, ensure_ascii=False).encode("utf-8")))
         if manual_review_record([saved], marker, sha, event):
+            if not snapshot_valid(pr(), sha, base):
+                return False
+            resolve_manual_threads(
+                plan["resolve_after"], "resolve superseded finding thread",
+                resolution_report)
             return snapshot_valid(pr(), sha, base)
     except (ValueError, TypeError, OSError, subprocess.SubprocessError):
         # A lost response is ambiguous for POST. Read the durable native review
@@ -2336,6 +2561,11 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value):
         pass
     refreshed = [row for page in pages(endpoint + "?per_page=100") for row in page]
     if manual_review_record(refreshed, marker, sha, event):
+        if not snapshot_valid(pr(), sha, base):
+            return False
+        resolve_manual_threads(
+            plan["resolve_after"], "resolve superseded finding thread",
+            resolution_report)
         return snapshot_valid(pr(), sha, base)
     raise ReviewPolicyError("Native review submission outcome could not be confirmed")
 
@@ -2376,6 +2606,7 @@ def publish():
     cid, claim_id = os.environ["COMMENT_ID"], os.environ["REVIEW_CLAIM_ID"]
     sha, base = os.environ["REVIEW_SHA"], os.environ["REVIEW_BASE"]
     mode = assessments.review_policy()
+    thread_report = {"failure_count": 0, "details": [], "notices": []}
     require(SHA.fullmatch(sha) and SHA.fullmatch(base), "Invalid reviewed revision")
     heading = f"Reviewed commit: `{sha}` (base `{base}`)."
     manual_review = is_manual_pr(pr())
@@ -2544,23 +2775,26 @@ def publish():
             p, claim_id, sha, base, obj.get("out_of_scope", []), manual_review=True)
         try:
             submitted = publish_manual_review(
-                cid, sha, base, obj, file_rows, os.environ["REVIEW_CONTEXT_DIGEST"])
+                cid, sha, base, obj, file_rows, os.environ["REVIEW_CONTEXT_DIGEST"],
+                thread_report)
         except ReviewPreSubmissionError as exc:
             finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
                    "\n\nNative review was not submitted; no review POST was attempted because "
                    "pre-submission validation failed: " + diagnostic(exc)
                    + ". Correct the command or changed review context, then post a fresh "
-                   "exact-head `/ai review <full SHA>` command.")
+                   "exact-head `/ai review <full SHA>` command."
+                   + manual_thread_resolution_report(thread_report))
             raise ReviewPolicyError("Native review was not submitted after pre-submission validation failed") from exc
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             finish(cid, claim_id, "### Independent AI review: incomplete\n" + heading +
                    "\n\nNative GitHub review submission could not be confirmed ("
                    + diagnostic(exc) + "). The outcome is ambiguous; check the PR review "
                    "timeline before retrying. Do not retry until you confirm no matching "
-                   "review was posted.")
+                   "review was posted."
+                   + manual_thread_resolution_report(thread_report))
             raise ReviewPolicyError("Native review publication outcome could not be confirmed") from exc
         if not submitted:
-            finish(cid, claim_id, stale)
+            finish(cid, claim_id, stale + manual_thread_resolution_report(thread_report))
             return
     else:
         publish_out_of_scope_findings(
@@ -2585,7 +2819,8 @@ def publish():
            + (" Hosted verification evidence is outstanding for the criteria above; no owner action "
               "or revision is requested while authorised verification can run."
               if decision == "verify" else "")
-           + manual_record + clarification_record + ready_record)
+           + manual_record + clarification_record + ready_record
+           + manual_thread_resolution_report(thread_report))
     if auto_round():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             if decision == "revise":

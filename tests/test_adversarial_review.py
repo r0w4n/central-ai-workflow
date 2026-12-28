@@ -1040,6 +1040,10 @@ class ReviewTests(unittest.TestCase):
                     patch.object(review, "pr", return_value=manual), \
                     patch.object(review, "api", side_effect=api), \
                     patch.object(review, "pages", side_effect=pages), \
+                    patch.object(review, "review_graphql", return_value={
+                        "repository": {"pullRequest": {"reviewThreads": {
+                            "nodes": [], "pageInfo": {"hasNextPage": False},
+                        }}}}), \
                     patch.object(review, "gh",
                                  side_effect=lambda *args, **kwargs: next(gh_responses)) as write, \
                     patch.object(review, "commit_tree", return_value="f" * 40), \
@@ -1110,6 +1114,10 @@ class ReviewTests(unittest.TestCase):
                     patch.object(review, "review_superseded", return_value=False), \
                     patch.object(review, "api", side_effect=api), \
                     patch.object(review, "pages", side_effect=pages), \
+                    patch.object(review, "review_graphql", return_value={
+                        "repository": {"pullRequest": {"reviewThreads": {
+                            "nodes": [], "pageInfo": {"hasNextPage": False},
+                        }}}}), \
                     patch.object(review, "gh", return_value=json.dumps({"id": 789})) as write, \
                     patch.object(review, "commit_tree", return_value="f" * 40), \
                     patch.object(review, "finish") as finish:
@@ -1564,9 +1572,11 @@ class ReviewTests(unittest.TestCase):
         body, comments = review.native_review_content(
             self.sha, "123", obj, [{"filename": "a.py", "patch":
                 "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}])
+        finding_id = review.assessments.finding_id(finding)
         self.assertEqual(comments, [{
             "path": "a.py", "line": 2, "side": "RIGHT",
-            "body": "**HIGH** — changed line is unsafe\n\n"
+            "body": f"<!-- central-ai-finding id={finding_id} head={self.sha} -->\n"
+                    "**HIGH** — changed line is unsafe\n\n"
                     "**Impact:** operation fails\n\n"
                     "**Suggested correction:** validate the input"}])
         self.assertIn("Findings not anchored to a changed diff line", body)
@@ -1610,6 +1620,10 @@ class ReviewTests(unittest.TestCase):
                 patch.object(review, "pr", return_value=manual), \
                 patch.object(review, "api", return_value=comment), \
                 patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
                 patch.object(review, "gh", return_value=json.dumps(saved_review)) as write:
             digest = review.context_digest(review.review_context(manual, issue, "123"))
             self.assertTrue(review.publish_manual_review(
@@ -1620,9 +1634,11 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(write.call_args.args[0], "repos/r0w4n/example/pulls/42/reviews")
         self.assertEqual(payload["commit_id"], self.sha)
         self.assertEqual(payload["event"], "REQUEST_CHANGES")
+        finding_id = review.assessments.finding_id(finding)
         self.assertEqual(payload["comments"], [{
             "path": "a.py", "line": 2, "side": "RIGHT",
-            "body": "**HIGH** — changed line is unsafe\n\n"
+            "body": f"<!-- central-ai-finding id={finding_id} head={self.sha} -->\n"
+                    "**HIGH** — changed line is unsafe\n\n"
                     "**Impact:** operation fails\n\n"
                     "**Suggested correction:** validate the input"}])
         self.assertIn("Findings not anchored to a changed diff line", payload["body"])
@@ -1633,6 +1649,171 @@ class ReviewTests(unittest.TestCase):
                 patch.object(review, "gh") as write:
             self.assertFalse(review.publish_manual_review(
                 "123", self.sha, "b" * 40, self.valid, [], digest))
+        write.assert_not_called()
+
+    def publish_manual_review_with_thread(self, finding, thread, fail_resolution=False):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Requirements for the change.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        findings = [finding] if finding is not None else []
+        obj = {**self.valid, "findings": findings,
+               "verdict": "changes_required" if findings else "pass"}
+        thread_rows = [thread] if thread is not None else []
+        events = []
+        report = {"failure_count": 0, "details": [], "notices": []}
+        saved_review = {
+            "id": 9, "commit_id": self.sha,
+            "state": "CHANGES_REQUESTED" if findings else "COMMENTED",
+            "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
+            "user": {"login": "github-actions[bot]"},
+        }
+
+        def graphql(query, fields):
+            if "resolveReviewThread" not in query:
+                return {"repository": {"pullRequest": {"reviewThreads": {
+                    "nodes": thread_rows,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }}}}
+            events.append("resolve")
+            if fail_resolution:
+                raise review.ReviewPolicyError("GitHub GraphQL request failed")
+            return {"resolveReviewThread": {"thread": {
+                "id": fields["threadId"], "isResolved": True,
+            }}}
+
+        def gh(endpoint, *args, **kwargs):
+            if endpoint.endswith("/pulls/42/reviews"):
+                events.append("post")
+                return json.dumps(saved_review)
+            self.fail(f"Unexpected GitHub write: {endpoint}")
+
+        with patch.dict(os.environ, env), \
+                patch.object(review, "pr", return_value=manual), \
+                patch.object(review, "api", return_value=self.comment), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql", side_effect=graphql), \
+                patch.object(review, "gh", side_effect=gh) as write:
+            issue = review.check_manual_pr(manual)
+            digest = review.context_digest(review.review_context(manual, issue, "123"))
+            submitted = review.publish_manual_review(
+                "123", self.sha, "b" * 40, obj,
+                [{"filename": "a.py", "patch":
+                    "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}],
+                digest, report)
+        payload = json.loads(write.call_args.kwargs["input_data"])
+        return submitted, report, events, payload
+
+    @staticmethod
+    def finding_thread(finding, sha, *, resolved=False, outdated=False):
+        finding_id = review.assessments.finding_id(finding)
+        body = f"<!-- central-ai-finding id={finding_id} head={sha} -->"
+        return {
+            "id": "PRRT_thread",
+            "isResolved": resolved,
+            "isOutdated": outdated,
+            "comments": {"nodes": [{
+                "author": {"login": "github-actions[bot]"}, "body": body,
+            }]},
+        }
+
+    def test_manual_review_resolves_fixed_finding_before_posting(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(report["failure_count"], 0)
+        self.assertEqual(payload["comments"], [])
+
+    def test_manual_review_leaves_persisting_thread_open_without_replies(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["comments"], [])
+        self.assertIn("Existing inline review threads", payload["body"])
+
+    def test_manual_review_resolves_outdated_fixed_thread(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            None, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(payload["comments"], [])
+
+    def test_manual_review_rethreads_persisting_outdated_finding_then_resolves_old(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "resolve"])
+        self.assertEqual(len(payload["comments"]), 1)
+        self.assertIn("central-ai-finding id=", payload["comments"][0]["body"])
+
+    def test_manual_review_reraises_author_resolved_persisting_finding(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, resolved=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(len(payload["comments"]), 1)
+
+    def test_manual_review_resolution_failure_is_reported_but_does_not_block_post(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, report, events, _ = self.publish_manual_review_with_thread(
+            None, thread, fail_resolution=True)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(report["failure_count"], 1)
+        self.assertIn("failed", review.manual_thread_resolution_report(report))
+        self.assertIn("did not block native review publication",
+                      review.manual_thread_resolution_report(report))
+
+    def test_manual_review_thread_inventory_paginates(self):
+        first = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"}}
+        second = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        with patch.dict(os.environ, self.env), \
+                patch.object(review, "review_graphql", side_effect=[
+                    {"repository": {"pullRequest": {"reviewThreads": first}}},
+                    {"repository": {"pullRequest": {"reviewThreads": second}}},
+                ]) as graphql:
+            self.assertEqual(review.manual_review_threads(42), [])
+        self.assertEqual(graphql.call_count, 2)
+        self.assertNotIn("cursor", graphql.call_args_list[0].args[1])
+        self.assertEqual(graphql.call_args_list[1].args[1]["cursor"], "cursor-1")
+
+    def test_owned_pr_is_rejected_before_manual_thread_reconciliation(self):
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
+                patch.object(review, "pr", return_value=self.p), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql") as graphql, \
+                patch.object(review, "gh") as write:
+            with self.assertRaisesRegex(
+                    review.ReviewPreSubmissionError, "Only owner-authored"):
+                review.publish_manual_review(
+                    "123", self.sha, "b" * 40, self.valid, [], "context")
+        graphql.assert_not_called()
         write.assert_not_called()
 
     def test_native_review_requests_changes_only_for_blocking_verdict(self):
@@ -1664,6 +1845,10 @@ class ReviewTests(unittest.TestCase):
                 patch.object(review, "pr", return_value=manual), \
                 patch.object(review, "api", return_value=comment), \
                 patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
                 patch.object(review, "gh",
                              side_effect=subprocess.CalledProcessError(1, ["gh"])):
             digest = review.context_digest(review.review_context(manual, issue, "123"))
@@ -1735,6 +1920,10 @@ class ReviewTests(unittest.TestCase):
                 patch.object(review, "pr", return_value=manual), \
                 patch.object(review, "api", return_value=comment), \
                 patch.object(review, "pages", side_effect=pages), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
                 patch.object(review, "gh",
                              side_effect=subprocess.CalledProcessError(1, ["gh"])) as write:
             issue = review.check_manual_pr(manual)
