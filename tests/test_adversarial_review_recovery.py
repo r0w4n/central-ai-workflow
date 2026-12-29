@@ -312,8 +312,20 @@ class Recovery(unittest.TestCase):
         transient = claim(
             "### Independent AI review: timed out\nReviewed commit: `" + HEAD + "`.")
         self.assertIn("transient", policy.final_report([transient], PR))
-        # No typed evidence is still not a human gate.
+        # No typed evidence is still not a human gate, and never claims a blank
+        # "no typed failure evidence" outcome.
         self.assertIn("bounded recovery path", policy.final_report([], PR))
+        self.assertNotIn("no typed failure evidence", policy.final_report([], PR))
+        # Typed evidence from a failed review attempt is named verbatim.
+        typed = claim(
+            "### Independent AI review: incomplete\nReviewed commit: `" + HEAD + "`.\n"
+            "Model: `openrouter/@preset/central#high`.\n\n"
+            "Failure evidence: model=openrouter/@preset/central#high outcome=failed "
+            "exit_reason=timeout error_events=3 stream_complete=False")
+        failure = policy.failure([typed], PR)
+        self.assertIn("model=openrouter/@preset/central#high", failure["detail"])
+        self.assertIn("error_events=3", failure["detail"])
+        self.assertIn("transient", policy.final_report([typed], PR))
 
     def test_accepted_verdict_closes_the_failed_episode(self):
         work = policy.work_identity("d" * 40, "e" * 64, "c" * 40)
