@@ -190,7 +190,10 @@ checks_list() {
         echo "All checks pass and the pull request merges cleanly after automatic remediation or completion review (attempt ${ATTEMPT} of ${MAX_ATTEMPTS}). This closes the CI-remediation episode only: the bounded independent review decides whether the pull request is ready for human review. Nothing is merged automatically."
       fi
       if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
-        echo; head -c 6000 "$SUMMARY_FILE"; echo
+        echo
+        echo "#### Agent summary (local evidence only)"
+        head -c 6000 "$SUMMARY_FILE"
+        echo
       fi
       ;;
   esac

@@ -132,10 +132,7 @@ def bounded(text: str, limit: int = 300) -> str:
     return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
 
 
-UNTRUSTED_SECTION = re.compile(
-    r"(?m)^#{4}\s+(?:Implementation summary|Summary of corrective changes|"
-    r"Agent diagnosis(?: \(local evidence only\))?|Diagnosis|"
-    r"Agent findings(?: \(no patch published\))?)\s*$")
+UNTRUSTED_SECTION = re.compile(r"(?m)^#{4}\s+\S")
 STATUS_MARKER = re.compile(
     r"^<!-- central-ai-(revision|advisory-review|remediation) ")
 
@@ -143,7 +140,7 @@ STATUS_MARKER = re.compile(
 def failure_history(comments, p, limit: int = 8) -> list[str]:
     """Bounded trusted failure history from durable Central status records only.
 
-    Only the trusted prefix before any fenced model text or agent-authored
+    Only the trusted prefix before any fenced model text or level-4
     summary/diagnosis section is read. The record marker must identify a
     Central revision, review or remediation status comment, and an advisory
     review contributes only when it carries a failure record, so model-authored
@@ -155,6 +152,12 @@ def failure_history(comments, p, limit: int = 8) -> list[str]:
         body = comment.get("body") or ""
         marker = STATUS_MARKER.match(body)
         if not marker:
+            continue
+        first_line = body.split("\n", 1)[0]
+        # A ready-for-review remediation record carries no trusted typed
+        # evidence. Older records print the agent-authored summary without a
+        # section heading, so never read any of their body as history.
+        if marker[1] == "remediation" and " status=ready-for-review " in first_line:
             continue
         prefix = re.split(r"(?m)^\s*(?:```|~~~)", body, maxsplit=1)[0]
         section = UNTRUSTED_SECTION.search(prefix)
