@@ -21,7 +21,8 @@ class ReviewTests(unittest.TestCase):
         self.p = {"state": "open", "merged": False, "draft": False, "number": 42,
                   "head": {"sha": self.sha, "ref": "ai/issue-3",
                            "repo": {"full_name": "r0w4n/example"}},
-                  "base": {"ref": "main", "sha": "b" * 40},
+                  "base": {"ref": "main", "sha": "b" * 40,
+                           "repo": {"full_name": "r0w4n/example"}},
                   "user": {"login": "central-ai-publisher[bot]"},
                   "body": "<!-- central-ai-generated-pr -->"}
         self.env = {"GITHUB_REPOSITORY": "r0w4n/example", "AUTOMATION_PR_AUTHOR": "central-ai-publisher[bot]",

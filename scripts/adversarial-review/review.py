@@ -474,7 +474,11 @@ def is_manual_pr(p):
 
 def manual_base_allowed(p):
     """Advisory review base: approved base or head of another open PR."""
-    base_ref = (p.get("base") or {}).get("ref")
+    repository = os.environ["GITHUB_REPOSITORY"]
+    base = p.get("base") or {}
+    if (base.get("repo") or {}).get("full_name") != repository:
+        return False
+    base_ref = base.get("ref")
     if base_ref == os.environ["APPROVED_BASE"]:
         return True
     if (not isinstance(base_ref, str)
@@ -482,7 +486,6 @@ def manual_base_allowed(p):
             or ".." in base_ref or base_ref.startswith("/")
             or base_ref.endswith("/")):
         return False
-    repository = os.environ["GITHUB_REPOSITORY"]
     owner = repository.split("/", 1)[0]
     endpoint = (f"{repo()}/pulls?state=open&per_page=100&head="
                 + urllib.parse.quote(owner + ":" + base_ref, safe=""))
