@@ -25,7 +25,7 @@ permissions: {}
 jobs:
   chain:
     if: >-
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && github.event.comment.body == '/ai review') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && github.event.comment.body == '/ai review' && github.event.issue.user.login != 'r0w4n') ||
       (github.event_name == 'workflow_dispatch' && github.event.sender.login == 'github-actions[bot]' &&
        (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
         startsWith(github.ref, 'refs/tags/known-good/')))
@@ -58,8 +58,13 @@ jobs:
       CENTRAL_MODEL_APP_ID: ${{ secrets.APP_ID }}
       CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
   advisory:
-    # `/ai review <full SHA>` stays advisory-only, exactly as documented.
-    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.login == 'r0w4n' && startsWith(github.event.comment.body, '/ai review ')
+    # `/ai review` on an owner-authored manual PR and `/ai review <full SHA>`
+    # stay advisory-only, exactly as documented.
+    if: >-
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      github.event.sender.login == 'r0w4n' &&
+      (startsWith(github.event.comment.body, '/ai review ') ||
+       (github.event.comment.body == '/ai review' && github.event.issue.user.login == 'r0w4n'))
     permissions:
       contents: read
       issues: read

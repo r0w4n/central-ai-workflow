@@ -992,7 +992,7 @@ class ReviewTests(unittest.TestCase):
             review.marker("123") + "\n### Independent AI review: in progress\n"
             + f"Requested commit: `{self.sha}`.")
         saved_review = {
-            "id": 9, "commit_id": self.sha, "state": "COMMENTED",
+            "id": 9, "commit_id": self.sha, "state": "APPROVED",
             "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
             "user": {"login": "github-actions[bot]"},
         }
@@ -1056,7 +1056,7 @@ class ReviewTests(unittest.TestCase):
                         if call.args[0].endswith("/pulls/42/reviews")]
         self.assertEqual(len(native_calls), 1)
         payload = json.loads(native_calls[0].kwargs["input_data"])
-        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(payload["event"], "APPROVE")
         self.assertEqual(payload["commit_id"], self.sha)
         self.assertIn("Run the physical-device check", payload["body"])
         self.assertEqual(review.manual_acceptance_criteria(resolved),
@@ -1454,7 +1454,11 @@ class ReviewTests(unittest.TestCase):
         with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
                 patch.object(review, "api", return_value=command):
             self.assertEqual(review.assert_comment(manual, manual=True), "123")
-            for body in ("/ai review", "/ai review " + "c" * 40):
+            for body in ("/ai review", "/ai review " + self.sha):
+                with self.subTest(body=body), \
+                        patch.object(review, "api", return_value={**command, "body": body}):
+                    self.assertEqual(review.assert_comment(manual, manual=True), "123")
+            for body in ("/ai review foo", "/ai review " + "c" * 40):
                 with self.subTest(body=body), \
                         patch.object(review, "api", return_value={**command, "body": body}), \
                         self.assertRaisesRegex(ValueError, "current full head SHA"):
@@ -1669,7 +1673,7 @@ class ReviewTests(unittest.TestCase):
         report = {"failure_count": 0, "details": [], "notices": []}
         saved_review = {
             "id": 9, "commit_id": self.sha,
-            "state": "CHANGES_REQUESTED" if findings else "COMMENTED",
+            "state": "CHANGES_REQUESTED" if findings else "APPROVED",
             "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
             "user": {"login": "github-actions[bot]"},
         }
@@ -1823,7 +1827,7 @@ class ReviewTests(unittest.TestCase):
             None, None, prior_reviews=prior_reviews)
         self.assertTrue(submitted)
         self.assertEqual(events, ["post", "dismiss"])
-        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(payload["event"], "APPROVE")
         self.assertEqual(report["failure_count"], 0)
 
     def test_nonpassing_manual_review_does_not_dismiss_prior_change_request(self):
@@ -1851,7 +1855,7 @@ class ReviewTests(unittest.TestCase):
             None, None, fail_dismissal=True, prior_reviews=prior_reviews)
         self.assertTrue(submitted)
         self.assertEqual(events, ["post", "dismiss"])
-        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(payload["event"], "APPROVE")
         self.assertEqual(report["failure_count"], 1)
         rendered = review.manual_review_reconciliation_report(report)
         self.assertIn("dismiss prior blocking manual review", rendered)
@@ -1909,7 +1913,7 @@ class ReviewTests(unittest.TestCase):
     def test_native_review_requests_changes_only_for_blocking_verdict(self):
         blocking = {**self.valid, "verdict": "changes_required"}
         self.assertEqual(review.native_review_event(blocking), "REQUEST_CHANGES")
-        self.assertEqual(review.native_review_event(self.valid), "COMMENT")
+        self.assertEqual(review.native_review_event(self.valid), "APPROVE")
         body, comments = review.native_review_content(self.sha, "123", blocking, [])
         self.assertIn("Independent AI review: changes_required", body)
         finding = {"severity": "critical", "path": "a.py", "line": 1,
@@ -1996,7 +2000,7 @@ class ReviewTests(unittest.TestCase):
                   "body": "Requirements for the change.",
                   "html_url": "https://github.com/r0w4n/example/pull/42"}
         comment = {**self.comment, "body": "/ai review " + self.sha}
-        saved_review = {"id": 9, "commit_id": self.sha, "state": "COMMENTED",
+        saved_review = {"id": 9, "commit_id": self.sha, "state": "APPROVED",
                         "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
                         "user": {"login": "github-actions[bot]"}}
         env = {**self.env, "AUTO_ROUND": "0"}
