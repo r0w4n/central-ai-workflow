@@ -165,6 +165,7 @@ REVISION_ACTIVE = frozenset(("accepted",))
 OWNER_COMMAND = re.compile(r"^/ai(?=\s|$)", re.IGNORECASE)
 REVIEW_COMMAND = re.compile(r"^/ai review(?:\s|$)")
 REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
+REDRIVE_COMMAND = re.compile(r"^/ai redrive$")
 
 # Ordinary-language change requests in an owner answer. The authoritative
 # authorisation classifier (scripts/opencode-ai-task/feedback-classify.sh)
@@ -227,6 +228,8 @@ def owner_command(body):
         return None
     if REVIEW_COMMAND.match(text):
         return "review"
+    if REDRIVE_COMMAND.match(text):
+        return "redrive"
     match = REVISE_COMMAND.match(text)
     if match and (match[1] or "").strip():
         return "revise"

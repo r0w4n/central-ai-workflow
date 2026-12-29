@@ -111,8 +111,9 @@ if grep -q '^proceed=true' <<<"$DECISION" && [ "${COMMENT_BODY_TRIMMED}" = '/ai 
   REDRIVE_SCRIPT="$(dirname "$0")/../adversarial-review/redrive.py"
   [ -f "${REDRIVE_SCRIPT}" ] || REDRIVE_SCRIPT="$(dirname "$0")/redrive.py"
   REDRIVE_OUT="$(REPOSITORY="$REPOSITORY" PR_NUMBER="$PR_NUMBER" COMMENT_ID="$COMMENT_ID" \
-    APPROVED_BASE="$APPROVED_BASE_BRANCH" EXPECTED_PR_AUTHOR="$EXPECTED_PR_AUTHOR" \
-    TRIGGER_ACTOR="$TRIGGER_ACTOR" python3 "${REDRIVE_SCRIPT}" owner --pr "$PR_NUMBER" --comment "$COMMENT_ID")"
+    REQUIRED_AUTHOR="$REQUIRED_AUTHOR" APPROVED_BASE="$APPROVED_BASE_BRANCH" \
+    EXPECTED_PR_AUTHOR="$EXPECTED_PR_AUTHOR" TRIGGER_ACTOR="$TRIGGER_ACTOR" \
+    python3 "${REDRIVE_SCRIPT}" owner --pr "$PR_NUMBER" --comment "$COMMENT_ID")"
   if ! grep -q '^proceed=true' <<<"${REDRIVE_OUT}"; then
     printf '%s\n' "${REDRIVE_OUT}"
     exit 0
