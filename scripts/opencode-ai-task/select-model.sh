@@ -116,9 +116,18 @@ if [ -n "${CENTRAL_AI_MODEL:-}" ]; then
 fi
 # Escalation model is named and read here for a later backlog item, but it
 # does not influence implementation model selection.
+escalation_status="not-requested"
 if [ -n "${CENTRAL_AI_ESCALATION_MODEL:-}" ]; then
   grep -Fxq -- "${CENTRAL_AI_ESCALATION_MODEL}" <<<"${allowed_models}" \
     || fail "invalid CENTRAL_AI_ESCALATION_MODEL '${CENTRAL_AI_ESCALATION_MODEL}': not in the approved allowlist"
+fi
+if [ "${ESCALATE_WORKHORSE:-false}" = true ]; then
+  if [ -n "${CENTRAL_AI_ESCALATION_MODEL:-}" ]; then
+    selected_model="${CENTRAL_AI_ESCALATION_MODEL}"
+    escalation_status="applied"
+  else
+    escalation_status="unset"
+  fi
 fi
 
 if ! grep -Fxq -- "${selected_model}" <<<"${allowed_models}"; then
@@ -127,4 +136,4 @@ fi
 
 # Fail closed if a model lacks the explicit high variant. OpenCode must not
 # silently downgrade to medium/default reasoning.
-printf 'complexity=%s\nmodel=%s\nvariant=high\n' "${complexity}" "${selected_model}"
+printf 'complexity=%s\nmodel=%s\nvariant=high\nescalation=%s\n' "${complexity}" "${selected_model}" "${escalation_status}"

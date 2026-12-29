@@ -3,18 +3,31 @@
 import argparse
 import collections
 from datetime import datetime, timezone
+import importlib.util
 import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import urlencode
+
+
+def _load_model_id():
+    candidate = Path(__file__).resolve().parent / "opencode-ai-task" / "model_id.py"
+    spec = importlib.util.spec_from_file_location("central_model_id", candidate)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MODEL_ID = _load_model_id().MODEL_RE
 
 STAMP = r"(?:\d{4}-\d{2}-\d{2}T\S+\s+)?"
 METRIC = re.compile(r"^" + STAMP + r"(CENTRAL_AGENT_METRICS|CENTRAL_GRAPHIFY_METRICS) (\{.*\})$")
 PROMPT = re.compile(r"^" + STAMP + r"CENTRAL_GRAPHIFY_PROMPT available=(true|false)$")
 BUDGET = re.compile(r"^" + STAMP + r"CENTRAL_VALIDATION_BUDGET (\{.*\})$")
 REVIEW_ATTEMPT = re.compile(r"^" + STAMP + r"CENTRAL_REVIEW_ATTEMPT schema=1 attempt=(\d{1,2}) "
-                           r"model=([A-Za-z0-9_.#/-]{1,128}) repair=(true|false) outcome=(valid|invalid)$")
+                           r"model=(" + MODEL_ID.pattern + r") repair=(true|false) outcome=(valid|invalid)$")
 AGENT_STEPS = {"Implement the task", "Independent on-demand code review (read-only, no GitHub token)"}
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write", "total")
 

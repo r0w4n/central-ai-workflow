@@ -217,6 +217,8 @@ class Assessments(unittest.TestCase):
             for name in ("parse_events.py", "review.py", "recovery_policy.py",
                          "assessments.py", "issue_contract.py"):
                 shutil.copyfile(source / name, staged / name)
+            shutil.copyfile(root / "scripts/opencode-ai-task/model_id.py",
+                            staged / "model_id.py")
             manifest = staged / "manifest.json"
             manifest.write_text(json.dumps({"changed_paths": [FILE], "head": HEAD}))
             candidate = staged / "result.json"
