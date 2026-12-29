@@ -1010,6 +1010,7 @@ jobs:
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
       escalation_status: ${{ steps.task_context.outputs.escalation_status }}
+      spend_guard: ${{ steps.agent.outputs.spend_guard_note }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1453,6 +1454,7 @@ jobs:
           CENTRAL_GRAPHIFY_ENABLED: ${{ steps.task_context.outputs.graphify_enabled }}
           ESCALATION_MODEL: ${{ steps.task_context.outputs.escalation_model }}
           ESCALATION_STATUS: ${{ steps.task_context.outputs.escalation_status }}
+          CENTRAL_RUN_COST_CEILING_USD: ${{ vars.CENTRAL_RUN_COST_CEILING_USD }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -1594,6 +1596,7 @@ jobs:
             rc=1
             history_text=""
             current_model="${MODEL}"
+            spend_stopped=false
             for attempt in 1 2 3; do
               attempts="$attempt"
               start_diagnostic_attempt
@@ -1622,9 +1625,25 @@ jobs:
               evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
                 --mode revision --attempt "$attempt" \
                 --model "${current_model}#${MODEL_VARIANT}" --outcome failed \
-                --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+                --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-trusted-metrics/central-agent-metrics.jsonl" \
                 --output "${RUNNER_TEMP}/revision-attempt-${attempt}-evidence.json" || true)"
               history_text+="- Attempt ${attempt}: ${evidence:-model=${current_model}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
+              spend_rc=0
+              spend_out="$(python3 "${TRUSTED_SCRIPTS}/spend-guard.py" \
+                --metrics-file "${RUNNER_TEMP}/central-trusted-metrics/central-agent-metrics.jsonl" \
+                --attempt "$attempt")" || spend_rc=$?
+              if [ "${spend_rc}" -ne 0 ]; then
+                spend_note="$(sed -n 's/^note=//p' <<<"${spend_out}" | head -n 1)"
+                if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+                  echo "::warning::${spend_note:-Spend guard stopped revision redrive.}"
+                else
+                  spend_note="Spend guard configuration or execution error (exit ${spend_rc}); refusing further attempts."
+                  echo "::error::${spend_note}"
+                fi
+                spend_stopped=true
+                echo "spend_guard_note=${spend_note}" >>"${GITHUB_OUTPUT}"
+                break
+              fi
               if [ "${attempt}" -eq 3 ]; then
                 echo "::warning::Workhorse revision attempts 1-3 failed (exit ${rc}); checking escalation policy."
                 break
@@ -1636,7 +1655,7 @@ jobs:
               fi
               rm -f "${PR_SUMMARY_FILE}"
             done
-            if [ "${rc}" -ne 0 ] && [ "${ESCALATION_STATUS:-not-requested}" = applied ] && [ -n "${ESCALATION_MODEL:-}" ]; then
+            if [ "${rc}" -ne 0 ] && [ "${spend_stopped}" != true ] && [ "${ESCALATION_STATUS:-not-requested}" = applied ] && [ -n "${ESCALATION_MODEL:-}" ]; then
               echo "::notice::Workhorse model ${MODEL} failed ${attempts} bounded attempt(s); redriving on escalation model ${ESCALATION_MODEL}."
               if bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"; then
                 rm -f "${PR_SUMMARY_FILE}"
@@ -1666,7 +1685,7 @@ jobs:
                   evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
                     --mode revision --attempt "$attempts" \
                     --model "${current_model}#${MODEL_VARIANT}" --outcome failed \
-                    --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+                    --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-trusted-metrics/central-agent-metrics.jsonl" \
                     --output "${RUNNER_TEMP}/revision-attempt-${attempts}-evidence.json" || true)"
                   history_text+="- Escalation attempt ${attempts} (${current_model}): ${evidence:-model=${current_model}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
                   echo "::warning::Escalation revision attempt failed on ${current_model} (exit ${rc}); preserving the checkpoint and reporting the reason."
@@ -1780,8 +1799,8 @@ jobs:
             --mode "${TASK_MODE:-implementation}" \
             --attempt "${AGENT_ATTEMPTS:-${IMPLEMENTATION_ATTEMPT:-1}}" \
             --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" \
-            --outcome failed --exit-code "${AGENT_EXIT_CODE:-1}" \
-            --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+            --outcome failed             --exit-code "${AGENT_EXIT_CODE:-1}" \
+            --metrics-file "${RUNNER_TEMP}/central-trusted-metrics/central-agent-metrics.jsonl" \
             --output "${RUNNER_TEMP}/agent-failure-evidence.json")"
           echo "failure_evidence=${evidence}" >>"${GITHUB_OUTPUT}"
           echo "::notice::Typed failure evidence: ${evidence}"
@@ -2470,6 +2489,7 @@ jobs:
       MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
       AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
       AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
+      SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}
       FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
       # A known-good recovery run must dispatch its successors at the same
@@ -2542,6 +2562,7 @@ jobs:
           ISOLATED_CHECKPOINT_BRANCH: ${{ needs.publish.outputs.isolated_checkpoint_branch }}
           ISOLATED_CHECKPOINT_HEAD: ${{ needs.publish.outputs.isolated_checkpoint_head }}
           ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
+          SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}
         run: |
           set -euo pipefail
           [[ "$ISOLATED_CHECKPOINT_HEAD" =~ ^[0-9a-f]{40}$ ]]
@@ -2696,6 +2717,7 @@ jobs:
           FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
           CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
           ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
+          SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
           AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
           RUN_ID: ${{ github.run_id }}
@@ -2730,6 +2752,7 @@ jobs:
           VALIDATE_RESULT: ${{ needs.validate.result }}
           CHECKPOINT_HEAD: ${{ needs.publish.outputs.checkpoint_head }}
           PR_HEAD: ${{ needs.prepare.outputs.pr_head }}
+          SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}
           PREVIOUS_CHECKPOINT: ${{ needs.prepare.outputs.previous_checkpoint }}
           ATTEMPT: ${{ needs.prepare.outputs.attempt }}
           MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts }}
@@ -2762,7 +2785,9 @@ jobs:
             exit 0
           fi
           blocked_reason=""
-          if [ "${CHECKPOINT_PUBLISHED}" != true ]; then
+          if [ -n "${SPEND_GUARD:-}" ]; then
+            blocked_reason="spend guard stopped continuation: ${SPEND_GUARD}"
+          elif [ "${CHECKPOINT_PUBLISHED}" != true ]; then
             blocked_reason="no validated checkpoint was published (validate=${VALIDATE_RESULT}, publish=${PUBLISH_RESULT}); inspect the run diagnostics"
           elif [ -n "${PREVIOUS_CHECKPOINT}" ] && [ "${CHECKPOINT_HEAD}" = "${PREVIOUS_CHECKPOINT}" ]; then
             blocked_reason="the checkpoint did not advance (${CHECKPOINT_HEAD}); continuing would repeat unchanged work"
