@@ -27,6 +27,27 @@ for attempt in 1 2 3 4 5; do
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
+  # Enforced per-run ceiling and no-progress stop from trusted telemetry.
+  spend_rc=0
+  spend_out="$(python3 "${TRUSTED_SCRIPTS}/spend-guard.py" \
+    --metrics-file "${CENTRAL_METRICS_FILE:-${RUNNER_TEMP:-/tmp}/central-trusted-metrics/central-agent-metrics.jsonl}" \
+    --attempt "$attempt")" || spend_rc=$?
+  if [ "${spend_rc}" -ne 0 ]; then
+    note="$(sed -n 's/^note=//p' <<<"${spend_out}" | head -n 1)"
+    if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+      echo "::warning::${note:-Spend guard stopped implementation continuation.}"
+    else
+      note="Spend guard configuration or execution error (exit ${spend_rc}); refusing further attempts."
+      echo "::error::${note}"
+    fi
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      printf 'spend_guard_note=%s\n' "${note}" >>"${GITHUB_OUTPUT}"
+    fi
+    if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+      exit "$rc"
+    fi
+    exit "${spend_rc}"
+  fi
   # GNU timeout returns 124 on deadline or 137 if SIGKILL is required.
   # 137 can also indicate another SIGKILL (e.g. OOM), so only retry after
   # the same safe checkpoint checks, within the bounded attempt budget.

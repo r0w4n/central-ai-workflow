@@ -74,6 +74,10 @@ NOTIFY_DRY_RUN="${NOTIFY_DRY_RUN:-0}"
   if [ "${STAGES}" -eq 0 ]; then
     echo "(none recorded; see the workflow run log)"
   fi
+  if [ -n "${SPEND_GUARD:-}" ]; then
+    echo
+    echo "Spend guard: ${SPEND_GUARD}"
+  fi
   echo
   if [ -n "${RUN_URL}" ]; then
     echo "Run: ${RUN_URL}"

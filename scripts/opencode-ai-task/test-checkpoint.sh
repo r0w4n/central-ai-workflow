@@ -82,6 +82,15 @@ set -euo pipefail
 echo checkpoint >>"$MOCK_STATE/checkpoints"
 [ "$MOCK_SCENARIO" != unsafe ]
 MOCK
+cp "$here/spend-guard.py" "$tmp/mock-trusted/spend-guard.py"
+cp "$here/observe-events.py" "$tmp/mock-trusted/observe-events.py"
+cp "$here/model_id.py" "$tmp/mock-trusted/model_id.py"
+for required in checkpoint-on-failure.sh spend-guard.py observe-events.py model_id.py; do
+  if [ ! -f "$tmp/mock-trusted/$required" ]; then
+    echo "FAIL: mock trusted directory is missing $required" >&2
+    exit 1
+  fi
+done
 printf 'Implement the original issue.\n' >"$tmp/original-prompt.md"
 printf 'Original issue requirements\n' >"$tmp/original-spec.md"
 run_retry_case() {
