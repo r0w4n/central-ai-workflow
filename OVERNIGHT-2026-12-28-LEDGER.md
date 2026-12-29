@@ -103,6 +103,16 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
 
 ## Slice 6 — Review-loop cost cap (#683) — pending
 
-## Slice 7 — Model-ID telemetry (#687) — pending
+## Slice 7 — Model-ID telemetry (#687) — DONE (stacked PR)
+
+- `observe-events.py` now accepts `@`, `:` and `,` in model identifiers so
+  provider-preset IDs such as `openrouter/@preset/central:free#high` and
+  `openrouter/@preset/central,:free` are reported intact instead of `null`.
+- `review.py` `MODEL_ID` accepts the same preset identifiers; unsafe values
+  (spaces, control characters, punctuation outside the identifier alphabet)
+  are still dropped.
+- Tests: `tests/test_model_telemetry.py` (metrics preservation, unsafe drop,
+  review MODEL_ID, diagnostic-session forwarding).
+- Not verified: live provider submission telemetry (local fixtures only).
 
 ## Slice 8 — Spend guardrails (#685) — pending
