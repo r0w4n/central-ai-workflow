@@ -128,27 +128,39 @@ def read_heartbeat(api, endpoint):
             ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
-            page = api(f"{endpoint}/actions/workflows/{workflow}/runs"
-                       f"?status=completed&per_page={HEARTBEAT_RUN_PAGE_SIZE}")
-            runs = [run for run in (page.get("workflow_runs") or [])
-                    if isinstance(run, dict)
-                    and (run.get("status") or "completed").lower() == "completed"]
-            runs.sort(key=lambda run: run.get("updated_at") or run.get("created_at") or "",
-                      reverse=True)
             value = None
-            inspected = 0
-            for run in runs:
-                if inspected >= HEARTBEAT_RUN_LIMIT:
+            seen = set()
+            found = False
+            # Bounded scan across completed pages: a page of observer-only or
+            # skipped-only runs must not hide the newest operational run.
+            for page_number in range(1, HEARTBEAT_RUN_PAGE_LIMIT + 1):
+                query = (f"{endpoint}/actions/workflows/{workflow}/runs"
+                         f"?status=completed&per_page={HEARTBEAT_RUN_PAGE_SIZE}")
+                if page_number > 1:
+                    query += f"&page={page_number}"
+                page = api(query)
+                raw = [run for run in (page.get("workflow_runs") or [])
+                       if isinstance(run, dict)
+                       and (run.get("status") or "completed").lower() == "completed"]
+                raw.sort(key=lambda run: run.get("updated_at") or run.get("created_at") or "",
+                         reverse=True)
+                for run in raw:
+                    run_id = run.get("id")
+                    if run_id is not None:
+                        if run_id in seen:
+                            continue
+                        seen.add(run_id)
+                    jobs = heartbeat_run_jobs(api, endpoint, run)
+                    operational = [job for job in jobs or []
+                                   if isinstance(job, dict) and not is_observer_job(job)]
+                    if not operational:
+                        continue
+                    if heartbeat_jobs_healthy(jobs):
+                        value = run.get("updated_at") or run.get("created_at")
+                    found = True
                     break
-                jobs = heartbeat_run_jobs(api, endpoint, run)
-                operational = [job for job in jobs or []
-                               if isinstance(job, dict) and not is_observer_job(job)]
-                if not operational:
-                    continue
-                inspected += 1
-                if heartbeat_jobs_healthy(jobs):
-                    value = run.get("updated_at") or run.get("created_at")
-                break
+                if found or len(raw) < HEARTBEAT_RUN_PAGE_SIZE:
+                    break
             heartbeat[key] = value
         except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError) as exc:
             print(f"{name} heartbeat read failed: {review.diagnostic(exc)}", file=sys.stderr)
@@ -374,7 +386,7 @@ HEARTBEAT_PAGE_SIZE = 1
 # Heartbeat evidence needs each run's job conclusions, not only the workflow
 # conclusion: the observer job can fail the run while operational jobs succeed.
 HEARTBEAT_RUN_PAGE_SIZE = 10
-HEARTBEAT_RUN_LIMIT = 5
+HEARTBEAT_RUN_PAGE_LIMIT = 5
 RULESET_LIMIT = 5
 MERGED_LIMIT = 5
 RUN_PAGE_SIZE = 100

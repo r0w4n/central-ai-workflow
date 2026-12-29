@@ -778,6 +778,39 @@ class Aggregation(unittest.TestCase):
         self.assertEqual(beat["watchdog_last_success"], at(5))
         self.assertIsNone(beat["reconciler_last_success"])
 
+    def test_heartbeat_scans_older_completed_pages_for_operational_runs(self):
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
+            if "delivery-watchdog.yml/runs?" in endpoint:
+                if "page=2" in endpoint:
+                    return {"workflow_runs": [{
+                        "id": 100, "status": "completed", "conclusion": "success",
+                        "updated_at": at(30)}]}
+                return {"workflow_runs": [
+                    {"id": 200 + i, "status": "completed", "conclusion": "failure",
+                     "updated_at": at(1 + i)}
+                    for i in range(watchdog.HEARTBEAT_RUN_PAGE_SIZE)]}
+            if "/actions/runs/" in endpoint and endpoint.endswith("/jobs?per_page=100"):
+                run_id = int(endpoint.split("/actions/runs/")[1].split("/")[0])
+                if run_id >= 200:
+                    return {"jobs": [{"name": "observe", "status": "completed",
+                                      "conclusion": "failure"}]}
+                return {"jobs": [{"name": "audit", "status": "completed",
+                                  "conclusion": "success"}]}
+            if "reconcile-review.yml/runs?" in endpoint:
+                return {"workflow_runs": []}
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "delivery-watchdog.yml",
+                                     "RECONCILER_WORKFLOW": "reconcile-review.yml"}):
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertEqual(beat["watchdog_last_success"], at(30))
+        self.assertTrue(any("delivery-watchdog.yml/runs?" in call and "page=2" in call
+                            for call in calls))
+
     def test_heartbeat_uses_job_success_and_ignores_the_observer_failure(self):
         calls = []
 
