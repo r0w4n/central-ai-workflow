@@ -215,3 +215,47 @@ Not verified / not merged:
   dismiss-stale-approvals and conversation-resolution) was not run live; no
   hosted approval or auto-merge was observed. Code is tested locally only and
   is in an unmerged stacked PR.
+
+## Peer-review fix pass — 2026-12-29
+
+Addressed review findings on the existing slice branches and pushed the
+follow-up commits plus forward merges. Focused tests passed after each slice.
+
+- Slice 1 (#692): Central model-variable wiring is now required in the
+  authorise job before any decision/model selection; removed the trailing
+  zero-width concatenation from failure evidence.
+- Slice 2 (#693): Redrive failure history reads only explicit Central status
+  markers before model-text fences; exact `/ai redrive` is recognised by the
+  recovery driver; the owner comes from `REQUIRED_AUTHOR`; stopped-early status
+  reports actual agent attempts.
+- Slice 3-4 (#695): Job C re-check receives `CONTINUATION_HANDOFF_ID`;
+  checkpoint validation checks only newly introduced symlinks/submodules;
+  legacy failed revisions without explicit passed validation escalate; ledger
+  wording now names three failed revision dispatches.
+- Slice 5 (#696): Escalation telemetry uses the selected escalation model;
+  compatibility docs describe escalation; unset escalation status comes from
+  the pre-agent task context so a timeout does not hide it.
+- Slice 6 (#698): Strengthened round-cap tests; rounds above the cap are
+  rejected by the decision function.
+- Slice 7 (#697): Added shared `model_id.py` alphabet used by observer, failure
+  evidence, review and compare reporting; tests cover both preset IDs in all
+  consumers.
+- Slice 8 (#699): Spend guard rejects nan/inf, callers fail closed on any
+  non-0/3/4 exit, escalation and implementation continuation stop after a
+  guard stop, stop reason reaches checkpoint/notify paths, and the metrics
+  sink is read-only inside the agent sandbox.
+- Slice 9 (#700): Run URLs accept Enterprise host:port/path safely; fenced
+  model prose cannot suppress the trusted run link.
+- Slice 10 (#701): Advisory stacked base requires the PR base repository to
+  match the current repository; docs describe stacked bases.
+- Slice 11 (#702): Docs describe native APPROVE/REQUEST_CHANGES/COMMENT and
+  exact `/ai review`; legacy COMMENTED pass markers are upgraded to APPROVE;
+  conflicting markers still fail closed.
+- Operational observation for 11.2: `gh api
+  repos/r0w4n/central-ai-workflow/actions/permissions/workflow` returned
+  `can_approve_pull_request_reviews=false`; ruleset `Protect main - central
+  workflow` has `required_approving_review_count=0`,
+  `dismiss_stale_reviews_on_push=true`, and
+  `required_review_thread_resolution=true`. No repository setting was changed.
+  Hosted approval/auto-merge remains unverified; enable GitHub Actions PR
+  approval in the consumer/central repository before relying on bot APPROVE.
