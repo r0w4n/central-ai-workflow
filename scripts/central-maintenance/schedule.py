@@ -238,7 +238,10 @@ def slot_status(issue, now, idle=WIP_IDLE):
     releases a live worker's slot.
     """
     if issue.get("held") or "ai-no-merge" in labels(issue) or issue.get("assignees"):
-        return {"active": False, "state": "held",
+        # A hold prevents new admission/merge, but a live claim or worker still
+        # owns its existing slot; a hold must not free a slot under a worker.
+        live = bool(issue.get("active_claim") or issue.get("pr_live_worker"))
+        return {"active": live, "state": "held",
                 "reason": "explicit owner hold", "progress_at": None}
     if issue.get("branch_exists") and not issue.get("open_pr"):
         if issue.get("dead_claim"):
@@ -301,17 +304,11 @@ def slot_status(issue, now, idle=WIP_IDLE):
                 reason = "non-progressing ready PR past the idle lease"
             return {"active": False, "state": "stalled", "reason": reason,
                     "progress_at": issue.get("pr_progress_at")}
-        # Legacy/partial evidence: keep historical conservative behaviour.
-        claim = issue.get("last_claim_at")
-        updated = issue.get("open_pr_updated_at")
-        observed = [parse_time(value) for value in (claim, updated) if value]
-        latest = max(observed) if observed else None
-        fresh = latest is not None and now - latest < idle
-        active = not issue.get("open_pr_draft") or fresh
-        return {"active": active,
-                "state": "active" if active else "stalled",
-                "reason": "legacy PR evidence",
-                "progress_at": latest.isoformat().replace("+00:00", "Z") if latest else None}
+        # Incomplete/legacy PR evidence fails closed for every PR state: a read
+        # failure or missing field never releases a slot or triggers a disposition.
+        return {"active": True, "state": "active",
+                "reason": "incomplete PR progress evidence; failing closed",
+                "progress_at": None}
     return {"active": False, "state": "none", "reason": "not admitted",
             "progress_at": None}
 

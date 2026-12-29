@@ -792,7 +792,11 @@ class Scheduler(unittest.TestCase):
     def test_parked_draft_does_not_deadlock_admission(self):
         runner = FakeRunner([node(1), node(2)], prs=[
             {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
-             "labels": [], "updatedAt": "2026-12-12T00:00:00Z"}])
+             "labels": [], "updatedAt": "2026-12-14T11:59:00Z",
+             "headRefOid": "a" * 40, "mergeStateStatus": "blocked",
+             "commits": [{"committedDate": "2026-12-12T00:00:00Z"}],
+             "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "failure",
+                                    "completedAt": "2026-12-12T00:05:00Z"}]}])
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["active_admissions"], 0)
         self.assertEqual(decision["selected"], [2])
@@ -802,7 +806,10 @@ class Scheduler(unittest.TestCase):
         # request update means the draft is still being reviewed or revised.
         runner = FakeRunner([node(1), node(2)], prs=[
             {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
-             "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}])
+             "labels": [], "updatedAt": "2026-12-14T11:59:00Z",
+             "headRefOid": "a" * 40, "mergeStateStatus": "blocked",
+             "commits": [{"committedDate": "2026-12-14T11:30:00Z"}],
+             "statusCheckRollup": []}])
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["active_admissions"], 1)
         self.assertEqual(decision["selected"], [])
@@ -813,7 +820,10 @@ class Scheduler(unittest.TestCase):
         runner = FakeRunner(
             [node(1), node(2)],
             prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
-                  "labels": [], "updatedAt": "2026-12-14T11:59:00Z"}],
+                  "labels": [], "updatedAt": "2026-12-14T11:59:00Z",
+                  "headRefOid": "a" * 40, "mergeStateStatus": "blocked",
+                  "commits": [{"committedDate": "2026-12-14T11:30:00Z"}],
+                  "statusCheckRollup": []}],
             comments={1: [claim_comment(node(1), NOW - timedelta(hours=7))]})
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["active_admissions"], 1)
@@ -1292,6 +1302,33 @@ class StalledSlotRelease(unittest.TestCase):
         self.assertEqual(decision["selected"], [])
         self.assertEqual([args for args, body in runner.calls
                           if args[:3] == ["api", "--method", "POST"]], [])
+
+    def test_status_context_and_review_are_trusted_progress(self):
+        pr = owned_pr(reviews=[{"submittedAt": "2026-12-14T11:30:00Z"}])
+        progress = scheduler.pr_progress(pr, [])
+        self.assertEqual(progress["pr_progress_reason"], "current review")
+        pr = owned_pr(checks=[{"context": "ci", "state": "SUCCESS",
+                               "updatedAt": "2026-12-14T11:40:00Z"}])
+        progress = scheduler.pr_progress(pr, [])
+        self.assertEqual(progress["pr_progress_reason"], "required check succeeded")
+        # An admission claim timestamp alone is not content progress.
+        pr = owned_pr(commits=[{"committedDate": "2026-12-14T02:00:00Z"}])
+        progress = scheduler.pr_progress(
+            pr, [{"created_at": "2026-12-14T11:50:00Z"}])
+        self.assertEqual(progress["pr_progress_at"], "2026-12-14T02:00:00Z")
+
+    def test_live_armed_auto_merge_is_disarmed_after_recheck(self):
+        runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                            prs=[self.stale_pr()])
+        runner.pull_details[9] = {"headRefOid": "a" * 40,
+                                  "auto_merge": {"enabled_by": "armer"}}
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [2])
+        deletes = [args for args, body in runner.calls
+                   if args[:3] == ["api", "--method", "DELETE"]]
+        self.assertEqual(len(deletes), 1)
+        self.assertTrue(deletes[0][3].endswith("/pulls/9/auto-merge"))
 
     def test_stalled_slot_fails_closed_without_write_budget(self):
         runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],

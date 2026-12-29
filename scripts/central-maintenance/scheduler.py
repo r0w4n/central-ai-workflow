@@ -475,10 +475,14 @@ def pr_progress(pull, claims):
             continue
         status = (check.get("status") or "").lower()
         conclusion = (check.get("conclusion") or "").lower()
-        if conclusion == "success":
-            add(check.get("completedAt"), "required check succeeded")
-        elif status in ("in_progress", "queued", "pending", "waiting", "requested"):
-            add(check.get("startedAt"), "check advancing")
+        state = (check.get("state") or "").lower()
+        if conclusion == "success" or state == "success":
+            add(check.get("completedAt") or check.get("updatedAt"),
+                "required check succeeded")
+        elif (status in ("in_progress", "queued", "pending", "waiting", "requested")
+              or state in ("pending", "expected")):
+            add(check.get("startedAt") or check.get("updatedAt") or check.get("createdAt"),
+                "check advancing")
     merge = pull.get("autoMergeRequest")
     if isinstance(merge, dict):
         add(merge.get("createdAt") or merge.get("enabledAt"),
@@ -486,8 +490,6 @@ def pr_progress(pull, claims):
     for review in pull.get("reviews") or []:
         if isinstance(review, dict):
             add(review.get("submittedAt"), "current review")
-    if claims:
-        add(claims[-1].get("created_at"), "admission start")
     if not events:
         return {"pr_evidence_complete": True, "pr_progress_at": None,
                 "pr_progress_reason": "no trusted PR progress evidence",
@@ -551,7 +553,7 @@ def collect(repository, now, runner=gh,
                               "--limit", "100",
                               "--json", "number,headRefName,headRefOid,isDraft,labels,"
                                         "updatedAt,mergeStateStatus,autoMergeRequest,"
-                                        "statusCheckRollup,commits"],
+                                        "statusCheckRollup,commits,reviews"],
                              runner=runner)}
     issues = []
     # Release receipts reconcile dead claims during collection, before any
@@ -737,7 +739,23 @@ def collect(repository, now, runner=gh,
                                                 "failing closed")
                     else:
                         failed_reason = ""
-                        if entry["pr_auto_merge"]:
+                        live_armed = bool(
+                            (live_pr.get("auto_merge") if isinstance(live_pr, dict) else None)
+                            or (live_pr.get("autoMergeRequest") if isinstance(live_pr, dict) else None))
+                        armed = bool(entry["pr_auto_merge"] or live_armed)
+                        needed = 2 if armed else 1
+                        if write_budget is not None and writes + needed > write_budget:
+                            entry["wip_active"] = True
+                            entry["slot_state"] = "active"
+                            entry["slot_reason"] = ("stalled slot disposition deferred: "
+                                                    "write budget exhausted after recheck")
+                            release_deferred.append(
+                                {"number": node["number"], "claim": None,
+                                 "reason": "slot-disposition-write-budget-exhausted"})
+                            entry["slot_disposition"] = "deferred"
+                            issues.append(entry)
+                            continue
+                        if armed:
                             try:
                                 runner(["api", "--method", "DELETE",
                                         f"repos/{repository}/pulls/{entry['open_pr']}/auto-merge"],
