@@ -133,7 +133,7 @@ jobs:
       - name: Package trusted event parser (no PR code)
         run: |
           cp automation/scripts/adversarial-review/{parse_events,review,recovery_policy,assessments,issue_contract}.py "$RUNNER_TEMP/review-input/"
-          cp automation/scripts/opencode-ai-task/{observe-events.py,provider-auth.sh,provider-config.py,failure-evidence.py} "$RUNNER_TEMP/review-input/"
+          cp automation/scripts/opencode-ai-task/{observe-events.py,provider-auth.sh,provider-config.py,failure-evidence.py,model_id.py} "$RUNNER_TEMP/review-input/"
           # Load the staged validator in isolation before starting a model job.
           python3 -I -c 'import runpy, sys; runpy.run_path(sys.argv[1])' "$RUNNER_TEMP/review-input/review.py"
       - uses: actions/upload-artifact@v4

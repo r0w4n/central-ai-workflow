@@ -16,13 +16,15 @@ import re
 import sys
 from pathlib import Path
 
-MODEL_RE = re.compile(r"[A-Za-z0-9_.@:/#-]{1,128}")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_id import MODEL_RE, model_name as shared_model_name  # noqa: E402
+
 METRICS_PREFIX = "CENTRAL_AGENT_METRICS "
 EXIT_REASONS = {124: "timeout", 137: "killed", 42: "diagnostic-guard"}
 
 
 def model_name(value: str) -> str:
-    return value if isinstance(value, str) and MODEL_RE.fullmatch(value) else "unknown"
+    return shared_model_name(value, "unknown")
 
 
 def exit_reason(code: int | None) -> str:
