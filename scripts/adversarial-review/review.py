@@ -631,8 +631,8 @@ def assert_comment(p, manual=False):
     require(c["created_at"] == c["updated_at"], "Edited review commands are not supported")
     command = c["body"].strip()
     if manual:
-        require(command == "/ai review " + head(p),
-                "Manual PR reviews require /ai review followed by the current full head SHA")
+        require(command in ("/ai review", "/ai review " + head(p)),
+                "Use /ai review or /ai review followed by the current full head SHA")
         return cid
     require(command in ("/ai review", "/ai review " + head(p)), "Use /ai review or /ai review followed by the current full head SHA")
     return cid
@@ -1542,7 +1542,8 @@ def authorise():
         issue = check_review_pr(p)
         cid = assert_comment(p, manual=manual_review)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        if auto_round() == 0:
+        if (auto_round() == 0
+                and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"):
             try:
                 report_review_refusal(p, cid, exc)
             except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as report_error:
@@ -2563,7 +2564,8 @@ def manual_review_reconciliation_report(report):
 
 
 def manual_review_record(reviews, marker, sha, event):
-    expected_state = "CHANGES_REQUESTED" if event == "REQUEST_CHANGES" else "COMMENTED"
+    expected_state = {"APPROVE": "APPROVED",
+                      "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(event, "COMMENTED")
     return next((row for row in reviews
                  if (row.get("user") or {}).get("login") == "github-actions[bot]"
                  and row.get("commit_id") == sha and row.get("state") == expected_state
@@ -2571,6 +2573,8 @@ def manual_review_record(reviews, marker, sha, event):
 
 
 def native_review_event(obj):
+    if obj["verdict"] == "pass":
+        return "APPROVE"
     return "REQUEST_CHANGES" if obj["verdict"] == "changes_required" else "COMMENT"
 
 

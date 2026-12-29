@@ -172,3 +172,46 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
   `git diff --check` green.
 - Not verified: live stacked-PR review against Rudiment PR #786 (local API
   fixtures only); not merged.
+
+## Slice 11 — Reviewer approval for armed auto-merge (#694) — PARTIAL (PR opened)
+
+Done in production review code:
+- `native_review_event()` now returns `APPROVE` for a `pass` verdict at the
+  exact reviewed head, `REQUEST_CHANGES` for `changes_required` (preserving
+  inline diff-anchored threads), and `COMMENT` only for `incomplete`.
+  `manual_review_record()` expects the matching GitHub states
+  (`APPROVED` / `CHANGES_REQUESTED` / `COMMENTED`).
+- Stale-head refusal remains before any native review POST; a moved head
+  returns false and writes nothing.
+- Fixed finding threads are resolved by the next passing review (existing
+  planner, now covered by regression test); superseded bot change-requests
+  are dismissed on pass.
+- Exact `/ai review` on an owner-authored manual PR now routes to the
+  advisory path at the current head: `central-ai-review.yml` excludes
+  owner-authored PRs from the owned chain job and sends exact `/ai review`
+  there to the advisory job; `assert_comment` accepts exact `/ai review` or
+  `/ai review <full current head SHA>` for manual PRs, rejecting wrong SHAs.
+- Tests run: `tests/test_manual_review_approval.py` (6 OK — approve-on-pass,
+  request-changes-with-inline-thread-on-blocking, stale-head refusal,
+  fixed-thread resolution, incomplete-not-approved, exact `/ai review`
+  routing), `tests/test_adversarial_review.py` (96 OK),
+  `tests/test_review_run_link.py`, `tests/test_stacked_base.py`,
+  `tests/test_ai_policy.py`, `tests/test_central_maintenance.py`,
+  `tests/test_policy_trigger_security.py`, `tests/test_policy_identity.py`,
+  `tests/test_reconciliation_sweep.py` (all OK); `py_compile` and YAML parse
+  green.
+
+Not done (stopped per trust-boundary rule):
+- Automatic re-review of a new head for a manual PR that opted into review.
+  Event-driven push handling would require adding `pull_request_target` (or
+  `pull_request`) to a trusted caller; the repository's trigger-security guard
+  rejects any such trigger in workflows/examples/integration, and AGENTS.md
+  records that public callers must not rely on `pull_request_target`. The
+  attempted trigger/job change was removed rather than weakening the guard.
+  A safe alternative would be a reconciliation-sweep dispatch, not attempted.
+
+Not verified / not merged:
+- Canary ruleset verification (bot APPROVE satisfying required review with
+  dismiss-stale-approvals and conversation-resolution) was not run live; no
+  hosted approval or auto-merge was observed. Code is tested locally only and
+  is in an unmerged stacked PR.
