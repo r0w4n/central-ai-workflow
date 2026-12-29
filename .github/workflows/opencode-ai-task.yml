@@ -1581,8 +1581,10 @@ jobs:
           if [ "${TASK_MODE}" = implementation ]; then
             rc=0
             bash "${TRUSTED_SCRIPTS}/run-implementation-with-retries.sh" || rc=$?
-            echo "agent_exit_code=$rc" >>"$GITHUB_OUTPUT"
-            echo "agent_attempts=1" >>"$GITHUB_OUTPUT"
+            {
+              echo "agent_exit_code=$rc"
+              echo "agent_attempts=1"
+            } >>"$GITHUB_OUTPUT"
             exit "$rc"
           elif [ "${TASK_MODE}" = revision ]; then
             # A failed revision redrives automatically, bounded at three total
@@ -1694,9 +1696,11 @@ jobs:
             if [ "${ESCALATION_STATUS:-not-requested}" = unset ] && [ "${rc}" -ne 0 ]; then
               echo "::warning::CENTRAL_AI_ESCALATION_MODEL is unset; no escalation revision attempt was made after ${attempts} failed workhorse attempt(s)."
             fi
-            echo "agent_exit_code=${rc}" >>"${GITHUB_OUTPUT}"
-            echo "agent_attempts=${attempts}" >>"${GITHUB_OUTPUT}"
-            echo "escalation_status=${ESCALATION_STATUS:-not-requested}" >>"${GITHUB_OUTPUT}"
+            {
+              echo "agent_exit_code=${rc}"
+              echo "agent_attempts=${attempts}"
+              echo "escalation_status=${ESCALATION_STATUS:-not-requested}"
+            } >>"${GITHUB_OUTPUT}"
             exit "${rc}"
           else
             start_diagnostic_attempt
@@ -1711,8 +1715,10 @@ jobs:
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
               echo "diagnostic_incomplete=true" >>"${GITHUB_OUTPUT}"
             fi
-            echo "agent_exit_code=$guard_rc" >>"$GITHUB_OUTPUT"
-            echo "agent_attempts=1" >>"$GITHUB_OUTPUT"
+            {
+              echo "agent_exit_code=$guard_rc"
+              echo "agent_attempts=1"
+            } >>"$GITHUB_OUTPUT"
             exit "$guard_rc"
           fi
 
