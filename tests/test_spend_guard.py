@@ -72,6 +72,9 @@ class SpendGuardTests(unittest.TestCase):
         self.assertIn('SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}', workflow)
         self.assertIn('Spend guard: ${SPEND_GUARD}',
                       (ROOT / "scripts/opencode-ai-task/notify-failure.sh").read_text())
+        self.assertIn(
+            "CENTRAL_RUN_COST_CEILING_USD: ${{ vars.CENTRAL_RUN_COST_CEILING_USD }}",
+            workflow)
 
     def test_agent_cannot_write_trusted_metrics_sink(self):
         snapshot = (ROOT / "scripts/opencode-ai-task/run-snapshot-agent.sh").read_text()

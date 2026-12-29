@@ -52,6 +52,7 @@ or native repository settings.
 | Approved base branch | Consumer (native) | `github.event.repository.default_branch` | Literal-base drift is a configuration-check failure |
 | Required check names | Consumer | Repository variable `AI_REQUIRED_CHECKS` with a documented literal fallback while the variable is unset | Every caller must agree; the check compares them with the native ruleset contexts |
 | Remediation attempt budget | Consumer | `remediation_max_attempts` (Central default `3`) | Must be one value across callers that declare it |
+| Per-run reported-cost ceiling | Consumer | Repository variable `CENTRAL_RUN_COST_CEILING_USD` (Central default `5` USD) | Must be a non-negative finite number; invalid, negative, `nan` or infinite values fail closed and stop agent retries |
 | Review / merge opt-ins | Consumer | Explicit booleans (`sync_before_review`, `auto_merge`, `handover_recovery`, `publish_native_statuses`, `dependabot_revision_enabled`) | Central validates the consequences; never inferred |
 | Caller permissions | Consumer | Per-job `permissions:` | Static caller/interface check |
 

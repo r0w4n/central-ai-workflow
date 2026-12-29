@@ -1454,6 +1454,7 @@ jobs:
           CENTRAL_GRAPHIFY_ENABLED: ${{ steps.task_context.outputs.graphify_enabled }}
           ESCALATION_MODEL: ${{ steps.task_context.outputs.escalation_model }}
           ESCALATION_STATUS: ${{ steps.task_context.outputs.escalation_status }}
+          CENTRAL_RUN_COST_CEILING_USD: ${{ vars.CENTRAL_RUN_COST_CEILING_USD }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
