@@ -132,21 +132,37 @@ def bounded(text: str, limit: int = 300) -> str:
     return re.sub(r"[\x00-\x1f\x7f]+", " ", text or "").strip()[:limit]
 
 
+UNTRUSTED_SECTION = re.compile(
+    r"(?m)^#{4}\s+(?:Implementation summary|Summary of corrective changes|"
+    r"Agent diagnosis(?: \(local evidence only\))?|Diagnosis|"
+    r"Agent findings(?: \(no patch published\))?)\s*$")
+STATUS_MARKER = re.compile(
+    r"^<!-- central-ai-(revision|advisory-review|remediation) ")
+
+
 def failure_history(comments, p, limit: int = 8) -> list[str]:
     """Bounded trusted failure history from durable Central status records only.
 
-    Only the trusted prefix before any fenced model text is read. The record
-    marker must identify a Central revision, review or remediation status
-    comment, so model-authored prose in a bot comment cannot become trusted
-    redrive instructions.
+    Only the trusted prefix before any fenced model text or agent-authored
+    summary/diagnosis section is read. The record marker must identify a
+    Central revision, review or remediation status comment, and an advisory
+    review contributes only when it carries a failure record, so model-authored
+    prose in a bot comment cannot become trusted redrive instructions.
     """
     found = []
     rows = [c for c in comments or [] if trusted(c, p) and type(c.get("id")) is int]
     for comment in sorted(rows, key=lambda c: c["id"]):
         body = comment.get("body") or ""
+        marker = STATUS_MARKER.match(body)
+        if not marker:
+            continue
         prefix = re.split(r"(?m)^\s*(?:```|~~~)", body, maxsplit=1)[0]
-        if not re.match(r"^<!-- central-ai-(?:revision|advisory-review|remediation) ",
-                        prefix):
+        section = UNTRUSTED_SECTION.search(prefix)
+        if section:
+            prefix = prefix[:section.start()]
+        if marker[1] == "advisory-review" and not any(
+                line.startswith(("Failure evidence:", "- Failure:", "- Detail:"))
+                for line in prefix.splitlines()):
             continue
         lines = []
         for line in prefix.splitlines():
