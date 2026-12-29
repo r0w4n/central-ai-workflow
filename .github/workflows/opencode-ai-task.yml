@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         type: string
+      continuation_handoff_id:
+        description: Trusted recovery episode comment ID authorising a continuation revision
+        required: false
+        default: ''
+        type: string
       auto_review_round:
         type: number
         default: 0
@@ -315,6 +320,7 @@ jobs:
           INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_COMMENT_ID: ${{ inputs.comment_id }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
           INPUT_REMEDIATION_EVENT: ${{ inputs.remediation_event }}
           INPUT_REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
@@ -1002,6 +1008,7 @@ jobs:
       agent_exit_code: ${{ steps.agent.outputs.agent_exit_code }}
       agent_attempts: ${{ steps.agent.outputs.agent_attempts }}
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
+      checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1110,6 +1117,7 @@ jobs:
         id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
@@ -1674,6 +1682,18 @@ jobs:
         timeout-minutes: 5
         working-directory: ${{ github.workspace }}
         run: bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"
+
+      - name: Record checkpoint validation
+        id: checkpoint_validation
+        if: always() && steps.checkpoint.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          result="$(grep -m1 '^Checkpoint validation:' "${PR_SUMMARY_FILE}" 2>/dev/null || true)"
+          if [ -z "${result}" ]; then
+            result="Checkpoint validation: failed (no validated checkpoint summary was produced)"
+          fi
+          printf '%s\n' "${result}"
+          echo "result=${result}" >>"${GITHUB_OUTPUT}"
 
       - name: Record typed agent failure evidence
         id: failure_evidence
@@ -2600,6 +2620,7 @@ jobs:
           MODEL: ${{ needs.authorise.outputs.model }}
           MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
           FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
+          CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
           AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
           RUN_ID: ${{ github.run_id }}

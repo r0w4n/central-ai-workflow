@@ -86,7 +86,33 @@ export GATE_COMMENT_BODY GATE_TRIGGER_ACTOR GATE_ISSUE_NUMBER GATE_ISSUE_STATE G
 export GATE_ISSUE_BODY_NONEMPTY GATE_ISSUE_STATUS_CATEGORY
 
 GATE_AUTO_HANDOFF_VERIFIED=false
-if [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
+if [ "${AUTO_REVIEW_ROUND:-0}" = 0 ] && [ -n "${CONTINUATION_HANDOFF_ID:-}" ]; then
+  # Authenticated continuation handoff (#601): the recovery driver writes a
+  # trusted episode comment before dispatching. Verify that exact durable
+  # record live; caller inputs alone never authorise a revision.
+  if ! [[ "${CONTINUATION_HANDOFF_ID}" =~ ^[1-9][0-9]*$ ]]; then
+    fail "continuation handoff ID is not numeric"
+  fi
+  CONTINUATION_DATA="${RUNNER_TEMP:-/tmp}/continuation-handoff.json"
+  if ! gh api "repos/${REPOSITORY}/issues/comments/${CONTINUATION_HANDOFF_ID}" >"${CONTINUATION_DATA}"; then
+    fail "could not read continuation handoff comment"
+  fi
+  continuation_line="$(jq -r '.body // ""' "${CONTINUATION_DATA}" | head -n 1)"
+  head_sha="$(jq -r '.head.sha // ""' <<<"${PR_DATA}")"
+  base_sha="$(jq -r '.base.sha // ""' <<<"${PR_DATA}")"
+  if ! jq -e --arg repo "${REPOSITORY}" --arg pr "${PR_NUMBER}" \
+      '.user.login == "github-actions[bot]" and .user.type == "Bot"
+       and .issue_url == ("https://api.github.com/repos/" + $repo + "/issues/" + $pr)
+       and .created_at != null and .created_at == .updated_at' \
+      "${CONTINUATION_DATA}" >/dev/null; then
+    fail "continuation handoff is not an immutable trusted recovery record"
+  fi
+  continuation_pattern="^<!-- central-ai-recovery-episode pr=${PR_NUMBER} key=[0-9a-f]{64} class=revision outcome=dispatched .* head=${head_sha} base=${base_sha} .*-->$"
+  if ! [[ "${continuation_line}" =~ ${continuation_pattern} ]]; then
+    fail "continuation handoff marker does not bind this revision snapshot"
+  fi
+  GATE_AUTO_HANDOFF_VERIFIED=true
+elif [ "${AUTO_REVIEW_ROUND:-0}" != 0 ]; then
   if ! handoff_error="$(PR_DATA="$PR_DATA" COMMENT_DATA="$COMMENT_DATA" \
       python3 "$(dirname "$0")/verify-review-handoff.py" 2>&1 >/dev/null)"; then
     printf '%s\n' "${handoff_error}" >&2

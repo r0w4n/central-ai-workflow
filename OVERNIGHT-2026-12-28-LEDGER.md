@@ -51,9 +51,38 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
 - Not verified: live hosted revision retry / `/ai redrive` runtime (checkout
   tests only).
 
-## Slice 3 — Checkpoint validation and resume (#598, #616) — pending
+## Slice 3 — Checkpoint validation and resume (#598, #616) — DONE (stacked PR)
 
-## Slice 4 — Exhausted-chain handoff (#601) — pending
+- `checkpoint-on-failure.sh` now validates every interrupted checkpoint before
+  it can be published or offered for resume: it rejects protected paths
+  (`.github`, `.githooks`, `scripts/opencode-ai-task`, `scripts/delivery-report`),
+  symlinks/submodules and unresolved conflict markers, and writes an explicit
+  `Checkpoint validation: passed|failed` line. Validation failures post no
+  resumable checkpoint summary.
+- The revision failure status carries that validation line on the PR, and the
+  recovery driver refuses to resume an invalid checkpoint (escalates
+  `checkpoint-invalid`); validated failed revisions resume with
+  `validated-checkpoint-resume` inside a three-attempt bound, then escalate
+  `revision-exhausted` with the failure evidence on the PR.
+- Tests: `tests/test_checkpoint_resume.py`, `test-checkpoint.sh`,
+  `test_recovery_driver.py`.
+- Not verified: live hosted checkpoint/resume cycle (checkout tests only).
+
+## Slice 4 — Exhausted-chain handoff (#601) — DONE (stacked PR with slice 3)
+
+- Automatic revision dispatch now writes the trusted durable recovery episode
+  comment before dispatch and uses its immutable ID as an authenticated
+  continuation handoff (`continuation_handoff_id`) and feedback record.
+- The revision gate verifies that live comment (trusted bot, immutable,
+  exact PR, `class=revision`, `outcome=dispatched`, exact head/base) before
+  setting the auto-handoff verified flag; caller-supplied inputs alone never
+  authorise a revision. Owner-driven revisions keep owner evidence.
+- Workflow inputs forwarded through `central-ai-task.yml` -> `opencode-ai-task.yml`;
+  `watchdog.driver_inputs` forwards and validates the numeric handoff IDs.
+- Tests: `tests/test_checkpoint_resume.py`, `test_recovery_driver.py`,
+  `test-workflow.sh`.
+- Not verified: live `workflow_dispatch` continuation from the recovery sweep
+  (static/checkout tests only).
 
 ## Slice 5 — Escalation model (#682) — pending
 
