@@ -12,8 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import recovery_policy
@@ -471,11 +473,45 @@ def is_manual_pr(p):
             and (p.get("user") or {}).get("login", "").lower() == OWNER)
 
 
+def manual_base_allowed(p):
+    """Advisory review base: approved base or head of another open PR."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    base = p.get("base") or {}
+    if (base.get("repo") or {}).get("full_name") != repository:
+        return False
+    base_ref = base.get("ref")
+    if base_ref == os.environ["APPROVED_BASE"]:
+        return True
+    if (not isinstance(base_ref, str)
+            or not re.fullmatch(r"[A-Za-z0-9._/-]+", base_ref)
+            or ".." in base_ref or base_ref.startswith("/")
+            or base_ref.endswith("/")):
+        return False
+    owner = repository.split("/", 1)[0]
+    endpoint = (f"{repo()}/pulls?state=open&per_page=100&head="
+                + urllib.parse.quote(owner + ":" + base_ref, safe=""))
+    try:
+        open_pulls = pages(endpoint)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+    for page in open_pulls:
+        for row in page if isinstance(page, list) else []:
+            if not isinstance(row, dict):
+                continue
+            head_row, base_row = row.get("head") or {}, row.get("base") or {}
+            if (row.get("state") == "open"
+                    and row.get("number") != p.get("number")
+                    and head_row.get("ref") == base_ref
+                    and (head_row.get("repo") or {}).get("full_name") == repository
+                    and (base_row.get("repo") or {}).get("full_name") == repository):
+                return True
+    return False
+
+
 def check_manual_pr(p):
     """Authorise advisory review without enrolling the PR in owned delivery."""
     require(p.get("state") == "open" and not p.get("merged"), "PR not open")
-    require((p.get("base") or {}).get("ref") == os.environ["APPROVED_BASE"],
-            "Unapproved base")
+    require(manual_base_allowed(p), "Unapproved base")
     require(((p.get("head") or {}).get("repo") or {}).get("full_name")
             == os.environ["GITHUB_REPOSITORY"], "Fork PR")
     require((p.get("user") or {}).get("login", "").lower() == OWNER,
@@ -600,8 +636,8 @@ def assert_comment(p, manual=False):
     require(c["created_at"] == c["updated_at"], "Edited review commands are not supported")
     command = c["body"].strip()
     if manual:
-        require(command == "/ai review " + head(p),
-                "Manual PR reviews require /ai review followed by the current full head SHA")
+        require(command in ("/ai review", "/ai review " + head(p)),
+                "Use /ai review or /ai review followed by the current full head SHA")
         return cid
     require(command in ("/ai review", "/ai review " + head(p)), "Use /ai review or /ai review followed by the current full head SHA")
     return cid
@@ -644,6 +680,43 @@ def marker(cid):
     return f"<!-- central-ai-advisory-review comment={cid} -->"
 
 
+def run_url():
+    """Trusted workflow run URL for the owner to watch this review.
+
+    Accepts github.com and self-hosted GitHub Enterprise hosts with an optional
+    port and path prefix. Credentials, query strings, fragments and unsafe
+    paths are rejected so the rendered value stays a plain trusted URL.
+    """
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not (re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+            and re.fullmatch(r"[1-9][0-9]*", run_id)):
+        return ""
+    try:
+        parsed = urlsplit(server)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme != "https" or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or not re.fullmatch(r"[A-Za-z0-9.-]+", parsed.hostname)
+            or (port is not None and not (1 <= port <= 65535))):
+        return ""
+    path = parsed.path.rstrip("/")
+    if path and (not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", path)
+                 or any(part in (".", "..") for part in path.split("/"))):
+        return ""
+    base = f"https://{parsed.hostname}" + (f":{port}" if port else "") + path
+    return f"{base}/{repository}/actions/runs/{run_id}"
+
+
+def run_link():
+    url = run_url()
+    return f"\n\nWorkflow run: {url}" if url else ""
+
+
 def trusted_claim(c, cid):
     return (c["user"]["login"] == "github-actions[bot]" and c["user"]["type"] == "Bot"
             and c["issue_url"].endswith("/issues/" + os.environ["PR_NUMBER"])
@@ -654,12 +727,25 @@ def claim(cid, sha):
     require(not any(trusted_claim(c, cid)
                     for page in pages(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments?per_page=100")
                     for c in page), "Review command already processed; post a new comment to retry")
-    body = f"{marker(cid)}\n### Independent AI review: in progress\nRequested commit: `{sha}`."
+    body = (f"{marker(cid)}\n### Independent AI review: in progress\n"
+            f"Requested commit: `{sha}`.{run_link()}")
     row = json.loads(gh(f"{repo()}/issues/{os.environ['PR_NUMBER']}/comments",
                         "-X", "POST", "-f", "body=" + body))
     claim_id = str(row["id"])
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     return claim_id
+
+
+def has_trusted_run_link(body):
+    """True only when a Workflow run line is outside fenced model text."""
+    fenced = False
+    for line in (body or "").splitlines():
+        if re.match(r"^\s*(?:```|~~~)", line):
+            fenced = not fenced
+            continue
+        if not fenced and line.startswith("Workflow run: "):
+            return True
+    return False
 
 
 def _load_model_id():
@@ -749,7 +835,10 @@ def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
     require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
-    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + add_model_evidence(body))
+    body = add_model_evidence(body)
+    if run_url() and not has_trusted_run_link(body):
+        body += run_link()
+    gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
 
 
 def base_tip():
@@ -1574,7 +1663,8 @@ def authorise():
         issue = check_review_pr(p)
         cid = assert_comment(p, manual=manual_review)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        if auto_round() == 0:
+        if (auto_round() == 0
+                and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"):
             try:
                 report_review_refusal(p, cid, exc)
             except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as report_error:
@@ -2382,6 +2472,8 @@ def native_review_content(sha, cid, obj, file_rows, suppressed_finding_ids=None,
                        else "Existing inline review threads for these findings remain open.")]
     elif not obj["findings"] and not obj["limitations"]:
         lines += ["", "No findings reported."]
+    if run_url():
+        lines += ["", f"Workflow run: {run_url()}"]
     comments = [{key: value for key, value in anchors[id(finding)].items()
                  if key != "finding_id"}
                 for finding in obj["findings"]
@@ -2600,7 +2692,8 @@ def manual_review_reconciliation_report(report):
 
 
 def manual_review_record(reviews, marker, sha, event):
-    expected_state = "CHANGES_REQUESTED" if event == "REQUEST_CHANGES" else "COMMENTED"
+    expected_state = {"APPROVE": "APPROVED",
+                      "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(event, "COMMENTED")
     return next((row for row in reviews
                  if (row.get("user") or {}).get("login") == "github-actions[bot]"
                  and row.get("commit_id") == sha and row.get("state") == expected_state
@@ -2608,6 +2701,8 @@ def manual_review_record(reviews, marker, sha, event):
 
 
 def native_review_event(obj):
+    if obj["verdict"] == "pass":
+        return "APPROVE"
     return "REQUEST_CHANGES" if obj["verdict"] == "changes_required" else "COMMENT"
 
 
@@ -2652,21 +2747,28 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
         marked = [row for row in prior
                   if marker in (row.get("body") or "") and row.get("commit_id") == sha]
         if marked:
-            require(manual_review_record(marked, marker, sha, event) is not None,
+            existing = manual_review_record(marked, marker, sha, event)
+            legacy_pass = (event == "APPROVE" and existing is None and any(
+                (row.get("user") or {}).get("login") == "github-actions[bot]"
+                and row.get("state") == "COMMENTED" for row in marked))
+            require(existing is not None or legacy_pass,
                     "Existing native review marker has a conflicting state")
-            if not snapshot_valid(pr(), sha, base):
-                return False
-            resolve_manual_threads(
-                plan["resolve_before"], "resolve fixed finding thread",
-                resolution_report)
-            resolve_manual_threads(
-                plan["resolve_after"], "resolve superseded finding thread",
-                resolution_report)
-            if not snapshot_valid(pr(), sha, base):
-                return False
-            dismiss_superseded_manual_reviews(
-                prior, latest["number"], obj, resolution_report)
-            return snapshot_valid(pr(), sha, base)
+            if existing is not None:
+                if not snapshot_valid(pr(), sha, base):
+                    return False
+                resolve_manual_threads(
+                    plan["resolve_before"], "resolve fixed finding thread",
+                    resolution_report)
+                resolve_manual_threads(
+                    plan["resolve_after"], "resolve superseded finding thread",
+                    resolution_report)
+                if not snapshot_valid(pr(), sha, base):
+                    return False
+                dismiss_superseded_manual_reviews(
+                    prior, latest["number"], obj, resolution_report)
+                return snapshot_valid(pr(), sha, base)
+            # A prior COMMENTED pass from before native approvals is upgraded
+            # by posting the exact-head APPROVE below; other conflicts fail.
         if not snapshot_valid(pr(), sha, base):
             return False
         resolve_manual_threads(
