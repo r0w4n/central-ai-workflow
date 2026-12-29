@@ -18,6 +18,7 @@ Usage:
       /path/to/consumer/.github/workflows/*.yml
 """
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -233,6 +234,24 @@ def scheduler_dispatch_fields(central_root):
             remainder = text[start + match.end():start + end]
             value = remainder.split('"', 1)[0]
             fields.append((name, value))
+    # The driver builds its request inputs in watchdog.driver_inputs from the
+    # trusted transition templates. Read those literal field names from the
+    # same default-branch source, never from a candidate caller workflow.
+    driver = Path(central_root) / "scripts/adversarial-review/watchdog.py"
+    if driver.exists():
+        text = driver.read_text()
+        start = text.find("def driver_inputs(request):")
+        end = text.find("# Classes whose transition", start) if start >= 0 else -1
+        if start >= 0 and end > start:
+            region = text[start:end]
+            names = []
+            for values in re.findall(r"values\s*=\s*\{(.*?)\}", region, re.S):
+                names += re.findall(r'"([a-z_][a-z0-9_]*)"\s*:', values)
+            names += re.findall(r'values\["([a-z_][a-z0-9_]*)"\]', region)
+            for name in names:
+                if name not in seen:
+                    seen.add(name)
+                    fields.append((name, ""))
     if not fields:
         raise ValueError("no dispatch fields could be read from trusted Central sources")
     return fields
@@ -301,9 +320,17 @@ def dispatch_inputs(lines):
     return declared
 
 
-def check_dispatch(central_root, caller):
-    """Validate the scheduler's dispatch payload against a caller declaration."""
-    lines = Path(caller).read_text().splitlines()
+def check_dispatch_text(central_root, text, caller, task_workflow=None):
+    """Validate trusted dispatch fields against one caller's declarations.
+
+    ``text`` is the installed caller content (not a path): this lets the
+    scheduler validate the exact installed route before a doomed dispatch and
+    lets the checker validate a local checkout without treating a candidate
+    workflow as authority. ``task_workflow`` is the consumer-specific route
+    filename when known; the caller is still identified by what it declares,
+    never by assuming it is Central's own workflow filename.
+    """
+    lines = text.splitlines()
     declared = dispatch_inputs(lines)
     if declared is None:
         return []  # not a dispatchable caller
@@ -312,23 +339,32 @@ def check_dispatch(central_root, caller):
     jobs = job_blocks(lines, jobs_index) if jobs_index is not None else []
     problems = []
     sent = scheduler_dispatch_fields(central_root)
-    # A dispatch target is identified by what it declares, not by its route
-    # filename: any caller that accepts the scheduler's request fields is a
-    # target, even when it also reaches other Central workflows. A caller that
-    # declares none of them has an unrelated input contract.
     if not any(name in declared for name in
                ("task_mode", "issue_number", "admission_comment_id")):
         return []
+    # A compatible thin caller may accept only the scheduler implementation
+    # contract. Driver-only revision/remediation fields are required only when
+    # the caller exposes that richer task route (for example pr_number).
+    driver_specific = {"pr_number", "comment_id", "continuation_handoff_id",
+                       "remediation_event", "conflict_head", "conflict_base"}
+    if not (driver_specific & set(declared)):
+        sent = [(name, value) for name, value in sent
+                if name not in driver_specific]
     sent_names = [name for name, _ in sent]
+    route = task_workflow or Path(caller).name
     for name, _ in sent:
         if name not in declared:
             problems.append(f"{caller}::workflow_dispatch: dispatch field {name} "
-                            "is not declared (GitHub rejects the request with 422)")
+                            "is not declared (GitHub rejects the request with 422); "
+                            f"proposed caller delta: declare workflow_dispatch input "
+                            f"{name} (type: string) and forward {name}: "
+                            f"${{{{ inputs.{name} }}}} to the task job")
     for name, meta in sorted(declared.items()):
         # An omitted input with a default is valid: GitHub applies the default.
         if meta["required"] and meta["default"] is None and name not in sent_names:
             problems.append(f"{caller}::workflow_dispatch: required input {name} "
-                            "is never sent by the scheduler")
+                            "is never sent by the scheduler; proposed caller delta: "
+                            f"remove required: true from {name} or supply a supported value")
     for name, value in sent:
         meta = declared.get(name)
         # Only a plainly literal value can be validated; an expression,
@@ -337,7 +373,9 @@ def check_dispatch(central_root, caller):
             continue
         if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
-                            f"is not one of {meta['options']} (422)")
+                            f"is not one of {meta['options']} (422); proposed caller "
+                            f"delta: declare options {meta['options']} or forward the "
+                            "supported value")
         if meta["type"] == "boolean" and value not in ("true", "false"):
             problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
                             f"input {name} (422)")
@@ -361,8 +399,48 @@ def check_dispatch(central_root, caller):
             if (name in declared and name in interface["inputs"]
                     and name not in forwarded):
                 problems.append(f"{caller}::{job['name']}: dispatch input {name} "
-                                "is declared but not forwarded")
+                                "is declared but not forwarded; proposed caller delta: "
+                                f"add {name}: ${{{{ inputs.{name} }}}} to {job['name']}")
+    # Required-check inventory drift: a literal required_checks list passed by
+    # the caller must be a unique, non-empty JSON list of check names. A flow
+    # value that is malformed or differs from the caller's own declared
+    # workflow_dispatch default is reported as drift, never silently replaced.
+    default_checks = declared.get("required_checks", {}).get("default")
+    for match in re.finditer(r"^\s*required_checks\s*:\s*(.+?)\s*$",
+                             text, re.M):
+        raw = scalar(match.group(1))
+        if not raw or "${{" in raw or not raw.startswith("["):
+            continue
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            problems.append(f"{caller}::required_checks: malformed literal "
+                            "inventory (expected a JSON list of check names); "
+                            "proposed caller delta: use one valid JSON list")
+            continue
+        if (not isinstance(values, list) or not values
+                or any(not isinstance(v, str) or not v.strip() for v in values)
+                or len(values) != len(set(values))):
+            problems.append(f"{caller}::required_checks: required check inventory "
+                            "drift (empty, duplicate or non-string entries); "
+                            "proposed caller delta: use unique non-empty check names")
+        elif default_checks and str(default_checks).startswith("["):
+            try:
+                declared_default = json.loads(str(default_checks))
+            except ValueError:
+                declared_default = None
+            if declared_default is not None and values != declared_default:
+                problems.append(f"{caller}::required_checks: required check inventory "
+                                f"drift from declared default {declared_default!r} to "
+                                f"{values!r}; proposed caller delta: align the "
+                                "workflow_dispatch default and forwarded value")
     return problems
+
+
+def check_dispatch(central_root, caller, task_workflow=None):
+    """Validate the scheduler/driver dispatch payload against a caller file."""
+    return check_dispatch_text(central_root, Path(caller).read_text(),
+                               str(caller), task_workflow=task_workflow)
 
 
 def satisfied(granted, required):
@@ -436,6 +514,26 @@ def check(central_root, caller, _seen=None):
     for job_name, output in sorted(set(NEEDS_OUTPUT.findall(text))):
         if job_name in job_outputs and output not in job_outputs[job_name]:
             problems.append(f"{caller}::{job_name}: undeclared central output {output}")
+    if _seen is None:
+        # Required-check inventory drift is independent of dispatch callers.
+        declared = dispatch_inputs(lines)
+        default_checks = (declared or {}).get("required_checks", {}).get("default")
+        if default_checks and str(default_checks).startswith("["):
+            for match in re.finditer(r"^\s*required_checks\s*:\s*(.+?)\s*$",
+                                     text, re.M):
+                raw = scalar(match.group(1))
+                if not raw or "${{" in raw or not raw.startswith("["):
+                    continue
+                try:
+                    values = json.loads(raw)
+                    expected = json.loads(str(default_checks))
+                except ValueError:
+                    continue
+                if values != expected:
+                    problems.append(f"{caller}::required_checks: required check "
+                                    f"inventory drift from declared default {expected!r} "
+                                    f"to {values!r}; proposed caller delta: align the "
+                                    "workflow_dispatch default and forwarded value")
     return problems
 
 

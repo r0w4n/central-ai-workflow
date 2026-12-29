@@ -1183,5 +1183,41 @@ class ConsumerBacklogAdmission(unittest.TestCase):
             len([args for args, _ in runner.calls if args[0] == "workflow"]), 1)
 
 
+class DispatchContractPreflight(unittest.TestCase):
+    def test_known_incompatible_installed_route_avoids_doomed_dispatch(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text() \
+            if 'ROOT' in globals() else None
+        if example is None:
+            from pathlib import Path as _Path
+            example = (_Path(__file__).resolve().parents[1]
+                       / "examples/generic-opencode-ai-task.yml").read_text()
+        incompatible = example.replace(
+            "      admission_comment_id: {description: Trusted admission comment ID "
+            "from Central's backlog scheduler, type: string}\n", "")
+        runner = FakeRunner([node(1)], )
+        runner.caller_content = incompatible
+        with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        self.assertEqual([args for args, _ in runner.calls if args[0] == "workflow"], [])
+        self.assertEqual(runner.comment_posts, [])
+        self.assertEqual(runner.label_posts, [])
+        # Correcting the installed route makes the next sweep dispatch once.
+        runner.caller_content = example
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), 1)
+
+    def test_unreadable_manifest_falls_through_to_422_rejection_record(self):
+        runner = FreshIdRunner([node(1)], rejections=1)
+        runner.caller_content = "not a workflow manifest"
+        with self.assertRaisesRegex(ValueError, "HTTP 422"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        self.assertTrue(any("central-ai-dispatch-rejected" in body
+                            for body in runner.comment_posts))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1032,6 +1032,13 @@ def driver_inputs(request):
                 values[key] = str(value)
         if values.get("continuation_handoff_id") and not values.get("comment_id"):
             values["comment_id"] = values["continuation_handoff_id"]
+        if not values.get("comment_id"):
+            # A revision dispatch without the immutable feedback comment or
+            # authenticated continuation handoff cannot pass the revision gate
+            # (#601/#623); never send a doomed request.
+            raise ValueError(
+                "Revision dispatch requires trusted comment_id or "
+                "continuation_handoff_id evidence")
     else:
         values = {}
     return {key: value for key, value in values.items() if value not in (None, "")}

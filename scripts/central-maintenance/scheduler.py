@@ -15,6 +15,7 @@ current issue snapshot.
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import random
@@ -635,6 +636,46 @@ def rejected_dispatch(comments, issue_number, repository):
     return max(rows, key=lambda row: row["comment"] or 0) if rows else None
 
 
+_COMPAT_CACHE = {}
+
+
+def caller_contract_problems(repository, task_workflow, delivery_ref, runner=gh):
+    """Problems with the installed caller route, or [] when unreadable/unknown.
+
+    The installed manifest is read from the exact delivery ref the scheduler
+    will dispatch to, and validated by the same trusted static compatibility
+    checker used for checkout checks. Candidate workflows are never inspected
+    as authority. Unreadable or non-workflow content is unknown and falls
+    through to the definitive 422 rejection record path instead of blocking a
+    valid route.
+    """
+    try:
+        row = gh_json(["api", f"repos/{repository}/contents/.github/workflows/"
+                              f"{task_workflow}?ref={delivery_ref}"], runner=runner)
+        content = base64.b64decode(row.get("content") or "")
+        text = content.decode("utf-8")
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, UnicodeDecodeError):
+        return []
+    if "workflow_dispatch:" not in text or "\njobs:" not in "\n" + text:
+        return []
+    script = Path(__file__).resolve().parents[2] / "scripts/check-caller-compatibility.py"
+    if not script.exists():
+        return []
+    try:
+        module = _COMPAT_CACHE.get(str(script))
+        if module is None:
+            spec = importlib.util.spec_from_file_location("caller_compatibility", script)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _COMPAT_CACHE[str(script)] = module
+        name = f"{repository}/.github/workflows/{task_workflow}"
+        return module.check_dispatch_text(
+            str(Path(__file__).resolve().parents[2]), text, name,
+            task_workflow=task_workflow)
+    except Exception:
+        return []
+
+
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
           delivery_ref="main", owner=OWNER, task_workflow=TASK_WORKFLOW):
     attempts = issue["attempts"]
@@ -676,6 +717,15 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
                 (live.get("user") or {}).get("login"), live.get("body"),
                 live_comments, owner),
             runner))
+    # Pre-dispatch contract check: a known incompatible installed route must
+    # not consume a grant or a label cycle. Unknown/unparseable manifests fall
+    # through to the definitive 422 rejection record path below.
+    contract = caller_contract_problems(
+        repository, task_workflow, delivery_ref, runner)
+    if contract:
+        raise ValueError(
+            "Installed caller contract is incompatible; dispatch avoided: "
+            + "; ".join(contract[:3]))
     if not issue.get("ai_label"):
         # The marker is bookkeeping for the rest of the stack. The dispatched
         # run is authorised by the admission claim, not by this label event: a

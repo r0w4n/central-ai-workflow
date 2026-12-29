@@ -403,5 +403,101 @@ jobs:
                               "\n".join(compat.check(ROOT, path)))
 
 
+class DispatchPayloadValidation(unittest.TestCase):
+    """#623: validate scheduler/driver payloads against the installed caller."""
+
+    def test_consumer_specific_route_filename_and_thin_caller(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        self.assertEqual(
+            compat.check_dispatch_text(
+                ROOT, example, "drum-converter/.github/workflows/custom-task.yml",
+                task_workflow="custom-task.yml"), [])
+        thin = """name: thin
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      dry_run: {type: string}
+      admission_comment_id: {type: string}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+"""
+        self.assertEqual(compat.check_dispatch_text(
+            ROOT, thin, "thin.yml", task_workflow="thin.yml"), [])
+
+    def test_missing_claim_and_dropped_field_include_precise_delta(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        missing = example.replace(
+            "      admission_comment_id: {description: Trusted admission comment ID "
+            "from Central's backlog scheduler, type: string}\n", "")
+        problems = compat.check_dispatch_text(ROOT, missing, "route.yml")
+        text = "\n".join(problems)
+        self.assertIn("admission_comment_id is not declared", text)
+        self.assertIn("proposed caller delta: declare workflow_dispatch input "
+                      "admission_comment_id", text)
+        dropped = example.replace(
+            "      admission_comment_id: ${{ inputs.admission_comment_id || '' }}\n", "")
+        problems = compat.check_dispatch_text(ROOT, dropped, "route.yml")
+        text = "\n".join(problems)
+        self.assertIn("admission_comment_id is declared but not forwarded", text)
+        self.assertIn("proposed caller delta: add admission_comment_id:", text)
+
+    def test_revision_missing_trusted_handoff_is_flagged(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        without = example.replace(
+            "      continuation_handoff_id:\n"
+            "        description: Trusted recovery episode comment ID authorising a continuation revision\n"
+            "        required: false\n"
+            "        default: ''\n"
+            "        type: string\n", "").replace(
+            "      continuation_handoff_id: ${{ inputs.continuation_handoff_id || '' }}\n", "")
+        problems = compat.check_dispatch_text(ROOT, without, "revision-route.yml")
+        self.assertTrue(any("continuation_handoff_id is not declared" in problem
+                            for problem in problems), problems)
+
+    def test_required_check_inventory_drift_is_reported(self):
+        caller = """name: drift
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      required_checks:
+        type: string
+        default: '["review-policy"]'
+permissions: {}
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy", "extra-check"]'
+    steps:
+      - run: echo ok
+"""
+        problems = compat.check_dispatch_text(ROOT, caller, "drift.yml")
+        self.assertTrue(any("required check inventory drift" in problem
+                            for problem in problems), problems)
+        malformed = caller.replace("'[\"review-policy\"]'",
+                                   "'[\"review-policy\", \"\"]'")
+        problems = compat.check_dispatch_text(ROOT, malformed, "drift.yml")
+        self.assertTrue(any("required check inventory drift" in problem
+                            for problem in problems), problems)
+
+    def test_observer_permission_gap_and_nested_ceiling_stay_detected(self):
+        snapshot = ROOT / "tests/fixtures/consumer-snapshot"
+        observer = compat.check(
+            ROOT, snapshot / "drum-converter/delivery-watchdog-observer.yml")
+        self.assertTrue(any("pull-requests: none < read" in problem
+                            for problem in observer), observer)
+        self.assertTrue(any("statuses: none < read" in problem
+                            for problem in observer), observer)
+
+
 if __name__ == "__main__":
     unittest.main()

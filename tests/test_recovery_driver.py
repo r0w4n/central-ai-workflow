@@ -2591,5 +2591,17 @@ class OwnershipPredicateParity(unittest.TestCase):
                 self.assertFalse(row["dispatchable"])
 
 
+class RevisionDispatchEvidence(unittest.TestCase):
+    def test_revision_dispatch_requires_trusted_evidence(self):
+        with self.assertRaisesRegex(ValueError, "trusted comment_id"):
+            watchdog.driver_inputs({"mechanism": "revise",
+                                    "inputs": {"pr_number": "42"}})
+        adapted = watchdog.driver_inputs({
+            "mechanism": "revise",
+            "inputs": {"pr_number": "42", "continuation_handoff_id": "950"}})
+        self.assertEqual(adapted["comment_id"], "950")
+        self.assertEqual(adapted["continuation_handoff_id"], "950")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,3 +182,30 @@ match the interface table above. No new configuration format is introduced.
   local proofs. No startup failure attributable to incompatible permissions
   occurred during this programme's central PR runs, but that is not a broad
   consumer trial.
+
+## Dispatch payload validation (#623)
+
+`scripts/check-caller-compatibility.py` reads trusted production dispatch
+sources (the maintenance scheduler and the recovery driver's input builder) and
+compares their exact fields, required inputs, types, choice options and
+forwarding with the installed caller's `workflow_dispatch` declarations and
+called reusable workflow interfaces. It never treats a candidate workflow as
+authority. Consumer-specific route filenames are accepted because a route is
+identified by its declared contract, not by assuming Central's own filename.
+
+Failures include a precise proposed caller delta: declare the missing input and
+forward it, add the dropped forwarding line, align the type/options, or align
+the literal `required_checks` inventory. Compatible thin callers that expose
+only the scheduler implementation contract stay valid. Driver revision and
+remediation fields (`comment_id`, `continuation_handoff_id`, `remediation_event`,
+`conflict_head`, `conflict_base`) are required when a caller exposes that richer
+route. A revision dispatch without trusted `comment_id` or
+`continuation_handoff_id` evidence is rejected before dispatch.
+
+The maintenance scheduler validates the installed caller manifest at the exact
+delivery ref before writing a label or admission grant. A known incompatible
+route avoids the doomed dispatch; unreadable or unparseable manifests remain
+unknown and fall through to the definitive HTTP 422 path, which records a
+rejected grant, suppresses identical attempts, preserves ambiguity protection
+and resumes once after the installed caller changes. Nested permission ceilings
+and required-check inventory drift are reported by the same checker.
