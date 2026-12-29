@@ -109,6 +109,10 @@ RELEASEABLE_OUTCOMES = frozenset(("planned", "dispatched", "failed"))
 # in-progress staleness bound (7200s), so a genuinely queued mechanism that
 # eventually starts and writes its status record is never retried underneath.
 DISPATCH_LEASE_SECONDS = 45 * 60
+# A receiver run can take a moment to appear in the Actions run index. Within
+# this observation grace a dispatched episode is still reserved; after it,
+# missing receiver evidence is a timed-out dispatch, not a blind retry (#615).
+RECEIVER_OBSERVATION_GRACE_SECONDS = 10 * 60
 # Trusted first-line markers a dispatched mechanism writes when it honours the
 # request. Any of them recorded after the episode record proves the dispatch
 # reached a mechanism and the episode is no longer the driver's to replay.
@@ -1438,6 +1442,137 @@ def dispatch_lease_expired(classification, latest, comments, p, now=None):
     return mechanism_record_after(comments, p, order(comment)) is None
 
 
+def _marker_state(row):
+    """Machine-readable (kind, status) for a trusted mechanism record."""
+    marker = first(row)
+    if (m := REVISION_STATUS.fullmatch(marker)):
+        return "revision", m[2]
+    if (m := REMEDIATION.fullmatch(marker)):
+        return "remediation", m[5]
+    if RESERVATION.fullmatch(marker):
+        return "review", "accepted"
+    if CLAIM.fullmatch(marker) or HANDOFF.fullmatch(marker) \
+            or REQUEST.fullmatch(marker):
+        return "review", "completed"
+    if ESCALATION.fullmatch(marker):
+        return "escalation", "escalated"
+    return "unknown", "unknown"
+
+
+def receiver_state(classification, latest, comments, p, observation, now=None):
+    """Observe what happened to one dispatched recovery request (#615).
+
+    The episode comment binds the trusted episode key, attempt, head and base.
+    A receiver run is correlated only by authoritative run fields: workflow
+    path, ``workflow_dispatch`` event, approved base branch, the exact base
+    commit, and creation after the episode record. Display titles and branch
+    names alone are never trusted. The result distinguishes reserved, accepted,
+    worker-started, completed-with-effect, green-no-op, rejected-before-start,
+    failed-after-start, timed-out and indeterminate evidence.
+    """
+    if not observation or latest is None or latest.get("outcome") != "dispatched":
+        return {"state": "not-applicable"}
+    request = dispatch_request(classification) or {}
+    workflow = request.get("workflow") or ""
+    comment = latest.get("comment") or {}
+    recorded_at = liveness.parse_time(comment.get("created_at")) \
+        or liveness.parse_time(comment.get("updated_at")) \
+        or liveness.parse_time(comment.get("updated_at"))
+    if recorded_at is None:
+        return {"state": "indeterminate", "reason": "episode record time unavailable"}
+    if "recent_runs" not in observation:
+        # Older replay fixtures without a run index keep the legacy lease path.
+        return {"state": "unobserved"}
+    unknowns = [str(row) for row in observation.get("unknowns") or []]
+    if any(row.startswith(("workflow run index unavailable",
+                           "workflow run index truncated")) for row in unknowns):
+        return {"state": "indeterminate", "reason": "workflow run index unavailable"}
+    runs = observation.get("recent_runs") or []
+    if not isinstance(runs, list):
+        return {"state": "indeterminate", "reason": "workflow run index malformed"}
+    approved_base = observation.get("approved_base") or "main"
+    marker = mechanism_record_after(comments, p, order(comment))
+    marker_kind, marker_status = _marker_state(marker) if marker else ("", "")
+    if marker_kind == "revision" and marker_status == "accepted":
+        marker_accepted = True
+    elif marker_kind in ("remediation", "implementation") and marker_status in (
+            "in_progress", "accepted"):
+        marker_accepted = True
+    else:
+        marker_accepted = False
+    workflow_name = workflow.rsplit("/", 1)[-1]
+    expected_path = "/.github/workflows/" + workflow_name
+
+    def matches(run):
+        if not isinstance(run, dict):
+            return False
+        path = str(run.get("path") or "")
+        if path.rsplit("/", 1)[-1] != workflow_name and not path.endswith(expected_path):
+            return False
+        if run.get("event") != "workflow_dispatch":
+            return False
+        if run.get("head_branch") != approved_base:
+            return False
+        if run.get("head_sha") != latest.get("base"):
+            return False
+        created = liveness.parse_time(run.get("created_at"))
+        return created is not None and created >= recorded_at
+
+    candidates = sorted((run for run in runs if matches(run)),
+                        key=lambda r: liveness.parse_time(r.get("created_at")))
+    age = (now - recorded_at).total_seconds() if now is not None else None
+    if not candidates:
+        if age is None:
+            return {"state": "indeterminate", "reason": "observation clock unavailable"}
+        if age < RECEIVER_OBSERVATION_GRACE_SECONDS:
+            return {"state": "reserved", "reason": "receiver run not visible yet"}
+        if age < DISPATCH_LEASE_SECONDS:
+            return {"state": "reserved", "reason": "receiver run absent within grace"}
+        return {"state": "timed-out",
+                "reason": "no correlated receiver run appeared within the dispatch lease",
+                "age_seconds": int(age)}
+    run = candidates[0]
+    run_id = run.get("id")
+    run_url = run.get("html_url") or (f"https://github.com/{latest.get('repo') or ''}"
+                                      f"/actions/runs/{run_id}" if run_id else "")
+    base = {"run": run_id, "run_url": run_url, "conclusion": run.get("conclusion"),
+            "status": run.get("status")}
+    if run.get("status") in ACTIVE_RUN:
+        if marker_accepted:
+            return {**base, "state": "worker-started",
+                    "reason": "accepted receiver run is in progress"}
+        if run.get("status") == "in_progress":
+            return {**base, "state": "worker-started",
+                    "reason": "receiver run is in progress"}
+        return {**base, "state": "accepted",
+                "reason": "receiver run accepted and waiting to start"}
+    if run.get("status") != "completed":
+        return {**base, "state": "indeterminate",
+                "reason": "receiver run status is unknown"}
+    conclusion = run.get("conclusion")
+    if conclusion == "success":
+        verifiable = (marker_kind in ("revision", "remediation", "review",
+                                      "implementation", "escalation")
+                      and marker_status not in ("accepted", "in_progress"))
+        if verifiable:
+            return {**base, "state": "completed",
+                    "reason": f"receiver completed with {marker_kind} effect {marker_status}"}
+        if marker_accepted:
+            return {**base, "state": "failed-after-start",
+                    "reason": "receiver completed without a verifiable final effect"}
+        return {**base, "state": "green-no-op",
+                "reason": "receiver run completed green without an accepted worker or effect"}
+    if conclusion in ("failure", "timed_out", "startup_failure", "cancelled",
+                      "action_required"):
+        if marker_accepted or marker_kind in ("revision", "remediation", "review"):
+            return {**base, "state": "failed-after-start",
+                    "reason": f"receiver failed after mechanism record ({marker_status or conclusion})"}
+        return {**base, "state": "rejected-before-start",
+                "reason": f"receiver rejected before a worker acceptance record ({conclusion})"}
+    return {**base, "state": "indeterminate",
+            "reason": "receiver conclusion is unknown"}
+
+
 def escalation_classification(classification, reason, owner_decision):
     """Relabel the current episode as one explicit owner escalation.
 
@@ -1450,7 +1585,7 @@ def escalation_classification(classification, reason, owner_decision):
             "owner_decision": owner_decision}
 
 
-def episode_decision(classification, comments, p, now=None):
+def episode_decision(classification, comments, p, now=None, observation=None):
     """Create a fresh episode or prove the current key is a no-op.
 
     Terminal/held/in-flight/waiting states have no dispatch episode. A key that
@@ -1473,6 +1608,78 @@ def episode_decision(classification, comments, p, now=None):
         attempt = _retry_attempt(classification, latest)
         changed = material_changes(latest, classification)
         lease_retry = False
+        receiver = receiver_state(classification, latest, comments, p,
+                                  observation, now)
+        state = receiver.get("state")
+        if state in ("reserved",):
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-reserved", "receiver": receiver}
+        if state in ("accepted", "worker-started"):
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-running", "receiver": receiver}
+        if state == "completed":
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-completed", "receiver": receiver}
+        if state == "failed-after-start":
+            if (classification.get("reason") == "validated-checkpoint-resume"
+                    and latest["attempt"] < attempt_cap(classification)
+                    and int(classification.get("mechanism_attempt") or 0)
+                    > latest["attempt"]):
+                attempt = latest["attempt"] + 1
+                return {"action": "create", "key": key, "previous": latest,
+                        "changed": changed, "attempt": attempt,
+                        "retry_reason": "receiver-failed-checkpoint-retry",
+                        "receiver": receiver,
+                        "body": episode_body(classification, changed,
+                                             outcome=_episode_intent(classification),
+                                             attempt=attempt)}
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-failed-after-start", "receiver": receiver}
+        if state in ("green-no-op", "rejected-before-start", "timed-out",
+                     "indeterminate"):
+            reason = {
+                "green-no-op": ("dispatch-green-no-op",
+                                "The receiver workflow completed green without accepting "
+                                "the request or producing a verifiable effect."),
+                "rejected-before-start": ("dispatch-rejected-before-start",
+                                          "The receiver workflow failed before a worker "
+                                          "acceptance record; the cause must be corrected "
+                                          "before another dispatch."),
+                "timed-out": ("dispatch-timed-out",
+                              "No correlated receiver run appeared within the dispatch "
+                              "lease; the request is not replayed blindly."),
+                "indeterminate": ("dispatch-observation-indeterminate",
+                                  "The receiver run evidence is unavailable or "
+                                  "indeterminate; ownership never transfers on unknown "
+                                  "transport."),
+            }[state]
+            decision = (
+                "Inspect the receiver run and correct the caller authorization, "
+                "workflow permissions or input contract, then retry manually or "
+                "decompose the work.")
+            if state == "timed-out" and receiver.get("age_seconds") is not None \
+                    and receiver["age_seconds"] < DISPATCH_LEASE_SECONDS:
+                return {"action": "no-op", "key": key, "record": latest,
+                        "reason": "receiver-observation-pending",
+                        "receiver": receiver}
+            run_note = ""
+            if type(receiver.get("run")) is int:
+                run_note = f" Receiver run: {receiver['run']}."
+                if str(receiver.get("run_url") or "").startswith("https://"):
+                    run_note += f" Evidence: {receiver['run_url']}."
+            escalated = escalation_classification(
+                classification, reason[0],
+                f"{reason[1]}{run_note} {decision}")
+            return {"action": "escalate", "key": key, "previous": latest,
+                    "changed": changed, "attempt": latest["attempt"],
+                    "receiver": receiver,
+                    "escalation_reason": "escalated-" + reason[0],
+                    "body": episode_body(escalated, changed,
+                                         outcome="escalated",
+                                         attempt=latest["attempt"])}
+        if state == "indeterminate" and receiver.get("reason") == "observation clock unavailable":
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-observation-pending", "receiver": receiver}
         if attempt is None and dispatch_lease_expired(
                 classification, latest, comments, p, now):
             # The dispatched mechanism recorded nothing within the lease: a
@@ -1788,7 +1995,8 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
             pr, comments, observation, now, policy_revision=policy_revision,
             review_mode=review_mode, base_contains=base_contains,
             policy_identity=policy_identity)
-        decision = episode_decision(classification, comments, pr, now)
+        decision = episode_decision(classification, comments, pr, now,
+                                    observation=observation)
         rows.append({"number": pr["number"], "class": classification["class"],
                      "action": decision["action"],
                      **execute_episode(pr, classification, decision,

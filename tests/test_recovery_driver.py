@@ -2591,5 +2591,180 @@ class OwnershipPredicateParity(unittest.TestCase):
                 self.assertFalse(row["dispatchable"])
 
 
+
+class ReceiverObservation(unittest.TestCase):
+    """#615: a dispatched request is observed, never blindly replayed."""
+
+    def setUp(self):
+        self.pull = pr()
+        self.rows = [review_claim(600),
+                     assessment(claim=600, cid=901, statuses=(
+                         ("unmet", "Finish the criterion"),))]
+        for row in self.rows:
+            row["created_at"] = row["updated_at"] = at(180)
+        self.obs = observation()
+        self.classification = driver.classify(
+            self.pull, self.rows, self.obs, NOW, policy_revision=POLICY)
+        self.assertEqual(self.classification["class"], "revision")
+        body = driver.episode_body(self.classification, ["initial"],
+                                   outcome="dispatched", attempt=1)
+        self.episode = comment(body, 1000, minutes_ago=90,
+                               number=self.pull["number"])
+
+    def obs_with(self, runs=(), unknowns=()):
+        return {**self.obs, "recent_runs": list(runs), "unknowns": list(unknowns)}
+
+    def workflow_run(self, status="completed", conclusion="failure", minutes_ago=89,
+            run_id=50918108249, **change):
+        row = {"id": run_id, "status": status, "conclusion": conclusion,
+               "event": "workflow_dispatch", "head_branch": "main",
+               "head_sha": BASE, "path": ".github/workflows/central-ai-task.yml",
+               "created_at": at(minutes_ago),
+               "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
+        row.update(change)
+        return row
+
+    def decide(self, runs=(), unknowns=(), rows=None, classification=None):
+        return driver.episode_decision(
+            classification or self.classification,
+            rows if rows is not None else self.rows + [self.episode],
+            self.pull, NOW, observation=self.obs_with(runs, unknowns))
+
+    def test_rejected_before_start_escalates_without_lease_replay(self):
+        # Drum-converter #146: the run failed auth in seconds, no PR record.
+        decision = self.decide(runs=[self.workflow_run()])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-rejected-before-start")
+        self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
+        self.assertEqual(decision["receiver"]["run"], 50918108249)
+        self.assertIn("50918108249", decision["body"])
+        # The escalation ends the episode: the next sweep is a no-op.
+        store = self.rows + [self.episode,
+                             comment(decision["body"], 1001, minutes_ago=1,
+                                     number=self.pull["number"])]
+        after = self.decide(runs=[self.workflow_run()], rows=store)
+        self.assertEqual(after["action"], "no-op")
+
+    def test_no_worker_times_out_after_lease_and_never_replays(self):
+        decision = self.decide(runs=[])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-timed-out")
+        self.assertEqual(decision["receiver"]["state"], "timed-out")
+
+    def test_within_grace_is_reserved(self):
+        recent = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="dispatched", attempt=1),
+            1000, minutes_ago=2, number=self.pull["number"])
+        decision = self.decide(runs=[], rows=self.rows + [recent])
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-reserved")
+
+    def test_accepted_then_rejected_is_failed_after_start(self):
+        accepted = comment(
+            "<!-- central-ai-revision comment=901 status=accepted run=50918108249 -->",
+            1001, minutes_ago=88, number=self.pull["number"])
+        decision = self.decide(
+            runs=[self.workflow_run(minutes_ago=89)], rows=self.rows + [self.episode, accepted])
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-failed-after-start")
+        self.assertEqual(decision["receiver"]["state"], "failed-after-start")
+
+    def test_failed_worker_with_validated_checkpoint_retries_once(self):
+        accepted = comment(
+            "<!-- central-ai-revision comment=901 status=accepted run=50918108249 -->",
+            1001, minutes_ago=88, number=self.pull["number"])
+        failed = comment(
+            "<!-- central-ai-revision comment=901 status=failed run=50918108249 -->\n"
+            "Checkpoint validation: passed", 1002, minutes_ago=87,
+            number=self.pull["number"])
+        classification = {**self.classification,
+                          "reason": "validated-checkpoint-resume",
+                          "mechanism_attempt": 2}
+        decision = self.decide(
+            runs=[self.workflow_run(minutes_ago=89)],
+            rows=self.rows + [self.episode, accepted, failed],
+            classification=classification)
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["attempt"], 2)
+        self.assertEqual(decision["retry_reason"],
+                         "receiver-failed-checkpoint-retry")
+
+    def test_late_start_is_observed_running_not_replayed(self):
+        decision = self.decide(runs=[self.workflow_run(status="in_progress",
+                                              conclusion=None, minutes_ago=5)])
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-running")
+        self.assertEqual(decision["receiver"]["state"], "worker-started")
+        # A duplicate wake produces the same truthful no-op.
+        again = self.decide(runs=[self.workflow_run(
+            status="in_progress", conclusion=None, minutes_ago=5)])
+        self.assertEqual((again["action"], again["reason"], again["receiver"]),
+                         (decision["action"], decision["reason"], decision["receiver"]))
+
+    def test_accepted_run_waiting_to_start(self):
+        decision = self.decide(runs=[self.workflow_run(status="queued", conclusion=None,
+                                              minutes_ago=89)])
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-running")
+        self.assertEqual(decision["receiver"]["state"], "accepted")
+
+    def test_green_no_op_escalates_once_not_redispatched(self):
+        decision = self.decide(runs=[self.workflow_run(conclusion="success")])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-green-no-op")
+        self.assertEqual(decision["receiver"]["state"], "green-no-op")
+
+    def test_completed_with_verifiable_effect_is_no_op(self):
+        completed = comment(
+            "<!-- central-ai-revision comment=901 status=completed run=50918108249 -->",
+            1001, minutes_ago=80, number=self.pull["number"])
+        decision = self.decide(
+            runs=[self.workflow_run(conclusion="success", minutes_ago=89)],
+            rows=self.rows + [self.episode, completed])
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-completed")
+        self.assertEqual(decision["receiver"]["state"], "completed")
+
+    def test_indeterminate_run_index_fails_closed_never_transfers_ownership(self):
+        decision = self.decide(runs=[], unknowns=["workflow run index unavailable"])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-observation-indeterminate")
+
+    def test_run_on_wrong_head_or_branch_or_event_is_ignored(self):
+        for change in ({"head_sha": HEAD}, {"head_branch": "feature"},
+                       {"event": "push"},
+                       {"path": ".github/workflows/other.yml"}):
+            with self.subTest(change=change):
+                decision = self.decide(runs=[self.workflow_run(**change)])
+                self.assertEqual(decision["receiver"]["state"], "timed-out")
+
+    def test_changed_head_starts_fresh_episode_for_corrected_work(self):
+        moved = pr(head="d" * 40)
+        classification = driver.classify(
+            moved, self.rows + [self.episode], self.obs, NOW, policy_revision=POLICY)
+        self.assertNotEqual(classification["episode"]["key"],
+                            self.classification["episode"]["key"])
+        decision = driver.episode_decision(
+            classification, self.rows + [self.episode], moved, NOW,
+            observation=self.obs_with([self.workflow_run()]))
+        self.assertEqual(decision["action"], "create")
+        self.assertEqual(decision["attempt"], 1)
+
+    def test_driver_plan_uses_receiver_observation(self):
+        # Production path: driver_plan passes the observation's run index.
+        observation = {**self.obs, "pull_requests": [
+            {**self.pull, "comments": self.rows + [self.episode]}],
+            "issues": [], "recent_runs": [self.workflow_run()], "settings": {},
+            "merged_pull_requests": [], "heartbeat": {}, "unknowns": []}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            plan = watchdog.driver_plan(observation, NOW, POLICY)
+        self.assertEqual([item["action"] for item in plan], ["escalate"])
+        self.assertEqual(plan[0]["decision"]["escalation_reason"],
+                         "escalated-dispatch-rejected-before-start")
+
 if __name__ == "__main__":
     unittest.main()

@@ -96,3 +96,24 @@ here.
 
 #466 closes only when this hosted proof exists; merging the driver code is not
 evidence that it passed.
+
+## Receiver observation (#615)
+
+A dispatched recovery episode is no longer treated as a silent lease timeout.
+On the next recovery pass, `receiver_state` correlates authoritative
+`workflow_dispatch` runs by workflow path, approved base branch, exact base
+commit and creation after the episode record; display titles and branch names
+alone are not trusted. The observation distinguishes reserved, accepted,
+worker-started, completed-with-effect, green-no-op, rejected-before-start,
+failed-after-start, timed-out and indeterminate evidence.
+
+- A definite failure before worker acceptance (for example an authorization
+  error in seconds, as in drum-converter #146) escalates once with the receiver
+  run id and never replays the unchanged dispatch.
+- Missing or indeterminate run evidence fails closed and never transfers
+  ownership; a late start is observed as running and holds the episode.
+- A green run with no accepted worker or verifiable effect escalates once.
+- A failed worker with a validated checkpoint can spend exactly one bounded
+  retry within the existing attempt cap.
+- A corrected material snapshot (changed head/base/policy/owner/work) starts a
+  fresh episode; unchanged duplicate wakes stay no-ops.

@@ -1124,7 +1124,8 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
         if row["class"] in SWEEP_OWNED:
             plan.append(report(row, pull, "sweep", request=request))
             continue
-        decision = recovery_driver.episode_decision(row, comments, pull, now)
+        decision = recovery_driver.episode_decision(
+            row, comments, pull, now, observation=observation)
         action = decision.get("action")
         if action == "escalate":
             cost = 1
