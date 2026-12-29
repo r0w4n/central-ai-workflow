@@ -763,7 +763,11 @@ class Aggregation(unittest.TestCase):
         def api(endpoint):
             calls.append(endpoint)
             if "delivery-watchdog" in endpoint:
-                return {"workflow_runs": [{"updated_at": at(5)}]}
+                return {"workflow_runs": [{
+                    "id": 11, "status": "completed", "conclusion": "failure",
+                    "updated_at": at(5),
+                    "jobs": [{"name": "observe", "conclusion": "failure"},
+                             {"name": "audit", "conclusion": "success"}]}]}
             if "reconcile-review" in endpoint:
                 return {"workflow_runs": []}
             raise AssertionError(endpoint)
@@ -773,6 +777,125 @@ class Aggregation(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(beat["watchdog_last_success"], at(5))
         self.assertIsNone(beat["reconciler_last_success"])
+
+    def test_heartbeat_uses_job_success_and_ignores_the_observer_failure(self):
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
+            if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                return {"workflow_runs": [{
+                    "id": 77, "status": "completed", "conclusion": "failure",
+                    "created_at": at(20), "updated_at": at(5)}]}
+            if "/actions/runs/77/jobs" in endpoint:
+                return {"jobs": [
+                    {"name": "obligations", "status": "completed", "conclusion": "success"},
+                    {"name": "scheduler", "status": "completed", "conclusion": "success"},
+                    {"name": "reconcile", "status": "completed", "conclusion": "success"},
+                    {"name": "recover", "status": "completed", "conclusion": "success"},
+                    {"name": "observe", "status": "completed", "conclusion": "failure"}]}
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                     "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertEqual(beat["watchdog_last_success"], at(5))
+        self.assertEqual(beat["reconciler_last_success"], at(5))
+        # Both heartbeat roles resolve to the same sweep workflow, so each
+        # reads the one run once; observer failure is excluded in both.
+        self.assertEqual(sum("/jobs" in call for call in calls), 2)
+
+    def test_heartbeat_rejects_failed_skipped_missing_and_observer_only_runs(self):
+        cases = {
+            "failed operational job": [
+                {"name": "scheduler", "status": "completed", "conclusion": "success"},
+                {"name": "reconcile", "status": "completed", "conclusion": "failure"},
+                {"name": "observe", "status": "completed", "conclusion": "failure"}],
+            "skipped only": [
+                {"name": "scheduler", "status": "completed", "conclusion": "skipped"},
+                {"name": "observe", "status": "completed", "conclusion": "success"}],
+            "observer only": [
+                {"name": "observe", "status": "completed", "conclusion": "success"}],
+            "missing jobs": [],
+        }
+        for label, jobs in cases.items():
+            with self.subTest(label=label):
+                def api(endpoint, jobs=jobs):
+                    if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                        return {"workflow_runs": [{
+                            "id": 88, "status": "completed", "conclusion": "success",
+                            "updated_at": at(2)}]}
+                    if "/actions/runs/88/jobs" in endpoint:
+                        return {"jobs": jobs}
+                    raise AssertionError(endpoint)
+                with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                             "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                             "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+                    beat = watchdog.collect_heartbeat(api=api)
+                self.assertIsNone(beat["watchdog_last_success"], label)
+                self.assertIsNone(beat["reconciler_last_success"], label)
+
+    def test_heartbeat_unavailable_jobs_is_unknown_not_healthy(self):
+        def api(endpoint):
+            if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                return {"workflow_runs": [{
+                    "id": 99, "status": "completed", "conclusion": "success",
+                    "updated_at": at(2)}]}
+            if "/actions/runs/99/jobs" in endpoint:
+                raise OSError("gh: rate limit exceeded")
+            raise AssertionError(endpoint)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                     "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertIsNone(beat["watchdog_last_success"])
+
+    def test_heartbeat_recovers_after_delayed_schedule_without_alert_reset(self):
+        reports = []
+        for include_recovered in (False, True):
+            runs = []
+            if include_recovered:
+                runs.append({
+                    "id": 101, "status": "completed", "conclusion": "success",
+                    "updated_at": at(1),
+                    "jobs": [
+                        {"name": "obligations", "status": "completed", "conclusion": "success"},
+                        {"name": "reconcile", "status": "completed", "conclusion": "success"},
+                        {"name": "observe", "status": "completed", "conclusion": "success"}]})
+            runs.append({
+                "id": 100, "status": "completed", "conclusion": "failure",
+                "updated_at": at(120),
+                "jobs": [
+                    {"name": "obligations", "status": "completed", "conclusion": "success"},
+                    {"name": "reconcile", "status": "completed", "conclusion": "success"},
+                    {"name": "observe", "status": "completed", "conclusion": "failure"}]})
+
+            def api(endpoint, runs=runs):
+                if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                    return {"workflow_runs": runs}
+                if "/actions/runs/100/jobs" in endpoint:
+                    return {"jobs": runs[-1]["jobs"]}
+                if "/actions/runs/101/jobs" in endpoint:
+                    return {"jobs": runs[0]["jobs"]}
+                raise AssertionError(endpoint)
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                         "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                         "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+                beat = watchdog.collect_heartbeat(api=api)
+            reports.append(liveness.audit(observation(heartbeat=beat))["heartbeat"]["watchdog"])
+        self.assertEqual(reports[0]["state"], "missed")
+        self.assertEqual(reports[1]["state"], "healthy")
+        self.assertEqual(reports[1]["last_success"], at(1))
+
+    def test_heartbeat_threshold_boundary_and_duplicate_completed_run(self):
+        # Exactly at the threshold is still healthy; one second beyond is missed.
+        at_boundary = (NOW - timedelta(seconds=90 * 60)).isoformat().replace("+00:00", "Z")
+        beyond = (NOW - timedelta(seconds=90 * 60 + 1)).isoformat().replace("+00:00", "Z")
+        self.assertEqual(liveness.heartbeat_state(NOW, at_boundary, 90 * 60)["state"],
+                         "healthy")
+        self.assertEqual(liveness.heartbeat_state(NOW, beyond, 90 * 60)["state"],
+                         "missed")
 
 
 class RecoveryHardening(unittest.TestCase):

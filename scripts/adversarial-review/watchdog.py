@@ -64,12 +64,64 @@ def workflow_jobs(pages):
     return rows
 
 
+def is_observer_job(job):
+    """Whether a workflow job is the liveness observer, not operational work."""
+    name = (job.get("name") or "").strip().lower()
+    return (name == "observe" or name.endswith(" / observe")
+            or "delivery liveness observer" in name)
+
+
+def heartbeat_jobs_healthy(jobs):
+    """Operational job evidence for one completed run, ignoring the observer.
+
+    The observer can fail the whole workflow run while every job it observes
+    succeeded. That failure must not erase the sweep's own success, or a delayed
+    schedule deadlocks the heartbeat forever (#671). At least one non-observer
+    job must have completed successfully and no non-observer job may have failed
+    or been skipped-only. A run whose jobs are unavailable is not evidence.
+    """
+    if not isinstance(jobs, list) or not jobs:
+        return False
+    operational = [job for job in jobs
+                   if isinstance(job, dict) and not is_observer_job(job)]
+    if not operational:
+        return False
+    succeeded = False
+    for job in operational:
+        status = (job.get("status") or "completed").lower()
+        conclusion = (job.get("conclusion") or "").lower()
+        if status != "completed" or conclusion == "skipped":
+            continue
+        if conclusion != "success":
+            return False
+        succeeded = True
+    return succeeded
+
+
+def heartbeat_run_jobs(api, endpoint, run):
+    """Read one run's job conclusions, bounded to a single page."""
+    if isinstance(run.get("jobs"), list):
+        return run["jobs"]
+    run_id = run.get("id")
+    if not run_id:
+        return None
+    page = api(f"{endpoint}/actions/runs/{run_id}/jobs?per_page=100")
+    if isinstance(page, dict):
+        return page.get("jobs") or []
+    if isinstance(page, list):
+        return workflow_jobs(page)
+    return None
+
+
 def read_heartbeat(api, endpoint):
-    """One bounded read per heartbeat.
+    """Bounded heartbeat evidence from trusted per-job conclusions.
 
     Pagination must never be used with a small page size here: a busy workflow
     would make ``--paginate`` walk hundreds of pages and time out, which is an
-    unknown observation, not evidence that the heartbeat is missing.
+    unknown observation, not evidence that the heartbeat is missing. The newest
+    completed run with operational jobs decides the heartbeat: a failed or
+    skipped-only operational result is never healthy, and an observer-only
+    failure is ignored.
     """
     heartbeat = {}
     for name, key, workflow in (
@@ -77,9 +129,27 @@ def read_heartbeat(api, endpoint):
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
             page = api(f"{endpoint}/actions/workflows/{workflow}/runs"
-                       f"?status=success&per_page={HEARTBEAT_PAGE_SIZE}")
-            runs = page.get("workflow_runs") or []
-            heartbeat[key] = runs[0].get("updated_at") if runs else None
+                       f"?per_page={HEARTBEAT_RUN_PAGE_SIZE}")
+            runs = [run for run in (page.get("workflow_runs") or [])
+                    if isinstance(run, dict)
+                    and (run.get("status") or "completed").lower() == "completed"]
+            runs.sort(key=lambda run: run.get("updated_at") or run.get("created_at") or "",
+                      reverse=True)
+            value = None
+            inspected = 0
+            for run in runs:
+                if inspected >= HEARTBEAT_RUN_LIMIT:
+                    break
+                jobs = heartbeat_run_jobs(api, endpoint, run)
+                operational = [job for job in jobs or []
+                               if isinstance(job, dict) and not is_observer_job(job)]
+                if not operational:
+                    continue
+                inspected += 1
+                if heartbeat_jobs_healthy(jobs):
+                    value = run.get("updated_at") or run.get("created_at")
+                break
+            heartbeat[key] = value
         except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError) as exc:
             print(f"{name} heartbeat read failed: {review.diagnostic(exc)}", file=sys.stderr)
             heartbeat[key] = None
@@ -301,6 +371,10 @@ WRITE_CAP = 3
 # capped by obligation identity, and job detail is read only for the newest
 # runs. Anything beyond these bounds is recorded as unknown, never as healthy.
 HEARTBEAT_PAGE_SIZE = 1
+# Heartbeat evidence needs each run's job conclusions, not only the workflow
+# conclusion: the observer job can fail the run while operational jobs succeed.
+HEARTBEAT_RUN_PAGE_SIZE = 10
+HEARTBEAT_RUN_LIMIT = 5
 RULESET_LIMIT = 5
 MERGED_LIMIT = 5
 RUN_PAGE_SIZE = 100
