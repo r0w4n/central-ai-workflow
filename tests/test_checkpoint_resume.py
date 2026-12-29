@@ -1,4 +1,5 @@
 """Checkpoint validation/resume (#598/#616) and continuation handoff (#601)."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -111,6 +112,15 @@ class FailedRevisionTests(unittest.TestCase):
         self.assertEqual(row["reason"], "checkpoint-invalid")
         self.assertIn("failed trusted validation", row["detail"])
 
+    def test_legacy_failed_revision_without_validation_is_not_resumed(self):
+        row = self.classify(
+            [review_claim(), assessment(),
+             revision_status(980, validation="legacy")])
+        self.assertEqual(row["class"], "escalated")
+        self.assertEqual(row["reason"], "checkpoint-unvalidated")
+        self.assertFalse(row["dispatchable"])
+        self.assertIn("no explicit passed checkpoint validation", row["detail"])
+
     def test_third_failed_revision_escalates_instead_of_looping(self):
         rows = [review_claim(), assessment(),
                 revision_status(980, marker_id=951, validation="passed"),
@@ -162,13 +172,67 @@ class FailedRevisionTests(unittest.TestCase):
         self.assertIn("continuation_handoff_id:", workflow)
         self.assertIn("CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}",
                       workflow)
+        recheck = workflow.split("id: recheck", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}",
+                      recheck)
         wrapper = (ROOT / ".github/workflows/central-ai-task.yml").read_text()
         self.assertIn("continuation_handoff_id: ${{ inputs.continuation_handoff_id || '' }}",
                       wrapper)
 
+    def test_revision_gate_accepts_verified_continuation_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gh = root / "bin" / "gh"
+            gh.parent.mkdir()
+            pr_data = {
+                "number": 42, "state": "open", "merged": False,
+                "body": "<!-- central-ai-generated-pr -->\nCloses #17",
+                "user": {"login": "central-ai-publisher[bot]", "type": "Bot"},
+                "base": {"ref": "main", "sha": "2" * 40},
+                "head": {"ref": "ai/issue-17", "sha": "1" * 40,
+                         "repo": {"full_name": "r0w4n/example"}},
+            }
+            handoff = {
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
+                "created_at": "2026-12-28T10:00:00Z",
+                "updated_at": "2026-12-28T10:00:00Z",
+                "body": ("<!-- central-ai-recovery-episode pr=42 key=" + "a" * 64 +
+                         " class=revision outcome=dispatched policy=none head=" +
+                         "1" * 40 + " base=" + "2" * 40 + " attempt=1 -->\n"
+                         "### AI recovery episode: revision"),
+            }
+            issue = {
+                "number": 17, "state": "open", "body": "Implement it.",
+                "user": {"login": "r0w4n", "type": "User"},
+                "status": {"category": "started"},
+            }
+            (root / "pr.json").write_text(json.dumps(pr_data))
+            (root / "handoff.json").write_text(json.dumps(handoff))
+            (root / "issue.json").write_text(json.dumps(issue))
+            gh.write_text(
+                "#!/bin/sh\ncase \"$2\" in\n"
+                f"  repos/r0w4n/example/pulls/42) cat '{root}/pr.json' ;;\n"
+                f"  repos/r0w4n/example/issues/comments/950) cat '{root}/handoff.json' ;;\n"
+                f"  repos/r0w4n/example/issues/17) cat '{root}/issue.json' ;;\n"
+                "  *) echo unexpected gh call >&2; exit 1 ;;\nesac\n")
+            gh.chmod(0o755)
+            env = {**os.environ,
+                   "PATH": str(gh.parent) + os.pathsep + os.environ.get("PATH", ""),
+                   "REPOSITORY": "r0w4n/example", "PR_NUMBER": "42",
+                   "COMMENT_ID": "950", "CONTINUATION_HANDOFF_ID": "950",
+                   "AUTO_REVIEW_ROUND": "0", "REQUIRED_AUTHOR": "r0w4n",
+                   "EXPECTED_PR_AUTHOR": "central-ai-publisher[bot]",
+                   "APPROVED_BASE_BRANCH": "main", "TRIGGER_ACTOR": "r0w4n"}
+            proc = subprocess.run(
+                ["bash", str(ROOT / "scripts/opencode-ai-task/revision-gate.sh")],
+                env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("proceed=true", proc.stdout)
+
 
 class CheckpointValidationTests(unittest.TestCase):
-    def run_checkpoint(self, change):
+    def run_checkpoint(self, change, setup_base=None, setup_change=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name) / "repo"
@@ -177,6 +241,8 @@ class CheckpointValidationTests(unittest.TestCase):
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
         subprocess.run(["git", "init", "-q", "-b", "ai/issue-7", str(repo)], check=True)
         (repo / "a.txt").write_text("one\n")
+        if setup_base:
+            setup_base(repo)
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"],
                        check=True, env=env)
@@ -184,6 +250,8 @@ class CheckpointValidationTests(unittest.TestCase):
                                        text=True).strip()
         (repo / change).parent.mkdir(parents=True, exist_ok=True)
         (repo / change).write_text("changed\n")
+        if setup_change:
+            setup_change(repo)
         summary = Path(tmp.name) / "summary.md"
         env.update({"BRANCH": "ai/issue-7", "BASE_SHA": base,
                     "PR_SUMMARY_FILE": str(summary), "RUNNER_TEMP": tmp.name})
@@ -202,6 +270,21 @@ class CheckpointValidationTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Checkpoint validation: failed", summary)
         self.assertIn("protected paths", summary)
+        self.assertNotIn("Checkpoint validation: passed", summary)
+
+    def test_preexisting_symlink_in_base_does_not_reject_ordinary_change(self):
+        proc, summary = self.run_checkpoint(
+            "src/change.txt", setup_base=lambda repo: (repo / "link.txt").symlink_to("a.txt"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Checkpoint validation: passed", summary)
+
+    def test_new_symlink_in_checkpoint_is_rejected(self):
+        proc, summary = self.run_checkpoint(
+            "src/change.txt",
+            setup_change=lambda repo: (repo / "new-link.txt").symlink_to("a.txt"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Checkpoint validation: failed", summary)
+        self.assertIn("new-link.txt", summary)
         self.assertNotIn("Checkpoint validation: passed", summary)
 
 

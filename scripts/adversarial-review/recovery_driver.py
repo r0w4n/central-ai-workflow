@@ -388,8 +388,10 @@ def failed_revision_state(comments, pr, assessment=None):
     """Latest failed revision on this assessment and its checkpoint state.
 
     A failed revision is resumable only when its preserved checkpoint was
-    validated. The count is bounded to the redrive budget regardless of the
-    episode ledger, so a chain cannot loop on a failed revision forever.
+    validated. Legacy records without an explicit passed validation are not
+    resumable. The count is three failed revision dispatches (each dispatch
+    may contain its own bounded agent attempts), so a chain cannot loop on a
+    failed revision forever.
     """
     revision = latest_revision(comments, pr)
     if not revision or revision[1][2] != "failed":
@@ -990,12 +992,16 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
             reason = ("revision-clarification" if clarification_after != "none"
                       else "assessment-driven-revision")
             failed = failed_revision_state(comments, pr, latest_assessment)
-            if failed and failed["validation"] == "failed":
+            if failed and failed["validation"] != "passed":
+                invalid = failed["validation"] == "failed"
                 return _escalate(
                     pr, comments, observation, policy_revision,
-                    "checkpoint-invalid",
-                    "The failed revision left a checkpoint that failed trusted "
-                    "validation, so it cannot be resumed automatically.",
+                    "checkpoint-invalid" if invalid else "checkpoint-unvalidated",
+                    ("The failed revision left a checkpoint that failed trusted "
+                     "validation, so it cannot be resumed automatically.")
+                    if invalid else
+                    ("The failed revision has no explicit passed checkpoint "
+                     "validation, so it cannot be resumed automatically."),
                     "Inspect the failed revision log, correct the checkpoint "
                     "issue, and request a new revision.",
                     evidence=[failed["revision"][2].get("html_url")])
@@ -1004,7 +1010,7 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                     pr, comments, observation, policy_revision,
                     "revision-exhausted",
                     f"The revision failed {failed['attempts']} of {failed['max']} "
-                    "bounded automatic attempts on this snapshot.",
+                    "bounded automatic revision dispatches on this snapshot.",
                     "Inspect the failure evidence on the pull request, decide "
                     "whether to retry manually, decompose the work, or accept "
                     "the current head.",

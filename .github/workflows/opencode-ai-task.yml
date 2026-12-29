@@ -1117,6 +1117,7 @@ jobs:
         id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
