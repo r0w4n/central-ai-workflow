@@ -437,6 +437,103 @@ def resolve_title_dependency(source, marker, repository, open_nodes, cache,
     return result
 
 
+def pr_progress(pull, claims):
+    """Trusted PR progress chronology used for a slot lease (#621).
+
+    Only actual content commits, advancing/succeeding checks, a current review
+    or a native auto-merge arming refresh the lease. A bot status edit, a
+    repeated failure or an unchanged dispatch receipt is deliberately excluded.
+    Missing live fields fail closed: the caller must not treat incomplete
+    evidence as inactivity.
+    """
+    if not pull:
+        return {"pr_evidence_complete": False}
+    complete = ("headRefOid" in pull
+                and isinstance(pull.get("statusCheckRollup"), list)
+                and isinstance(pull.get("commits"), list)
+                and "mergeStateStatus" in pull)
+    if not complete:
+        return {"pr_evidence_complete": False}
+    events = []
+
+    def add(value, reason):
+        if not isinstance(value, str) or not value:
+            return
+        try:
+            stamp = schedule.parse_time(value)
+        except ValueError:
+            return
+        events.append((stamp, value, reason))
+
+    commits = [commit for commit in (pull.get("commits") or [])
+               if isinstance(commit, dict)]
+    for commit in commits:
+        add(commit.get("committedDate") or commit.get("authoredDate"),
+            "content commit")
+    for check in pull.get("statusCheckRollup") or []:
+        if not isinstance(check, dict):
+            continue
+        status = (check.get("status") or "").lower()
+        conclusion = (check.get("conclusion") or "").lower()
+        if conclusion == "success":
+            add(check.get("completedAt"), "required check succeeded")
+        elif status in ("in_progress", "queued", "pending", "waiting", "requested"):
+            add(check.get("startedAt"), "check advancing")
+    merge = pull.get("autoMergeRequest")
+    if isinstance(merge, dict):
+        add(merge.get("createdAt") or merge.get("enabledAt"),
+            "native auto-merge armed")
+    for review in pull.get("reviews") or []:
+        if isinstance(review, dict):
+            add(review.get("submittedAt"), "current review")
+    if claims:
+        add(claims[-1].get("created_at"), "admission start")
+    if not events:
+        return {"pr_evidence_complete": True, "pr_progress_at": None,
+                "pr_progress_reason": "no trusted PR progress evidence",
+                "pr_empty_draft": bool(pull.get("isDraft")) and not commits}
+    _, value, reason = max(events, key=lambda event: event[0])
+    return {"pr_evidence_complete": True, "pr_progress_at": value,
+            "pr_progress_reason": reason,
+            "pr_empty_draft": bool(pull.get("isDraft")) and not commits}
+
+
+def existing_slot_disposition(comments, key):
+    for comment in comments or []:
+        first = ((comment or {}).get("body") or "").split("\n", 1)[0]
+        match = schedule.DISPOSITION.fullmatch(first)
+        if match and match[2] == key:
+            return comment.get("id") or True
+    return None
+
+
+def slot_disposition_body(entry, repository, slot, key, disarmed):
+    number = entry["number"]
+    pr = entry.get("open_pr")
+    lines = [f"<!-- central-ai-slot-disposition issue={number} key={key} -->",
+             "### Central delivery slot released", "",
+             f"- Issue: #{number}",
+             f"- Reason: {slot['reason']}",
+             f"- Last trusted progress: `{slot.get('progress_at') or 'unknown'}`",
+             "- Action: the stalled delivery slot was returned to the scheduler so "
+             "authorised eligible work can fill it. No branch, commit or pull request "
+             "was deleted, closed or force-pushed."]
+    branch = f"ai/issue-{number}"
+    if entry.get("branch_exists"):
+        lines.append(f"- Preserved branch: `{branch}`")
+    if entry.get("pr_head"):
+        lines.append(f"- Preserved head: `{entry['pr_head']}`")
+    if entry.get("last_claim_at"):
+        lines.append(f"- Preserved attempt history: last admission `{entry['last_claim_at']}`")
+    if pr:
+        lines.append(f"- Pull request: https://github.com/{repository}/pull/{pr}")
+        if disarmed:
+            lines.append("- Safe merge: native auto-merge was disarmed before this disposition.")
+    lines += ["", "Inspect the preserved work or correct the contract/dependency; a "
+              "fresh snapshot records its own disposition exactly once."]
+    return "\n".join(lines)
+
+
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
             max_concurrent_source="default", owner=OWNER, apply=False,
@@ -452,7 +549,9 @@ def collect(repository, now, runner=gh,
     pull_requests = {entry["headRefName"]: entry for entry in
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
                               "--limit", "100",
-                              "--json", "number,headRefName,isDraft,labels,updatedAt"],
+                              "--json", "number,headRefName,headRefOid,isDraft,labels,"
+                                        "updatedAt,mergeStateStatus,autoMergeRequest,"
+                                        "statusCheckRollup,commits"],
                              runner=runner)}
     issues = []
     # Release receipts reconcile dead claims during collection, before any
@@ -538,6 +637,13 @@ def collect(repository, now, runner=gh,
                             {"number": node["number"], "claim": claim["id"],
                              "reason": "write-budget-exhausted"})
                 claim["active"] = active
+        # A live worker keeps its slot even after the grant TTL; reconcile the
+        # latest claim against the task run index for a PR as well as a branch.
+        for claim in claims:
+            if not claim["released"]:
+                active, _ = claim_outcome(claim, node["number"], now, run_index)
+                claim["active"] = active
+        progress = pr_progress(pull, claims)
         entry = {
             "number": node["number"],
             "title": node["title"],
@@ -562,6 +668,11 @@ def collect(repository, now, runner=gh,
             "open_pr": (pull or {}).get("number", 0),
             "open_pr_draft": bool((pull or {}).get("isDraft")),
             "open_pr_updated_at": (pull or {}).get("updatedAt"),
+            "pr_head": (pull or {}).get("headRefOid"),
+            "pr_auto_merge": bool((pull or {}).get("autoMergeRequest")),
+            "pr_live_worker": bool(claims and claims[-1]["active"]
+                                   and not claims[-1]["released"]),
+            **progress,
             "held": "ai-no-merge" in node_labels or "ai-no-merge" in pull_labels,
             "last_claim_at": claims[-1]["created_at"] if claims else None,
             "active_claim": any(claim["active"] for claim in claims),
@@ -569,7 +680,89 @@ def collect(repository, now, runner=gh,
             "dead_claim": bool(claims and claims[-1]["released"]),
             "requirements": requirement_record,
         }
-        entry["wip_active"] = schedule.wip_active(entry, now)
+        slot = schedule.slot_status(entry, now)
+        entry["slot_state"] = slot["state"]
+        entry["slot_reason"] = slot["reason"]
+        entry["slot_progress_at"] = slot.get("progress_at")
+        entry["wip_active"] = slot["active"]
+        # A stalled slot gets exactly one safe disposition per evidence snapshot:
+        # disarm unsafe auto-merge first, preserve the refs and link evidence.
+        # A branch-only dead admission already has its one admission-release
+        # disposition with the preserved branch; only an open PR needs the
+        # additional slot disposition and unsafe-merge disarm.
+        if slot["state"] == "stalled" and entry["open_pr"]:
+            key = schedule.disposition_key(entry, slot["reason"])
+            entry["slot_disposition_key"] = key
+            if existing_slot_disposition(comments, key):
+                entry["slot_disposition"] = "recorded"
+            elif not apply:
+                entry["slot_disposition"] = "planned"
+            else:
+                cost = 2 if entry["pr_auto_merge"] else 1
+                if write_budget is not None and writes + cost > write_budget:
+                    # Fail closed: without budget to record the safe disposition,
+                    # the slot is not returned.
+                    entry["wip_active"] = True
+                    entry["slot_state"] = "active"
+                    entry["slot_reason"] = ("stalled slot disposition deferred: "
+                                            "write budget exhausted")
+                    release_deferred.append(
+                        {"number": node["number"], "claim": None,
+                         "reason": "slot-disposition-write-budget-exhausted"})
+                else:
+                    live_ok = True
+                    if entry["open_pr"]:
+                        try:
+                            live_pr = gh_json(
+                                ["api", f"repos/{repository}/pulls/{entry['open_pr']}"],
+                                runner=runner)
+                            if live_pr.get("state") != "open":
+                                live_ok = "gone"
+                            else:
+                                live_head = (live_pr.get("headRefOid")
+                                             or (live_pr.get("head") or {}).get("sha"))
+                                if (entry["pr_head"] and live_head
+                                        and live_head != entry["pr_head"]):
+                                    live_ok = False
+                        except (RuntimeError, ValueError, KeyError, TypeError,
+                                OSError, subprocess.CalledProcessError):
+                            live_ok = False
+                    disarmed = False
+                    if live_ok == "gone":
+                        entry["slot_disposition"] = "not-needed-pr-closed"
+                    elif not live_ok:
+                        entry["wip_active"] = True
+                        entry["slot_state"] = "active"
+                        entry["slot_reason"] = ("live PR recheck failed or head moved; "
+                                                "failing closed")
+                    else:
+                        failed_reason = ""
+                        if entry["pr_auto_merge"]:
+                            try:
+                                runner(["api", "--method", "DELETE",
+                                        f"repos/{repository}/pulls/{entry['open_pr']}/auto-merge"],
+                                       None)
+                                writes += 1
+                                disarmed = True
+                            except (RuntimeError, ValueError, OSError,
+                                    subprocess.CalledProcessError) as exc:
+                                failed_reason = "auto-merge disarm failed: " + _error_detail(exc)[:160]
+                        if not failed_reason:
+                            try:
+                                runner(["api", "--method", "POST",
+                                        f"repos/{repository}/issues/{node['number']}/comments",
+                                        "--input", "-"],
+                                       json.dumps({"body": slot_disposition_body(
+                                           entry, repository, slot, key, disarmed)}))
+                                writes += 1
+                                entry["slot_disposition"] = "recorded"
+                            except (RuntimeError, ValueError, OSError,
+                                    subprocess.CalledProcessError) as exc:
+                                failed_reason = "disposition write failed: " + _error_detail(exc)[:160]
+                        if failed_reason:
+                            entry["wip_active"] = True
+                            entry["slot_state"] = "active"
+                            entry["slot_reason"] = failed_reason + "; failing closed"
         issues.append(entry)
     return {"repository": repository, "owner": owner,
             "now": admission.format_time(now),
