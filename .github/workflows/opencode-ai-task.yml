@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         type: string
+      continuation_handoff_id:
+        description: Trusted recovery episode comment ID authorising a continuation revision
+        required: false
+        default: ''
+        type: string
       auto_review_round:
         type: number
         default: 0
@@ -315,6 +320,7 @@ jobs:
           INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_COMMENT_ID: ${{ inputs.comment_id }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
           AUTO_REVIEW_ROUND: ${{ inputs.auto_review_round }}
           INPUT_REMEDIATION_EVENT: ${{ inputs.remediation_event }}
           INPUT_REMEDIATION_MAX_ATTEMPTS: ${{ inputs.remediation_max_attempts }}
@@ -1000,7 +1006,9 @@ jobs:
       artifact_ready: ${{ steps.upload.outputs.artifact-id != '' }}
       diagnostic_incomplete: ${{ steps.agent.outputs.diagnostic_incomplete == 'true' }}
       agent_exit_code: ${{ steps.agent.outputs.agent_exit_code }}
+      agent_attempts: ${{ steps.agent.outputs.agent_attempts }}
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
+      checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1064,6 +1072,7 @@ jobs:
           rm -rf "${TRUSTED_SCRIPTS}"
           cp -R automation/scripts/opencode-ai-task "${TRUSTED_SCRIPTS}"
           cp automation/scripts/adversarial-review/recovery_policy.py "${TRUSTED_SCRIPTS}/"
+          cp automation/scripts/adversarial-review/redrive.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/assessments.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/issue_contract.py "${TRUSTED_SCRIPTS}/"
           cp automation/scripts/adversarial-review/review.py "${TRUSTED_SCRIPTS}/"
@@ -1108,6 +1117,7 @@ jobs:
         id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
@@ -1262,6 +1272,18 @@ jobs:
               echo
               echo "# Requested revision"
               jq -r '.body' "${COMMENT_DATA_FILE}"
+              if [ "$(jq -r '.body // ""' "${COMMENT_DATA_FILE}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" = '/ai redrive' ]; then
+                echo
+                echo "# Owner redrive"
+                echo "The owner requested /ai redrive with no new instructions. Continue the same authorised task contract from preserved state and address the prior failure history below instead of repeating the same failing steps."
+                echo
+                echo "# Prior failure history (trusted)"
+                REDRIVE_HISTORY_FILE="${RUNNER_TEMP}/redrive-history.txt"
+                REPOSITORY="${GITHUB_REPOSITORY}" python3 "${TRUSTED_SCRIPTS}/redrive.py" history \
+                  --pr "${PR_NUMBER}" --output "${REDRIVE_HISTORY_FILE}" || true
+                if [ -s "${REDRIVE_HISTORY_FILE}" ]; then cat "${REDRIVE_HISTORY_FILE}"; else echo "No prior typed failure record is available on this pull request."; fi
+                echo
+              fi
             } >"${SPEC_FILE}"
           elif [ "${TASK_MODE}" = remediation ]; then
             PR_DATA_FILE="${RUNNER_TEMP}/pull-request.json"
@@ -1539,7 +1561,58 @@ jobs:
             rc=0
             bash "${TRUSTED_SCRIPTS}/run-implementation-with-retries.sh" || rc=$?
             echo "agent_exit_code=$rc" >>"$GITHUB_OUTPUT"
+            echo "agent_attempts=1" >>"$GITHUB_OUTPUT"
             exit "$rc"
+          elif [ "${TASK_MODE}" = revision ]; then
+            # A failed revision redrives automatically, bounded at three total
+            # attempts, carrying typed failure history into the next attempt.
+            attempts=0
+            rc=1
+            history_text=""
+            for attempt in 1 2 3; do
+              attempts="$attempt"
+              start_diagnostic_attempt
+              prompt="$(cat "${INSTRUCTIONS_FILE}")"
+              if [ "${attempt}" -gt 1 ]; then
+                prompt+=$'\n\n'
+                prompt+="Automatic redrive attempt ${attempt} of 3 after a failed attempt. Prior failure history (trusted):\n${history_text}\nRetain useful work already checkpointed on this branch and continue the same authorised task contract. Do not repeat the same failing steps blindly; inspect the failure evidence and resolve the cause. If the prior attempt was interrupted before validation, complete the outstanding requirements and focused validation."
+              fi
+              if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
+                prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
+              fi
+              attempt_rc=0
+              run_observed_agent "$attempt" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
+              guard_rc=0
+              finish_diagnostic_attempt "$attempt_rc" || guard_rc=$?
+              rc="$guard_rc"
+              if [ "${attempt_rc}" -eq 0 ] && [ "${guard_rc}" -eq 0 ]; then
+                rc=0
+                echo "::notice::Revision attempt ${attempt} of 3 succeeded."
+                break
+              fi
+              if [ "${attempt_rc}" -eq 0 ] && [ "${guard_rc}" -eq 42 ] && [ -s "${AI_GUARD_STATE}/loaded" ]; then
+                echo "diagnostic_incomplete=true" >>"${GITHUB_OUTPUT}"
+              fi
+              evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
+                --mode revision --attempt "$attempt" \
+                --model "${MODEL}#${MODEL_VARIANT}" --outcome failed \
+                --exit-code "$rc" --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
+                --output "${RUNNER_TEMP}/revision-attempt-${attempt}-evidence.json" || true)"
+              history_text+="- Attempt ${attempt}: ${evidence:-model=${MODEL}#${MODEL_VARIANT} outcome=failed exit_reason=exit-${rc}}"$'\n'
+              if [ "${attempt}" -eq 3 ]; then
+                echo "::warning::Automatic revision redrive stopped after 3 attempts (exit ${rc}); preserving the checkpoint and reporting the reason."
+                break
+              fi
+              echo "::warning::Revision attempt ${attempt} of 3 failed (exit ${rc}); redriving attempt $((attempt + 1)) of 3."
+              if ! bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"; then
+                echo "::warning::No safe checkpoint was available for the next revision attempt; stopping the redrive bound early."
+                break
+              fi
+              rm -f "${PR_SUMMARY_FILE}"
+            done
+            echo "agent_exit_code=${rc}" >>"${GITHUB_OUTPUT}"
+            echo "agent_attempts=${attempts}" >>"${GITHUB_OUTPUT}"
+            exit "${rc}"
           else
             start_diagnostic_attempt
             rc=0
@@ -1551,9 +1624,10 @@ jobs:
             guard_rc=0
             finish_diagnostic_attempt "$rc" || guard_rc=$?
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
-              echo "diagnostic_incomplete=true" >>"$GITHUB_OUTPUT"
+              echo "diagnostic_incomplete=true" >>"${GITHUB_OUTPUT}"
             fi
             echo "agent_exit_code=$guard_rc" >>"$GITHUB_OUTPUT"
+            echo "agent_attempts=1" >>"$GITHUB_OUTPUT"
             exit "$guard_rc"
           fi
 
@@ -1609,16 +1683,29 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: bash "${TRUSTED_SCRIPTS}/checkpoint-on-failure.sh"
 
+      - name: Record checkpoint validation
+        id: checkpoint_validation
+        if: always() && steps.checkpoint.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          result="$(grep -m1 '^Checkpoint validation:' "${PR_SUMMARY_FILE}" 2>/dev/null || true)"
+          if [ -z "${result}" ]; then
+            result="Checkpoint validation: failed (no validated checkpoint summary was produced)"
+          fi
+          printf '%s\n' "${result}"
+          echo "result=${result}" >>"${GITHUB_OUTPUT}"
+
       - name: Record typed agent failure evidence
         id: failure_evidence
         if: always() && steps.agent.outcome == 'failure'
         env:
           AGENT_EXIT_CODE: ${{ steps.agent.outputs.agent_exit_code }}
+          AGENT_ATTEMPTS: ${{ steps.agent.outputs.agent_attempts }}
         run: |
           set -euo pipefail
           evidence="$(python3 "${TRUSTED_SCRIPTS}/failure-evidence.py" \
             --mode "${TASK_MODE:-implementation}" \
-            --attempt "${IMPLEMENTATION_ATTEMPT:-1}" \
+            --attempt "${AGENT_ATTEMPTS:-${IMPLEMENTATION_ATTEMPT:-1}}" \
             --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" \
             --outcome failed --exit-code "${AGENT_EXIT_CODE:-1}" \
             --metrics-file "${RUNNER_TEMP}/central-agent-metrics.jsonl" \
@@ -2309,6 +2396,7 @@ jobs:
       MODEL: ${{ needs.authorise.outputs.model }}
       MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
       AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+      AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
       FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
       # A known-good recovery run must dispatch its successors at the same
@@ -2392,6 +2480,14 @@ jobs:
             reason="${reason}"$'\n'"Failure evidence: ${FAILURE_EVIDENCE}"
           elif [ -n "${AGENT_EXIT_CODE:-}" ]; then
             reason="${reason}"$'\n'"Failure evidence: outcome=failed exit_code=${AGENT_EXIT_CODE}"
+          fi
+          if [ "${TASK_MODE:-}" = revision ]; then
+            attempts="${AGENT_ATTEMPTS:-1}"
+            if [[ "${attempts}" =~ ^[0-9]+$ ]] && [ "${attempts}" -ge 3 ]; then
+              reason="${reason}"$'\n\n'"Automatic revision redrive stopped after the bounded 3 attempts; typed failure evidence is recorded above."
+            else
+              reason="${reason}"$'\n\n'"Automatic revision redrive stopped early after ${attempts} agent attempt(s); typed failure evidence is recorded above."
+            fi
           fi
           if [ "$TASK_MODE" = revision ]; then
             STATUS=failed FAILURE_REASON="$reason" bash automation/scripts/opencode-ai-task/revision-status.sh
@@ -2524,7 +2620,9 @@ jobs:
           MODEL: ${{ needs.authorise.outputs.model }}
           MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
           FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
+          CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+          AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh

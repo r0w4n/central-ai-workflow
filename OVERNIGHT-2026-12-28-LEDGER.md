@@ -52,7 +52,6 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
   tests only).
 
 ## Slice 3 — Checkpoint validation and resume (#598, #616) — DONE (stacked PR)
-
 - `checkpoint-on-failure.sh` now validates every interrupted checkpoint before
   it can be published or offered for resume: it rejects protected paths
   (`.github`, `.githooks`, `scripts/opencode-ai-task`, `scripts/delivery-report`),

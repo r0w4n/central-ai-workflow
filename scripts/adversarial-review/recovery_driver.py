@@ -165,6 +165,7 @@ REVISION_ACTIVE = frozenset(("accepted",))
 OWNER_COMMAND = re.compile(r"^/ai(?=\s|$)", re.IGNORECASE)
 REVIEW_COMMAND = re.compile(r"^/ai review(?:\s|$)")
 REVISE_COMMAND = re.compile(r"^/ai revise(?:\s+(\S.*))?$", re.DOTALL)
+REDRIVE_COMMAND = re.compile(r"^/ai redrive$")
 
 # Ordinary-language change requests in an owner answer. The authoritative
 # authorisation classifier (scripts/opencode-ai-task/feedback-classify.sh)
@@ -227,6 +228,8 @@ def owner_command(body):
         return None
     if REVIEW_COMMAND.match(text):
         return "review"
+    if REDRIVE_COMMAND.match(text):
+        return "redrive"
     match = REVISE_COMMAND.match(text)
     if match and (match[1] or "").strip():
         return "revise"
@@ -379,6 +382,35 @@ def latest_revision(comments, p):
     rows = [(c["id"], m, c) for c in trusted_rows(comments, p)
             if (m := REVISION_STATUS.fullmatch(first(c)))]
     return max(rows, key=lambda row: row[0]) if rows else None
+
+
+def failed_revision_state(comments, pr, assessment=None):
+    """Latest failed revision on this assessment and its checkpoint state.
+
+    A failed revision is resumable only when its preserved checkpoint was
+    validated. Legacy records without an explicit passed validation are not
+    resumable. The count is three failed revision dispatches (each dispatch
+    may contain its own bounded agent attempts), so a chain cannot loop on a
+    failed revision forever.
+    """
+    revision = latest_revision(comments, pr)
+    if not revision or revision[1][2] != "failed":
+        return None
+    anchor = (assessment.get("id") or 0) if assessment else 0
+    if anchor and revision[0] <= anchor:
+        return None
+    body = revision[2].get("body") or ""
+    validation = "legacy"
+    if re.search(r"^Checkpoint validation: failed", body, re.M):
+        validation = "failed"
+    elif re.search(r"^Checkpoint validation: passed", body, re.M):
+        validation = "passed"
+    attempts = sum(
+        1 for c in trusted_rows(comments, pr)
+        if (m := REVISION_STATUS.fullmatch(first(c)))
+        and m[2] == "failed" and c["id"] > anchor)
+    return {"revision": revision, "validation": validation,
+            "attempts": max(1, attempts), "max": MAX_EPISODE_ATTEMPTS}
 
 
 def no_change_revision(comments, pr, assessment=None):
@@ -959,7 +991,33 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                     evidence=[_comment_url(assessment)])
             reason = ("revision-clarification" if clarification_after != "none"
                       else "assessment-driven-revision")
-            return _base(
+            failed = failed_revision_state(comments, pr, latest_assessment)
+            if failed and failed["validation"] != "passed":
+                invalid = failed["validation"] == "failed"
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "checkpoint-invalid" if invalid else "checkpoint-unvalidated",
+                    ("The failed revision left a checkpoint that failed trusted "
+                     "validation, so it cannot be resumed automatically.")
+                    if invalid else
+                    ("The failed revision has no explicit passed checkpoint "
+                     "validation, so it cannot be resumed automatically."),
+                    "Inspect the failed revision log, correct the checkpoint "
+                    "issue, and request a new revision.",
+                    evidence=[failed["revision"][2].get("html_url")])
+            if failed and failed["attempts"] >= failed["max"]:
+                return _escalate(
+                    pr, comments, observation, policy_revision,
+                    "revision-exhausted",
+                    f"The revision failed {failed['attempts']} of {failed['max']} "
+                    "bounded automatic revision dispatches on this snapshot.",
+                    "Inspect the failure evidence on the pull request, decide "
+                    "whether to retry manually, decompose the work, or accept "
+                    "the current head.",
+                    evidence=[failed["revision"][2].get("html_url")])
+            if failed and failed["validation"] == "passed":
+                reason = "validated-checkpoint-resume"
+            row = _base(
                 pr, observation, "revision", reason, dispatchable=True,
                 detail=(f"The latest assessment on this snapshot leaves "
                         f"{len(blocking)} blocking criteria and {len(findings)} "
@@ -968,6 +1026,12 @@ def _classify_transition(pr, comments, observation, now, rows, owners,
                 snapshot={"assessment": assessment.get("id") if assessment else None,
                           "criteria": sorted(row.get("id") or "" for row in blocking)[:20],
                           "findings": sorted(row.get("id") or "" for row in findings)[:20]})
+            if failed:
+                row["mechanism_attempt"] = failed["attempts"]
+                row["mechanism_max"] = failed["max"]
+                row["attempt_budget"] = max(1, failed["max"] - failed["attempts"] + 1)
+                row["checkpoint_validation"] = failed["validation"]
+            return row
     if state in ("passed", "passed-claim"):
         record = review.get("record") or {}
         if state == "passed-claim":
@@ -1645,6 +1709,18 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
                 "reason": "escalated" if classification["class"] == "escalated"
                           else "no-transition",
                 "record": record}
+    # Authenticated continuation handoff (#601): an automatic revision dispatch
+    # uses the durable trusted episode comment written above as its immutable
+    # feedback record. Owner-driven revisions keep their owner evidence.
+    if classification.get("class") == "revision" and isinstance(request, dict):
+        inputs = request.setdefault("inputs", {})
+        material = (classification.get("episode") or {}).get("material") or {}
+        owner = material.get("owner") or ""
+        if re.fullmatch(r"[a-z]+:[1-9][0-9]*:.*", owner):
+            inputs.setdefault("owner_evidence", owner)
+        elif mine is not None and not inputs.get("comment_id"):
+            inputs["continuation_handoff_id"] = str(mine)
+            inputs["comment_id"] = str(mine)
     attempt = decision.get("attempt") or 1
     changed = decision.get("changed") or []
     try:

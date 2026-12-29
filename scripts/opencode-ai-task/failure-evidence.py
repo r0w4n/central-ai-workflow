@@ -86,7 +86,7 @@ def build(mode: str, attempt: int, model: str, outcome: str,
 
 def summary(record: dict) -> str:
     entries = []
-    for key in ("model", "outcome", "exit_reason", "error_events",
+    for key in ("attempt", "model", "outcome", "exit_reason", "error_events",
                 "stream_complete", "step_starts", "step_finishes"):
         value = record.get(key)
         if value is not None:
