@@ -1209,6 +1209,29 @@ class DispatchContractPreflight(unittest.TestCase):
         self.assertEqual(len([args for args, _ in runner.calls
                               if args[0] == "workflow"]), 1)
 
+    def test_unexpected_preflight_failure_is_reported_not_swallowed(self):
+        from types import SimpleNamespace
+        script = ROOT / "scripts/check-caller-compatibility.py"
+        key = str(script)
+        previous = scheduler._COMPAT_CACHE.get(key)
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        runner = FakeRunner([node(1)])
+        runner.caller_content = example
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("checker bug")
+
+        scheduler._COMPAT_CACHE[key] = SimpleNamespace(check_dispatch_text=boom)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "checker bug"):
+                scheduler.caller_contract_problems(
+                    REPO, "opencode-ai-task.yml", "main", runner)
+        finally:
+            if previous is None:
+                scheduler._COMPAT_CACHE.pop(key, None)
+            else:
+                scheduler._COMPAT_CACHE[key] = previous
+
     def test_unreadable_manifest_falls_through_to_422_rejection_record(self):
         runner = FreshIdRunner([node(1)], rejections=1)
         runner.caller_content = "not a workflow manifest"

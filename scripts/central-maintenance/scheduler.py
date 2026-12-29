@@ -672,8 +672,18 @@ def caller_contract_problems(repository, task_workflow, delivery_ref, runner=gh)
         return module.check_dispatch_text(
             str(Path(__file__).resolve().parents[2]), text, name,
             task_workflow=task_workflow)
-    except Exception:
+    except (OSError, ValueError, ImportError, UnicodeError) as exc:
+        # Expected unavailable/unparseable trusted preflight inputs fall
+        # through to the definitive 422 rejection record path.
+        print("::warning::Caller compatibility preflight unavailable: "
+              + _error_detail(exc)[:160], file=sys.stderr)
         return []
+    except Exception as exc:
+        # Unexpected checker faults must be visible, not silently disable the
+        # preflight and fall through as if the route were unknown.
+        print("::error::Caller compatibility preflight failed unexpectedly: "
+              + _error_detail(exc)[:160], file=sys.stderr)
+        raise
 
 
 def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
