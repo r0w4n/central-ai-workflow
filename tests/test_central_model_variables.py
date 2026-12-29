@@ -76,6 +76,8 @@ class CentralVariableReaderTests(unittest.TestCase):
                     "central_model=opencode-go/beam-contributor",
                     "central_review_model=opencode-go/muse-ember-1.1-free",
                     "central_escalation_model=",
+                    "central_models_status=available",
+                    "central_models_warning=",
                 ])
                 post = next(call for call in calls if call[0] == "POST")
                 self.assertEqual(post[2], {
@@ -103,9 +105,16 @@ class CentralVariableReaderTests(unittest.TestCase):
                 output = Path(directory) / "outputs"
                 result = self.run_reader(server, output, app_id="", private_key="")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output.read_text().splitlines(), [
+                lines = output.read_text().splitlines()
+                self.assertEqual(lines[:3], [
                     "central_model=", "central_review_model=", "central_escalation_model=",
                 ])
+                self.assertIn("central_models_status=unavailable", lines)
+                warning = next(line for line in lines if line.startswith("central_models_warning="))
+                self.assertIn("APP_ID", warning)
+                self.assertIn("APP_PRIVATE_KEY", warning)
+                self.assertIn("CENTRAL_AI_REVIEW_MODEL", warning)
+                self.assertIn("no GitHub App credentials were supplied", result.stderr)
         finally:
             server.shutdown()
             server.server_close()

@@ -390,6 +390,16 @@ def failure(comments, p, base_contains=None):
                                        base_contains=base_contains)
             if pending is not None:
                 return pending
+            typed = re.search(r"^Failure evidence: (.+)$", prefix, re.M)
+            if typed:
+                raw = bounded_detail(typed.group(1), 400)
+                transient = re.search(
+                    r"timeout|timed out|rate limit|429|50[0234]|connection|temporar",
+                    raw, re.I)
+                return {"class": "transient" if transient else "unknown",
+                        "stage": "review execution",
+                        "detail": raw or "typed failure evidence",
+                        "evidence": evidence}
             return {"class": "unknown", "stage": "review execution",
                     "detail": "workflow failed before a verdict", "evidence": evidence}
     return None
@@ -1252,8 +1262,8 @@ def final_report(comments, p, base_contains=None):
         if terminal == "verdict":
             return (f"[{lifecycle.ACTIVE_REVIEW}] an independent assessment is published; "
                     "a bounded revision or owner decision is the next action, not an execution failure")
-        return (f"[{lifecycle.ACTIVE_REVIEW}] no typed failure evidence; the bounded "
-                "recovery path evaluates the next action")
+        return (f"[{lifecycle.ACTIVE_REVIEW}] no completed review verdict is published yet; "
+                "the bounded recovery path evaluates the next action")
     kind = reason.get("class")
     stage = reason.get("stage") or "review"
     if kind == "evidence-pending":

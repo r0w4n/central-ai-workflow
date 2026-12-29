@@ -86,7 +86,7 @@ diagnostic_retry_signature() {
 run_observed_agent() {
   local attempt="$1"; shift
   local -a statuses=(0 0)
-  "$@" | python3 "$TRUSTED_SCRIPTS/observe-events.py" \
+  "$@" | CENTRAL_METRICS_FILE="${RUNNER_TEMP:-/tmp}/central-agent-metrics.jsonl" python3 "$TRUSTED_SCRIPTS/observe-events.py" \
     --mode "${TASK_MODE:-implementation}" --attempt "$attempt" \
     --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" --render || statuses=("${PIPESTATUS[@]}")
   if [ "${statuses[1]}" -ne 0 ]; then

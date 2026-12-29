@@ -74,6 +74,8 @@ def main() -> None:
     if not output:
         raise RuntimeError("GITHUB_OUTPUT is required")
     values = {key: "" for key in VARIABLES.values()}
+    status = "available"
+    warning = ""
     central_app_id = os.environ.get("CENTRAL_MODEL_APP_ID", "")
     central_private_key = os.environ.get("CENTRAL_MODEL_APP_PRIVATE_KEY", "")
     if bool(central_app_id) != bool(central_private_key):
@@ -89,6 +91,16 @@ def main() -> None:
         private_key = os.environ.get("APP_PRIVATE_KEY", "")
     if bool(app_id) != bool(private_key):
         raise RuntimeError("APP_ID and APP_PRIVATE_KEY must be provided together")
+    if not app_id:
+        # The variable read cannot run without an App installation token. Never
+        # hide that wiring gap: callers must fail loudly or publish this warning.
+        status = "unavailable"
+        warning = (
+            "Central model variables were not read because no GitHub App credentials "
+            "were supplied (missing CENTRAL_MODEL_APP_ID/CENTRAL_MODEL_APP_PRIVATE_KEY "
+            "and APP_ID/APP_PRIVATE_KEY). The configured default model is used instead "
+            "of CENTRAL_AI_MODEL, CENTRAL_AI_REVIEW_MODEL or CENTRAL_AI_ESCALATION_MODEL."
+        )
     if app_id:
         api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
         jwt = app_jwt(app_id, private_key)
@@ -116,11 +128,11 @@ def main() -> None:
         if not isinstance(token, str) or not token:
             raise RuntimeError("GitHub did not return an installation token")
         for variable, output_name in VARIABLES.items():
-            status, result = request_json(
+            http_status, result = request_json(
                 f"{api}/repos/{OWNER}/{REPOSITORY}/actions/variables/{variable}",
                 token=token,
             )
-            if status == 404:
+            if http_status == 404:
                 continue
             value = result.get("value", "")
             if not isinstance(value, str) or "\n" in value or "\r" in value:
@@ -129,6 +141,10 @@ def main() -> None:
     with open(output, "a", encoding="utf-8") as stream:
         for name, value in values.items():
             stream.write(f"{name}={value}\n")
+        stream.write(f"central_models_status={status}\n")
+        stream.write(f"central_models_warning={warning}\n")
+    if warning:
+        print(f"::warning::{warning}", file=os.sys.stderr)
 
 
 if __name__ == "__main__":
