@@ -1495,8 +1495,8 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
     marker_kind, marker_status = _marker_state(marker) if marker else ("", "")
     if marker_kind == "revision" and marker_status == "accepted":
         marker_accepted = True
-    elif marker_kind in ("remediation", "implementation") and marker_status in (
-            "in_progress", "accepted"):
+    elif marker_kind in ("remediation", "implementation", "review") \
+            and marker_status in ("in_progress", "accepted"):
         marker_accepted = True
     else:
         marker_accepted = False
@@ -1531,6 +1531,12 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
         return {"state": "timed-out",
                 "reason": "no correlated receiver run appeared within the dispatch lease",
                 "age_seconds": int(age)}
+    if len(candidates) > 1:
+        # More than one matching dispatch on the same base/workflow is not
+        # unique evidence of this episode's receiver; fail closed rather than
+        # adopting an unrelated run.
+        return {"state": "indeterminate",
+                "reason": f"{len(candidates)} correlated receiver runs; ambiguous ownership"}
     run = candidates[0]
     run_id = run.get("id")
     run_url = run.get("html_url") or (f"https://github.com/{latest.get('repo') or ''}"
@@ -1557,11 +1563,10 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
         if verifiable:
             return {**base, "state": "completed",
                     "reason": f"receiver completed with {marker_kind} effect {marker_status}"}
-        if marker_accepted:
-            return {**base, "state": "failed-after-start",
-                    "reason": "receiver completed without a verifiable final effect"}
         return {**base, "state": "green-no-op",
-                "reason": "receiver run completed green without an accepted worker or effect"}
+                "reason": ("receiver run completed green without a verifiable "
+                           "final effect" if marker_accepted else
+                           "receiver run completed green without an accepted worker or effect")}
     if conclusion in ("failure", "timed_out", "startup_failure", "cancelled",
                       "action_required"):
         if marker_accepted or marker_kind in ("revision", "remediation", "review"):
@@ -1635,6 +1640,9 @@ def episode_decision(classification, comments, p, now=None, observation=None):
                                              attempt=attempt)}
             return {"action": "no-op", "key": key, "record": latest,
                     "reason": "receiver-failed-after-start", "receiver": receiver}
+        if state == "indeterminate" and receiver.get("reason") == "observation clock unavailable":
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-observation-pending", "receiver": receiver}
         if state in ("green-no-op", "rejected-before-start", "timed-out",
                      "indeterminate"):
             reason = {
@@ -1677,9 +1685,6 @@ def episode_decision(classification, comments, p, now=None, observation=None):
                     "body": episode_body(escalated, changed,
                                          outcome="escalated",
                                          attempt=latest["attempt"])}
-        if state == "indeterminate" and receiver.get("reason") == "observation clock unavailable":
-            return {"action": "no-op", "key": key, "record": latest,
-                    "reason": "receiver-observation-pending", "receiver": receiver}
         if attempt is None and dispatch_lease_expired(
                 classification, latest, comments, p, now):
             # The dispatched mechanism recorded nothing within the lease: a

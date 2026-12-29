@@ -2717,6 +2717,27 @@ class ReceiverObservation(unittest.TestCase):
                          "escalated-dispatch-green-no-op")
         self.assertEqual(decision["receiver"]["state"], "green-no-op")
 
+    def test_accepted_green_run_without_effect_escalates_once(self):
+        accepted = comment(
+            "<!-- central-ai-revision comment=901 status=accepted run=50918108249 -->",
+            1001, minutes_ago=88, number=self.pull["number"])
+        decision = self.decide(
+            runs=[self.workflow_run(conclusion="success", minutes_ago=89)],
+            rows=self.rows + [self.episode, accepted])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-green-no-op")
+        self.assertEqual(decision["receiver"]["state"], "green-no-op")
+
+    def test_multiple_correlated_receiver_runs_fail_closed(self):
+        decision = self.decide(runs=[
+            self.workflow_run(run_id=1, minutes_ago=89),
+            self.workflow_run(run_id=2, minutes_ago=88)])
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["escalation_reason"],
+                         "escalated-dispatch-observation-indeterminate")
+        self.assertIn("ambiguous", decision["receiver"]["reason"])
+
     def test_completed_with_verifiable_effect_is_no_op(self):
         completed = comment(
             "<!-- central-ai-revision comment=901 status=completed run=50918108249 -->",
