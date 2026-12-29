@@ -2372,7 +2372,7 @@ def native_review_content(sha, cid, obj, file_rows, suppressed_finding_ids=None,
                 for finding in obj["findings"]
                 if (id(finding) in anchors
                     and anchors[id(finding)]["finding_id"] not in suppressed)]
-    return "\n".join(lines), comments
+    return add_model_evidence("\n".join(lines)), comments
 
 
 MANUAL_REVIEW_THREADS_QUERY = """
