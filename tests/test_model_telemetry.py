@@ -1,4 +1,5 @@
 """Model-ID telemetry preserves provider-preset identifiers (#687)."""
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,18 @@ sys.path.insert(0, str(ROOT / "scripts/adversarial-review"))
 import review  # noqa: E402
 
 OBSERVER = ROOT / "scripts/opencode-ai-task/observe-events.py"
+FAILURE_EVIDENCE = ROOT / "scripts/opencode-ai-task/failure-evidence.py"
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+compare = load_module("compare_model_telemetry", ROOT / "scripts/compare-ai-delivery.py")
+failure_evidence = load_module("failure_evidence_model_telemetry", FAILURE_EVIDENCE)
 
 
 class ModelTelemetryTests(unittest.TestCase):
@@ -54,9 +67,27 @@ class ModelTelemetryTests(unittest.TestCase):
             self.assertTrue(review.MODEL_ID.fullmatch(model), model)
         self.assertIsNone(review.MODEL_ID.fullmatch("bad model"))
 
+    def test_failure_evidence_preserves_preset_identifiers(self):
+        for model in ("openrouter/@preset/central:free#high",
+                      "openrouter/@preset/central,:free"):
+            self.assertEqual(failure_evidence.model_name(model), model)
+        self.assertEqual(failure_evidence.model_name("bad model"), "unknown")
+
+    def test_compare_report_parses_preset_review_attempts(self):
+        log = "\n".join([
+            "2026-01-01T00:00:00Z CENTRAL_REVIEW_ATTEMPT schema=1 attempt=1 "
+            "model=openrouter/@preset/central:free#high repair=false outcome=valid",
+            "2026-01-01T00:00:01Z CENTRAL_REVIEW_ATTEMPT schema=1 attempt=2 "
+            "model=openrouter/@preset/central,:free repair=true outcome=invalid",
+        ])
+        rows = compare.parse_review_attempts(log)
+        self.assertEqual([row["model"] for row in rows],
+                         ["openrouter/@preset/central:free#high",
+                          "openrouter/@preset/central,:free"])
+
     def test_diagnostic_session_forwards_full_model(self):
         session = (ROOT / "scripts/opencode-ai-task/diagnostic-session.sh").read_text()
-        self.assertIn('--model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}"', session)
+        self.assertIn('--model "${observed_model:-${MODEL:-unknown}}#${MODEL_VARIANT:-unknown}"', session)
 
 
 if __name__ == "__main__":
