@@ -290,6 +290,21 @@ jobs:
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
 
+      - name: Read Central model variables
+        id: central-vars
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
+
+      - name: Require Central model-variable wiring
+        if: steps.central-vars.outputs.central_models_status != 'available'
+        run: |
+          echo "::error::Central model variables were not read because no GitHub App credentials were supplied (missing CENTRAL_MODEL_APP_ID/CENTRAL_MODEL_APP_PRIVATE_KEY or APP_ID/APP_PRIVATE_KEY). Refusing to select a model from a silent config default."
+          exit 1
+
       - name: Check authorisation, provenance and idempotency
         id: decision
         env:
@@ -777,15 +792,6 @@ jobs:
             echo "episode_sha="
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
-
-      - name: Read Central model variables
-        id: central-vars
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
-          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
-        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
 
       - name: Resolve implementation model and reasoning effort
         id: model
