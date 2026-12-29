@@ -237,8 +237,9 @@ jobs:
           Execution context: CENTRAL_AI_WORKFLOW=true; AI_TASK_MODE=review.
           You are an independent adversarial code reviewer. The verified PR
           version is the CURRENT working directory (the checked-out PR commit).
-          First read .central-review/context.txt (readable, numbered original issue,
-          acceptance criteria and attributed discussion), then
+          First read .central-review/context.txt (readable, numbered source
+          requirements - the linked issue when present, otherwise the PR
+          description - plus acceptance criteria and attributed discussion), then
           .central-review/manifest.json (exact commits and changed paths) and
           .central-review/changes.diff (locally generated patch) and
           .central-review/ci-evidence.json (exact-head workflow, job and named-step
@@ -575,7 +576,11 @@ jobs:
           fi
       - uses: actions/create-github-app-token@v3
         id: escalation-token
-        if: steps.escalation.outputs.available == 'true'
+        if: steps.escalation.outputs.available == 'true' &&
+            (inputs.auto_round > 0 ||
+             (github.event_name == 'issue_comment' &&
+              github.event.issue.pull_request &&
+              github.event.issue.user.login == inputs.automation_pr_author))
         # Secondary capability: a missing Issues permission or transient mint
         # failure must not fail review publication. The publisher records the
         # exact non-creation reason when no token is available.
@@ -621,7 +626,11 @@ jobs:
           test "$(git -C automation rev-parse HEAD)" = "$CENTRAL_SHA"
           python3 automation/scripts/adversarial-review/review.py publish
       - name: Reconcile independent review worker execution
-        if: always()
+        if: always() &&
+            (inputs.auto_round > 0 ||
+             (github.event_name == 'issue_comment' &&
+              github.event.issue.pull_request &&
+              github.event.issue.user.login == inputs.automation_pr_author))
         continue-on-error: true
         uses: ./automation/.github/actions/delivery-status
         env:
