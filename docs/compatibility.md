@@ -82,7 +82,7 @@ The reusable workflows read these optional repository variables from
 | --- | --- |
 | `CENTRAL_AI_MODEL` | Implementation, revision, and remediation model |
 | `CENTRAL_AI_REVIEW_MODEL` | Reviewer model |
-| `CENTRAL_AI_ESCALATION_MODEL` | Reserved escalation model; validated but not selected yet |
+| `CENTRAL_AI_ESCALATION_MODEL` | Optional escalation model for one revision attempt after the bounded workhorse attempts fail; validated against the workhorse allowlist. If unset, the failed revision reports the unset escalation note visibly. |
 
 An absent variable uses the existing allowlisted default. A configured value
 outside that role's allowlist fails closed. The workflow mints an installation

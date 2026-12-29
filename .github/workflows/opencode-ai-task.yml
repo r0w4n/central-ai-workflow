@@ -1009,7 +1009,7 @@ jobs:
       agent_attempts: ${{ steps.agent.outputs.agent_attempts }}
       checkpoint_ready: ${{ steps.checkpoint.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
       checkpoint_validation: ${{ steps.checkpoint_validation.outputs.result }}
-      escalation_status: ${{ steps.agent.outputs.escalation_status }}
+      escalation_status: ${{ steps.task_context.outputs.escalation_status }}
       diagnosis_only: ${{ steps.diagnosis.outputs.no_changes == 'true' && steps.upload_diagnosis.outputs.artifact-id != '' }}
       handoff_failure: ${{ steps.recheck.outputs.handoff_failure }}
       failure_evidence: ${{ steps.failure_evidence.outputs.failure_evidence }}
@@ -1605,7 +1605,7 @@ jobs:
               fi
               prepare_provider "${current_model}"
               attempt_rc=0
-              run_observed_agent "$attempt" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
+              run_observed_agent "$attempt" "${current_model}" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
               guard_rc=0
               finish_diagnostic_attempt "$attempt_rc" || guard_rc=$?
               rc="$guard_rc"
@@ -1650,7 +1650,7 @@ jobs:
                 fi
                 prepare_provider "${current_model}"
                 attempt_rc=0
-                run_observed_agent "${attempts}" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
+                run_observed_agent "${attempts}" "${current_model}" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${current_model}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || attempt_rc=$?
                 guard_rc=0
                 finish_diagnostic_attempt "$attempt_rc" || guard_rc=$?
                 rc="$guard_rc"
@@ -1687,7 +1687,7 @@ jobs:
             if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ]; then
               prompt+="$(bash "${TRUSTED_SCRIPTS}/graphify-context.sh" prompt)"
             fi
-            run_observed_agent 1 bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+            run_observed_agent 1 "${MODEL}" bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
             guard_rc=0
             finish_diagnostic_attempt "$rc" || guard_rc=$?
             if [ "$rc" -eq 0 ] && [ "$guard_rc" -eq 42 ] && [ -s "$AI_GUARD_STATE/loaded" ]; then
@@ -2535,6 +2535,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ISOLATED_CHECKPOINT_BRANCH: ${{ needs.publish.outputs.isolated_checkpoint_branch }}
           ISOLATED_CHECKPOINT_HEAD: ${{ needs.publish.outputs.isolated_checkpoint_head }}
+          ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
         run: |
           set -euo pipefail
           [[ "$ISOLATED_CHECKPOINT_HEAD" =~ ^[0-9a-f]{40}$ ]]
