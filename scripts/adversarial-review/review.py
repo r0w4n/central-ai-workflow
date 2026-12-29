@@ -14,6 +14,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import recovery_policy
@@ -676,15 +677,35 @@ def marker(cid):
 
 
 def run_url():
-    """Trusted workflow run URL for the owner to watch this review."""
-    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    """Trusted workflow run URL for the owner to watch this review.
+
+    Accepts github.com and self-hosted GitHub Enterprise hosts with an optional
+    port and path prefix. Credentials, query strings, fragments and unsafe
+    paths are rejected so the rendered value stays a plain trusted URL.
+    """
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
-    if not (re.fullmatch(r"https://[A-Za-z0-9.-]+", server)
-            and re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+    if not (re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
             and re.fullmatch(r"[1-9][0-9]*", run_id)):
         return ""
-    return f"{server}/{repository}/actions/runs/{run_id}"
+    try:
+        parsed = urlsplit(server)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme != "https" or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or not re.fullmatch(r"[A-Za-z0-9.-]+", parsed.hostname)
+            or (port is not None and not (1 <= port <= 65535))):
+        return ""
+    path = parsed.path.rstrip("/")
+    if path and (not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", path)
+                 or any(part in (".", "..") for part in path.split("/"))):
+        return ""
+    base = f"https://{parsed.hostname}" + (f":{port}" if port else "") + path
+    return f"{base}/{repository}/actions/runs/{run_id}"
 
 
 def run_link():
@@ -711,11 +732,23 @@ def claim(cid, sha):
     return claim_id
 
 
+def has_trusted_run_link(body):
+    """True only when a Workflow run line is outside fenced model text."""
+    fenced = False
+    for line in (body or "").splitlines():
+        if re.match(r"^\s*(?:```|~~~)", line):
+            fenced = not fenced
+            continue
+        if not fenced and line.startswith("Workflow run: "):
+            return True
+    return False
+
+
 def finish(cid, claim_id, body):
     require(re.fullmatch(r"[1-9][0-9]*", claim_id), "Invalid claim id")
     endpoint = f"{repo()}/issues/comments/{claim_id}"
     require(trusted_claim(api(endpoint), cid), "Untrusted review claim")
-    if run_url() and not re.search(r"^Workflow run: ", body, re.M):
+    if run_url() and not has_trusted_run_link(body):
         body += run_link()
     gh(endpoint, "-X", "PATCH", "-f", "body=" + marker(cid) + "\n" + body)
 
