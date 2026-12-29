@@ -814,9 +814,9 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(decision["active_admissions"], 1)
         self.assertEqual(decision["selected"], [])
 
-    def test_stale_admission_with_active_review_keeps_the_slot(self):
-        # Review and revision runs do not post admission claims; a stale claim
-        # must not free the slot while the draft is still active.
+    def test_stale_admission_with_recent_commit_keeps_the_slot(self):
+        # A fresh content commit or current review keeps the draft active after
+        # the original admission claim has expired.
         runner = FakeRunner(
             [node(1), node(2)],
             prs=[{"headRefName": "ai/issue-1", "number": 9, "isDraft": True,

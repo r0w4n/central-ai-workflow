@@ -255,7 +255,7 @@ def slot_status(issue, now, idle=WIP_IDLE):
             except ValueError:
                 latest = None
             fresh = latest is not None and now - latest < idle
-            return {"active": True if latest is not None else True,
+            return {"active": True,
                     "state": "pending-retry",
                     "reason": ("bounded attempt in flight" if fresh
                                else "live claim or worker keeps the preserved branch"),
