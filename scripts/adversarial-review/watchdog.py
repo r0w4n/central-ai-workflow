@@ -129,7 +129,7 @@ def read_heartbeat(api, endpoint):
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
             page = api(f"{endpoint}/actions/workflows/{workflow}/runs"
-                       f"?per_page={HEARTBEAT_RUN_PAGE_SIZE}")
+                       f"?status=completed&per_page={HEARTBEAT_RUN_PAGE_SIZE}")
             runs = [run for run in (page.get("workflow_runs") or [])
                     if isinstance(run, dict)
                     and (run.get("status") or "completed").lower() == "completed"]

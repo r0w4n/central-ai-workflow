@@ -82,7 +82,9 @@ class Boundary:
             return [list(self.issues)]
         if endpoint.endswith(f"/issues/{ALERT}/comments?per_page=100"):
             return [list(self.comments)]
-        if "/actions/workflows/" in endpoint and endpoint.endswith("/runs?per_page=20"):
+        if ("/actions/workflows/" in endpoint
+                and (endpoint.endswith("/runs?per_page=20")
+                     or endpoint.endswith("/runs?status=completed&per_page=20"))):
             return [{"total_count": len(self.runs), "workflow_runs": list(self.runs)}]
         raise AssertionError(endpoint)
 
@@ -150,6 +152,15 @@ def recover(boundary, state="missed", now=NOW, **kwargs):
 
 
 class StaleHeartbeat(unittest.TestCase):
+    def test_heartbeat_queries_only_completed_runs(self):
+        boundary = Boundary()
+        watchdog.read_heartbeat(boundary.api, f"repos/{REPO}")
+        queries = [endpoint for kind, endpoint in boundary.calls
+                   if kind == "read" and "/actions/workflows/" in endpoint]
+        self.assertEqual(len(queries), 2)
+        for query in queries:
+            self.assertIn("status=completed", query)
+
     def test_missed_heartbeat_dispatches_once_and_records_before_the_post(self):
         boundary = Boundary()
         result = recover(boundary)

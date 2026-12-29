@@ -783,7 +783,7 @@ class Aggregation(unittest.TestCase):
 
         def api(endpoint):
             calls.append(endpoint)
-            if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+            if "central-ai-reconciliation.yml/runs?" in endpoint:
                 return {"workflow_runs": [{
                     "id": 77, "status": "completed", "conclusion": "failure",
                     "created_at": at(20), "updated_at": at(5)}]}
@@ -822,7 +822,7 @@ class Aggregation(unittest.TestCase):
         for label, jobs in cases.items():
             with self.subTest(label=label):
                 def api(endpoint, jobs=jobs):
-                    if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                    if "central-ai-reconciliation.yml/runs?" in endpoint:
                         return {"workflow_runs": [{
                             "id": 88, "status": "completed", "conclusion": "success",
                             "updated_at": at(2)}]}
@@ -838,7 +838,7 @@ class Aggregation(unittest.TestCase):
 
     def test_heartbeat_unavailable_jobs_is_unknown_not_healthy(self):
         def api(endpoint):
-            if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+            if "central-ai-reconciliation.yml/runs?" in endpoint:
                 return {"workflow_runs": [{
                     "id": 99, "status": "completed", "conclusion": "success",
                     "updated_at": at(2)}]}
@@ -872,7 +872,7 @@ class Aggregation(unittest.TestCase):
                     {"name": "observe", "status": "completed", "conclusion": "failure"}]})
 
             def api(endpoint, runs=runs):
-                if "central-ai-reconciliation.yml/runs?per_page=" in endpoint:
+                if "central-ai-reconciliation.yml/runs?" in endpoint:
                     return {"workflow_runs": runs}
                 if "/actions/runs/100/jobs" in endpoint:
                     return {"jobs": runs[-1]["jobs"]}
