@@ -2655,21 +2655,28 @@ def publish_manual_review(cid, sha, base, obj, file_rows, context_digest_value,
         marked = [row for row in prior
                   if marker in (row.get("body") or "") and row.get("commit_id") == sha]
         if marked:
-            require(manual_review_record(marked, marker, sha, event) is not None,
+            existing = manual_review_record(marked, marker, sha, event)
+            legacy_pass = (event == "APPROVE" and existing is None and any(
+                (row.get("user") or {}).get("login") == "github-actions[bot]"
+                and row.get("state") == "COMMENTED" for row in marked))
+            require(existing is not None or legacy_pass,
                     "Existing native review marker has a conflicting state")
-            if not snapshot_valid(pr(), sha, base):
-                return False
-            resolve_manual_threads(
-                plan["resolve_before"], "resolve fixed finding thread",
-                resolution_report)
-            resolve_manual_threads(
-                plan["resolve_after"], "resolve superseded finding thread",
-                resolution_report)
-            if not snapshot_valid(pr(), sha, base):
-                return False
-            dismiss_superseded_manual_reviews(
-                prior, latest["number"], obj, resolution_report)
-            return snapshot_valid(pr(), sha, base)
+            if existing is not None:
+                if not snapshot_valid(pr(), sha, base):
+                    return False
+                resolve_manual_threads(
+                    plan["resolve_before"], "resolve fixed finding thread",
+                    resolution_report)
+                resolve_manual_threads(
+                    plan["resolve_after"], "resolve superseded finding thread",
+                    resolution_report)
+                if not snapshot_valid(pr(), sha, base):
+                    return False
+                dismiss_superseded_manual_reviews(
+                    prior, latest["number"], obj, resolution_report)
+                return snapshot_valid(pr(), sha, base)
+            # A prior COMMENTED pass from before native approvals is upgraded
+            # by posting the exact-head APPROVE below; other conflicts fail.
         if not snapshot_valid(pr(), sha, base):
             return False
         resolve_manual_threads(

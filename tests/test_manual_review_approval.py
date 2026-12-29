@@ -30,7 +30,7 @@ FINDING = {"severity": "high", "path": "a.py", "line": 1,
 BLOCKING = {**PASS, "verdict": "changes_required", "findings": [FINDING]}
 
 
-def run_publish(obj, saved_state, head=SHA, threads=None):
+def run_publish(obj, saved_state, head=SHA, threads=None, prior_reviews=None):
     manual = {**PR, "head": {**PR["head"], "sha": head}}
     command = {"id": 123, "user": {"login": "r0w4n", "type": "User"},
                "issue_url": "https://api.github.com/repos/r0w4n/example/issues/42",
@@ -55,7 +55,7 @@ def run_publish(obj, saved_state, head=SHA, threads=None):
     with patch.dict(os.environ, ENV), \
          patch.object(review, "pr", return_value=manual), \
          patch.object(review, "api", return_value=command), \
-         patch.object(review, "pages", return_value=[[]]), \
+         patch.object(review, "pages", return_value=[prior_reviews or []]), \
          patch.object(review, "review_graphql", side_effect=graphql_api), \
          patch.object(review, "gh", side_effect=gh) as write:
         issue = review.check_manual_pr(manual)
@@ -102,6 +102,22 @@ class ManualReviewApprovalTests(unittest.TestCase):
     def test_incomplete_review_does_not_approve(self):
         incomplete = {**PASS, "verdict": "incomplete", "coverage": []}
         self.assertEqual(review.native_review_event(incomplete), "COMMENT")
+
+    def test_legacy_comment_pass_is_upgraded_to_approval(self):
+        legacy = {"id": 8, "commit_id": SHA, "state": "COMMENTED",
+                  "body": f"<!-- central-ai-manual-review comment=123 head={SHA} -->",
+                  "user": {"login": "github-actions[bot]"}}
+        result, writes, _, _ = run_publish(PASS, "APPROVED", prior_reviews=[legacy])
+        self.assertTrue(result)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["event"], "APPROVE")
+
+    def test_conflicting_prior_marker_still_blocks(self):
+        blocking = {"id": 8, "commit_id": SHA, "state": "CHANGES_REQUESTED",
+                    "body": f"<!-- central-ai-manual-review comment=123 head={SHA} -->",
+                    "user": {"login": "github-actions[bot]"}}
+        with self.assertRaises(review.ReviewPreSubmissionError):
+            run_publish(PASS, "APPROVED", prior_reviews=[blocking])
 
     def test_exact_ai_review_on_manual_pr_routes_to_advisory(self):
         workflow = (ROOT / ".github/workflows/central-ai-review.yml").read_text()
