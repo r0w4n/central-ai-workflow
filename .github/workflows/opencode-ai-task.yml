@@ -295,6 +295,21 @@ jobs:
           WORKFLOW_REF: ${{ job.workflow_ref }}
         run: bash automation/scripts/opencode-ai-task/verify-trusted-checkout.sh
 
+      - name: Read Central model variables
+        id: central-vars
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
+          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
+        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
+
+      - name: Require Central model-variable wiring
+        if: steps.central-vars.outputs.central_models_status != 'available'
+        run: |
+          echo "::error::Central model variables were not read because no GitHub App credentials were supplied (missing CENTRAL_MODEL_APP_ID/CENTRAL_MODEL_APP_PRIVATE_KEY or APP_ID/APP_PRIVATE_KEY). Refusing to select a model from a silent config default."
+          exit 1
+
       - name: Check authorisation, provenance and idempotency
         id: decision
         env:
@@ -784,15 +799,6 @@ jobs:
             echo "failed_checks="
           } >>"${GITHUB_OUTPUT}"
 
-      - name: Read Central model variables
-        id: central-vars
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-          CENTRAL_MODEL_APP_ID: ${{ secrets.CENTRAL_MODEL_APP_ID }}
-          CENTRAL_MODEL_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_MODEL_APP_PRIVATE_KEY }}
-        run: python3 -I automation/scripts/opencode-ai-task/read-central-model-variables.py
-
       - name: Resolve implementation model and reasoning effort
         id: model
         if: steps.decision.outputs.proceed == 'true' && steps.decision.outputs.task_mode == 'implementation' && inputs.dry_run == false
@@ -1112,6 +1118,7 @@ jobs:
         id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTINUATION_HANDOFF_ID: ${{ inputs.continuation_handoff_id }}
         run: |
           set -euo pipefail
           if [ "${TASK_MODE}" = remediation ]; then
@@ -2456,6 +2463,7 @@ jobs:
       MODEL: ${{ needs.authorise.outputs.model }}
       MODEL_VARIANT: ${{ needs.authorise.outputs.model_variant }}
       AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+      AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
       FAILURE_EVIDENCE: ${{ needs.implement.outputs.failure_evidence }}
       DEFAULT_BRANCH: ${{ inputs.approved_base_branch || github.event.repository.default_branch }}
       # A known-good recovery run must dispatch its successors at the same
@@ -2541,7 +2549,12 @@ jobs:
             reason="${reason}"$'\n'"Failure evidence: outcome=failed exit_code=${AGENT_EXIT_CODE}"
           fi
           if [ "${TASK_MODE:-}" = revision ]; then
-            reason="${reason}"$'\n\n'"Automatic revision redrive stopped after the bounded 3 attempts; the failure history above is preserved on this PR."
+            attempts="${AGENT_ATTEMPTS:-1}"
+            if [[ "${attempts}" =~ ^[0-9]+$ ]] && [ "${attempts}" -ge 3 ]; then
+              reason="${reason}"$'\n\n'"Automatic revision redrive stopped after the bounded 3 attempts; typed failure evidence is recorded above."
+            else
+              reason="${reason}"$'\n\n'"Automatic revision redrive stopped early after ${attempts} agent attempt(s); typed failure evidence is recorded above."
+            fi
           fi
           if [ "$TASK_MODE" = revision ]; then
             STATUS=failed FAILURE_REASON="$reason" bash automation/scripts/opencode-ai-task/revision-status.sh
@@ -2677,6 +2690,7 @@ jobs:
           CHECKPOINT_VALIDATION: ${{ needs.implement.outputs.checkpoint_validation }}
           ESCALATION_STATUS: ${{ needs.implement.outputs.escalation_status }}
           AGENT_EXIT_CODE: ${{ needs.implement.outputs.agent_exit_code }}
+          AGENT_ATTEMPTS: ${{ needs.implement.outputs.agent_attempts }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash automation/scripts/opencode-ai-task/revision-status.sh
