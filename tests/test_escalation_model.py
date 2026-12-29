@@ -1,6 +1,7 @@
 """Escalation model redrive (#682)."""
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,36 @@ class EscalationModelTests(unittest.TestCase):
         self.assertIn("CENTRAL_AI_ESCALATION_MODEL is unset; no escalation revision attempt", workflow)
         status = (ROOT / "scripts/opencode-ai-task/revision-status.sh").read_text()
         self.assertIn("Escalation note: CENTRAL_AI_ESCALATION_MODEL is unset", status)
+        self.assertIn("escalation_status: ${{ steps.task_context.outputs.escalation_status }}",
+                      workflow)
+        self.assertIn('run_observed_agent "${attempts}" "${current_model}"', workflow)
+
+    def test_observed_agent_uses_selected_escalation_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "trusted"
+            scripts.mkdir()
+            observed = root / "observed.txt"
+            observer = scripts / "observe-events.py"
+            observer.write_text(
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model') + 1]\n"
+                f"pathlib.Path({str(observed)!r}).write_text(model)\n"
+                "sys.stdin.read()\n")
+            harness = root / "harness.sh"
+            harness.write_text(
+                "set -euo pipefail\n"
+                f"TRUSTED_SCRIPTS='{scripts}'\n"
+                f"source '{ROOT / 'scripts/opencode-ai-task/diagnostic-session.sh'}'\n"
+                "RUNNER_TEMP=/tmp\n"
+                "TASK_MODE=revision\n"
+                "MODEL=opencode/model-workhorse\n"
+                "MODEL_VARIANT=high\n"
+                "run_observed_agent 4 opencode-go/glm-5.3 true\n")
+            proc = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(observed.read_text(), "opencode-go/glm-5.3#high")
 
 
 if __name__ == "__main__":

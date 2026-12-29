@@ -133,13 +133,23 @@ def bounded(text: str, limit: int = 300) -> str:
 
 
 def failure_history(comments, p, limit: int = 8) -> list[str]:
-    """Bounded trusted failure history from durable PR records only."""
+    """Bounded trusted failure history from durable Central status records only.
+
+    Only the trusted prefix before any fenced model text is read. The record
+    marker must identify a Central revision, review or remediation status
+    comment, so model-authored prose in a bot comment cannot become trusted
+    redrive instructions.
+    """
     found = []
     rows = [c for c in comments or [] if trusted(c, p) and type(c.get("id")) is int]
     for comment in sorted(rows, key=lambda c: c["id"]):
         body = comment.get("body") or ""
+        prefix = re.split(r"(?m)^\s*(?:```|~~~)", body, maxsplit=1)[0]
+        if not re.match(r"^<!-- central-ai-(?:revision|advisory-review|remediation) ",
+                        prefix):
+            continue
         lines = []
-        for line in body.splitlines():
+        for line in prefix.splitlines():
             if re.match(r"^(?:Model:|Failure evidence:)\s", line):
                 lines.append(bounded(line.strip(), 300))
             elif line.startswith("- Failure:") or line.startswith("- Detail:"):
@@ -147,7 +157,7 @@ def failure_history(comments, p, limit: int = 8) -> list[str]:
             elif "Incomplete work preserved on branch" in line:
                 lines.append(bounded(line.strip(), 300))
         if lines:
-            heading = next((line.strip("# ").strip() for line in body.splitlines()
+            heading = next((line.strip("# ").strip() for line in prefix.splitlines()
                             if line.startswith("### ")), "failure record")
             entry = f"{bounded(heading, 80)}: " + "; ".join(dict.fromkeys(lines))
             if entry not in found:
@@ -207,7 +217,9 @@ def load_state(repository: str, pr_number: int):
 
 def cmd_owner(args) -> None:
     repository = os.environ["REPOSITORY"]
-    owner = os.environ.get("OWNER", "r0w4n")
+    owner = os.environ.get("REQUIRED_AUTHOR") or os.environ.get("OWNER", "")
+    if not owner:
+        raise ValueError("authorised owner is required")
     pr, comments = load_state(repository, int(args.pr))
     comment = gh_json(f"repos/{repository}/issues/comments/{args.comment}")
     decision = owner_authority(

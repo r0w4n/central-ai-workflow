@@ -626,7 +626,7 @@ def failure_evidence_text():
             fields.append(f"exit_code={exit_code}")
         fields.append("outcome=failed")
         fields.append("stream_state=unobserved")
-    return "Failure evidence: " + " ".join(fields) + ""
+    return "Failure evidence: " + " ".join(fields)
 
 
 def add_model_evidence(body):
