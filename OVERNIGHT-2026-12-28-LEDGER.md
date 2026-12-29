@@ -31,7 +31,25 @@ Worktree: `overnight-20261228` (branches per slice from `origin/main`).
 - Not verified: live hosted review/runtime behaviour (checkout tests only);
   consumer-side secret wiring is out of scope (#684).
 
-## Slice 2 — Redrive (#681) — pending
+## Slice 2 — Redrive (#681) — DONE (PR opened)
+
+- `redrive.py`: one deterministic policy for `/ai redrive`, durable attempt
+  ledger keyed by PR head/base (max 3), failure-history collection, explicit
+  refusal of non-Central work, and idempotent re-recording of the same trigger.
+- `/ai redrive` owner command routed through `feedback-classify.sh`,
+  `authorise-revision.sh` and `revision-gate.sh`; edited comments, non-owners
+  and arguments are refused; non-owned PRs get a public refusal.
+- The owner redrive record carries bounded trusted failure history, and the
+  revision spec includes it plus an explicit no-new-feedback continuation note.
+- Failed revisions auto-redrive inside the trusted revision job, bounded at 3
+  attempts, checkpointing between attempts and carrying typed failure evidence
+  into the next attempt prompt. Exhaustion reports the reason on the PR.
+- Tests run: `tests/test_redrive.py`, `tests/test_failure_evidence.py`,
+  `scripts/opencode-ai-task/test-revision.sh`,
+  `scripts/opencode-ai-task/test-workflow.sh` (all green); `bash -n`,
+  `py_compile`, `git diff --check` green.
+- Not verified: live hosted revision retry / `/ai redrive` runtime (checkout
+  tests only).
 
 ## Slice 3 — Checkpoint validation and resume (#598, #616) — pending
 
