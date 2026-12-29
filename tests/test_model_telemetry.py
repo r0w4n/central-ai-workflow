@@ -85,6 +85,12 @@ class ModelTelemetryTests(unittest.TestCase):
                          ["openrouter/@preset/central:free#high",
                           "openrouter/@preset/central,:free"])
 
+    def test_isolated_review_staging_includes_shared_model_id(self):
+        workflow = (ROOT / ".github/workflows/adversarial-review.yml").read_text()
+        self.assertIn("model_id.py", workflow)
+        staging = (ROOT / "tests/test_assessments.py").read_text()
+        self.assertIn('root / "scripts/opencode-ai-task/model_id.py"', staging)
+
     def test_diagnostic_session_forwards_full_model(self):
         session = (ROOT / "scripts/opencode-ai-task/diagnostic-session.sh").read_text()
         self.assertIn('--model "${observed_model:-${MODEL:-unknown}}#${MODEL_VARIANT:-unknown}"', session)
