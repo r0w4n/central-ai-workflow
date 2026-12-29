@@ -18,6 +18,12 @@ graphify_mount=()
 if [ "${CENTRAL_GRAPHIFY_ENABLED:-false}" = true ] && [ -d "$RUNNER_TEMP/central-graphify" ] && [ ! -L "$RUNNER_TEMP/central-graphify" ]; then
   graphify_mount=(--ro-bind "$RUNNER_TEMP/central-graphify" "$RUNNER_TEMP/central-graphify")
 fi
+metrics_mount=()
+if [ -d "$RUNNER_TEMP/central-trusted-metrics" ] && [ ! -L "$RUNNER_TEMP/central-trusted-metrics" ]; then
+  # The trusted observer writes outside the sandbox; the agent sees the sink
+  # read-only even though the rest of RUNNER_TEMP is writable for scratch work.
+  metrics_mount=(--ro-bind "$RUNNER_TEMP/central-trusted-metrics" "$RUNNER_TEMP/central-trusted-metrics")
+fi
 exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind / / --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp \
   --bind "$HOME" "$HOME" \
@@ -27,7 +33,7 @@ exec bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc \
   --ro-bind "$TRUSTED_SCRIPTS" "$TRUSTED_SCRIPTS" \
   --ro-bind "$SPEC_FILE" "$SPEC_FILE" \
   --ro-bind "$INSTRUCTIONS_FILE" "$INSTRUCTIONS_FILE" \
-  "${graphify_mount[@]}" \
+  "${graphify_mount[@]}" "${metrics_mount[@]}" \
   --unsetenv GH_TOKEN --unsetenv GITHUB_TOKEN \
   --unsetenv GITHUB_ENV --unsetenv GITHUB_OUTPUT --unsetenv GITHUB_PATH \
   --setenv CENTRAL_AI_WORKFLOW true \

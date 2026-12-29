@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import random
@@ -576,7 +577,19 @@ def claim(cid, sha):
     return claim_id
 
 
-MODEL_ID = re.compile(r"[A-Za-z0-9_.@:/#,-]{1,128}")
+def _load_model_id():
+    candidates = (Path(__file__).resolve().parent / "model_id.py",
+                  Path(__file__).resolve().parents[1] / "opencode-ai-task" / "model_id.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("central_model_id", candidate)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise ImportError("shared model_id.py was not found")
+
+
+MODEL_ID = _load_model_id().MODEL_RE
 # Hard cap on automatic review/revision rounds per pull request snapshot.
 MAX_REVIEW_ROUNDS = 3
 
@@ -628,7 +641,7 @@ def failure_evidence_text():
             fields.append(f"exit_code={exit_code}")
         fields.append("outcome=failed")
         fields.append("stream_state=unobserved")
-    return "Failure evidence: " + " ".join(fields) + ""
+    return "Failure evidence: " + " ".join(fields)
 
 
 def add_model_evidence(body):

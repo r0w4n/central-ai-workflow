@@ -7,6 +7,7 @@ reports ``unknown`` rather than claiming a provider subscription spend.
 """
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -65,9 +66,9 @@ def main():
     raw = args.ceiling_usd or os.environ.get("CENTRAL_RUN_COST_CEILING_USD", "")
     try:
         ceiling = float(raw) if raw else DEFAULT_CEILING_USD
-        if ceiling < 0:
+        if not math.isfinite(ceiling) or ceiling < 0:
             raise ValueError
-    except ValueError:
+    except (ValueError, OverflowError):
         print("Invalid CENTRAL_RUN_COST_CEILING_USD", file=sys.stderr)
         return 2
     result = evaluate(records_from(args.metrics_file), ceiling)

@@ -74,7 +74,15 @@ case "$STATUS" in accepted|completed|failed|rejected|checkpoint-pending-ci|publi
         printf 'Failure evidence: outcome=failed exit_code=%s\n\n' "${AGENT_EXIT_CODE}"
       fi
       if grep -q 'attempt=' <<<"${FAILURE_EVIDENCE:-}${FAILURE_REASON:-}"; then
-        printf 'Automatic revision redrive stopped after the bounded attempt limit; the failure history above is preserved.\n\n'
+        attempts="${AGENT_ATTEMPTS:-}"
+        if ! [[ "${attempts}" =~ ^[0-9]+$ ]]; then
+          attempts="$(sed -n 's/.*attempt=\([0-9][0-9]*\).*/\1/p' <<<"${FAILURE_EVIDENCE:-}${FAILURE_REASON:-}" | head -n 1)"
+        fi
+        if [ "${attempts}" = 3 ]; then
+          printf 'Automatic revision redrive stopped after the bounded 3 attempts; typed failure evidence is recorded above.\n\n'
+        else
+          printf 'Automatic revision redrive stopped early after %s agent attempt(s); typed failure evidence is recorded above.\n\n' "${attempts:-unknown}"
+        fi
       fi
       if [ -n "${CHECKPOINT_VALIDATION:-}" ] && ! grep -q '^Checkpoint validation:' <<<"${FAILURE_REASON:-}"; then
         printf '%s\n\n' "${CHECKPOINT_VALIDATION}"

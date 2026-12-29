@@ -22,7 +22,7 @@ for attempt in 1 2 3 4 5; do
   fi
   echo "::notice::Initial implementation attempt $attempt of 5."
   rc=0
-  run_observed_agent "$attempt" timeout --kill-after=10s 60m bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
+  run_observed_agent "$attempt" "${MODEL}" timeout --kill-after=10s 60m bash "${TRUSTED_SCRIPTS}/run-snapshot-agent.sh" run --auto --archived --format json --model "${MODEL}#${MODEL_VARIANT}" --file "${SPEC_FILE}" "$prompt" || rc=$?
   finish_diagnostic_attempt "$rc" || rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0
@@ -30,15 +30,23 @@ for attempt in 1 2 3 4 5; do
   # Enforced per-run ceiling and no-progress stop from trusted telemetry.
   spend_rc=0
   spend_out="$(python3 "${TRUSTED_SCRIPTS}/spend-guard.py" \
-    --metrics-file "${CENTRAL_METRICS_FILE:-${RUNNER_TEMP:-/tmp}/central-agent-metrics.jsonl}" \
+    --metrics-file "${CENTRAL_METRICS_FILE:-${RUNNER_TEMP:-/tmp}/central-trusted-metrics/central-agent-metrics.jsonl}" \
     --attempt "$attempt")" || spend_rc=$?
-  if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+  if [ "${spend_rc}" -ne 0 ]; then
     note="$(sed -n 's/^note=//p' <<<"${spend_out}" | head -n 1)"
-    echo "::warning::${note:-Spend guard stopped implementation continuation.}"
+    if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+      echo "::warning::${note:-Spend guard stopped implementation continuation.}"
+    else
+      note="Spend guard configuration or execution error (exit ${spend_rc}); refusing further attempts."
+      echo "::error::${note}"
+    fi
     if [ -n "${GITHUB_OUTPUT:-}" ]; then
       printf 'spend_guard_note=%s\n' "${note}" >>"${GITHUB_OUTPUT}"
     fi
-    exit "$rc"
+    if [ "${spend_rc}" -eq 3 ] || [ "${spend_rc}" -eq 4 ]; then
+      exit "$rc"
+    fi
+    exit "${spend_rc}"
   fi
   # GNU timeout returns 124 on deadline or 137 if SIGKILL is required.
   # 137 can also indicate another SIGKILL (e.g. OOM), so only retry after

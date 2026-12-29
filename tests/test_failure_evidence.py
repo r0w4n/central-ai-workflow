@@ -145,6 +145,7 @@ class ReviewCommentLegibilityTests(unittest.TestCase):
                              "outcome=failed", "exit_reason=timeout",
                              "error_events=3", "stream_complete=False"):
                 self.assertIn(expected, text)
+            self.assertFalse(text.endswith("\u200b"))
 
     def test_review_workflow_carries_model_warning_and_failure_evidence(self):
         workflow = (ROOT / ".github/workflows/adversarial-review.yml").read_text()
@@ -167,6 +168,11 @@ class ReviewCommentLegibilityTests(unittest.TestCase):
         self.assertIn("steps.central-vars.outputs.central_models_status != 'available'", task)
         self.assertIn("Refusing to select a model from a silent config default", task)
         self.assertIn("failure-evidence.py", task)
+        authorise = task.split("  authorise:\n", 1)[1].split("\n  prepare:\n", 1)[0]
+        self.assertLess(authorise.index("id: central-vars"),
+                        authorise.index("id: decision"))
+        self.assertLess(authorise.index("Require Central model-variable wiring"),
+                        authorise.index("id: decision"))
 
 
 if __name__ == "__main__":

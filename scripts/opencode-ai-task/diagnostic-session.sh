@@ -84,11 +84,15 @@ diagnostic_retry_signature() {
 # Observer runs OUTSIDE the agent timeout/process group, so interrupted
 # attempts can still report partial usage. Never use telemetry as a QA gate.
 run_observed_agent() {
-  local attempt="$1"; shift
+  local attempt="$1"
+  local observed_model="$2"
+  shift 2
   local -a statuses=(0 0)
-  "$@" | CENTRAL_METRICS_FILE="${RUNNER_TEMP:-/tmp}/central-agent-metrics.jsonl" python3 "$TRUSTED_SCRIPTS/observe-events.py" \
+  local metrics_file="${CENTRAL_METRICS_FILE:-${RUNNER_TEMP:-/tmp}/central-trusted-metrics/central-agent-metrics.jsonl}"
+  mkdir -p "$(dirname "${metrics_file}")"
+  "$@" | CENTRAL_METRICS_FILE="${metrics_file}" python3 "$TRUSTED_SCRIPTS/observe-events.py" \
     --mode "${TASK_MODE:-implementation}" --attempt "$attempt" \
-    --model "${MODEL:-unknown}#${MODEL_VARIANT:-unknown}" --render || statuses=("${PIPESTATUS[@]}")
+    --model "${observed_model:-${MODEL:-unknown}}#${MODEL_VARIANT:-unknown}" --render || statuses=("${PIPESTATUS[@]}")
   if [ "${statuses[1]}" -ne 0 ]; then
     echo "::warning::Agent event telemetry unavailable." >&2
   fi

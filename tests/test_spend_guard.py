@@ -53,8 +53,9 @@ class SpendGuardTests(unittest.TestCase):
         self.assertNotIn("0.0", values["spent_usd"])
 
     def test_invalid_ceiling_fails_closed(self):
-        code, _ = self.run_guard([record(1.0)], "--ceiling-usd", "-1")
-        self.assertEqual(code, 2)
+        for value in ("-1", "nan", "inf", "-inf", "not-a-number"):
+            code, _ = self.run_guard([record(1.0)], "--ceiling-usd", value)
+            self.assertEqual(code, 2, value)
 
     def test_workflows_enforce_guard_on_both_retry_loops(self):
         workflow = (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
@@ -62,6 +63,24 @@ class SpendGuardTests(unittest.TestCase):
         self.assertIn("Spend guard:", (ROOT / "scripts/opencode-ai-task/revision-status.sh").read_text())
         impl = (ROOT / "scripts/opencode-ai-task/run-implementation-with-retries.sh").read_text()
         self.assertIn("spend-guard.py", impl)
+        self.assertIn('if [ "${spend_rc}" -ne 0 ]; then', impl)
+        self.assertIn('exit "${spend_rc}"', impl)
+        self.assertIn('spend_stopped=false', workflow)
+        self.assertIn('[ "${spend_stopped}" != true ]', workflow)
+        self.assertIn('spend_guard_note=${spend_note}', workflow)
+        self.assertIn('blocked_reason="spend guard stopped continuation: ${SPEND_GUARD}"', workflow)
+        self.assertIn('SPEND_GUARD: ${{ needs.implement.outputs.spend_guard }}', workflow)
+        self.assertIn('Spend guard: ${SPEND_GUARD}',
+                      (ROOT / "scripts/opencode-ai-task/notify-failure.sh").read_text())
+
+    def test_agent_cannot_write_trusted_metrics_sink(self):
+        snapshot = (ROOT / "scripts/opencode-ai-task/run-snapshot-agent.sh").read_text()
+        self.assertIn('metrics_mount=(--ro-bind "$RUNNER_TEMP/central-trusted-metrics"', snapshot)
+        self.assertIn('"${metrics_mount[@]}"', snapshot)
+        session = (ROOT / "scripts/opencode-ai-task/diagnostic-session.sh").read_text()
+        self.assertIn("central-trusted-metrics/central-agent-metrics.jsonl", session)
+        workflow = (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+        self.assertNotIn("--metrics-file \"${RUNNER_TEMP}/central-agent-metrics.jsonl\"", workflow)
 
 
 if __name__ == "__main__":
