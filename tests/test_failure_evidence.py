@@ -119,6 +119,34 @@ class ReviewCommentLegibilityTests(unittest.TestCase):
             self.assertTrue(lines[1].startswith("Reviewed commit:"))
             self.assertTrue(lines[2].startswith("Model:"))
 
+    def test_native_manual_review_body_names_model_and_warning(self):
+        module_path = ROOT / "scripts/adversarial-review/review.py"
+        spec = importlib.util.spec_from_file_location("review_native_model", module_path)
+        review = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(module_path.parent))
+        spec.loader.exec_module(review)
+        env = {
+            "GITHUB_REPOSITORY": "r0w4n/example",
+            "REVIEW_MODEL": "openrouter/@preset/central#high",
+            "REVIEW_MODEL_WARNING": "Central model variables were not read because no GitHub App credentials were supplied.",
+        }
+        obj = {
+            "verdict": "pass",
+            "requirements": [{"requirement": "Feature", "source": "PR description",
+                              "status": "met", "evidence": "a.py adds it", "correction": ""}],
+            "findings": [], "limitations": [],
+        }
+        with unittest.mock.patch.dict(os.environ, env, clear=False):
+            body, comments = review.native_review_content("a" * 40, "123", obj, [])
+            self.assertEqual(review.add_model_evidence(body), body)
+        lines = body.splitlines()
+        index = next(i for i, line in enumerate(lines)
+                     if line.startswith("Reviewed commit:"))
+        self.assertEqual(lines[index + 1],
+                         "Model: `openrouter/@preset/central#high`.")
+        self.assertTrue(lines[index + 2].startswith("Model wiring warning:"))
+        self.assertEqual(comments, [])
+
     def test_failure_evidence_text_names_typed_fields(self):
         module_path = ROOT / "scripts/adversarial-review/review.py"
         spec = importlib.util.spec_from_file_location("review_failure", module_path)

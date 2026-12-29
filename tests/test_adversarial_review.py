@@ -775,7 +775,7 @@ class ReviewTests(unittest.TestCase):
         # a failed mint must not fail review publication.
         self.assertIn('id: escalation-token', workflow)
         self.assertIn('permission-issues: write', workflow)
-        self.assertRegex(workflow, r"id: escalation-token[\s\S]{0,400}continue-on-error: true")
+        self.assertRegex(workflow, r"id: escalation-token[\s\S]{0,800}continue-on-error: true")
         self.assertIn('NEVER execute tests', workflow)
         self.assertIn("Enumerate every original acceptance criterion", workflow)
         self.assertIn('OPENCODE_DISABLE_PROJECT_CONFIG=true', workflow)
@@ -881,6 +881,15 @@ class ReviewTests(unittest.TestCase):
                     review.gh("repos/example", *args)
                 self.assertEqual(call.call_count, 1)
 
+    def test_json_post_body_is_sent_on_stdin_only_when_requested(self):
+        with patch.dict(os.environ, {"CENTRAL_HTTP_CACHE": "off"}), \
+                patch.object(review.subprocess, "check_output", return_value=b'{"id":1}') as call:
+            response = review.gh("repos/example/repo/pulls/42/reviews",
+                                 "-X", "POST", "--input", "-",
+                                 input_data=b'{"event":"COMMENT"}')
+        self.assertEqual(response, b'{"id":1}')
+        self.assertEqual(call.call_args.kwargs["input"], b'{"event":"COMMENT"}')
+
     def test_validation_diagnostics_are_specific_and_do_not_leak_model_text(self):
         import subprocess
         self.assertEqual(review.diagnostic(review.ReviewPolicyError("Invalid coverage")), "Invalid coverage")
@@ -962,6 +971,166 @@ class ReviewTests(unittest.TestCase):
             self.assertIn("central-ai-review-ready", finish.call_args.args[2])
             self.assertIn("merge=1 -->", finish.call_args.args[2])
             self.assertIn("decision=ready", Path(tmp, "out").read_text())
+
+    def test_publish_submits_manual_review_without_delivery_or_follow_up(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Implements #17",
+                  "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}},
+                  "html_url": "https://github.com/r0w4n/example/pull/42",
+                  "changed_files": 1}
+        linked_issue = {
+            "body": "- [ ] [manual] Run the physical-device check",
+            "html_url": "https://github.com/r0w4n/example/issues/17",
+            "user": {"login": "r0w4n", "type": "User"},
+        }
+        command = {**self.comment, "id": 123, "body": "/ai review " + self.sha}
+        file_row = {"filename": "a.py", "sha": "e" * 40,
+                    "patch": "@@ -0,0 +1 @@\n+content\n"}
+        claim = self.claim(
+            review.marker("123") + "\n### Independent AI review: in progress\n"
+            + f"Requested commit: `{self.sha}`.")
+        saved_review = {
+            "id": 9, "commit_id": self.sha, "state": "COMMENTED",
+            "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
+            "user": {"login": "github-actions[bot]"},
+        }
+        def api(endpoint):
+            if endpoint.endswith("/issues/17"):
+                return linked_issue
+            if endpoint.endswith("/issues/comments/123"):
+                return command
+            raise AssertionError(f"Unexpected API read: {endpoint}")
+
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/files?per_page=100"):
+                return [[file_row]]
+            if endpoint.endswith("/issues/42/comments?per_page=100"):
+                return [[claim]]
+            return [[]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path, output_path = Path(tmp) / "result.json", Path(tmp) / "output"
+            result_obj = {
+                "verdict": "pass", "coverage": ["a.py"],
+                "requirements": [{
+                    "requirement": "Run the physical-device check", "source": "issue #17",
+                    "status": "manual_required", "evidence": "Must be confirmed by an owner.",
+                    "correction": "",
+                }],
+                "findings": [], "limitations": [],
+            }
+            result_path.write_text(json.dumps(result_obj))
+            env = {
+                **self.env, "AUTO_ROUND": "0", "REVIEW_SHA": self.sha,
+                "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
+                "REVIEW_JOB_RESULT": "success", "REVIEW_RESULT": str(result_path),
+                "CENTRAL_SHA": "c" * 40, "PREVIOUS_ASSESSMENT_ID": "0",
+                "GITHUB_OUTPUT": str(output_path),
+            }
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages):
+                resolved = review.check_manual_pr(manual)
+                digest = review.context_digest(
+                    review.review_context(manual, resolved, "123"))
+            env["REVIEW_CONTEXT_DIGEST"] = digest
+            gh_responses = iter((json.dumps({"id": 789}), json.dumps(saved_review)))
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "pr", return_value=manual), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages), \
+                    patch.object(review, "review_graphql", return_value={
+                        "repository": {"pullRequest": {"reviewThreads": {
+                            "nodes": [], "pageInfo": {"hasNextPage": False},
+                        }}}}), \
+                    patch.object(review, "gh",
+                                 side_effect=lambda *args, **kwargs: next(gh_responses)) as write, \
+                    patch.object(review, "commit_tree", return_value="f" * 40), \
+                    patch.object(review, "finish") as finish, \
+                    patch.object(review, "escalate_out_of_scope") as escalate:
+                review.publish()
+
+        native_calls = [call for call in write.call_args_list
+                        if call.args[0].endswith("/pulls/42/reviews")]
+        self.assertEqual(len(native_calls), 1)
+        payload = json.loads(native_calls[0].kwargs["input_data"])
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(payload["commit_id"], self.sha)
+        self.assertIn("Run the physical-device check", payload["body"])
+        self.assertEqual(review.manual_acceptance_criteria(resolved),
+                         {"Run the physical-device check"})
+        self.assertFalse(any("handoff" in call.args[0] for call in write.call_args_list))
+        escalate.assert_not_called()
+        self.assertIn("Advisory only", finish.call_args.args[2])
+        self.assertFalse(output_path.exists())
+
+    def test_publish_reports_changed_pre_submission_context_as_not_posted(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "base": {**self.p["base"], "repo": {"full_name": "r0w4n/example"}},
+                  "body": "Original requirements", "changed_files": 1}
+        changed = {**manual, "body": "Edited requirements"}
+        command = {**self.comment, "id": 123, "body": "/ai review " + self.sha}
+        file_row = {"filename": "a.py", "sha": "e" * 40,
+                    "patch": "@@ -0,0 +1 @@\n+content\n"}
+        claim = self.claim(
+            review.marker("123") + "\n### Independent AI review: in progress\n"
+            + f"Requested commit: `{self.sha}`.")
+        def api(endpoint):
+            if endpoint.endswith("/issues/comments/123"):
+                return command
+            raise AssertionError(f"Unexpected API read: {endpoint}")
+
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/files?per_page=100"):
+                return [[file_row]]
+            if endpoint.endswith("/issues/42/comments?per_page=100"):
+                return [[claim]]
+            return [[]]
+
+        pull_reads = []
+        def pr():
+            pull_reads.append(True)
+            return changed if len(pull_reads) >= 5 else manual
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "result.json"
+            result_path.write_text(json.dumps(self.valid))
+            env = {
+                **self.env, "AUTO_ROUND": "0", "REVIEW_SHA": self.sha,
+                "REVIEW_BASE": "b" * 40, "REVIEW_CLAIM_ID": "456",
+                "REVIEW_JOB_RESULT": "success", "REVIEW_RESULT": str(result_path),
+                "CENTRAL_SHA": "c" * 40, "PREVIOUS_ASSESSMENT_ID": "0",
+            }
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages):
+                initial_issue = review.check_manual_pr(manual)
+                env["REVIEW_CONTEXT_DIGEST"] = review.context_digest(
+                    review.review_context(manual, initial_issue, "123"))
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "pr", side_effect=pr), \
+                    patch.object(review, "review_superseded", return_value=False), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", side_effect=pages), \
+                    patch.object(review, "review_graphql", return_value={
+                        "repository": {"pullRequest": {"reviewThreads": {
+                            "nodes": [], "pageInfo": {"hasNextPage": False},
+                        }}}}), \
+                    patch.object(review, "gh", return_value=json.dumps({"id": 789})) as write, \
+                    patch.object(review, "commit_tree", return_value="f" * 40), \
+                    patch.object(review, "finish") as finish:
+                with self.assertRaisesRegex(ValueError, "pre-submission validation failed"):
+                    review.publish()
+
+        self.assertEqual(write.call_count, 1)
+        self.assertNotIn("/pulls/42/reviews", write.call_args.args[0])
+        body = finish.call_args.args[2]
+        self.assertIn("no review POST was attempted", body)
+        self.assertIn("post a fresh exact-head", body)
+        self.assertNotIn("outcome is ambiguous", body)
+        self.assertNotIn("Do not retry until", body)
 
     def publish_with_claim(self, claim, extra=(), env_extra=None):
         base = "b" * 40
@@ -1248,6 +1417,625 @@ class ReviewTests(unittest.TestCase):
     def test_draft_is_eligible(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.issue):
             self.assertEqual(review.check_pr({**self.p, "draft": True}), self.issue)
+
+    def test_manual_advisory_gate_does_not_widen_owned_chain(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"}}
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}):
+            context = review.check_review_pr(manual)
+            self.assertTrue(context["_manual_pr"])
+            for change in (
+                    {"state": "closed"},
+                    {"merged": True},
+                    {"base": {**manual["base"], "ref": "develop"}},
+                    {"head": {**manual["head"], "repo": {"full_name": "fork/example"}}},
+                    {"user": {"login": "public-author"}}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    review.check_review_pr({**manual, **change})
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "1"}), \
+                patch.object(review, "api", return_value=self.issue):
+            with self.assertRaisesRegex(ValueError, "Unexpected PR author"):
+                review.check_review_pr(manual)
+
+    def test_manual_linked_requirements_must_be_owner_authored(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Implements #17"}
+        issue = {"body": "Requirements.", "user": {"login": "public-author", "type": "User"}}
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
+                patch.object(review, "api", return_value=issue):
+            with self.assertRaisesRegex(ValueError, "must be owner-authored"):
+                review.check_manual_pr(manual)
+
+    def test_manual_command_is_bound_to_the_exact_current_head(self):
+        manual = {**self.p, "user": {"login": "r0w4n"}}
+        command = {**self.comment, "body": "/ai review " + self.sha}
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
+                patch.object(review, "api", return_value=command):
+            self.assertEqual(review.assert_comment(manual, manual=True), "123")
+            for body in ("/ai review", "/ai review " + "c" * 40):
+                with self.subTest(body=body), \
+                        patch.object(review, "api", return_value={**command, "body": body}), \
+                        self.assertRaisesRegex(ValueError, "current full head SHA"):
+                    review.assert_comment(manual, manual=True)
+
+    def test_manual_context_uses_linked_issue_or_pr_description(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Manual requirements are documented here.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        with patch.dict(os.environ, env), patch.object(review, "pages", return_value=[[]]):
+            context = review.review_context(manual, review.check_manual_pr(manual), "123")
+        self.assertIsNone(context["issue_number"])
+        self.assertEqual(context["issue"], manual["body"])
+        self.assertEqual(context["requirements_source"], "PR description")
+        self.assertEqual(context["issue_comments"], [])
+        rendered = review.readable_context(context)
+        self.assertIn("=== MANUAL PR DESCRIPTION - REQUIREMENTS ===", rendered)
+        self.assertEqual(rendered.count(manual["body"]), 1)
+        self.assertNotIn("PR DESCRIPTION - CONTEXT ONLY", rendered)
+        linked = {**manual, "body": "Implements #17"}
+        issue = {"body": "Owner requirements for this change.", "html_url":
+                 "https://github.com/r0w4n/example/issues/17",
+                 "user": {"login": "r0w4n", "type": "User"}}
+        with patch.dict(os.environ, env), \
+                patch.object(review, "api", return_value=issue), \
+                patch.object(review, "pages", return_value=[[]]):
+            context = review.review_context(linked, review.check_manual_pr(linked), "123")
+        self.assertEqual(context["issue_number"], 17)
+        self.assertEqual(context["issue"], issue["body"])
+        self.assertEqual(context["issue_author"], "r0w4n")
+        self.assertEqual(context["requirements_source"], "linked owner-authored issue")
+        rendered = review.readable_context(context)
+        self.assertIn("=== LINKED OWNER ISSUE - REQUIREMENTS ===", rendered)
+        self.assertIn('issue_author: "r0w4n"', rendered)
+        self.assertIn("=== PR DESCRIPTION - CONTEXT ONLY ===", rendered)
+
+    def test_manual_acceptance_criteria_come_from_resolved_linked_issue(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Implements #17"}
+        linked = {"body": "- [ ] [manual] Run the physical-device check",
+                  "user": {"login": "r0w4n", "type": "User"},
+                  "html_url": "https://github.com/r0w4n/example/issues/17"}
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
+                patch.object(review, "api", return_value=linked):
+            issue = review.check_manual_pr(manual)
+        self.assertEqual(review.manual_acceptance_criteria(issue),
+                         {"Run the physical-device check"})
+
+    def test_authorise_publishes_owner_visible_refusal_before_creating_claim(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Implements #17"}
+        issue = {"body": "Requirements.", "user": {"login": "public-author", "type": "User"}}
+        event = {"action": "created", "sender": {"login": "r0w4n", "type": "User"},
+                 "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
+                 "comment": {"id": 123, "body": "/ai review " + self.sha}}
+        command = {**self.comment, "id": 123, "body": event["comment"]["body"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            event_path = Path(tmp) / "event.json"
+            event_path.write_text(json.dumps(event))
+            env = {**self.env, "AUTO_ROUND": "0", "GITHUB_EVENT_NAME": "issue_comment",
+                   "GITHUB_EVENT_PATH": str(event_path)}
+            def api(endpoint):
+                return issue if endpoint.endswith("/issues/17") else command
+            with patch.dict(os.environ, env), \
+                    patch.object(review, "pr", return_value=manual), \
+                    patch.object(review, "api", side_effect=api), \
+                    patch.object(review, "pages", return_value=[[]]), \
+                    patch.object(review, "gh") as write:
+                with self.assertRaisesRegex(ValueError, "must be owner-authored"):
+                    review.authorise()
+        write.assert_called_once()
+        posted = next(value for value in write.call_args.args if value.startswith("body="))
+        self.assertIn("central-ai-review-refused comment=123", posted)
+        self.assertIn("Linked requirements issue must be owner-authored", posted)
+        self.assertNotIn("central-ai-advisory-review comment=123", posted)
+        self.assertNotIn("claim_id=", posted)
+
+    def test_authorise_refuses_public_and_dependabot_prs_visibly(self):
+        event = {"action": "created", "sender": {"login": "r0w4n", "type": "User"},
+                 "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
+                 "comment": {"id": 123, "body": "/ai review " + self.sha}}
+        command = {**self.comment, "id": 123, "body": event["comment"]["body"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            event_path = Path(tmp) / "event.json"
+            event_path.write_text(json.dumps(event))
+            env = {**self.env, "AUTO_ROUND": "0", "GITHUB_EVENT_NAME": "issue_comment",
+                   "GITHUB_EVENT_PATH": str(event_path)}
+            for author, author_type in (("public-author", "User"), ("dependabot[bot]", "Bot")):
+                pull = {**self.p, "user": {"login": author, "type": author_type}}
+                with self.subTest(author=author), \
+                        patch.dict(os.environ, env), \
+                        patch.object(review, "pr", return_value=pull), \
+                        patch.object(review, "api", return_value=command), \
+                        patch.object(review, "pages", return_value=[[]]), \
+                        patch.object(review, "gh") as write:
+                    with self.assertRaisesRegex(ValueError, "Unexpected PR author"):
+                        review.authorise()
+                write.assert_called_once()
+                posted = next(value for value in write.call_args.args
+                              if value.startswith("body="))
+                self.assertIn("central-ai-review-refused comment=123", posted)
+                self.assertIn("Unexpected PR author", posted)
+                self.assertNotIn("central-ai-advisory-review comment=123", posted)
+
+    def test_native_review_anchors_only_hunk_lines_and_demotes_others(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        unanchored = {**finding, "path": "elsewhere.py", "line": 90}
+        obj = {**self.valid, "findings": [finding, unanchored],
+               "verdict": "changes_required"}
+        body, comments = review.native_review_content(
+            self.sha, "123", obj, [{"filename": "a.py", "patch":
+                "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}])
+        finding_id = review.assessments.finding_id(finding)
+        self.assertEqual(comments, [{
+            "path": "a.py", "line": 2, "side": "RIGHT",
+            "body": f"<!-- central-ai-finding id={finding_id} head={self.sha} -->\n"
+                    "**HIGH** — changed line is unsafe\n\n"
+                    "**Impact:** operation fails\n\n"
+                    "**Suggested correction:** validate the input"}])
+        self.assertIn("Findings not anchored to a changed diff line", body)
+        self.assertIn("elsewhere.py:90", body)
+        self.assertIn("Requirements assessment", body)
+
+    def test_changed_new_lines_parses_added_and_removed_diff_prefixes_as_source(self):
+        patch_text = (
+            "diff --git a/a.py b/a.py\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            "-old\n"
+            "----literal removed source\n"
+            "+first\n"
+            "+++literal added source\n"
+            "+last\n"
+        )
+        self.assertEqual(review.changed_new_lines(patch_text), {1, 2, 3})
+
+    def test_native_review_posts_exact_head_and_checks_changed_head_before_write(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Requirements for the change.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        comment = {**self.comment, "body": "/ai review " + self.sha}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        saved_review = {"id": 9, "commit_id": self.sha, "state": "CHANGES_REQUESTED",
+                        "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
+                        "user": {"login": "github-actions[bot]"}}
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        unanchored = {**finding, "line": 90, "evidence": "nearby line also fails"}
+        blocking = {**self.valid, "verdict": "changes_required",
+                    "findings": [finding, unanchored]}
+        with patch.dict(os.environ, env), \
+                patch.object(review, "api", return_value=comment):
+            issue = review.check_manual_pr(manual)
+        with patch.dict(os.environ, env), \
+                patch.object(review, "pr", return_value=manual), \
+                patch.object(review, "api", return_value=comment), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
+                patch.object(review, "gh", return_value=json.dumps(saved_review)) as write:
+            digest = review.context_digest(review.review_context(manual, issue, "123"))
+            self.assertTrue(review.publish_manual_review(
+                "123", self.sha, "b" * 40, blocking,
+                [{"filename": "a.py", "patch":
+                    "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}], digest))
+        payload = json.loads(write.call_args.kwargs["input_data"])
+        self.assertEqual(write.call_args.args[0], "repos/r0w4n/example/pulls/42/reviews")
+        self.assertEqual(payload["commit_id"], self.sha)
+        self.assertEqual(payload["event"], "REQUEST_CHANGES")
+        finding_id = review.assessments.finding_id(finding)
+        self.assertEqual(payload["comments"], [{
+            "path": "a.py", "line": 2, "side": "RIGHT",
+            "body": f"<!-- central-ai-finding id={finding_id} head={self.sha} -->\n"
+                    "**HIGH** — changed line is unsafe\n\n"
+                    "**Impact:** operation fails\n\n"
+                    "**Suggested correction:** validate the input"}])
+        self.assertIn("Findings not anchored to a changed diff line", payload["body"])
+        self.assertIn("a.py:90", payload["body"])
+
+        moved = {**manual, "head": {**manual["head"], "sha": "c" * 40}}
+        with patch.dict(os.environ, env), patch.object(review, "pr", return_value=moved), \
+                patch.object(review, "gh") as write:
+            self.assertFalse(review.publish_manual_review(
+                "123", self.sha, "b" * 40, self.valid, [], digest))
+        write.assert_not_called()
+
+    def publish_manual_review_with_thread(self, finding, thread, fail_resolution=False,
+                                          fail_inventory=False, fail_dismissal=False,
+                                          prior_reviews=None):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Requirements for the change.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        findings = [finding] if finding is not None else []
+        obj = {**self.valid, "findings": findings,
+               "verdict": "changes_required" if findings else "pass"}
+        thread_rows = [thread] if thread is not None else []
+        prior_reviews = prior_reviews or []
+        events = []
+        report = {"failure_count": 0, "details": [], "notices": []}
+        saved_review = {
+            "id": 9, "commit_id": self.sha,
+            "state": "CHANGES_REQUESTED" if findings else "COMMENTED",
+            "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
+            "user": {"login": "github-actions[bot]"},
+        }
+
+        def graphql(query, fields):
+            if "resolveReviewThread" not in query:
+                if fail_inventory:
+                    raise review.ReviewPolicyError("GitHub GraphQL request failed")
+                return {"repository": {"pullRequest": {"reviewThreads": {
+                    "nodes": thread_rows,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }}}}
+            events.append("resolve")
+            if fail_resolution:
+                raise review.ReviewPolicyError("GitHub GraphQL request failed")
+            return {"resolveReviewThread": {"thread": {
+                "id": fields["threadId"], "isResolved": True,
+            }}}
+
+        def gh(endpoint, *args, **kwargs):
+            if endpoint.endswith("/pulls/42/reviews"):
+                events.append("post")
+                return json.dumps(saved_review)
+            if endpoint.endswith("/dismissals"):
+                events.append("dismiss")
+                if fail_dismissal:
+                    raise subprocess.CalledProcessError(1, ["gh"])
+                review_id = int(endpoint.split("/reviews/")[1].split("/")[0])
+                return json.dumps({"id": review_id, "state": "DISMISSED"})
+            self.fail(f"Unexpected GitHub write: {endpoint}")
+
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/reviews?per_page=100"):
+                return [prior_reviews]
+            return [[]]
+
+        with patch.dict(os.environ, env), \
+                patch.object(review, "pr", return_value=manual), \
+                patch.object(review, "api", return_value=self.comment), \
+                patch.object(review, "pages", side_effect=pages), \
+                patch.object(review, "review_graphql", side_effect=graphql), \
+                patch.object(review, "gh", side_effect=gh) as write:
+            issue = review.check_manual_pr(manual)
+            digest = review.context_digest(review.review_context(manual, issue, "123"))
+            submitted = review.publish_manual_review(
+                "123", self.sha, "b" * 40, obj,
+                [{"filename": "a.py", "patch":
+                    "@@ -1,2 +1,3 @@\n before\n+changed\n after\n"}],
+                digest, report)
+        post = next(call for call in write.call_args_list
+                    if call.args[0].endswith("/pulls/42/reviews"))
+        payload = json.loads(post.kwargs["input_data"])
+        return submitted, report, events, payload
+
+    @staticmethod
+    def finding_thread(finding, sha, *, resolved=False, outdated=False):
+        finding_id = review.assessments.finding_id(finding)
+        body = f"<!-- central-ai-finding id={finding_id} head={sha} -->"
+        return {
+            "id": "PRRT_thread",
+            "isResolved": resolved,
+            "isOutdated": outdated,
+            "comments": {"nodes": [{
+                "author": {"login": "github-actions[bot]"}, "body": body,
+            }]},
+        }
+
+    def test_manual_review_resolves_fixed_finding_before_posting(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(report["failure_count"], 0)
+        self.assertEqual(payload["comments"], [])
+
+    def test_manual_review_leaves_persisting_thread_open_without_replies(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["comments"], [])
+        self.assertIn("Existing inline review threads", payload["body"])
+
+    def test_manual_review_resolves_outdated_fixed_thread(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            None, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(payload["comments"], [])
+
+    def test_manual_review_rethreads_persisting_outdated_finding_then_resolves_old(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "resolve"])
+        self.assertEqual(len(payload["comments"]), 1)
+        self.assertIn("central-ai-finding id=", payload["comments"][0]["body"])
+
+    def test_manual_review_reraises_author_resolved_persisting_finding(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha, resolved=True)
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(len(payload["comments"]), 1)
+
+    def test_manual_review_resolution_failure_is_reported_but_does_not_block_post(self):
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        thread = self.finding_thread(finding, self.sha)
+        submitted, report, events, _ = self.publish_manual_review_with_thread(
+            None, thread, fail_resolution=True)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["resolve", "post"])
+        self.assertEqual(report["failure_count"], 1)
+        self.assertIn("failed", review.manual_review_reconciliation_report(report))
+        self.assertIn("did not block native review publication",
+                      review.manual_review_reconciliation_report(report))
+
+    def test_passing_manual_review_dismisses_only_its_prior_blocking_review(self):
+        manual_marker = f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->"
+        prior_reviews = [
+            {"id": 55, "state": "CHANGES_REQUESTED",
+             "user": {"login": "github-actions[bot]"}, "body": manual_marker},
+            {"id": 56, "state": "CHANGES_REQUESTED",
+             "user": {"login": "r0w4n"}, "body": "Human review"},
+            {"id": 57, "state": "CHANGES_REQUESTED",
+             "user": {"login": "github-actions[bot]"}, "body": "Other bot review"},
+        ]
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, None, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "dismiss"])
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(report["failure_count"], 0)
+
+    def test_nonpassing_manual_review_does_not_dismiss_prior_change_request(self):
+        prior_reviews = [{
+            "id": 55, "state": "CHANGES_REQUESTED",
+            "user": {"login": "github-actions[bot]"},
+            "body": f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->",
+        }]
+        finding = {"severity": "high", "path": "a.py", "line": 2,
+                   "evidence": "changed line is unsafe", "impact": "operation fails",
+                   "correction": "validate the input"}
+        submitted, _, events, payload = self.publish_manual_review_with_thread(
+            finding, None, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["event"], "REQUEST_CHANGES")
+
+    def test_review_dismissal_failure_is_reported_but_does_not_block_comment_review(self):
+        prior_reviews = [{
+            "id": 55, "state": "CHANGES_REQUESTED",
+            "user": {"login": "github-actions[bot]"},
+            "body": f"<!-- central-ai-manual-review comment=99 head={'b' * 40} -->",
+        }]
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            None, None, fail_dismissal=True, prior_reviews=prior_reviews)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post", "dismiss"])
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(report["failure_count"], 1)
+        rendered = review.manual_review_reconciliation_report(report)
+        self.assertIn("dismiss prior blocking manual review", rendered)
+        self.assertIn("did not block native review publication", rendered)
+
+    def test_manual_review_inventory_failure_is_reported_but_nonblocking(self):
+        submitted, report, events, _ = self.publish_manual_review_with_thread(
+            None, None, fail_inventory=True)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(report["failure_count"], 1)
+        self.assertIn("fetch review threads",
+                      review.manual_review_reconciliation_report(report))
+
+    def test_manual_review_reports_outdated_finding_without_a_new_diff_anchor(self):
+        finding = {"severity": "high", "path": "missing.py", "line": 90,
+                   "evidence": "finding persists", "impact": "operation fails",
+                   "correction": "fix it"}
+        thread = self.finding_thread(finding, self.sha, outdated=True)
+        submitted, report, events, payload = self.publish_manual_review_with_thread(
+            finding, thread)
+        self.assertTrue(submitted)
+        self.assertEqual(events, ["post"])
+        self.assertEqual(payload["comments"], [])
+        self.assertEqual(len(report["notices"]), 1)
+        self.assertIn("outdated thread stays open",
+                      review.manual_review_reconciliation_report(report))
+
+    def test_manual_review_thread_inventory_paginates(self):
+        first = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"}}
+        second = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        with patch.dict(os.environ, self.env), \
+                patch.object(review, "review_graphql", side_effect=[
+                    {"repository": {"pullRequest": {"reviewThreads": first}}},
+                    {"repository": {"pullRequest": {"reviewThreads": second}}},
+                ]) as graphql:
+            self.assertEqual(review.manual_review_threads(42), [])
+        self.assertEqual(graphql.call_count, 2)
+        self.assertNotIn("cursor", graphql.call_args_list[0].args[1])
+        self.assertEqual(graphql.call_args_list[1].args[1]["cursor"], "cursor-1")
+
+    def test_owned_pr_is_rejected_before_manual_thread_reconciliation(self):
+        with patch.dict(os.environ, {**self.env, "AUTO_ROUND": "0"}), \
+                patch.object(review, "pr", return_value=self.p), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql") as graphql, \
+                patch.object(review, "gh") as write:
+            with self.assertRaisesRegex(
+                    review.ReviewPreSubmissionError, "Only owner-authored"):
+                review.publish_manual_review(
+                    "123", self.sha, "b" * 40, self.valid, [], "context")
+        graphql.assert_not_called()
+        write.assert_not_called()
+
+    def test_native_review_requests_changes_only_for_blocking_verdict(self):
+        blocking = {**self.valid, "verdict": "changes_required"}
+        self.assertEqual(review.native_review_event(blocking), "REQUEST_CHANGES")
+        self.assertEqual(review.native_review_event(self.valid), "COMMENT")
+        body, comments = review.native_review_content(self.sha, "123", blocking, [])
+        self.assertIn("Independent AI review: changes_required", body)
+        finding = {"severity": "critical", "path": "a.py", "line": 1,
+                   "evidence": "failure", "impact": "data loss", "correction": "fix"}
+        blocking = {**blocking, "findings": [finding]}
+        body, comments = review.native_review_content(self.sha, "124", blocking, [])
+        self.assertIn("a.py:1", body)
+        self.assertEqual(comments, [])
+        self.assertEqual(review.native_review_event(blocking), "REQUEST_CHANGES")
+        self.assertNotEqual(review.native_review_event(blocking), "APPROVE")
+
+    def test_native_review_unconfirmed_post_reports_ambiguous_outcome(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Requirements for the change.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        comment = {**self.comment, "body": "/ai review " + self.sha}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        with patch.dict(os.environ, env), \
+                patch.object(review, "api", return_value=comment):
+            issue = review.check_manual_pr(manual)
+        with patch.dict(os.environ, env), \
+                patch.object(review, "pr", return_value=manual), \
+                patch.object(review, "api", return_value=comment), \
+                patch.object(review, "pages", return_value=[[]]), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
+                patch.object(review, "gh",
+                             side_effect=subprocess.CalledProcessError(1, ["gh"])):
+            digest = review.context_digest(review.review_context(manual, issue, "123"))
+            with self.assertRaisesRegex(
+                    review.ReviewPolicyError, "submission outcome could not be confirmed") as caught:
+                review.publish_manual_review(
+                    "123", self.sha, "b" * 40, self.valid, [], digest)
+        self.assertNotIn("not submitted", str(caught.exception).lower())
+        self.assertIn("outcome could not be confirmed", str(caught.exception))
+
+    def test_native_review_rechecks_changed_requirements_before_post(self):
+        comment = {**self.comment, "body": "/ai review " + self.sha}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        cases = (
+            ("PR description", "Original requirements", "Changed requirements", None),
+            ("linked issue", "Original linked requirements", "Changed linked requirements", 17),
+        )
+        for label, old_body, new_body, issue_number in cases:
+            with self.subTest(source=label):
+                old_pr = {**self.p, "user": {"login": "r0w4n"},
+                          "head": {**self.p["head"], "ref": "local/topic"},
+                          "body": ("Implements #17" if issue_number else old_body)}
+                live_pr = {**old_pr, "body": old_pr["body"] if issue_number else new_body}
+                old_issue = {
+                    "body": old_body, "html_url": "https://github.com/r0w4n/example/issues/17",
+                    "user": {"login": "r0w4n", "type": "User"},
+                }
+                new_issue = {**old_issue, "body": new_body}
+                def initial_api(endpoint):
+                    return old_issue if endpoint.endswith("/issues/17") else comment
+                with patch.dict(os.environ, env), \
+                        patch.object(review, "api", side_effect=initial_api), \
+                        patch.object(review, "pages", return_value=[[]]):
+                    issue = review.check_manual_pr(old_pr)
+                    digest = review.context_digest(
+                        review.review_context(old_pr, issue, "123"))
+
+                def changed_api(endpoint):
+                    return new_issue if endpoint.endswith("/issues/17") else comment
+                with patch.dict(os.environ, env), \
+                        patch.object(review, "pr", return_value=live_pr), \
+                        patch.object(review, "api", side_effect=changed_api), \
+                        patch.object(review, "pages", return_value=[[]]), \
+                        patch.object(review, "gh") as write:
+                    with self.assertRaisesRegex(
+                            review.ReviewPreSubmissionError,
+                            "Issue or PR discussion changed before native review publication"):
+                        review.publish_manual_review(
+                            "123", self.sha, "b" * 40, self.valid, [], digest)
+                write.assert_not_called()
+
+    def test_native_review_recovers_lost_post_without_replaying(self):
+        manual = {**self.p, "user": {"login": "r0w4n"},
+                  "head": {**self.p["head"], "ref": "local/topic"},
+                  "body": "Requirements for the change.",
+                  "html_url": "https://github.com/r0w4n/example/pull/42"}
+        comment = {**self.comment, "body": "/ai review " + self.sha}
+        saved_review = {"id": 9, "commit_id": self.sha, "state": "COMMENTED",
+                        "body": f"<!-- central-ai-manual-review comment=123 head={self.sha} -->",
+                        "user": {"login": "github-actions[bot]"}}
+        env = {**self.env, "AUTO_ROUND": "0"}
+        review_reads = []
+        def pages(endpoint):
+            if endpoint.endswith("/pulls/42/reviews?per_page=100"):
+                review_reads.append(endpoint)
+                return [[saved_review]] if len(review_reads) == 4 else [[]]
+            return [[]]
+        with patch.dict(os.environ, env), \
+                patch.object(review, "pr", return_value=manual), \
+                patch.object(review, "api", return_value=comment), \
+                patch.object(review, "pages", side_effect=pages), \
+                patch.object(review, "review_graphql", return_value={
+                    "repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [], "pageInfo": {"hasNextPage": False},
+                    }}}}), \
+                patch.object(review, "gh",
+                             side_effect=subprocess.CalledProcessError(1, ["gh"])) as write:
+            issue = review.check_manual_pr(manual)
+            digest = review.context_digest(review.review_context(manual, issue, "123"))
+            self.assertTrue(review.publish_manual_review(
+                "123", self.sha, "b" * 40, self.valid, [], digest))
+        write.assert_called_once()
+
+    def test_manual_out_of_scope_reports_never_create_follow_up_issues(self):
+        with patch.object(review, "escalate_out_of_scope") as escalate, \
+                patch.object(review, "publish_out_of_scope") as publish:
+            review.publish_out_of_scope_findings(
+                {"number": 42}, "8", self.sha, "b" * 40, [{"title": "finding"}], True)
+        escalate.assert_not_called()
+        self.assertEqual(publish.call_args.args[-1], {})
+
+    def test_manual_advisory_workflow_avoids_owned_delivery_reporting(self):
+        workflow = (Path(__file__).resolve().parents[1]
+                    / ".github/workflows/adversarial-review.yml").read_text()
+        owner_authored_central_pr = (
+            "github.event.issue.user.login == inputs.automation_pr_author")
+        self.assertIn("inputs.auto_round > 0 ||", workflow)
+        self.assertGreaterEqual(workflow.count(owner_authored_central_pr), 2)
 
     def test_reviewer_cannot_publish_to_spoofed_claim(self):
         with patch.dict(os.environ, self.env), patch.object(review, "api", return_value=self.comment), patch.object(review, "gh") as gh:
