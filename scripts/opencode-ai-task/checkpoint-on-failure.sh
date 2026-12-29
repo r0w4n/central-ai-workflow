@@ -62,7 +62,11 @@ if [ -n "${protected}" ]; then
   validation_error="modified protected paths: $(printf '%s' "${protected}" | tr '\n' ' ')"
 fi
 if [ -z "${validation_error}" ]; then
-  unexpected_modes="$(git ls-files -s | awk '$1 == "120000" || $1 == "160000" {print $4}')"
+  # Inspect only file modes introduced by this checkpoint. A consumer
+  # repository may already track symlinks or submodules in its base commit;
+  # unchanged pre-existing entries must not block an ordinary checkpoint.
+  unexpected_modes="$(git diff --raw --no-renames --diff-filter=AM "${BASE_SHA}..HEAD" | \
+    awk '($2 == "120000" || $2 == "160000") && $1 != $2 {print $6}')"
   if [ -n "${unexpected_modes}" ]; then
     validation_error="contains symlinks or submodules: $(printf '%s' "${unexpected_modes}" | tr '\n' ' ')"
   fi
