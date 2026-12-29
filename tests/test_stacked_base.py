@@ -40,6 +40,16 @@ class StackedBaseTests(unittest.TestCase):
             review.check_manual_pr(direct)
         pages.assert_not_called()
 
+    def test_advisory_review_requires_own_base_repository(self):
+        direct = {**PR, "base": {"ref": "main", "repo": {"full_name": "other/repo"}}}
+        stacked = {**PR, "base": {**PR["base"],
+                                  "repo": {"full_name": "other/repo"}}}
+        for candidate in (direct, stacked):
+            with self.subTest(candidate=candidate), patch.dict(os.environ, ENV), \
+                 patch.object(review, "pages", return_value=[[STACK_PARENT]]):
+                with self.assertRaisesRegex(ValueError, "Unapproved base"):
+                    review.check_manual_pr(candidate)
+
     def test_advisory_review_still_refuses_arbitrary_unapproved_base(self):
         for base in ("random-branch", "feat/not-an-open-pr", "../main"):
             with self.subTest(base=base), patch.dict(os.environ, ENV), \

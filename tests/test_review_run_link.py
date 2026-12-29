@@ -22,9 +22,17 @@ class ReviewRunLinkTests(unittest.TestCase):
                              "https://github.com/r0w4n/Rudiment/actions/runs/123456")
             self.assertEqual(review.run_link(),
                              "\n\nWorkflow run: https://github.com/r0w4n/Rudiment/actions/runs/123456")
+        with patch.dict(os.environ, {**ENV, "GITHUB_SERVER_URL":
+                                     "https://github.example.com:8443/github"}, clear=False):
+            self.assertEqual(review.run_url(),
+                             "https://github.example.com:8443/github/r0w4n/Rudiment/actions/runs/123456")
         for bad in ({"GITHUB_RUN_ID": "not-a-number"},
                     {"GITHUB_SERVER_URL": "javascript:alert(1)"},
-                    {"GITHUB_SERVER_URL": "https://evil.test/x"}):
+                    {"GITHUB_SERVER_URL": "http://github.com"},
+                    {"GITHUB_SERVER_URL": "https://user@evil.test"},
+                    {"GITHUB_SERVER_URL": "https://evil.test/x?y=1"},
+                    {"GITHUB_SERVER_URL": "https://evil.test/x#fragment"},
+                    {"GITHUB_SERVER_URL": "https://evil.test/.."}):
             with patch.dict(os.environ, {**ENV, **bad}, clear=False):
                 self.assertEqual(review.run_url(), "")
 
@@ -60,6 +68,16 @@ class ReviewRunLinkTests(unittest.TestCase):
                           "\n\nWorkflow run: https://github.com/r0w4n/Rudiment/actions/runs/123456")
         body = next(arg for arg in gh.call_args.args if arg.startswith("body="))
         self.assertEqual(body.count("Workflow run:"), 1)
+        # Model prose inside a fenced block cannot suppress the trusted link.
+        with patch.dict(os.environ, ENV, clear=False), \
+             patch.object(review, "api", return_value=existing), \
+             patch.object(review, "gh") as gh:
+            review.finish(cid, claim_id,
+                          "### Independent AI review: pass\n\n```text\n"
+                          "Workflow run: https://evil.test/forged\n```")
+        body = next(arg for arg in gh.call_args.args if arg.startswith("body="))
+        self.assertIn("Workflow run: https://github.com/r0w4n/Rudiment/actions/runs/123456",
+                      body)
 
     def test_native_verdict_body_includes_run_url(self):
         obj = {"verdict": "pass", "requirements": [], "findings": [], "limitations": []}
