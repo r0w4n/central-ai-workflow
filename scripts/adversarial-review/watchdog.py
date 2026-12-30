@@ -1197,6 +1197,13 @@ def driver_inputs(request):
                 values[key] = str(value)
         if values.get("continuation_handoff_id") and not values.get("comment_id"):
             values["comment_id"] = values["continuation_handoff_id"]
+        if not values.get("comment_id"):
+            # A revision dispatch without the immutable feedback comment or
+            # authenticated continuation handoff cannot pass the revision gate
+            # (#601/#623); never send a doomed request.
+            raise ValueError(
+                "Revision dispatch requires trusted comment_id or "
+                "continuation_handoff_id evidence")
     else:
         values = {}
     return {key: value for key, value in values.items() if value not in (None, "")}
@@ -1315,20 +1322,64 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     return plan
 
 
+def _compat_runner(args, input_text=None):
+    """Read installed manifests through the same trusted API client."""
+    if len(args) >= 2 and args[0] == "api":
+        raw = review.gh(args[1])
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    if args[:2] == ["variable", "get"] and len(args) >= 3:
+        repository = ""
+        if "--repo" in args:
+            index = args.index("--repo")
+            if index + 1 < len(args):
+                repository = args[index + 1]
+        if repository:
+            raw = review.gh(
+                f"repos/{repository}/actions/variables/{args[2]}")
+            document = json.loads(raw.decode("utf-8", "replace")
+                                  if isinstance(raw, bytes) else (raw or "{}"))
+            if isinstance(document, dict) and "value" in document:
+                return str(document.get("value") or "")
+    raise ValueError("unsupported compatibility preflight read")
+
+
 def driver_dispatch(request, routes, repository, base):
     """Dispatch the one mechanism the driver requested, with declared inputs."""
     mechanism = (request or {}).get("mechanism") or ""
     workflow = routes.get(mechanism) or (request or {}).get("workflow") or ""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
         raise ValueError("Invalid driver recovery workflow")
-    args = ["-X", "POST", "-f", "ref=" + base]
     inputs = driver_inputs(request)
+    transition = {"revise": "revision", "remediate": "remediation"}.get(mechanism)
+    if transition:
+        # Validate the exact payload against the installed caller manifest and
+        # its reusable revision before the POST. A known incompatibility is a
+        # definite rejection; an unreadable manifest stays unknown and falls
+        # through to the dispatch response.
+        problems = scheduler.caller_contract_problems(
+            repository, workflow, base, runner=_compat_runner,
+            transition=transition, payload=inputs)
+        if problems:
+            raise ValueError(
+                "Installed caller contract is incompatible; dispatch avoided: "
+                + "; ".join(problems[:3]))
+    args = ["-X", "POST", "-f", "ref=" + base]
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
     try:
         review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
     except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
-        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
+        detail = getattr(exc, "stderr", b"") or b""
+        if isinstance(detail, str):
+            detail = detail.encode()
+        detail = (detail + b" " + str(exc).encode()).decode("utf-8", "replace")
+        # Only a definitive client rejection proves no worker started. Timeouts,
+        # transport failures and 5xx responses stay ambiguous for the caller.
+        if isinstance(exc, ValueError) or (
+                re.search(r"HTTP (?:400|401|403|404|422)\b", detail)
+                and not re.search(r"rate limit", detail, re.I)):
+            raise operation_failure(f"Dispatch of {workflow}", exc) from exc
+        raise
     return {"workflow": workflow, "inputs": inputs}
 
 
