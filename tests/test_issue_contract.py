@@ -427,6 +427,7 @@ class FakeGitHub:
         self.issue = copy.deepcopy(issue)
         self.comments = copy.deepcopy(comments)
         self.branch_exists = False
+        self.branch_head = ""
         self.open_prs = []
         self.next_id = 900
         self.posted_at = admission.format_time(NOW + timedelta(seconds=30))
@@ -460,7 +461,8 @@ class FakeGitHub:
                 return copy.deepcopy(matches[0])
         if path == f"repos/{ADMISSION_REPO}/branches/ai/issue-{ADMISSION_NUMBER}":
             if self.branch_exists:
-                return {"name": f"ai/issue-{ADMISSION_NUMBER}"}
+                return {"name": f"ai/issue-{ADMISSION_NUMBER}",
+                        "commit": {"sha": self.branch_head}}
             raise subprocess.CalledProcessError(
                 1, ["gh", "api", path], stderr=b"gh: Not Found (HTTP 404)")
         if path == (f"repos/{ADMISSION_REPO}/pulls?state=open&"
@@ -520,6 +522,60 @@ class AdmissionBoundClaimTests(unittest.TestCase):
     def load_claim(self, claim_id, checksum):
         with patch.object(issue_contract, "api", side_effect=self.gh.api):
             return issue_contract.load(
+                ADMISSION_REPO, ADMISSION_NUMBER, claim_id, checksum)
+
+    def bound_old_claim(self, comment_id=301):
+        identity = {"id": 100, "sha256": admission.digest(
+            admission.decode(self.admission_a, ADMISSION_REPO, ADMISSION_NUMBER))}
+        record = contract_comment(
+            comment_id, ORIGINAL_ISSUE, NOW - timedelta(minutes=29),
+            admission_identity=identity)
+        _, checksum = issue_contract.decode(record, ADMISSION_REPO, ADMISSION_NUMBER)
+        return record, checksum
+
+    def disposition(self, comment_id, head, created=None, author=None, edited=False,
+                    issue_url=None, marker_issue=None, marker_head=None,
+                    branch=None, snapshot=None):
+        created_at = admission.format_time(created or NOW - timedelta(minutes=8))
+        body = (
+            f"<!-- central-ai-slot-disposition issue={marker_issue or ADMISSION_NUMBER} "
+            f"key={'a' * 64} head={marker_head or head} "
+            f"branch={branch or f'ai/issue-{ADMISSION_NUMBER}'} "
+            f"snapshot={snapshot or admission.snapshot_sha256(ORIGINAL_ISSUE)} "
+            f"blockers={'b' * 64} -->\n### Central delivery slot released\n")
+        return {"id": comment_id, "user": dict(author or BOT),
+                "issue_url": issue_url or ISSUE_URL, "created_at": created_at,
+                "updated_at": (admission.format_time(NOW - timedelta(minutes=7))
+                               if edited else created_at), "body": body}
+
+    def release_evidence(self, comment_id, head, created=None, author=None,
+                         edited=False, issue_url=None, marker_issue=None,
+                         marker_head=None, branch=None, snapshot=None):
+        created_at = admission.format_time(created or NOW - timedelta(minutes=8))
+        body = (
+            "<!-- central-ai-admission-released claim=100 -->\n"
+            "### Central admission released\n\n"
+            f"<!-- central-ai-slot-evidence issue={marker_issue or ADMISSION_NUMBER} "
+            f"head={marker_head or head} "
+            f"branch={branch or f'ai/issue-{ADMISSION_NUMBER}'} "
+            f"snapshot={snapshot or admission.snapshot_sha256(ORIGINAL_ISSUE)} "
+            f"blockers={'b' * 64} -->\n")
+        return {"id": comment_id, "user": dict(author or BOT),
+                "issue_url": issue_url or ISSUE_URL, "created_at": created_at,
+                "updated_at": (admission.format_time(NOW - timedelta(minutes=7))
+                               if edited else created_at), "body": body}
+
+    def preserved_pr(self, head):
+        self.gh.issue = AMENDED_ISSUE
+        self.gh.branch_exists = True
+        self.gh.branch_head = head
+        self.gh.open_prs = [{"number": 524, "head": {
+            "ref": f"ai/issue-{ADMISSION_NUMBER}", "sha": head}}]
+
+    def verify_publication(self, claim_id, checksum):
+        with patch.object(issue_contract, "api", side_effect=self.gh.api), \
+             patch.object(issue_contract, "pages", side_effect=self.gh.pages):
+            return issue_contract.verify_publication(
                 ADMISSION_REPO, ADMISSION_NUMBER, claim_id, checksum)
 
     def incident(self):
@@ -810,6 +866,73 @@ class AdmissionBoundClaimTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             self.run_claim(200)
         self.assertEqual(len(self.claims()), 1)
+
+    def test_verified_disposition_allows_fresh_claim_on_preserved_pr(self):
+        head = "c" * 40
+        old, old_identity = self.bound_old_claim()
+        self.preserved_pr(head)
+        self.gh.comments = [self.admission_a, old,
+                            self.disposition(400, head), self.admission_b]
+        claim_id, checksum, value = self.run_claim(200)
+        self.assertEqual(value["title"], AMENDED_ISSUE["title"])
+        self.assertEqual(value["admission"]["id"], 200)
+        self.assertEqual(len(self.claims()), 2)
+        # The preserved ref and head remain untouched.
+        self.assertTrue(self.gh.branch_exists)
+        self.assertEqual(self.gh.open_prs[0]["head"]["sha"], head)
+        self.assertEqual(self.verify_publication(claim_id, checksum)[0], value)
+        with self.assertRaisesRegex(ValueError, "released|superseded"):
+            self.verify_publication(old["id"], old_identity)
+
+    def test_forged_or_mismatched_disposition_does_not_replace_preserved(self):
+        head = "c" * 40
+        old, _ = self.bound_old_claim()
+        variants = {
+            "foreign": self.disposition(400, head, author=OWNER),
+            "edited": self.disposition(400, head, edited=True),
+            "wrong-issue-url": self.disposition(
+                400, head,
+                issue_url=f"https://api.github.com/repos/{ADMISSION_REPO}/issues/99"),
+            "wrong-marker-issue": self.disposition(400, head, marker_issue=99),
+            "wrong-head": self.disposition(400, head, marker_head="d" * 40),
+            "wrong-branch": self.disposition(400, head, branch="ai/issue-99"),
+            "after-admission": self.disposition(
+                400, head, created=NOW - timedelta(minutes=1)),
+        }
+        for name, witness in variants.items():
+            with self.subTest(witness=name):
+                self.preserved_pr(head)
+                self.gh.next_id = 900
+                self.gh.comments = [self.admission_a, old, witness, self.admission_b]
+                with self.assertRaisesRegex(ValueError, "active issue claim"):
+                    self.run_claim(200)
+                self.assertEqual(len(self.claims()), 1)
+
+    def test_trusted_branch_release_evidence_allows_resume(self):
+        head = "d" * 40
+        old, old_identity = self.bound_old_claim()
+        self.gh.issue = AMENDED_ISSUE
+        self.gh.branch_exists = True
+        self.gh.branch_head = head
+        self.gh.comments = [self.admission_a, old,
+                            self.release_evidence(400, head), self.admission_b]
+        claim_id, checksum, value = self.run_claim(200)
+        self.assertEqual(value["admission"]["id"], 200)
+        self.assertEqual(len(self.claims()), 2)
+        self.assertEqual(self.verify_publication(claim_id, checksum)[0], value)
+        with self.assertRaisesRegex(ValueError, "released|superseded"):
+            self.verify_publication(old["id"], old_identity)
+        for name, witness in {
+                "foreign": self.release_evidence(400, head, author=OWNER),
+                "edited": self.release_evidence(400, head, edited=True),
+                "wrong-head": self.release_evidence(400, head, marker_head="e" * 40),
+                "wrong-issue": self.release_evidence(400, head, marker_issue=99),
+                "wrong-branch": self.release_evidence(400, head, branch="ai/issue-99"),
+        }.items():
+            with self.subTest(witness=name):
+                self.gh.comments = [self.admission_a, old, witness, self.admission_b]
+                with self.assertRaisesRegex(ValueError, "active issue claim"):
+                    self.run_claim(200)
 
     def test_legacy_claim_without_admission_evidence_is_preserved(self):
         old = contract_comment(302, ORIGINAL_ISSUE, NOW - timedelta(hours=5))

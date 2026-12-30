@@ -627,7 +627,11 @@ in the scheduler output.
 A stalled ready PR, non-progressing draft, empty draft or dead branch releases
 its slot after the idle lease so eligible authorised work fills it. A terminal
 empty draft with no content events is anchored by its verified PR creation
-time. For an open PR the scheduler re-reads the live issue, claims, head, hold
+time, which the initial PR read requests. Trusted PR worker evidence includes
+revision, review and remediation records and live Actions runs on the exact PR
+head, so a queued or started worker holds the slot before its first status
+comment; an unreadable or truncated run lookup fails closed and keeps the
+lease. For an open PR the scheduler re-reads the live issue, claims, head, hold
 labels, progress and worker evidence before each write; it disarms unsafe
 native auto-merge through the existing trusted App-token armer
 (`disablePullRequestAutoMerge` with read-back confirmation), revalidates again,
@@ -637,9 +641,16 @@ commit or pull request is deleted, closed or force-pushed. Incomplete evidence,
 a moved head, a new hold or worker, a failed disarm/write or an exhausted write
 budget fails closed and keeps the slot occupied.
 
+Slot dispositions and branch release receipts are trusted, unedited automation
+comments bound to this issue, the preserved branch and the preserved head.
+A forged, edited or mismatched receipt is ignored as resumption evidence.
+
 A corrected contract or recovered dependency reuses the preserved PR or branch
 under a fresh admission claim exactly once. The new claim supersedes older
-claims in admission verification, so a stale writer holding an old claim ID
-cannot publish. The task lifecycle accepts a fresh verified admission to
-resume the preserved draft or ready PR or branch without resetting it, while
-active writers and completed implementations remain blocked.
+claims in admission verification and publication refuses a released or
+superseded claim, so a stale writer holding an old claim ID cannot publish. The
+claim transition accepts a fresh admission after a verified retirement receipt
+bound to the preserved ref and head, keeping those refs intact. The task
+lifecycle accepts a fresh verified admission to resume the preserved draft or
+ready PR or branch without resetting it, while active writers and completed
+implementations remain blocked.

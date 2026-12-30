@@ -164,15 +164,23 @@ def decode(comment, repository, number, expected_id=None):
     return payload
 
 
+def trusted_comment(comment, repository, number):
+    """An unedited automation comment bound to this exact repository issue."""
+    comment = comment or {}
+    user = comment.get("user") or {}
+    return (user.get("login") == TRUSTED_AUTHOR and user.get("type") == "Bot"
+            and type(comment.get("id")) is int and comment["id"] > 0
+            and comment.get("issue_url") ==
+            f"https://api.github.com/{issue_path(repository, number)}"
+            and bool(comment.get("created_at"))
+            and comment.get("created_at") == comment.get("updated_at"))
+
+
 def released_ids(comments, repository, number):
     """Trusted, immutable receipts revoke the corresponding claim, not its history."""
     return {
         int(match[1]) for comment in comments
-        if (comment.get("user") or {}).get("login") == TRUSTED_AUTHOR
-        and (comment.get("user") or {}).get("type") == "Bot"
-        and comment.get("issue_url") == f"https://api.github.com/{issue_path(repository, number)}"
-        and comment.get("created_at")
-        and comment["created_at"] == comment.get("updated_at")
+        if trusted_comment(comment, repository, number)
         and (match := RELEASE.fullmatch((comment.get("body") or "").split("\n", 1)[0]))
     }
 

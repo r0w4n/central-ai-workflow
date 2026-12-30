@@ -137,7 +137,7 @@ fi
 if [ "${TASK_MODE}" = implementation ]; then
   if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
     GH_TOKEN="${CLAIM_READ_TOKEN:-${GH_TOKEN}}" python3 "$(dirname "$0")/../adversarial-review/issue_contract.py" \
-      read "${REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256:-}" >/dev/null ||
+      verify-publication "${REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256:-}" >/dev/null ||
       fail "claimed issue contract could not be verified before publication"
   fi
   {

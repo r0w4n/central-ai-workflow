@@ -314,38 +314,58 @@ def claim_outcome(claim, number, now, run_index):
     return claim["active"], None
 
 
-def release_body(claim, reason, branch_exists, exhausted, snapshot=None, blockers=None):
+SLOT_EVIDENCE = re.compile(
+    r"<!-- central-ai-slot-evidence issue=([1-9][0-9]*) "
+    r"head=([0-9a-f]{40}|none) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
+
+
+def release_body(claim, reason, branch_exists, exhausted, snapshot=None,
+                 blockers=None, issue_number=None, head=None):
     lines = [f"<!-- central-ai-admission-released claim={claim['id']} -->",
              "### Central admission released",
              f"Claim {claim['id']}: {reason}. This claim no longer occupies an admission slot."]
     if branch_exists:
-        lines.append("Owner attention required: an AI branch remains without an open PR. "
-                     "Inspect and preserve any work. A corrected contract or recovered "
-                     "dependency reuses the preserved branch under a fresh admission.")
-    elif exhausted:
+        lines.append("The preserved AI branch remains in place without an open pull "
+                     "request. A corrected contract or recovered dependency reuses it "
+                     "under a fresh admission exactly once; no owner action is required "
+                     "unless the bounded budget is exhausted.")
+    if exhausted:
         lines.append("Owner attention required: the bounded admission budget is exhausted. "
                      "Inspect the failed task runs, then amend the issue or explicitly "
                      "retry after resolving the blocker.")
-    else:
+    elif not branch_exists:
         lines.append("The scheduler may retry within the remaining admission budget.")
-    if snapshot and blockers:
-        lines.append(f"<!-- central-ai-slot-evidence snapshot={snapshot} blockers={blockers} -->")
+    if snapshot and blockers and issue_number:
+        marker_head = head if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) else "none"
+        lines.append(f"<!-- central-ai-slot-evidence issue={issue_number} "
+                     f"head={marker_head} branch=ai/issue-{issue_number} "
+                     f"snapshot={snapshot} blockers={blockers} -->")
     return "\n\n".join(lines)
 
 
-def release_evidence(comments, claim_id):
+def release_evidence(comments, repository, number, claim_id, head):
+    """Authenticated branch release evidence bound to this issue and head."""
     row = None
+    branch = f"ai/issue-{number}"
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
     for comment in comments or []:
-        body = (comment or {}).get("body") or ""
+        if not admission.trusted_comment(comment, repository, number):
+            continue
+        body = comment.get("body") or ""
         first = body.split("\n", 1)[0]
         if first != f"<!-- central-ai-admission-released claim={claim_id} -->":
             continue
-        match = re.search(
-            r"<!-- central-ai-slot-evidence snapshot=([0-9a-f]{64}) "
-            r"blockers=([0-9a-f]{64}) -->", body)
-        if match:
-            row = {"id": comment.get("id"), "created_at": comment.get("created_at"),
-                   "snapshot": match[1], "blockers": match[2]}
+        match = SLOT_EVIDENCE.search(body)
+        if not match:
+            continue
+        if (int(match[1]) != number or int(match[3]) != number
+                or match[2] != head):
+            continue
+        row = {"id": comment.get("id"), "created_at": comment.get("created_at"),
+               "snapshot": match[4], "blockers": match[5],
+               "head": match[2], "branch": branch}
     return row
 
 
@@ -532,15 +552,26 @@ def pr_progress(pull, claims):
             "pr_empty_draft": is_empty_draft}
 
 
-def existing_slot_disposition(comments, key):
+def existing_slot_disposition(comments, repository, number, key, head):
+    """Authenticated slot disposition bound to this issue and preserved head."""
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
     for comment in comments or []:
+        if not admission.trusted_comment(comment, repository, number):
+            continue
         first = ((comment or {}).get("body") or "").split("\n", 1)[0]
         match = schedule.DISPOSITION.fullmatch(first)
-        if match and match[2] == key:
-            return {"id": comment.get("id"),
-                    "created_at": comment.get("created_at"),
-                    "key": match[2], "snapshot": match[3],
-                    "blockers": match[4]}
+        if not match:
+            continue
+        if (int(match[1]) != number or int(match[4]) != number
+                or match[3] != head or match[2] != key):
+            continue
+        return {"id": comment.get("id"),
+                "created_at": comment.get("created_at"),
+                "key": match[2], "head": match[3],
+                "branch": f"ai/issue-{match[4]}",
+                "snapshot": match[5],
+                "blockers": match[6]}
     return None
 
 
@@ -570,21 +601,36 @@ def disposition_pending_correction(entry, record, claims):
 def pr_worker_evidence(repository, pull, now, runner):
     """Trusted PR worker evidence beyond the admission claim.
 
-    Revision, review and remediation workers are recorded on the pull request
-    itself. An unreadable lookup fails closed so the lease is preserved.
+    Revision, review and remediation workers record status on the pull request
+    and also exist as live Actions runs on the exact PR head before their first
+    status comment. The head-scoped run index must be complete; an unreadable
+    or truncated lookup fails closed so the lease is preserved.
     """
     if not pull or not pull.get("number"):
         return {"pr_live_worker": False, "pr_worker_evidence_complete": True,
                 "pr_worker_kind": ""}
+    head = pull.get("headRefOid") or ""
     try:
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise ValueError("PR head is unavailable for worker runs")
         import recovery_driver
         comments = api_pages(
             f"repos/{repository}/issues/{pull['number']}/comments?per_page=100",
             runner)
+        page = gh_json(
+            ["api", f"repos/{repository}/actions/runs?head_sha={head}&per_page=100"],
+            runner=runner)
+        if not isinstance(page, dict):
+            raise ValueError("workflow run index is invalid")
+        runs = [row for row in page.get("workflow_runs") or [] if isinstance(row, dict)]
+        total = page.get("total_count")
+        if type(total) is not int or total > len(runs):
+            raise ValueError("workflow run index for the PR head is incomplete")
         kind = recovery_driver.active_worker(
             {"number": pull["number"], "state": "open", "merged": False,
-             "head": {"sha": pull.get("headRefOid") or ""},
-             "base": {"repo": {"full_name": repository}}},
+             "head": {"sha": head},
+             "base": {"repo": {"full_name": repository}},
+             "runs": runs},
             comments, now)
         return {"pr_live_worker": bool(kind),
                 "pr_worker_evidence_complete": True,
@@ -704,6 +750,7 @@ def slot_disposition_body(entry, repository, slot, key, disarmed):
     snapshot = entry.get("issue_snapshot_sha256") or ""
     blockers = schedule.blockers_digest(entry)
     lines = [f"<!-- central-ai-slot-disposition issue={number} key={key} "
+             f"head={entry.get('pr_head')} branch=ai/issue-{number} "
              f"snapshot={snapshot} blockers={blockers} -->",
              "### Central delivery slot released", "",
              f"- Issue: #{number}",
@@ -739,14 +786,15 @@ def collect(repository, now, runner=gh,
     # Read the task runs of the workflow this scheduler actually dispatches:
     # a consumer's caller is not Central's own ``central-ai-task.yml``.
     run_index = task_runs(repository, runner, task_workflow)
-    branches = {entry["name"] for entry in
-                api_pages(f"repos/{repository}/branches?per_page=100", runner)}
+    branches = {}
+    for entry in api_pages(f"repos/{repository}/branches?per_page=100", runner):
+        branches[entry["name"]] = ((entry.get("commit") or {}).get("sha") or "")
     pull_requests = {entry["headRefName"]: entry for entry in
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
                               "--limit", "100",
                               "--json", "number,headRefName,headRefOid,isDraft,labels,"
-                                        "updatedAt,mergeStateStatus,autoMergeRequest,"
-                                        "statusCheckRollup,commits,reviews"],
+                                        "updatedAt,createdAt,mergeStateStatus,"
+                                        "autoMergeRequest,statusCheckRollup,commits,reviews"],
                              runner=runner)}
     issues = []
     # Release receipts reconcile dead claims during collection, before any
@@ -827,7 +875,8 @@ def collect(repository, now, runner=gh,
                                 input_text=json.dumps({"body": release_body(
                                     claim, reason, claim is claims[-1] and branch in branches,
                                     claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS,
-                                    snapshot, blockers)}), runner=runner)
+                                    snapshot, blockers, node["number"],
+                                    branches.get(branch))}), runner=runner)
                         writes += 1
                         claim["released"] = True
                     else:
@@ -867,6 +916,7 @@ def collect(repository, now, runner=gh,
             "state": node["state"],
             "blocked_by": node["blockedBy"]["nodes"],
             "branch_exists": branch in branches,
+            "branch_head": branches.get(branch) or "",
             "open_pr": (pull or {}).get("number", 0),
             "open_pr_draft": bool((pull or {}).get("isDraft")),
             "open_pr_updated_at": (pull or {}).get("updatedAt"),
@@ -897,13 +947,15 @@ def collect(repository, now, runner=gh,
         # through the trusted armer first, preserve refs and link evidence.
         if (slot["state"] == "stalled" and entry["branch_exists"]
                 and not entry["open_pr"] and entry.get("dead_claim") and claims):
-            record = release_evidence(comments, claims[-1]["id"])
+            record = release_evidence(comments, repository, node["number"],
+                                      claims[-1]["id"], entry.get("branch_head"))
             entry["resume_ready"] = disposition_pending_correction(
                 entry, record, claims)
         if slot["state"] == "stalled" and entry["open_pr"]:
             key = schedule.disposition_key(entry, slot["reason"])
             entry["slot_disposition_key"] = key
-            record = existing_slot_disposition(comments, key)
+            record = existing_slot_disposition(
+                comments, repository, node["number"], key, entry.get("pr_head"))
             if record:
                 entry["slot_disposition"] = "recorded"
                 entry["resume_ready"] = disposition_pending_correction(

@@ -61,11 +61,16 @@ class FakeRunner:
     def __init__(self, issues, branches=(), prs=(), comments=None,
                  dispatch_error=False, always_more=False, runs=None,
                  pulls_state="open", task_runs=(), run_total=None,
-                 linked_unreadable=(), issue_overrides=None, missing_issues=()):
+                 linked_unreadable=(), issue_overrides=None, missing_issues=(),
+                 head_runs=None, head_run_total=None, head_run_error=False):
         self.issues = issues
         self.runs = runs or {}
         self.task_runs = list(task_runs)
         self.run_total = len(self.task_runs) if run_total is None else run_total
+        self.head_runs = dict(head_runs or {})
+        self.head_run_total = (dict(head_run_total)
+                               if head_run_total is not None else None)
+        self.head_run_error = head_run_error
         self.linked_unreadable = set(linked_unreadable)
         self.issue_overrides = dict(issue_overrides or {})
         self.missing_issues = set(missing_issues)
@@ -101,8 +106,21 @@ class FakeRunner:
         if task_runs:
             self.task_run_workflows.append(task_runs[1])
             return json.dumps({"workflow_runs": self.task_runs, "total_count": self.run_total})
+        if args[0] == "api" and re.fullmatch(
+                r"repos/[^/]+/[^/]+/actions/runs\?head_sha=[0-9a-f]{40}&per_page=100",
+                args[1]):
+            if self.head_run_error:
+                raise RuntimeError("gh api failed: HTTP 500")
+            head = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
+            rows = self.head_runs.get(head, [])
+            total = (self.head_run_total.get(head, len(rows))
+                     if self.head_run_total is not None else len(rows))
+            return json.dumps({"workflow_runs": rows, "total_count": total})
         if args[:2] == ["pr", "list"]:
-            return json.dumps(self.prs)
+            fields = (args[args.index("--json") + 1].split(",")
+                      if "--json" in args else [])
+            return json.dumps([{key: entry[key] for key in fields if key in entry}
+                               for entry in self.prs])
         if args[:2] == ["pr", "view"]:
             number = int(args[2])
             row = next((entry for entry in self.prs
@@ -116,7 +134,9 @@ class FakeRunner:
             view["createdAt"] = view.get("createdAt") or "2026-12-14T02:30:00Z"
             if "auto_merge" in view:
                 view["autoMergeRequest"] = view.get("auto_merge")
-            return json.dumps(view)
+            fields = (args[args.index("--json") + 1].split(",")
+                      if "--json" in args else [])
+            return json.dumps({key: view[key] for key in fields if key in view})
         if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/labels"):
             self.label_posts.append(args[3])
             self.label_applied = True
@@ -173,6 +193,17 @@ def claim_comment(issue, created=NOW - timedelta(hours=1), claim_id=None):
             "created_at": "2026-12-14T11:00:00Z",
             "updated_at": "2026-12-14T11:00:00Z",
             "body": scheduler.admission.render(payload)}
+
+
+def trusted_receipt(comment_id, body, issue=1, created="2026-12-14T12:00:00Z",
+                    author=None, edited=False, issue_url=None):
+    user = author or {"login": "github-actions[bot]", "type": "Bot"}
+    return {"id": comment_id,
+            "user": user,
+            "issue_url": issue_url or f"https://api.github.com/repos/{REPO}/issues/{issue}",
+            "created_at": created,
+            "updated_at": ("2026-12-14T12:05:00Z" if edited else created),
+            "body": body}
 
 
 class FailFirstDispatchRunner(FakeRunner):
@@ -509,8 +540,8 @@ class Scheduler(unittest.TestCase):
         receipt_body = [json.loads(body)["body"] for args, body in runner.calls
                         if args[:3] == ["api", "--method", "POST"]][0]
         self.assertIn("central-ai-admission-released claim=901", receipt_body)
-        self.assertIn("Owner attention required", receipt_body)
-        self.assertIn("AI branch remains without an open PR", receipt_body)
+        self.assertIn("preserved AI branch remains in place", receipt_body)
+        self.assertIn("without an open pull", receipt_body)
 
         second = FakeRunner([stale], branches=[{"name": "ai/issue-1"}],
                             comments={1: [claim, {**claim, "id": 1111,
@@ -590,7 +621,7 @@ class Scheduler(unittest.TestCase):
                 if args[:3] == ["api", "--method", "POST"]]
         self.assertIn("central-ai-admission-released claim=901", post[0])
         self.assertIn("4321", post[0])
-        self.assertIn("Owner attention required", post[0])
+        self.assertIn("preserved AI branch remains in place", post[0])
         receipt = {**claim, "id": 1111, "body": post[0]}
         runner = FakeRunner([claimed],
                             branches=[{"name": "ai/issue-1"}],
@@ -847,6 +878,7 @@ class Scheduler(unittest.TestCase):
         runner = FakeRunner([node(1), node(2)], prs=[
             {"headRefName": "ai/issue-1", "number": 9, "isDraft": True,
              "labels": [{"name": "ai-no-merge"}],
+             "headRefOid": "a" * 40,
              "updatedAt": "2026-12-14T11:00:00Z"}])
         decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
         self.assertEqual(decision["active_admissions"], 0)
@@ -1252,7 +1284,7 @@ class StalledSlotRelease(unittest.TestCase):
         marker = posts[0]
         runner2 = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
                              prs=[self.stale_pr()],
-                             comments={1: [{"id": 900, "body": marker}]})
+                             comments={1: [trusted_receipt(900, marker)]})
         decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
                                  runner=runner2)
         self.assertEqual(decision["selected"], [2])
@@ -1401,6 +1433,92 @@ class StalledSlotRelease(unittest.TestCase):
         self.assertEqual(decision["selected"], [])
         self.assertEqual(runner.comment_posts, [])
 
+    def test_live_pr_run_on_exact_head_holds_slot_before_status_comment(self):
+        run = {"id": 7001, "status": "queued", "head_sha": "a" * 40,
+               "pull_requests": []}
+        runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                            prs=[self.stale_pr()], comments={9: []},
+                            head_runs={"a" * 40: [run]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        item = {row["number"]: row for row in decision["items"]}[1]
+        self.assertEqual(item["slot_state"], "active")
+
+    def test_unavailable_or_truncated_pr_run_index_preserves_lease(self):
+        for kwargs in ({"head_run_error": True},
+                       {"head_run_total": {"a" * 40: 2}}):
+            with self.subTest(**kwargs):
+                runner = FakeRunner(
+                    [node(1, "[P1] stuck"), node(2, "[P0] next")],
+                    prs=[self.stale_pr()], comments={9: []}, **kwargs)
+                decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                         run_url=RUN_URL, runner=runner)
+                self.assertEqual(decision["active_admissions"], 1)
+                self.assertEqual(decision["selected"], [])
+                self.assertEqual(runner.comment_posts, [])
+
+    def test_unauthenticated_resume_receipts_do_not_make_work_dispatchable(self):
+        stuck = node(1, "[P1] stuck", body="old contract")
+        runner = FakeRunner([stuck, node(2, "[P0] next")],
+                            prs=[self.stale_pr()])
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        disposition = next(body for body in runner.comment_posts
+                           if "central-ai-slot-disposition" in body)
+        corrected = node(1, "[P1] stuck", body="corrected contract")
+        variants = {
+            "foreign": trusted_receipt(
+                900, disposition, author={"login": "r0w4n", "type": "User"}),
+            "edited": trusted_receipt(900, disposition, edited=True),
+            "wrong-issue-url": trusted_receipt(
+                900, disposition,
+                issue_url=f"https://api.github.com/repos/{REPO}/issues/2"),
+            "wrong-marker-issue": trusted_receipt(
+                900, disposition.replace("issue=1 key=", "issue=2 key=")),
+            "wrong-head": trusted_receipt(
+                900, disposition.replace("head=" + "a" * 40, "head=" + "c" * 40)),
+            "wrong-branch": trusted_receipt(
+                900, disposition.replace("branch=ai/issue-1", "branch=ai/issue-2")),
+        }
+        for name, receipt in variants.items():
+            with self.subTest(receipt=name):
+                runner = FakeRunner([corrected], prs=[self.stale_pr()],
+                                    comments={1: [receipt]})
+                decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+                self.assertEqual(decision["selected"], [])
+                self.assertEqual(decision["items"][0]["state"], "in-progress")
+                self.assertFalse(any(args[0] == "workflow"
+                                     for args, _ in runner.calls))
+
+    def test_unauthenticated_branch_release_receipt_does_not_resume(self):
+        stuck = node(1, "[P1] stuck", body="old contract")
+        claim = claim_comment(stuck, NOW - timedelta(hours=3))
+        branch = [{"name": "ai/issue-1", "commit": {"sha": "b" * 40}}]
+        runner = FakeRunner([stuck], branches=branch, comments={1: [claim]})
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        receipt = next(body for body in runner.comment_posts
+                       if "central-ai-admission-released" in body)
+        corrected = node(1, "[P1] stuck", body="corrected contract")
+        variants = {
+            "foreign": trusted_receipt(
+                1111, receipt, author={"login": "r0w4n", "type": "User"}),
+            "edited": trusted_receipt(1111, receipt, edited=True),
+            "wrong-head": trusted_receipt(
+                1111, receipt.replace("head=" + "b" * 40, "head=" + "c" * 40)),
+            "wrong-issue": trusted_receipt(
+                1111, receipt.replace("issue=1 ", "issue=2 ", 1)),
+        }
+        for name, comment in variants.items():
+            with self.subTest(receipt=name):
+                runner = FakeRunner([corrected], branches=branch,
+                                    comments={1: [claim, comment]})
+                decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+                self.assertEqual(decision["selected"], [])
+                self.assertFalse(any(args[0] == "workflow"
+                                     for args, _ in runner.calls))
+
     def test_terminal_empty_draft_without_events_releases_after_creation_age(self):
         pr = owned_pr(draft=True, commits=[], checks=[], reviews=(),
                       auto_merge=None, created="2026-12-14T02:00:00Z")
@@ -1430,8 +1548,7 @@ class StalledSlotRelease(unittest.TestCase):
         disposition = next(body for body in runner.comment_posts
                            if "central-ai-slot-disposition" in body)
         corrected = node(1, "[P1] stuck", body="corrected contract")
-        comments = {1: [{"id": 900, "body": disposition,
-                         "created_at": "2026-12-14T12:00:00Z"}]}
+        comments = {1: [trusted_receipt(900, disposition)]}
         runner = FakeRunner([corrected], prs=[self.stale_pr()], comments=comments)
         decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
                                  runner=runner)
@@ -1455,8 +1572,7 @@ class StalledSlotRelease(unittest.TestCase):
             "updated_at": "2026-12-14T12:00:01Z",
         }
         runner = FakeRunner([corrected], prs=[self.stale_pr()],
-                            comments={1: [{"id": 900, "body": disposition,
-                                           "created_at": "2026-12-14T12:00:00Z"},
+                            comments={1: [trusted_receipt(900, disposition),
                                           posted_claim]})
         decision = scheduler.run(REPO, NOW, apply=True, run_id=101, run_url=RUN_URL,
                                  runner=runner)
@@ -1466,17 +1582,17 @@ class StalledSlotRelease(unittest.TestCase):
     def test_corrected_contract_resumes_preserved_branch_without_pr(self):
         stuck = node(1, "[P1] stuck", body="old contract")
         claim = claim_comment(stuck, NOW - timedelta(hours=3))
-        runner = FakeRunner([stuck], branches=[{"name": "ai/issue-1"}],
+        branch = [{"name": "ai/issue-1", "commit": {"sha": "b" * 40}}]
+        runner = FakeRunner([stuck], branches=branch,
                             comments={1: [claim]})
         first = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
                               runner=runner)
         receipt = next(body for body in runner.comment_posts
                        if "central-ai-admission-released" in body)
         corrected = node(1, "[P1] stuck", body="corrected contract")
-        runner = FakeRunner([corrected], branches=[{"name": "ai/issue-1"}],
+        runner = FakeRunner([corrected], branches=branch,
                             comments={1: [claim,
-                                          {"id": 1111, "body": receipt,
-                                           "created_at": "2026-12-14T12:00:00Z"}]})
+                                          trusted_receipt(1111, receipt)]})
         decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
                                  runner=runner)
         self.assertEqual(decision["selected"], [1])
@@ -1491,8 +1607,7 @@ class StalledSlotRelease(unittest.TestCase):
                            if "central-ai-slot-disposition" in body)
         unblocked = node(1, "[P1] stuck", blocked=[(10, "CLOSED")])
         runner = FakeRunner([unblocked], prs=[self.stale_pr()],
-                            comments={1: [{"id": 900, "body": disposition,
-                                           "created_at": "2026-12-14T12:00:00Z"}]})
+                            comments={1: [trusted_receipt(900, disposition)]})
         decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
                                  runner=runner)
         self.assertEqual(decision["selected"], [1])

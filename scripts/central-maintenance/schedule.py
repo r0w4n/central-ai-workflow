@@ -209,8 +209,9 @@ def has_priority(issue, owner=None):
 
 
 DISPOSITION = re.compile(
-    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64})"
-    r"(?: snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}))? -->")
+    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) "
+    r"head=([0-9a-f]{40}) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
 WIP_STATES = ("held", "active", "pending-retry", "stalled", "none")
 
 
