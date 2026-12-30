@@ -121,6 +121,18 @@ class AdmissionContract(unittest.TestCase):
                      dict(receipt, issue_url="https://api.github.com/repos/r0w4n/other/issues/7")):
             admission.verify(issue(), comment(), REPO, NOW, comments=[fake])
 
+    def test_newer_admission_supersedes_older_claim_for_stale_writers(self):
+        later = comment(body=admission.render(admission.make_payload(
+            issue(), REPO, 12346, RUN_URL, NOW + timedelta(minutes=1))),
+            id=88, created_at="2026-12-14T23:01:00Z",
+            updated_at="2026-12-14T23:01:00Z")
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            admission.verify(issue(), comment(), REPO, NOW + timedelta(minutes=2),
+                             comments=[comment(), later])
+        # The current claim still verifies.
+        admission.verify(issue(), later, REPO, NOW + timedelta(minutes=2),
+                         expected_id=88, comments=[comment(), later])
+
     def test_claim_list_marks_expiry_and_ignores_forged(self):
         old = admission.make_payload(
             issue(), REPO, 12345, RUN_URL, NOW - timedelta(hours=4))

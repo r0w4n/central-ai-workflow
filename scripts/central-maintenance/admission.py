@@ -164,17 +164,46 @@ def decode(comment, repository, number, expected_id=None):
     return payload
 
 
+def trusted_comment(comment, repository, number):
+    """An unedited automation comment bound to this exact repository issue."""
+    comment = comment or {}
+    user = comment.get("user") or {}
+    return (user.get("login") == TRUSTED_AUTHOR and user.get("type") == "Bot"
+            and type(comment.get("id")) is int and comment["id"] > 0
+            and comment.get("issue_url") ==
+            f"https://api.github.com/{issue_path(repository, number)}"
+            and bool(comment.get("created_at"))
+            and comment.get("created_at") == comment.get("updated_at"))
+
+
+SLOT_DISPOSITION = re.compile(
+    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) "
+    r"head=([0-9a-f]{40}) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64})"
+    r"(?: admission=([1-9][0-9]*|none))? -->")
+
+
+def slot_dispositions(comments, repository, number):
+    for comment in comments:
+        if not trusted_comment(comment, repository, number):
+            continue
+        first = (comment.get("body") or "").split("\n", 1)[0]
+        match = SLOT_DISPOSITION.fullmatch(first)
+        if match and int(match[1]) == int(match[4]) == number:
+            yield comment, match
+
+
 def released_ids(comments, repository, number):
     """Trusted, immutable receipts revoke the corresponding claim, not its history."""
-    return {
+    releases = {
         int(match[1]) for comment in comments
-        if (comment.get("user") or {}).get("login") == TRUSTED_AUTHOR
-        and (comment.get("user") or {}).get("type") == "Bot"
-        and comment.get("issue_url") == f"https://api.github.com/{issue_path(repository, number)}"
-        and comment.get("created_at")
-        and comment["created_at"] == comment.get("updated_at")
+        if trusted_comment(comment, repository, number)
         and (match := RELEASE.fullmatch((comment.get("body") or "").split("\n", 1)[0]))
     }
+    releases.update(int(match[7]) for _, match in
+                    slot_dispositions(comments, repository, number)
+                    if match[7] and match[7] != "none")
+    return releases
 
 
 def verify(issue, comment, repository, now, expected_id=None, comments=()):
@@ -182,6 +211,13 @@ def verify(issue, comment, repository, now, expected_id=None, comments=()):
     payload = decode(comment, repository, issue.get("number"), expected_id)
     require(comment["id"] not in released_ids(comments, repository, issue["number"]),
             "Admission was released")
+    # A fresh admission for preserved work supersedes every older claim. A
+    # stale writer holding an old comment id can no longer publish.
+    for later in claim_list(comments, repository, issue["number"], now):
+        if later["released"] or later["id"] == comment["id"]:
+            continue
+        if (later["created_at"], later["id"]) > (payload["created_at"], comment["id"]):
+            raise ValueError("Admission was superseded by a newer admission")
     require(issue.get("state") == "open", "Issue is not open")
     require("ai-task" in issue_snapshot(issue)["labels"],
             "Issue no longer has the ai-task label")

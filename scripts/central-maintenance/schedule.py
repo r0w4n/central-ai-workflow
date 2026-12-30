@@ -27,6 +27,7 @@ The document is data, not authority: admission and the task workflow still
 revalidate the live issue, the claim and the exact snapshot.
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -207,50 +208,147 @@ def has_priority(issue, owner=None):
                 any(PRIORITY_LABEL.match(label) for label in labels(issue)))
 
 
-def wip_active(issue, now, idle=WIP_IDLE):
-    """Whether an admitted item still occupies a concurrent admission slot.
+WIP_STATES = ("held", "active", "pending-retry", "stalled", "none")
 
-    An item is admitted when it has an unexpired admission claim, an AI branch
-    or an open AI pull request. It stays *active* - and therefore counts against
-    the WIP limit - until it leaves the automated lifecycle:
 
-    - an unreleased claim or observed live task is active;
-    - an explicit owner hold parks it: ``ai-no-merge`` on the issue or its pull
-      request, or an assignee on the issue;
-    - a ready (non-draft) pull request stays active until it merges or closes;
-    - a draft pull request is active only while its latest observable activity
-      - the newest admission or pull-request update - is within ``idle``.
-      Continuous branch synchronization does not continuously update drafts
-      (only an owner-held draft is skipped, and a genuine conflict or required
-      native refresh still runs), so a draft's update reflects real work
-      (revision pushes, review comments) rather than sync noise. An idle draft
-      is presumed parked awaiting disposition;
-    - a branch without a pull request is active only while its latest
-      admission is within ``idle`` and has not been released.
+def resume_blockers(issue):
+    """Unresolved inputs that block admission of preserved work."""
+    rows = []
+    dependency = dependency_reason(issue.get("title_dependency"))
+    if dependency:
+        rows.append("dependency:" + dependency)
+    requirements = issue.get("requirements")
+    if requirements is not None and requirements.get("state") != "effective":
+        rows.append("requirements:" + str(requirements.get("reason_code") or "unknown"))
+    blockers = sorted(blocker["number"] for blocker in issue.get("blocked_by") or []
+                      if (blocker.get("state") or "").lower() == "open")
+    if blockers:
+        rows.append("blocked_by:" + ",".join(f"#{number}" for number in blockers))
+    return rows
 
-    The idle lease is deliberate: parked or escalated drafts must not block
-    every later admission forever, and the owner can always park an item
-    explicitly with a hold.
+
+def blockers_digest(issue):
+    return hashlib.sha256("\n".join(resume_blockers(issue)).encode()).hexdigest()
+
+
+def disposition_key(issue, reason):
+    """Stable identity for one safe slot disposition on one evidence snapshot.
+
+    A later corrected contract, recovered dependency or new commit changes the
+    head/progress identity and therefore permits exactly one fresh disposition.
     """
-    if issue.get("active_claim"):
-        return True
-    if (issue.get("held") or "ai-no-merge" in labels(issue)
-            or issue.get("assignees")):
-        return False
-    # Activity is the latest admission or, when one is known, the pull request's
-    # update. Review and revision runs comment on or push to the pull request,
-    # while continuous synchronization leaves drafts alone, so the timestamp
-    # distinguishes active review from a parked draft.
-    claim = issue.get("last_claim_at")
-    updated = issue.get("open_pr_updated_at")
-    observed = [parse_time(value) for value in (claim, updated) if value]
-    latest = max(observed) if observed else None
-    fresh = latest is not None and now - latest < idle
+    identity = "|".join([str(issue.get("number")),
+                         issue.get("pr_head") or issue.get("open_pr_head") or "",
+                         issue.get("slot_progress_at") or "", reason or "",
+                         str(issue.get("latest_admission") or "")])
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def slot_status(issue, now, idle=WIP_IDLE):
+    """Live slot ownership and the next safe disposition for one admitted item.
+
+    Returns ``active`` (occupies a slot), ``state`` (``held``, ``active``,
+    ``pending-retry``, ``stalled`` or ``none``), ``reason`` and ``progress_at``.
+    Explicit holds and live claims always own their slot. With complete live PR
+    evidence, only actual content progress, an advancing required check, a
+    current review or an actively converging native merge refreshes the lease;
+    a bot status edit, repeated failure or unchanged dispatch receipt does not.
+    Incomplete evidence fails closed (stays active) so a read failure never
+    releases a live worker's slot.
+    """
+    worker_unknown = (issue.get("open_pr") is not None
+                      and issue.get("pr_worker_evidence_complete") is False)
+    if issue.get("held") or "ai-no-merge" in labels(issue) or issue.get("assignees"):
+        # A hold prevents new admission/merge, but a live claim or worker still
+        # owns its existing slot; a hold must not free a slot under a worker.
+        live = bool(issue.get("active_claim") or issue.get("pr_live_worker")
+                    or worker_unknown)
+        return {"active": live, "state": "held",
+                "reason": "explicit owner hold", "progress_at": None}
+    if issue.get("branch_exists") and not issue.get("open_pr"):
+        if issue.get("dead_claim"):
+            return {"active": False, "state": "stalled",
+                    "reason": "dead admission left an AI branch without a PR",
+                    "progress_at": issue.get("last_claim_at")}
+        if issue.get("active_claim") or issue.get("pr_live_worker") or worker_unknown:
+            claim = issue.get("last_claim_at")
+            try:
+                latest = parse_time(claim) if claim else None
+            except ValueError:
+                latest = None
+            fresh = latest is not None and now - latest < idle
+            return {"active": True,
+                    "state": "pending-retry",
+                    "reason": ("bounded attempt in flight" if fresh
+                               else "live claim or worker keeps the preserved branch"),
+                    "progress_at": claim}
+        claim = issue.get("last_claim_at")
+        try:
+            latest = parse_time(claim) if claim else None
+        except ValueError:
+            latest = None
+        if latest is None:
+            return {"active": True, "state": "pending-retry",
+                    "reason": "branch exists but progress evidence is unavailable; failing closed",
+                    "progress_at": claim}
+        fresh = now - latest < idle
+        return {"active": fresh,
+                "state": "pending-retry" if fresh else "stalled",
+                "reason": "bounded attempt in flight" if fresh
+                else "AI branch without a PR past the idle lease",
+                "progress_at": issue.get("last_claim_at")}
+    if issue.get("active_claim") or issue.get("pr_live_worker") or worker_unknown:
+        return {"active": True, "state": "active",
+                "reason": ("PR worker evidence unavailable; failing closed" if worker_unknown
+                           and not issue.get("pr_live_worker") else
+                           "live admission claim or worker"),
+                "progress_at": issue.get("pr_progress_at")}
+    complete = issue.get("pr_evidence_complete") is True
     if issue.get("open_pr"):
-        return not issue.get("open_pr_draft") or fresh
-    if issue.get("branch_exists"):
-        return fresh and not issue.get("dead_claim")
-    return False
+        if complete:
+            raw = issue.get("pr_progress_at")
+            try:
+                stamp = parse_time(raw) if raw else None
+            except ValueError:
+                stamp = None
+            if stamp is None and issue.get("open_pr_draft") and issue.get("pr_empty_draft"):
+                # A terminal empty draft has no content events. Its verified
+                # PR creation time anchors the lease so it can age out instead
+                # of holding the only slot forever.
+                try:
+                    stamp = parse_time(issue.get("pr_created_at") or "")
+                    raw = issue.get("pr_created_at")
+                except ValueError:
+                    stamp = None
+            if stamp is None:
+                return {"active": True, "state": "active",
+                        "reason": "PR progress evidence unavailable; failing closed",
+                        "progress_at": None}
+            fresh = now - stamp < idle
+            if fresh:
+                return {"active": True, "state": "active",
+                        "reason": issue.get("pr_progress_reason") or "fresh PR progress",
+                        "progress_at": issue.get("pr_progress_at")}
+            if issue.get("open_pr_draft") and issue.get("pr_empty_draft"):
+                reason = "empty draft has no commits and no progress"
+            elif issue.get("open_pr_draft"):
+                reason = "non-progressing draft past the idle lease"
+            else:
+                reason = "non-progressing ready PR past the idle lease"
+            return {"active": False, "state": "stalled", "reason": reason,
+                    "progress_at": issue.get("pr_progress_at")}
+        # Incomplete/legacy PR evidence fails closed for every PR state: a read
+        # failure or missing field never releases a slot or triggers a disposition.
+        return {"active": True, "state": "active",
+                "reason": "incomplete PR progress evidence; failing closed",
+                "progress_at": None}
+    return {"active": False, "state": "none", "reason": "not admitted",
+            "progress_at": None}
+
+
+def wip_active(issue, now, idle=WIP_IDLE):
+    """Whether an admitted item still occupies a concurrent admission slot."""
+    return slot_status(issue, now, idle)["active"]
 
 
 def authorised(issue):
@@ -336,10 +434,28 @@ def assess(issue, max_attempts):
     assignees = issue.get("assignees") or []
     if assignees:
         return "assigned", "assigned to " + ", ".join(assignees)
+    if issue["active_claim"] or issue.get("pr_live_worker"):
+        return "in-progress", "active admission claim or live PR worker"
+    # A verified correction or recovered dependency makes preserved work
+    # dispatchable again under a fresh admission. It still must satisfy the
+    # bounded attempt budget and every live dependency/requirements hold.
+    preserved = bool(issue["open_pr"] or issue["branch_exists"])
+    if preserved and issue.get("resume_ready") is True:
+        if issue["attempts"] >= max_attempts:
+            return "exhausted", f"{issue['attempts']} admission attempts without progress"
+        dependency_hold = dependency_reason(issue.get("title_dependency"))
+        if dependency_hold:
+            return "blocked", dependency_hold
+        requirements = issue.get("requirements")
+        if requirements is not None and requirements["state"] != "effective":
+            return "blocked", (f"owner decision required "
+                               f"({requirements.get('reason_code') or 'unknown'}): "
+                               f"{requirements['reason']}")
+        if open_blockers:
+            return "blocked", "blocked by " + ", ".join(f"#{n}" for n in open_blockers)
+        return "eligible", "resume preserved work under fresh authority"
     if issue["open_pr"]:
         return "in-progress", f"open AI pull request #{issue['open_pr']}"
-    if issue["active_claim"]:
-        return "in-progress", "active admission claim"
     if issue["branch_exists"]:
         if issue.get("dead_claim"):
             return "exhausted", "dead admission left an AI branch without a PR; owner attention required"
@@ -408,6 +524,7 @@ def decide(backlog):
         seen.add(issue["number"])
         if issue.get("wip_active") is True:
             active_admissions += 1
+        slot = issue.get("slot_state") or ("held" if issue.get("held") else "none")
         state, reason = assess(issue, max_attempts)
         rank = priority(issue, owner)
         items.append({
@@ -419,6 +536,8 @@ def decide(backlog):
             "waiting_seconds": max(0, int((now - parse_time(issue["createdAt"])).total_seconds())),
             "state": state,
             "reason": reason,
+            "slot_state": slot,
+            "slot_reason": issue.get("slot_reason") or "",
             "_rank": rank,
         })
         if issue.get("requirements") is not None:

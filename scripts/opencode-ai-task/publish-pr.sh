@@ -57,6 +57,14 @@ PUBLICATION_RESULT_FILE="${PUBLICATION_RESULT_FILE:-${RUNNER_TEMP:-/tmp}/opencod
 
 fail() { echo "::error::$1" >&2; exit 1; }
 
+verify_implementation_claim() {
+  if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
+    GH_TOKEN="${CLAIM_READ_TOKEN:-${GH_TOKEN}}" python3 "$(dirname "$0")/../adversarial-review/issue_contract.py" \
+      verify-publication "${REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256:-}" >/dev/null ||
+      fail "claimed issue contract could not be verified before publication"
+  fi
+}
+
 require_numeric "${ISSUE_NUMBER}" || fail "issue number is not numeric"
 case "${TASK_MODE}" in implementation|revision|remediation) ;; *) fail "TASK_MODE must be implementation, revision or remediation" ;; esac
 require_numeric "${PR_NUMBER}" || fail "PR_NUMBER must be numeric"
@@ -135,11 +143,6 @@ fi
 
 # --- Build the pull request body for a new implementation ---------------------
 if [ "${TASK_MODE}" = implementation ]; then
-  if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
-    GH_TOKEN="${CLAIM_READ_TOKEN:-${GH_TOKEN}}" python3 "$(dirname "$0")/../adversarial-review/issue_contract.py" \
-      read "${REPOSITORY}" "${ISSUE_NUMBER}" "${ISSUE_CLAIM_ID}" "${ISSUE_CLAIM_SHA256:-}" >/dev/null ||
-      fail "claimed issue contract could not be verified before publication"
-  fi
   {
   echo "<!-- central-ai-generated-pr -->"
   if [ -n "${ISSUE_CLAIM_ID:-}" ]; then
@@ -364,6 +367,7 @@ else
       if [ -n "${REMOTE_CHECKPOINT}" ] && [ "${REMOTE_CHECKPOINT}" != "${BASE_SHA}" ]; then
         fail "checkpoint branch changed while the implementation was running"
       fi
+      verify_implementation_claim
       git -C "${PUBLISH_WORK}" push --no-verify \
         publish-origin "HEAD:refs/heads/${CHECKPOINT_BRANCH}" ||
         fail "checkpoint push was rejected because the checkpoint branch changed"
@@ -382,6 +386,7 @@ else
       exit 0
     fi
 
+    verify_implementation_claim
     git -C "${PUBLISH_WORK}" push --no-verify \
       publish-origin "HEAD:refs/heads/${BRANCH}" ||
       fail "implementation push was rejected because the PR branch changed"
@@ -391,6 +396,7 @@ else
     fi
     verify_published_head "${NEW_HEAD}" "${PR_HEAD}" ||
       fail "the completed implementation could not be confirmed on the pull request"
+    verify_implementation_claim
     if [ -n "${GITHUB_OUTPUT:-}" ]; then
       echo "implementation_head=${NEW_HEAD}" >>"${GITHUB_OUTPUT}"
       echo "implementation_outcome=completed" >>"${GITHUB_OUTPUT}"
@@ -411,6 +417,7 @@ else
     echo "::notice::Completed implementation published to draft pull request #${PR_NUMBER}."
     exit 0
   fi
+  verify_implementation_claim
   git -C "${PUBLISH_WORK}" push --no-verify publish-origin "${BRANCH}:${BRANCH}" ||
     fail "pushing ${BRANCH} failed"
 fi

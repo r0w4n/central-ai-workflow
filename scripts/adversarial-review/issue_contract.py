@@ -6,9 +6,11 @@ JSON. A missing, edited, or malformed claim fails closed.
 
 An admission-bound claim also records the trusted admission comment that
 authorised it. A claim is reused while that admission is current, and a new
-immutable claim may replace a retired one (released admission, no branch, open
-pull request or live worker) after a fresh admission. Historical claims are
-never edited or deleted: pull requests keep reading the claim they recorded.
+immutable claim may replace a retired one (released admission with no remaining
+delivery, or authenticated retirement evidence bound to the preserved ref and
+head) after a fresh admission. Publication refuses a released or superseded
+claim. Historical claims are never edited or deleted: pull requests keep
+reading the claim they recorded.
 """
 import base64
 import binascii
@@ -25,6 +27,11 @@ from pathlib import Path
 
 MARKER = re.compile(r"<!-- central-ai-issue-claim v=1 issue=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 PR_MARKER = re.compile(r"<!-- central-ai-issue-claim id=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
+RELEASE = re.compile(r"<!-- central-ai-admission-released claim=([1-9][0-9]*) -->")
+SLOT_EVIDENCE = re.compile(
+    r"<!-- central-ai-slot-evidence issue=([1-9][0-9]*) "
+    r"head=([0-9a-f]{40}|none) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
 MAX_PAYLOAD = 250_000
 MAX_COMMENT = 60_000
 NOTICE = ("Central AI claimed this issue. Later issue edits and comments are follow-up work; "
@@ -204,6 +211,37 @@ def load(repo, number, claim_id, expected_digest=None):
     return decode(comment, repo, number, expected_digest)
 
 
+def verify_publication(repo, number, claim_id, expected_digest=None):
+    """Publication boundary: a released or superseded claim cannot write."""
+    require(type(claim_id) is int and claim_id > 0, "Invalid issue claim ID")
+    comment = api(f"repos/{repo}/issues/comments/{claim_id}")
+    value, checksum = decode(comment, repo, number, expected_digest)
+    module = admission_module()
+    comments = comment_pages(issue_path(repo, number) + "/comments?per_page=100")
+    admissions = module.claim_list(comments, repo, number, datetime.now(timezone.utc))
+    records = claim_records(comments, repo, number)
+    mine = next((record for record in records if record["id"] == claim_id), None)
+    require(mine is not None, "Issue claim was not found in live comments")
+    own = lifecycle_identity(mine, admissions, comments, repo, number)
+    require(own is None or not own["released"], "Admission was released")
+    own_key = (module.parse_time(mine["comment"]["created_at"]), mine["id"])
+    by_id = {row["id"]: row for row in admissions}
+    for other in records:
+        if other["id"] == claim_id:
+            continue
+        identity = other["value"].get("admission")
+        if identity is None:
+            continue
+        row = by_id.get(identity["id"])
+        if row is None or row["released"]:
+            continue
+        other_key = (module.parse_time(other["comment"]["created_at"]),
+                     other["id"])
+        if other_key > own_key:
+            raise ValueError("Admission was superseded by a newer admission")
+    return value, checksum
+
+
 def marker_from_pr(pr_body):
     matches = PR_MARKER.findall(pr_body or "")
     require(len(matches) <= 1 and ("central-ai-issue-claim" not in (pr_body or "") or len(matches) == 1),
@@ -307,18 +345,95 @@ def endpoint_exists(path):
     return True
 
 
-def delivery_present(repo, number, cache):
-    """A branch or open AI pull request still owns the previous delivery."""
-    if "present" not in cache:
+def delivery_state(repo, number, cache):
+    """Live preserved delivery: task branch and open pull-request head."""
+    if "state" not in cache:
         branch = f"ai/issue-{number}"
         owner = repo.split("/", 1)[0]
-        if endpoint_exists(f"repos/{repo}/branches/{branch}"):
-            cache["present"] = True
+        try:
+            info = api(f"repos/{repo}/branches/{branch}")
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or b""
+            if isinstance(detail, str):
+                detail = detail.encode()
+            if not re.search(rb"\bHTTP 404\b", detail):
+                raise
+            branch_present, branch_head = False, ""
         else:
-            pulls = api(f"repos/{repo}/pulls?state=open&head={owner}:{branch}")
-            require(isinstance(pulls, list), "Invalid pull request list")
-            cache["present"] = bool(pulls)
-    return cache["present"]
+            require(isinstance(info, dict), "Invalid branch response")
+            branch_present = True
+            raw = ((info.get("commit") or {}).get("sha") or "")
+            branch_head = (raw if isinstance(raw, str)
+                           and re.fullmatch(r"[0-9a-f]{40}", raw) else "")
+        pulls = api(f"repos/{repo}/pulls?state=open&head={owner}:{branch}")
+        require(isinstance(pulls, list), "Invalid pull request list")
+        rows = [row for row in pulls if isinstance(row, dict)
+                and ((row.get("head") or {}).get("ref") == branch)]
+        pr_head = ""
+        for row in rows:
+            raw = ((row.get("head") or {}).get("sha") or "")
+            if isinstance(raw, str) and re.fullmatch(r"[0-9a-f]{40}", raw):
+                pr_head = raw
+                break
+        cache["state"] = {"present": branch_present or bool(rows),
+                          "branch": branch_present, "pr": bool(rows),
+                          "head": pr_head or branch_head}
+    return cache["state"]
+
+
+def delivery_present(repo, number, cache):
+    """A branch or open AI pull request still owns the previous delivery."""
+    return delivery_state(repo, number, cache)["present"]
+
+
+def resume_witness(comments, repo, number, admission_id, delivery, before=None):
+    """Authenticated retirement authorising reuse of a preserved ref and head.
+
+    Only an unedited automation comment bound to this issue may retire the old
+    delivery: a slot disposition bound to the preserved head, or a release
+    receipt for this admission carrying slot evidence bound to the same head.
+    The witness must predate the fresh admission that now claims the work.
+    """
+    head = (delivery or {}).get("head") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
+    branch = f"ai/issue-{number}"
+    cutoff = None
+    if before is not None:
+        try:
+            cutoff = admission_module().parse_time(before)
+        except ValueError:
+            return None
+    dispositions = {comment["id"]: match for comment, match in
+                    admission_module().slot_dispositions(comments or [], repo, number)}
+    for comment in comments or []:
+        if not trusted(comment, repo, number):
+            continue
+        if cutoff is not None:
+            try:
+                created = admission_module().parse_time(comment.get("created_at"))
+            except ValueError:
+                continue
+            if created > cutoff:
+                continue
+        body = comment.get("body") or ""
+        first = body.split("\n", 1)[0]
+        match = dispositions.get(comment["id"])
+        if match:
+            if match[3] == head and match[7] == str(admission_id):
+                return {"kind": "slot-disposition", "id": comment.get("id"),
+                        "branch": branch, "head": head,
+                        "snapshot": match[5], "blockers": match[6]}
+            continue
+        release = RELEASE.fullmatch(first)
+        if release and int(release[1]) == admission_id:
+            evidence = SLOT_EVIDENCE.search(body)
+            if (evidence and int(evidence[1]) == number
+                    and int(evidence[3]) == number and evidence[2] == head):
+                return {"kind": "release-evidence", "id": comment.get("id"),
+                        "branch": branch, "head": head,
+                        "snapshot": evidence[4], "blockers": evidence[5]}
+    return None
 
 
 def _linked_evidence(repo, issue, comments, owner=None):
@@ -510,10 +625,17 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
                 record, admissions, comments, repo, number)
         return lifecycles[record["id"]]
 
-    def retired(record):
+    def retired(record, new_admission_created=None):
         row = lifecycle(record)
-        return (row is not None and row["released"]
-                and not delivery_present(repo, number, deliveries))
+        if row is None:
+            return False
+        state = delivery_state(repo, number, deliveries)
+        if not state["present"]:
+            return row["released"]
+        # Preserved work is retired only by authenticated evidence bound to this
+        # issue and the preserved head, and only before the fresh admission.
+        return resume_witness(comments, repo, number, row["id"], state,
+                              new_admission_created) is not None
 
     def reuse(record, admitted):
         if not admitted:
@@ -558,7 +680,9 @@ def claim(repo, number, expected_author, trigger, admission_id=None, now=None):
     if admission_id is not None:
         identity, _ = current_admission(admission_id, comments, issue, repo, number,
                                        now, expected_author)
-        require(not any(not retired(record) for record in records),
+        fresh_created = next((row["created_at"] for row in admissions
+                              if row["id"] == admission_id), None)
+        require(not any(not retired(record, fresh_created) for record in records),
                 "Another active issue claim is bound to a different admission")
     elif records:
         active = [record for record in records if not retired(record)]
@@ -675,6 +799,10 @@ if __name__ == "__main__":
         print(f"claim_id={claim_id}\nclaim_sha256={checksum}")
     elif mode == "read" and len(rest) == 2:
         value, _ = load(repository, number, int(rest[0]), rest[1])
+        print(json.dumps(value))
+    elif mode == "verify-publication" and len(rest) in (1, 2):
+        digest_arg = rest[1] if len(rest) == 2 else None
+        value, _ = verify_publication(repository, number, int(rest[0]), digest_arg)
         print(json.dumps(value))
     elif mode == "read-pr" and len(rest) == 1:
         pr = api(f"repos/{repository}/pulls/{int(rest[0])}")

@@ -188,6 +188,24 @@ printf '%s\n' '{"number":7,"url":"https://example.invalid/pull/7","state":"open"
 out="$(bash "$here/implementation-lifecycle.sh" state)"
 check "a legacy checkpoint PR is recoverable" "grep -qx 'state=resume' <<<'$out'"
 
+# 1d. A fresh verified admission reuses preserved work under one authority.
+printf '%s\n' '[]' >"$tmp/comments.json"
+printf '%s\n' '{"number":7,"url":"https://example.invalid/pull/7","state":"open","merged":false,"draft":true,"body":"<!-- central-ai-generated-pr -->","head":{"ref":"ai/issue-7","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"r0w4n/example"}},"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' >"$MOCK_PR"
+export ADMISSION_VERIFIED=true
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "fresh admission resumes a preserved draft PR" "grep -qx 'state=resume' <<<'$out'"
+printf '%s\n' '{"number":7,"url":"https://example.invalid/pull/7","state":"open","merged":false,"draft":false,"body":"<!-- central-ai-generated-pr -->","head":{"ref":"ai/issue-7","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"r0w4n/example"}},"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' >"$MOCK_PR"
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "fresh admission reuses a preserved ready PR too" "grep -qx 'state=resume' <<<'$out'"
+printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=completed attempt=1 max=3 head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa checkpoint=none run=1 -->"}' >"$tmp/comments.json"
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "fresh admission never reimplements a completed PR" "grep -qx 'state=duplicate' <<<'$out'"
+unset MOCK_PR
+export MOCK_COMMIT_MESSAGE='feat: implement issue #7'
+out="$(bash "$here/implementation-lifecycle.sh" state)"
+check "fresh admission reuses a preserved branch without a PR" "grep -qx 'state=resume' <<<'$out'"
+unset ADMISSION_VERIFIED
+
 # 2. Existing early PR with an in-progress status and a checkpoint ahead.
 printf '%s\n' '{"id":10,"body":"<!-- central-ai-implementation issue=7 phase=in-progress attempt=1 max=3 head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa checkpoint=none run=1 -->\n### status"}' >"$tmp/comments.json"
 export MOCK_PR="$tmp/pr.json" MOCK_BRANCH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa MOCK_COMMENTS="$tmp/comments.json"

@@ -27,6 +27,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+_ADVERSARIAL_REVIEW = Path(__file__).resolve().parents[1] / "adversarial-review"
+if str(_ADVERSARIAL_REVIEW) not in sys.path:
+    sys.path.insert(0, str(_ADVERSARIAL_REVIEW))
 
 import admission  # noqa: E402
 import requirements  # noqa: E402
@@ -312,21 +315,59 @@ def claim_outcome(claim, number, now, run_index):
     return claim["active"], None
 
 
-def release_body(claim, reason, branch_exists, exhausted):
+SLOT_EVIDENCE = re.compile(
+    r"<!-- central-ai-slot-evidence issue=([1-9][0-9]*) "
+    r"head=([0-9a-f]{40}|none) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
+
+
+def release_body(claim, reason, branch_exists, exhausted, snapshot=None,
+                 blockers=None, issue_number=None, head=None):
     lines = [f"<!-- central-ai-admission-released claim={claim['id']} -->",
              "### Central admission released",
              f"Claim {claim['id']}: {reason}. This claim no longer occupies an admission slot."]
     if branch_exists:
-        lines.append("Owner attention required: an AI branch remains without an open PR. "
-                     "Inspect and preserve any work, then resolve the stale branch "
-                     "before requesting a new attempt.")
-    elif exhausted:
+        lines.append("The preserved AI branch remains in place without an open pull "
+                     "request. A corrected contract or recovered dependency reuses it "
+                     "under a fresh admission exactly once; no owner action is required "
+                     "unless the bounded budget is exhausted.")
+    if exhausted:
         lines.append("Owner attention required: the bounded admission budget is exhausted. "
                      "Inspect the failed task runs, then amend the issue or explicitly "
                      "retry after resolving the blocker.")
-    else:
+    elif not branch_exists:
         lines.append("The scheduler may retry within the remaining admission budget.")
+    if snapshot and blockers and issue_number:
+        marker_head = head if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) else "none"
+        lines.append(f"<!-- central-ai-slot-evidence issue={issue_number} "
+                     f"head={marker_head} branch=ai/issue-{issue_number} "
+                     f"snapshot={snapshot} blockers={blockers} -->")
     return "\n\n".join(lines)
+
+
+def release_evidence(comments, repository, number, claim_id, head):
+    """Authenticated branch release evidence bound to this issue and head."""
+    row = None
+    branch = f"ai/issue-{number}"
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
+    for comment in comments or []:
+        if not admission.trusted_comment(comment, repository, number):
+            continue
+        body = comment.get("body") or ""
+        first = body.split("\n", 1)[0]
+        if first != f"<!-- central-ai-admission-released claim={claim_id} -->":
+            continue
+        match = SLOT_EVIDENCE.search(body)
+        if not match:
+            continue
+        if (int(match[1]) != number or int(match[3]) != number
+                or match[2] != head):
+            continue
+        row = {"id": comment.get("id"), "created_at": comment.get("created_at"),
+               "snapshot": match[4], "blockers": match[5],
+               "head": match[2], "branch": branch}
+    return row
 
 
 def linked_evidence(repository, number, texts, runner):
@@ -438,22 +479,348 @@ def resolve_title_dependency(source, marker, repository, open_nodes, cache,
     return result
 
 
+def pr_progress(pull, claims):
+    """Trusted PR progress chronology used for a slot lease (#621).
+
+    Only actual content commits, advancing/succeeding checks, a current review
+    or a native auto-merge arming refresh the lease. A bot status edit, a
+    repeated failure or an unchanged dispatch receipt is deliberately excluded.
+    Missing live fields fail closed: the caller must not treat incomplete
+    evidence as inactivity.
+    """
+    if not pull:
+        return {"pr_evidence_complete": False}
+    complete = ("headRefOid" in pull
+                and isinstance(pull.get("statusCheckRollup"), list)
+                and isinstance(pull.get("commits"), list)
+                and "mergeStateStatus" in pull)
+    if not complete:
+        return {"pr_evidence_complete": False}
+    events = []
+
+    def add(value, reason):
+        if not isinstance(value, str) or not value:
+            return
+        try:
+            stamp = schedule.parse_time(value)
+        except ValueError:
+            return
+        events.append((stamp, value, reason))
+
+    commits = [commit for commit in (pull.get("commits") or [])
+               if isinstance(commit, dict)]
+    for commit in commits:
+        add(commit.get("committedDate") or commit.get("authoredDate"),
+            "content commit")
+    for check in pull.get("statusCheckRollup") or []:
+        if not isinstance(check, dict):
+            continue
+        status = (check.get("status") or "").lower()
+        conclusion = (check.get("conclusion") or "").lower()
+        state = (check.get("state") or "").lower()
+        if conclusion == "success" or state == "success":
+            add(check.get("completedAt") or check.get("updatedAt"),
+                "required check succeeded")
+        elif (status in ("in_progress", "queued", "pending", "waiting", "requested")
+              or state in ("pending", "expected")):
+            add(check.get("startedAt") or check.get("updatedAt") or check.get("createdAt"),
+                "check advancing")
+    merge = pull.get("autoMergeRequest")
+    if isinstance(merge, dict):
+        add(merge.get("createdAt") or merge.get("enabledAt"),
+            "native auto-merge armed")
+    for review in pull.get("reviews") or []:
+        if isinstance(review, dict):
+            add(review.get("submittedAt"), "current review")
+    is_empty_draft = bool(pull.get("isDraft")) and not commits
+    if not events:
+        if is_empty_draft:
+            created = pull.get("createdAt")
+            try:
+                if created:
+                    schedule.parse_time(created)
+                    return {"pr_evidence_complete": True, "pr_progress_at": created,
+                            "pr_progress_reason": "empty draft created",
+                            "pr_empty_draft": True}
+            except ValueError:
+                pass
+        return {"pr_evidence_complete": True, "pr_progress_at": None,
+                "pr_progress_reason": "no trusted PR progress evidence",
+                "pr_empty_draft": is_empty_draft}
+    _, value, reason = max(events, key=lambda event: event[0])
+    return {"pr_evidence_complete": True, "pr_progress_at": value,
+            "pr_progress_reason": reason,
+            "pr_empty_draft": is_empty_draft}
+
+
+def existing_slot_disposition(comments, repository, number, key, head):
+    """Authenticated slot disposition bound to this issue and preserved head."""
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
+    for comment, match in reversed(list(
+            admission.slot_dispositions(comments or [], repository, number))):
+        if match[3] != head or match[2] != key:
+            continue
+        return {"id": comment.get("id"),
+                "created_at": comment.get("created_at"),
+                "key": match[2], "head": match[3],
+                "branch": f"ai/issue-{match[4]}",
+                "snapshot": match[5],
+                "blockers": match[6]}
+    return None
+
+
+def disposition_pending_correction(entry, record, claims):
+    """Whether a released item has a verified, not-yet-used correction."""
+    if not record or not record.get("snapshot") or record.get("blockers") is None:
+        return False
+    changed = (entry.get("issue_snapshot_sha256") != record["snapshot"]
+               or schedule.blockers_digest(entry) != record["blockers"])
+    if not changed:
+        return False
+    for claim in claims:
+        if claim.get("snapshot_sha256") != entry.get("issue_snapshot_sha256"):
+            continue
+        if record.get("id") and claim.get("id") and claim["id"] > record["id"]:
+            return False
+        if record.get("created_at") and claim.get("created_at"):
+            try:
+                if (admission.parse_time(claim["created_at"])
+                        > admission.parse_time(record["created_at"])):
+                    return False
+            except ValueError:
+                return False
+    return True
+
+
+def pr_worker_evidence(repository, pull, now, runner):
+    """Trusted PR worker evidence beyond the admission claim.
+
+    Revision, review and remediation workers record status on the pull request
+    and also exist as live Actions runs on the exact PR head before their first
+    status comment. The head-scoped run index must be complete; an unreadable
+    or truncated lookup fails closed so the lease is preserved.
+    """
+    if not pull or not pull.get("number"):
+        return {"pr_live_worker": False, "pr_worker_evidence_complete": True,
+                "pr_worker_kind": ""}
+    head = pull.get("headRefOid") or ""
+    try:
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise ValueError("PR head is unavailable for worker runs")
+        import recovery_driver
+        comments = api_pages(
+            f"repos/{repository}/issues/{pull['number']}/comments?per_page=100",
+            runner)
+        page = gh_json(
+            ["api", f"repos/{repository}/actions/runs?head_sha={head}&per_page=100"],
+            runner=runner)
+        if not isinstance(page, dict):
+            raise ValueError("workflow run index is invalid")
+        runs = [row for row in page.get("workflow_runs") or [] if isinstance(row, dict)]
+        total = page.get("total_count")
+        if type(total) is not int or total > len(runs):
+            raise ValueError("workflow run index for the PR head is incomplete")
+        pr = {"number": pull["number"], "state": "open", "merged": False,
+              "head": {"sha": head}, "base": {"repo": {"full_name": repository}},
+              "runs": runs}
+        kind = recovery_driver.active_worker(pr, comments, now)
+        if not kind:
+            # A revision or remediation receiver dispatches on the approved
+            # base, so it need not appear in the PR-head Actions listing.
+            episodes = recovery_driver.episode_ledger(comments, pr)
+            for row in episodes.values():
+                if (row["head"] != head or row["outcome"] not in ("dispatched", "ambiguous")
+                        or row["class"] not in ("revision", "ci-remediation",
+                                                "conflict-remediation")):
+                    continue
+                run_id = row.get("receiver_run")
+                if run_id is None:
+                    created = admission.parse_time(row["comment"]["created_at"])
+                    if now - created < timedelta(seconds=recovery_driver.DISPATCH_LEASE_SECONDS):
+                        kind = "receiver-reserved"
+                        break
+                    continue
+                run = gh_json(["api", f"repos/{repository}/actions/runs/{run_id}"],
+                              runner=runner)
+                if (not isinstance(run, dict) or run.get("id") != run_id
+                        or run.get("head_sha") != row["base"]
+                        or run.get("event") != "workflow_dispatch"
+                        or (row["workflow"] and
+                            run.get("path") != f".github/workflows/{row['workflow']}")):
+                    raise ValueError("PR receiver run could not be verified")
+                if run.get("status") in recovery_driver.ACTIVE_RUN:
+                    kind = "receiver"
+                    break
+                if run.get("status") != "completed":
+                    raise ValueError("PR receiver run status is unavailable")
+        return {"pr_live_worker": bool(kind),
+                "pr_worker_evidence_complete": True,
+                "pr_worker_kind": kind or ""}
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+            subprocess.CalledProcessError) as exc:
+        print(f"::warning::PR worker evidence unavailable: {_error_detail(exc)[:160]}",
+              file=sys.stderr)
+        return {"pr_live_worker": False,
+                "pr_worker_evidence_complete": False,
+                "pr_worker_kind": ""}
+
+
+def trusted_disarm(repository, number, expected_head, runner, disarm=None):
+    """Disarm native auto-merge through the existing trusted armer."""
+    if disarm is not None:
+        return bool(disarm(repository, number, expected_head))
+    import auto_merge
+    os.environ.setdefault("GITHUB_REPOSITORY", repository)
+    pr = {"number": number}
+    current = auto_merge.native(pr)
+    live_head = current.get("headRefOid") or (current.get("head") or {}).get("sha")
+    if live_head != expected_head:
+        raise ValueError("live PR head changed before auto-merge disarm")
+    if current.get("autoMergeRequest") is None:
+        return False
+    import contextlib
+    import io
+    # The armer prints status and the scheduler writes machine-readable output.
+    with contextlib.redirect_stdout(io.StringIO()):
+        auto_merge.disarm(pr, current, "stalled-slot-release")
+    after = auto_merge.native(pr)
+    if after.get("autoMergeRequest") is not None:
+        raise ValueError("auto-merge disarm was not confirmed")
+    return True
+
+
+def live_slot_recheck(repository, entry, claims, now, runner):
+    """Re-read hold, worker, progress and head evidence before each write."""
+    number = entry["number"]
+    try:
+        live_issue = gh_json(["api", f"repos/{repository}/issues/{number}"],
+                             runner=runner)
+        if (live_issue.get("state") or "").lower() != "open":
+            return "gone", None, None
+        live_comments = api_pages(
+            f"repos/{repository}/issues/{number}/comments?per_page=100", runner)
+        live_claims = admission.claim_list(live_comments, repository, number, now)
+        issue_labels = [label if isinstance(label, str)
+                        else (label.get("name") or "")
+                        for label in live_issue.get("labels") or []]
+        assignees = [user.get("login") for user in live_issue.get("assignees") or []
+                     if isinstance(user, dict)]
+        live_entry = {**entry, "labels": issue_labels,
+                      "assignees": assignees,
+                      "active_claim": any(claim["active"] for claim in live_claims),
+                      "latest_admission": live_claims[-1]["id"] if live_claims else None}
+        if live_entry["latest_admission"] != entry.get("latest_admission"):
+            return "changed", None, None
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+            subprocess.CalledProcessError):
+        return "changed", None, None
+    if not entry.get("open_pr"):
+        live_entry["held"] = ("ai-no-merge" in issue_labels or bool(assignees))
+        if live_entry["held"] or live_entry["active_claim"] or live_entry.get("pr_live_worker"):
+            return "changed", None, None
+        return "ok", live_entry, False
+    try:
+        view = gh_json(
+            ["pr", "view", str(entry["open_pr"]), "--repo", repository,
+             "--json", "state,number,headRefOid,isDraft,labels,updatedAt,createdAt,"
+                       "mergeStateStatus,autoMergeRequest,statusCheckRollup,commits,reviews"],
+            runner=runner)
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+            subprocess.CalledProcessError):
+        return "changed", None, None
+    if (view.get("state") or "").lower() not in ("open",):
+        return "gone", None, None
+    live_head = view.get("headRefOid")
+    if not entry.get("pr_head") or live_head != entry["pr_head"]:
+        return "changed", None, None
+    pull = {
+        "number": view.get("number") or entry["open_pr"],
+        "state": "open", "merged": False,
+        "base": {"repo": {"full_name": repository}},
+        "headRefOid": live_head,
+        "isDraft": view.get("isDraft"),
+        "labels": view.get("labels") or [],
+        "updatedAt": view.get("updatedAt"),
+        "createdAt": view.get("createdAt"),
+        "mergeStateStatus": view.get("mergeStateStatus"),
+        "autoMergeRequest": view.get("autoMergeRequest"),
+        "statusCheckRollup": view.get("statusCheckRollup"),
+        "commits": view.get("commits"),
+        "reviews": view.get("reviews"),
+    }
+    progress = pr_progress(pull, claims)
+    worker = pr_worker_evidence(repository, pull, now, runner)
+    pr_labels = [label.get("name") or "" if isinstance(label, dict) else str(label)
+                 for label in pull["labels"]]
+    live_entry.update({
+        "held": ("ai-no-merge" in issue_labels or "ai-no-merge" in pr_labels
+                 or bool(assignees)),
+        "open_pr_draft": bool(view.get("isDraft")),
+        "open_pr_updated_at": view.get("updatedAt"),
+        "pr_head": live_head,
+        "pr_created_at": view.get("createdAt"),
+        "pr_auto_merge": bool(view.get("autoMergeRequest")),
+        **progress, **worker,
+    })
+    slot = schedule.slot_status(live_entry, now)
+    if slot["active"] or slot["state"] != "stalled":
+        return "changed", None, None
+    return "ok", live_entry, bool(view.get("autoMergeRequest"))
+
+
+def slot_disposition_body(entry, repository, slot, key, disarmed):
+    number = entry["number"]
+    pr = entry.get("open_pr")
+    snapshot = entry.get("issue_snapshot_sha256") or ""
+    blockers = schedule.blockers_digest(entry)
+    lines = [f"<!-- central-ai-slot-disposition issue={number} key={key} "
+             f"head={entry.get('pr_head')} branch=ai/issue-{number} "
+             f"snapshot={snapshot} blockers={blockers} "
+             f"admission={entry.get('latest_admission') or 'none'} -->",
+             "### Central delivery slot released", "",
+             f"- Issue: #{number}",
+             f"- Reason: {slot['reason']}",
+             f"- Last trusted progress: `{slot.get('progress_at') or 'unknown'}`",
+             "- Action: the stalled delivery slot was returned to the scheduler so "
+             "authorised eligible work can fill it. No branch, commit or pull request "
+             "was deleted, closed or force-pushed."]
+    branch = f"ai/issue-{number}"
+    if entry.get("branch_exists"):
+        lines.append(f"- Preserved branch: `{branch}`")
+    if entry.get("pr_head"):
+        lines.append(f"- Preserved head: `{entry['pr_head']}`")
+    if entry.get("last_claim_at"):
+        lines.append(f"- Preserved attempt history: last admission `{entry['last_claim_at']}`")
+    if pr:
+        lines.append(f"- Pull request: https://github.com/{repository}/pull/{pr}")
+        if disarmed:
+            lines.append("- Safe merge: native auto-merge was disarmed before this disposition.")
+    lines += ["", "Inspect the preserved work. A corrected contract or recovered "
+              "dependency reuses the preserved ref under a fresh admission exactly once; "
+              "unchanged work is not re-admitted."]
+    return "\n".join(lines)
+
+
 def collect(repository, now, runner=gh,
             max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
             max_concurrent_source="default", owner=OWNER, apply=False,
-            task_workflow=TASK_WORKFLOW, write_budget=None):
+            task_workflow=TASK_WORKFLOW, write_budget=None, disarm=None):
     nodes = issue_nodes(repository, runner)
     open_nodes = {node["number"]: node for node in nodes}
     dependency_cache = {}
     # Read the task runs of the workflow this scheduler actually dispatches:
     # a consumer's caller is not Central's own ``central-ai-task.yml``.
     run_index = task_runs(repository, runner, task_workflow)
-    branches = {entry["name"] for entry in
-                api_pages(f"repos/{repository}/branches?per_page=100", runner)}
+    branches = {}
+    for entry in api_pages(f"repos/{repository}/branches?per_page=100", runner):
+        branches[entry["name"]] = ((entry.get("commit") or {}).get("sha") or "")
     pull_requests = {entry["headRefName"]: entry for entry in
                      gh_json(["pr", "list", "--repo", repository, "--state", "open",
                               "--limit", "100",
-                              "--json", "number,headRefName,isDraft,labels,updatedAt"],
+                              "--json", "number,headRefName,headRefOid,isDraft,labels,"
+                                        "updatedAt,createdAt,mergeStateStatus,"
+                                        "autoMergeRequest,statusCheckRollup,commits,reviews"],
                              runner=runner)}
     issues = []
     # Release receipts reconcile dead claims during collection, before any
@@ -523,12 +890,19 @@ def collect(repository, now, runner=gh,
                         # A dry run simulates the reconciliation without writes.
                         claim["released"] = True
                     elif write_budget is None or writes < write_budget:
+                        blockers = schedule.blockers_digest({
+                            "title_dependency": title_dependency,
+                            "requirements": requirement_record,
+                            "blocked_by": node["blockedBy"]["nodes"],
+                        })
                         gh_json(["api", "--method", "POST",
                                  f"repos/{repository}/issues/{node['number']}/comments",
                                  "--input", "-"],
                                 input_text=json.dumps({"body": release_body(
                                     claim, reason, claim is claims[-1] and branch in branches,
-                                    claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS)}), runner=runner)
+                                    claim is claims[-1] and attempts >= admission.MAX_ATTEMPTS,
+                                    snapshot, blockers, node["number"],
+                                    branches.get(branch))}), runner=runner)
                         writes += 1
                         claim["released"] = True
                     else:
@@ -539,6 +913,14 @@ def collect(repository, now, runner=gh,
                             {"number": node["number"], "claim": claim["id"],
                              "reason": "write-budget-exhausted"})
                 claim["active"] = active
+        # A live worker keeps its slot even after the grant TTL; reconcile the
+        # latest claim against the task run index for a PR as well as a branch.
+        for claim in claims:
+            if not claim["released"]:
+                active, _ = claim_outcome(claim, node["number"], now, run_index)
+                claim["active"] = active
+        progress = pr_progress(pull, claims)
+        worker = pr_worker_evidence(repository, pull, now, runner)
         entry = {
             "number": node["number"],
             "title": node["title"],
@@ -560,17 +942,126 @@ def collect(repository, now, runner=gh,
             "state": node["state"],
             "blocked_by": node["blockedBy"]["nodes"],
             "branch_exists": branch in branches,
+            "branch_head": branches.get(branch) or "",
             "open_pr": (pull or {}).get("number", 0),
             "open_pr_draft": bool((pull or {}).get("isDraft")),
             "open_pr_updated_at": (pull or {}).get("updatedAt"),
+            "pr_head": (pull or {}).get("headRefOid"),
+            "pr_created_at": (pull or {}).get("createdAt"),
+            "issue_snapshot_sha256": snapshot,
+            "pr_auto_merge": bool((pull or {}).get("autoMergeRequest")),
+            "pr_live_worker": bool((claims and claims[-1]["active"]
+                                    and not claims[-1]["released"])
+                                   or worker.get("pr_live_worker")),
+            "pr_worker_evidence_complete": worker.get("pr_worker_evidence_complete", True),
+            "pr_worker_kind": worker.get("pr_worker_kind", ""),
+            **progress,
             "held": "ai-no-merge" in node_labels or "ai-no-merge" in pull_labels,
             "last_claim_at": claims[-1]["created_at"] if claims else None,
+            "latest_admission": claims[-1]["id"] if claims else None,
             "active_claim": any(claim["active"] for claim in claims),
             "attempts": attempts,
             "dead_claim": bool(claims and claims[-1]["released"]),
             "requirements": requirement_record,
         }
-        entry["wip_active"] = schedule.wip_active(entry, now)
+        slot = schedule.slot_status(entry, now)
+        entry["slot_state"] = slot["state"]
+        entry["slot_reason"] = slot["reason"]
+        entry["slot_progress_at"] = slot.get("progress_at")
+        entry["wip_active"] = slot["active"]
+        # A stalled slot gets exactly one safe disposition per evidence snapshot:
+        # revalidate live evidence before each write, disarm unsafe auto-merge
+        # through the trusted armer first, preserve refs and link evidence.
+        if (slot["state"] == "stalled" and entry["branch_exists"]
+                and not entry["open_pr"] and entry.get("dead_claim") and claims):
+            record = release_evidence(comments, repository, node["number"],
+                                      claims[-1]["id"], entry.get("branch_head"))
+            entry["resume_ready"] = disposition_pending_correction(
+                entry, record, claims)
+        if slot["state"] == "stalled" and entry["open_pr"]:
+            key = schedule.disposition_key(entry, slot["reason"])
+            entry["slot_disposition_key"] = key
+            record = existing_slot_disposition(
+                comments, repository, node["number"], key, entry.get("pr_head"))
+            if record:
+                entry["slot_disposition"] = "recorded"
+                entry["resume_ready"] = disposition_pending_correction(
+                    entry, record, claims)
+            elif not apply:
+                entry["slot_disposition"] = "planned"
+            else:
+                cost = 2 if entry["pr_auto_merge"] else 1
+                if write_budget is not None and writes + cost > write_budget:
+                    # Fail closed: without budget to record the safe disposition,
+                    # the slot is not returned.
+                    entry["wip_active"] = True
+                    entry["slot_state"] = "active"
+                    entry["slot_reason"] = ("stalled slot disposition deferred: "
+                                            "write budget exhausted")
+                    release_deferred.append(
+                        {"number": node["number"], "claim": None,
+                         "reason": "slot-disposition-write-budget-exhausted"})
+                else:
+                    status, live_entry, armed = live_slot_recheck(
+                        repository, entry, claims, now, runner)
+                    if status == "gone":
+                        entry["slot_disposition"] = "not-needed-pr-closed"
+                    elif status != "ok":
+                        entry["wip_active"] = True
+                        entry["slot_state"] = "active"
+                        entry["slot_reason"] = ("live recheck failed, work changed or held; "
+                                                "failing closed")
+                    else:
+                        needed = 2 if armed else 1
+                        if write_budget is not None and writes + needed > write_budget:
+                            entry["wip_active"] = True
+                            entry["slot_state"] = "active"
+                            entry["slot_reason"] = ("stalled slot disposition deferred: "
+                                                    "write budget exhausted after recheck")
+                            release_deferred.append(
+                                {"number": node["number"], "claim": None,
+                                 "reason": "slot-disposition-write-budget-exhausted"})
+                            entry["slot_disposition"] = "deferred"
+                            issues.append(entry)
+                            continue
+                        failed_reason = ""
+                        disarmed = False
+                        if armed:
+                            try:
+                                trusted_disarm(repository, entry["open_pr"],
+                                               entry["pr_head"], runner, disarm)
+                                writes += 1
+                                disarmed = True
+                            except (RuntimeError, ValueError, OSError,
+                                    subprocess.CalledProcessError) as exc:
+                                failed_reason = ("auto-merge disarm failed: "
+                                                 + _error_detail(exc)[:160])
+                        if not failed_reason and armed:
+                            # Confirm the disarm and revalidate immediately before
+                            # the disposition write.
+                            status, live_entry, still_armed = live_slot_recheck(
+                                repository, entry, claims, now, runner)
+                            if status != "ok" or still_armed:
+                                failed_reason = ("evidence changed or disarm unconfirmed "
+                                                 "before disposition; failing closed")
+                        if not failed_reason:
+                            try:
+                                runner(["api", "--method", "POST",
+                                        f"repos/{repository}/issues/{node['number']}/comments",
+                                        "--input", "-"],
+                                       json.dumps({"body": slot_disposition_body(
+                                           live_entry or entry, repository, slot, key,
+                                           disarmed)}))
+                                writes += 1
+                                entry["slot_disposition"] = "recorded"
+                            except (RuntimeError, ValueError, OSError,
+                                    subprocess.CalledProcessError) as exc:
+                                failed_reason = ("disposition write failed: "
+                                                 + _error_detail(exc)[:160])
+                        if failed_reason:
+                            entry["wip_active"] = True
+                            entry["slot_state"] = "active"
+                            entry["slot_reason"] = failed_reason + "; failing closed"
         issues.append(entry)
     return {"repository": repository, "owner": owner,
             "now": admission.format_time(now),
@@ -923,7 +1414,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
         ttl_minutes=admission.DEFAULT_TTL_MINUTES, runner=gh, delivery_ref="main",
         max_concurrent_admissions=schedule.DEFAULT_MAX_CONCURRENT,
         max_concurrent_source="default", owner=OWNER,
-        task_workflow=TASK_WORKFLOW, max_writes=None):
+        task_workflow=TASK_WORKFLOW, max_writes=None, disarm=None):
     if apply and (not run_id or not run_url):
         raise ValueError("run_id and run_url are required with apply")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", task_workflow or ""):
@@ -932,7 +1423,7 @@ def run(repository, now, apply=False, run_id=None, run_url=None,
     backlog = collect(repository, now, runner, max_concurrent_admissions,
                       max_concurrent_source, owner, apply=apply,
                       task_workflow=task_workflow,
-                      write_budget=write_budget)
+                      write_budget=write_budget, disarm=disarm)
     decision = schedule.decide(backlog)
     if apply:
         by_number = {issue["number"]: issue for issue in backlog["issues"]}

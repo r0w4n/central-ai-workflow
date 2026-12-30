@@ -239,21 +239,23 @@ class BacklogSelection(unittest.TestCase):
         self.assertFalse(schedule.wip_active(
             item(4, pr=9, labels=("ai-task", "ai-no-merge")), now))
         draft = item(5, pr=9)
-        draft.update({"open_pr_draft": True, "open_pr_updated_at": fresh})
-        # Continuous branch synchronization skips drafts, so a fresh pull
-        # request update is real activity (review or revision), not sync noise.
-        self.assertTrue(schedule.wip_active(draft, now))
-        draft["open_pr_updated_at"] = stale
+        draft.update({"open_pr_draft": True, "open_pr_updated_at": fresh,
+                      "pr_evidence_complete": True,
+                      "pr_progress_at": stale,
+                      "pr_progress_reason": "no trusted PR progress evidence",
+                      "pr_empty_draft": True})
+        # updatedAt churn alone is not trusted progress.
         self.assertFalse(schedule.wip_active(draft, now))
-        # A stale admission must not hide a review that is still active.
-        draft["last_claim_at"] = stale
-        draft["open_pr_updated_at"] = fresh
+        # A fresh content commit or current review keeps the draft active.
+        draft["pr_progress_at"] = fresh
+        draft["pr_progress_reason"] = "content commit"
         self.assertTrue(schedule.wip_active(draft, now))
-        draft["last_claim_at"] = fresh
-        draft["open_pr_updated_at"] = stale
-        self.assertTrue(schedule.wip_active(draft, now))
+        # A stale admission must not hide a current review.
         draft["last_claim_at"] = stale
-        self.assertFalse(schedule.wip_active(draft, now))
+        self.assertTrue(schedule.wip_active(draft, now))
+        # Missing evidence fails closed instead of releasing the slot.
+        draft["pr_evidence_complete"] = False
+        self.assertTrue(schedule.wip_active(draft, now))
         branch = item(6, branch=True)
         branch["last_claim_at"] = fresh
         self.assertTrue(schedule.wip_active(branch, now))
