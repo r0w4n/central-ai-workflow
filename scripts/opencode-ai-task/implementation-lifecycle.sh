@@ -288,10 +288,25 @@ cmd_state() {
       STATE_PR_HEAD="${head}"
       STATE_WORK_HEAD="${head}"
       STATE_REASON="recovering the early task branch before its draft pull request was created"
+    elif [ "${ADMISSION_VERIFIED:-false}" = true ]; then
+      STATE=resume
+      STATE_PR_HEAD="${head}"
+      STATE_WORK_HEAD="${head}"
+      STATE_REASON="fresh verified admission reuses the preserved task branch"
     else
       STATE=unsafe
       STATE_REASON="branch ${BRANCH} exists without an open pull request; delete it to retrigger"
     fi
+  fi
+
+  # A fresh verified admission after a slot release is the single authority
+  # that reuses preserved work. It cannot override an active revision/lifecycle
+  # writer or a completed implementation, and stale old claims are superseded.
+  if [ "${ADMISSION_VERIFIED:-false}" = true ] && [ -n "${pr}" ] &&
+     [ "${STATE}" != resume ] && [ -z "${ACTIVE_LIFECYCLE_REASON}" ] &&
+     [ "${STATUS_PHASE}" != completed ]; then
+    STATE=resume
+    STATE_REASON="fresh verified admission resumes preserved work"
   fi
 
   printf 'state=%s\n' "${STATE}"
@@ -344,7 +359,8 @@ cmd_prepare() {
     local pr_data
     pr_data="$(pr_json "${pr_number}")"
     verify_pr "${pr_data}"
-    [ "$(jq -r '.draft // false' <<<"${pr_data}")" = true ] ||
+    { [ "$(jq -r '.draft // false' <<<"${pr_data}")" = true ] ||
+      [ "${ADMISSION_VERIFIED:-false}" = true ]; } ||
       fail "pull request #${pr_number} is not draft; an owner handover or review owns it"
     [ "$(jq -r '.head.sha // ""' <<<"${pr_data}")" = "${pr_head}" ] ||
       fail "pull request #${pr_number} head changed while it was being read"
@@ -437,18 +453,24 @@ cmd_prepare() {
   phase="${STATUS_PHASE}"
   previous_checkpoint="${STATUS_CHECKPOINT}"
   reason="initial implementation"
-  case "${phase}" in
-    none) attempt=1 ;;
-    in-progress | checkpoint) attempt=$((STATUS_ATTEMPT + 1)) ;;
-    blocked)
-      [ "${TRIGGER:-}" = dispatch ] && [ "${SENDER:-}" = "${AUTHORISED_USER:-}" ] ||
-        fail "the implementation is blocked; owner attention is required"
-      attempt=1
-      reason="owner retry after a blocked implementation"
-      ;;
-    completed) fail "the implementation is already complete" ;;
-    *) fail "unexpected implementation phase ${phase}" ;;
-  esac
+  if [ "${ADMISSION_VERIFIED:-false}" = true ]; then
+    [ "${phase}" != completed ] || fail "the implementation is already complete"
+    attempt=1
+    reason="fresh verified admission resumes preserved work"
+  else
+    case "${phase}" in
+      none) attempt=1 ;;
+      in-progress | checkpoint) attempt=$((STATUS_ATTEMPT + 1)) ;;
+      blocked)
+        [ "${TRIGGER:-}" = dispatch ] && [ "${SENDER:-}" = "${AUTHORISED_USER:-}" ] ||
+          fail "the implementation is blocked; owner attention is required"
+        attempt=1
+        reason="owner retry after a blocked implementation"
+        ;;
+      completed) fail "the implementation is already complete" ;;
+      *) fail "unexpected implementation phase ${phase}" ;;
+    esac
+  fi
   [ "${attempt}" -le "${MAX_ATTEMPTS}" ] ||
     fail "the implementation attempt budget is exhausted (${attempt}/${MAX_ATTEMPTS})"
 

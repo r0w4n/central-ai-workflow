@@ -182,6 +182,13 @@ def verify(issue, comment, repository, now, expected_id=None, comments=()):
     payload = decode(comment, repository, issue.get("number"), expected_id)
     require(comment["id"] not in released_ids(comments, repository, issue["number"]),
             "Admission was released")
+    # A fresh admission for preserved work supersedes every older claim. A
+    # stale writer holding an old comment id can no longer publish.
+    for later in claim_list(comments, repository, issue["number"], now):
+        if later["released"] or later["id"] == comment["id"]:
+            continue
+        if (later["created_at"], later["id"]) > (payload["created_at"], comment["id"]):
+            raise ValueError("Admission was superseded by a newer admission")
     require(issue.get("state") == "open", "Issue is not open")
     require("ai-task" in issue_snapshot(issue)["labels"],
             "Issue no longer has the ai-task label")

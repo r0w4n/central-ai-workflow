@@ -618,14 +618,28 @@ active claim or live worker always holds its slot; with complete PR evidence a
 slot is refreshed only by an actual content commit, an advancing or successful
 required check, a current review or an actively armed native merge. A bot
 status edit, a repeated failure or an unchanged dispatch receipt does not
-extend the lease. Held, active, pending-retry and stalled slots are reported
-separately in the scheduler output.
+extend the lease. Trusted PR worker evidence (accepted revision, review claim
+or remediation record on the pull request) also holds the slot after the
+admission claim ends; an unreadable worker lookup fails closed and keeps the
+lease. Held, active, pending-retry and stalled slots are reported separately
+in the scheduler output.
 
 A stalled ready PR, non-progressing draft, empty draft or dead branch releases
-its slot after the idle lease so eligible authorised work fills it. For an open
-PR the scheduler rechecks the live head, disarms unsafe native auto-merge first,
+its slot after the idle lease so eligible authorised work fills it. A terminal
+empty draft with no content events is anchored by its verified PR creation
+time. For an open PR the scheduler re-reads the live issue, claims, head, hold
+labels, progress and worker evidence before each write; it disarms unsafe
+native auto-merge through the existing trusted App-token armer
+(`disablePullRequestAutoMerge` with read-back confirmation), revalidates again,
 then records exactly one `central-ai-slot-disposition` comment per evidence
 snapshot with the preserved branch/head/attempt history and PR link. No branch,
 commit or pull request is deleted, closed or force-pushed. Incomplete evidence,
-a moved head, a failed disarm/write or an exhausted write budget fails closed
-and keeps the slot occupied.
+a moved head, a new hold or worker, a failed disarm/write or an exhausted write
+budget fails closed and keeps the slot occupied.
+
+A corrected contract or recovered dependency reuses the preserved PR or branch
+under a fresh admission claim exactly once. The new claim supersedes older
+claims in admission verification, so a stale writer holding an old claim ID
+cannot publish. The task lifecycle accepts a fresh verified admission to
+resume the preserved draft or ready PR or branch without resetting it, while
+active writers and completed implementations remain blocked.

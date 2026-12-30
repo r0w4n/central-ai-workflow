@@ -209,8 +209,29 @@ def has_priority(issue, owner=None):
 
 
 DISPOSITION = re.compile(
-    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) -->")
+    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64})"
+    r"(?: snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}))? -->")
 WIP_STATES = ("held", "active", "pending-retry", "stalled", "none")
+
+
+def resume_blockers(issue):
+    """Unresolved inputs that block admission of preserved work."""
+    rows = []
+    dependency = dependency_reason(issue.get("title_dependency"))
+    if dependency:
+        rows.append("dependency:" + dependency)
+    requirements = issue.get("requirements")
+    if requirements is not None and requirements.get("state") != "effective":
+        rows.append("requirements:" + str(requirements.get("reason_code") or "unknown"))
+    blockers = sorted(blocker["number"] for blocker in issue.get("blocked_by") or []
+                      if (blocker.get("state") or "").lower() == "open")
+    if blockers:
+        rows.append("blocked_by:" + ",".join(f"#{number}" for number in blockers))
+    return rows
+
+
+def blockers_digest(issue):
+    return hashlib.sha256("\n".join(resume_blockers(issue)).encode()).hexdigest()
 
 
 def disposition_key(issue, reason):
@@ -237,10 +258,13 @@ def slot_status(issue, now, idle=WIP_IDLE):
     Incomplete evidence fails closed (stays active) so a read failure never
     releases a live worker's slot.
     """
+    worker_unknown = (issue.get("open_pr") is not None
+                      and issue.get("pr_worker_evidence_complete") is False)
     if issue.get("held") or "ai-no-merge" in labels(issue) or issue.get("assignees"):
         # A hold prevents new admission/merge, but a live claim or worker still
         # owns its existing slot; a hold must not free a slot under a worker.
-        live = bool(issue.get("active_claim") or issue.get("pr_live_worker"))
+        live = bool(issue.get("active_claim") or issue.get("pr_live_worker")
+                    or worker_unknown)
         return {"active": live, "state": "held",
                 "reason": "explicit owner hold", "progress_at": None}
     if issue.get("branch_exists") and not issue.get("open_pr"):
@@ -248,7 +272,7 @@ def slot_status(issue, now, idle=WIP_IDLE):
             return {"active": False, "state": "stalled",
                     "reason": "dead admission left an AI branch without a PR",
                     "progress_at": issue.get("last_claim_at")}
-        if issue.get("active_claim") or issue.get("pr_live_worker"):
+        if issue.get("active_claim") or issue.get("pr_live_worker") or worker_unknown:
             claim = issue.get("last_claim_at")
             try:
                 latest = parse_time(claim) if claim else None
@@ -275,9 +299,11 @@ def slot_status(issue, now, idle=WIP_IDLE):
                 "reason": "bounded attempt in flight" if fresh
                 else "AI branch without a PR past the idle lease",
                 "progress_at": issue.get("last_claim_at")}
-    if issue.get("active_claim") or issue.get("pr_live_worker"):
+    if issue.get("active_claim") or issue.get("pr_live_worker") or worker_unknown:
         return {"active": True, "state": "active",
-                "reason": "live admission claim or worker",
+                "reason": ("PR worker evidence unavailable; failing closed" if worker_unknown
+                           and not issue.get("pr_live_worker") else
+                           "live admission claim or worker"),
                 "progress_at": issue.get("pr_progress_at")}
     complete = issue.get("pr_evidence_complete") is True
     if issue.get("open_pr"):
@@ -287,6 +313,15 @@ def slot_status(issue, now, idle=WIP_IDLE):
                 stamp = parse_time(raw) if raw else None
             except ValueError:
                 stamp = None
+            if stamp is None and issue.get("open_pr_draft") and issue.get("pr_empty_draft"):
+                # A terminal empty draft has no content events. Its verified
+                # PR creation time anchors the lease so it can age out instead
+                # of holding the only slot forever.
+                try:
+                    stamp = parse_time(issue.get("pr_created_at") or "")
+                    raw = issue.get("pr_created_at")
+                except ValueError:
+                    stamp = None
             if stamp is None:
                 return {"active": True, "state": "active",
                         "reason": "PR progress evidence unavailable; failing closed",
@@ -401,10 +436,28 @@ def assess(issue, max_attempts):
     assignees = issue.get("assignees") or []
     if assignees:
         return "assigned", "assigned to " + ", ".join(assignees)
+    if issue["active_claim"] or issue.get("pr_live_worker"):
+        return "in-progress", "active admission claim or live PR worker"
+    # A verified correction or recovered dependency makes preserved work
+    # dispatchable again under a fresh admission. It still must satisfy the
+    # bounded attempt budget and every live dependency/requirements hold.
+    preserved = bool(issue["open_pr"] or issue["branch_exists"])
+    if preserved and issue.get("resume_ready") is True:
+        if issue["attempts"] >= max_attempts:
+            return "exhausted", f"{issue['attempts']} admission attempts without progress"
+        dependency_hold = dependency_reason(issue.get("title_dependency"))
+        if dependency_hold:
+            return "blocked", dependency_hold
+        requirements = issue.get("requirements")
+        if requirements is not None and requirements["state"] != "effective":
+            return "blocked", (f"owner decision required "
+                               f"({requirements.get('reason_code') or 'unknown'}): "
+                               f"{requirements['reason']}")
+        if open_blockers:
+            return "blocked", "blocked by " + ", ".join(f"#{n}" for n in open_blockers)
+        return "eligible", "resume preserved work under fresh authority"
     if issue["open_pr"]:
         return "in-progress", f"open AI pull request #{issue['open_pr']}"
-    if issue["active_claim"]:
-        return "in-progress", "active admission claim"
     if issue["branch_exists"]:
         if issue.get("dead_claim"):
             return "exhausted", "dead admission left an AI branch without a PR; owner attention required"

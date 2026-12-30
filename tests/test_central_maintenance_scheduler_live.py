@@ -103,6 +103,20 @@ class FakeRunner:
             return json.dumps({"workflow_runs": self.task_runs, "total_count": self.run_total})
         if args[:2] == ["pr", "list"]:
             return json.dumps(self.prs)
+        if args[:2] == ["pr", "view"]:
+            number = int(args[2])
+            row = next((entry for entry in self.prs
+                        if entry.get("number") == number), None)
+            if row is None:
+                raise RuntimeError("gh pr view failed: Not Found (HTTP 404)")
+            view = {"state": "OPEN", **row,
+                    **self.pull_details.get(number, {})}
+            view["number"] = view.get("number", number)
+            view["headRefOid"] = view.get("headRefOid") or row.get("headRefOid")
+            view["createdAt"] = view.get("createdAt") or "2026-12-14T02:30:00Z"
+            if "auto_merge" in view:
+                view["autoMergeRequest"] = view.get("auto_merge")
+            return json.dumps(view)
         if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/labels"):
             self.label_posts.append(args[3])
             self.label_applied = True
@@ -1197,10 +1211,12 @@ class ConsumerBacklogAdmission(unittest.TestCase):
 
 
 def owned_pr(number=9, draft=False, head="a" * 40, commits=(), checks=(),
-             auto_merge=None, updated=None, reviews=(), merge_state="blocked"):
+             auto_merge=None, updated=None, reviews=(), merge_state="blocked",
+             created=None):
     return {
         "headRefName": f"ai/issue-1", "number": number, "isDraft": draft,
         "headRefOid": head, "labels": [], "updatedAt": updated or "2026-12-14T11:59:00Z",
+        "createdAt": created or "2026-12-14T02:30:00Z",
         "mergeStateStatus": merge_state, "autoMergeRequest": auto_merge,
         "statusCheckRollup": list(checks), "commits": list(commits),
         "reviews": list(reviews)}
@@ -1271,19 +1287,215 @@ class StalledSlotRelease(unittest.TestCase):
                                "completedAt": "2026-12-14T03:00:00Z"}],
                       auto_merge={"createdAt": "2026-12-14T02:30:00Z"})
         runner = FakeRunner([node(1, "[P1] empty"), node(2, "[P0] next")], prs=[pr])
+        disarmed = []
+
+        def disarm(repo, number, head):
+            disarmed.append((repo, number, head))
+            runner.pull_details.setdefault(9, {})["auto_merge"] = None
+            return True
+
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                                 runner=runner, disarm=disarm)
+        self.assertEqual(decision["selected"], [2])
+        item = {row["number"]: row for row in decision["items"]}[1]
+        self.assertIn("empty draft", item["slot_reason"])
+        self.assertEqual(disarmed, [(REPO, 9, "a" * 40)])
+        self.assertFalse(any(args[:3] == ["api", "--method", "DELETE"]
+                             for args, _ in runner.calls))
+        posts = [(args, body) for args, body in runner.calls
+                 if args[:3] == ["api", "--method", "POST"]
+                 and args[3].endswith("/issues/1/comments")]
+        self.assertEqual(len(posts), 1)
+        self.assertIn("auto-merge was disarmed", json.loads(posts[0][1])["body"])
+
+    def test_trusted_armer_confirms_disarm_instead_of_delete(self):
+        from unittest.mock import patch
+        import auto_merge
+        armed = {"id": "PR_kwDO", "headRefOid": "a" * 40,
+                 "autoMergeRequest": {"enabledAt": "2026-12-14T02:30:00Z"}}
+        disarmed = {"id": "PR_kwDO", "headRefOid": "a" * 40,
+                    "autoMergeRequest": None}
+        for confirm_armed, expected in ((False, "return"), (True, "raise")):
+            state = {"armed": True, "queries": 0}
+            def api(query, *args, state=state, confirm_armed=confirm_armed):
+                joined = " ".join([str(query), *map(str, args)])
+                if "disablePullRequestAutoMerge" in joined:
+                    state["armed"] = False
+                    return {"data": {"repository": {"pullRequest": armed}}}
+                state["queries"] += 1
+                if confirm_armed and state["queries"] >= 2:
+                    state["armed"] = True
+                return {"data": {"repository": {"pullRequest":
+                        armed if state["armed"] else disarmed}}}
+            with patch.dict("os.environ", {"GITHUB_REPOSITORY": REPO,
+                                           "AUTO_MERGE_TOKEN": "app-token"}), \
+                 patch.object(auto_merge, "app_api", side_effect=api) as mocked:
+                if expected == "return":
+                    self.assertTrue(scheduler.trusted_disarm(REPO, 9, "a" * 40, None))
+                else:
+                    with self.assertRaisesRegex(ValueError, "not confirmed"):
+                        scheduler.trusted_disarm(REPO, 9, "a" * 40, None)
+            if expected == "return":
+                self.assertTrue(any("disablePullRequestAutoMerge" in str(call)
+                                    for call in mocked.call_args_list))
+
+    def test_live_hold_or_new_progress_before_write_keeps_the_slot(self):
+        for change in ({"labels": [{"name": "ai-no-merge"}]},
+                       {"commits": [{"committedDate": "2026-12-14T11:50:00Z"}]}):
+            with self.subTest(change=change):
+                runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                                    prs=[self.stale_pr()])
+                runner.pull_details[9] = {"headRefOid": "a" * 40, **change}
+                decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                         run_url=RUN_URL, runner=runner)
+                self.assertEqual(decision["active_admissions"], 1)
+                self.assertEqual(decision["selected"], [])
+                self.assertFalse(any(
+                    args[:3] == ["api", "--method", "POST"]
+                    and args[3].endswith("/comments")
+                    for args, _ in runner.calls))
+
+    def test_hold_arriving_after_disarm_blocks_the_disposition_write(self):
+        runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                            prs=[self.stale_pr(auto_merge={
+                                "createdAt": "2026-12-14T02:30:00Z"})])
+        runner.pull_details[9] = {"headRefOid": "a" * 40,
+                                  "auto_merge": {"enabled_by": "armer"}}
+        def disarm(repo, number, head):
+            runner.pull_details[9]["auto_merge"] = None
+            runner.pull_details[9]["labels"] = [{"name": "ai-no-merge"}]
+            return True
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner, disarm=disarm)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(runner.comment_posts, [])
+
+    def test_active_pr_worker_without_admission_claim_holds_the_slot(self):
+        marker = {
+            "id": 501, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/9",
+            "created_at": "2026-12-14T11:00:00Z",
+            "updated_at": "2026-12-14T11:00:00Z",
+            "body": "<!-- central-ai-revision comment=7 status=accepted run=11 -->\nworking",
+        }
+        runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                            prs=[self.stale_pr()], comments={9: [marker]})
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        item = {row["number"]: row for row in decision["items"]}[1]
+        self.assertEqual(item["slot_state"], "active")
+
+    def test_incomplete_pr_worker_lookup_preserves_the_lease(self):
+        class WorkerUnreadable(FakeRunner):
+            def __call__(self, args, input_text=None):
+                if args[0] == "api" and args[-1].endswith("/issues/9/comments?per_page=100"):
+                    raise RuntimeError("gh api failed: HTTP 500")
+                return super().__call__(args, input_text)
+        runner = WorkerUnreadable([node(1, "[P1] stuck"), node(2, "[P0] next")],
+                                  prs=[self.stale_pr()])
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["active_admissions"], 1)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(runner.comment_posts, [])
+
+    def test_terminal_empty_draft_without_events_releases_after_creation_age(self):
+        pr = owned_pr(draft=True, commits=[], checks=[], reviews=(),
+                      auto_merge=None, created="2026-12-14T02:00:00Z")
+        runner = FakeRunner([node(1, "[P1] empty"), node(2, "[P0] next")], prs=[pr])
         decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
                                  runner=runner)
         self.assertEqual(decision["selected"], [2])
         item = {row["number"]: row for row in decision["items"]}[1]
         self.assertIn("empty draft", item["slot_reason"])
-        mutating = [(args, body) for args, body in runner.calls
-                    if args[:3] in (["api", "--method", "DELETE"],
-                                    ["api", "--method", "POST"])]
-        self.assertTrue(mutating[0][0][3].endswith("/pulls/9/auto-merge"))
-        self.assertEqual(mutating[0][0][2], "DELETE")
-        self.assertTrue(mutating[1][0][3].endswith("/issues/1/comments"))
-        body = json.loads(mutating[1][1])["body"]
-        self.assertIn("auto-merge was disarmed", body)
+        dispositions = [body for body in runner.comment_posts
+                        if "central-ai-slot-disposition" in body]
+        self.assertEqual(len(dispositions), 1)
+        # A freshly created empty draft still owns its slot.
+        fresh = owned_pr(draft=True, commits=[], checks=[], reviews=(),
+                         auto_merge=None, created="2026-12-14T11:50:00Z")
+        runner = FakeRunner([node(1, "[P1] empty"), node(2, "[P0] next")], prs=[fresh])
+        decision = scheduler.run(REPO, NOW, apply=False, runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertEqual(decision["active_admissions"], 1)
+
+    def test_corrected_contract_resumes_preserved_pr_under_fresh_admission(self):
+        stuck = node(1, "[P1] stuck", body="old contract")
+        runner = FakeRunner([stuck, node(2, "[P0] next")], prs=[self.stale_pr()])
+        first = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                              runner=runner)
+        self.assertEqual(first["selected"], [2])
+        disposition = next(body for body in runner.comment_posts
+                           if "central-ai-slot-disposition" in body)
+        corrected = node(1, "[P1] stuck", body="corrected contract")
+        comments = {1: [{"id": 900, "body": disposition,
+                         "created_at": "2026-12-14T12:00:00Z"}]}
+        runner = FakeRunner([corrected], prs=[self.stale_pr()], comments=comments)
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        item = decision["items"][0]
+        self.assertEqual(item["state"], "selected")
+        claim = next(body for body in runner.comment_posts
+                     if "central-ai-admission" in body.splitlines()[0])
+        self.assertIn("central-ai-admission v=1 issue=1", claim)
+        self.assertEqual(len([body for body in runner.comment_posts
+                              if "central-ai-slot-disposition" in body]), 0)
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 1)
+        self.assertIn("issue_number=1", dispatches[0])
+        # Replaying the corrected snapshot consumes the correction once.
+        posted_claim = {
+            "id": 901, "body": claim,
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+            "created_at": "2026-12-14T12:00:01Z",
+            "updated_at": "2026-12-14T12:00:01Z",
+        }
+        runner = FakeRunner([corrected], prs=[self.stale_pr()],
+                            comments={1: [{"id": 900, "body": disposition,
+                                           "created_at": "2026-12-14T12:00:00Z"},
+                                          posted_claim]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=101, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [])
+        self.assertFalse(any(args[0] == "workflow" for args, _ in runner.calls))
+
+    def test_corrected_contract_resumes_preserved_branch_without_pr(self):
+        stuck = node(1, "[P1] stuck", body="old contract")
+        claim = claim_comment(stuck, NOW - timedelta(hours=3))
+        runner = FakeRunner([stuck], branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim]})
+        first = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                              runner=runner)
+        receipt = next(body for body in runner.comment_posts
+                       if "central-ai-admission-released" in body)
+        corrected = node(1, "[P1] stuck", body="corrected contract")
+        runner = FakeRunner([corrected], branches=[{"name": "ai/issue-1"}],
+                            comments={1: [claim,
+                                          {"id": 1111, "body": receipt,
+                                           "created_at": "2026-12-14T12:00:00Z"}]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        dispatches = [args for args, _ in runner.calls if args[0] == "workflow"]
+        self.assertEqual(len(dispatches), 1)
+
+    def test_recovered_dependency_resumes_preserved_pr(self):
+        blocked = node(1, "[P1] stuck", blocked=[(10, "OPEN")])
+        runner = FakeRunner([blocked, node(2, "[P0] next")], prs=[self.stale_pr()])
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL, runner=runner)
+        disposition = next(body for body in runner.comment_posts
+                           if "central-ai-slot-disposition" in body)
+        unblocked = node(1, "[P1] stuck", blocked=[(10, "CLOSED")])
+        runner = FakeRunner([unblocked], prs=[self.stale_pr()],
+                            comments={1: [{"id": 900, "body": disposition,
+                                           "created_at": "2026-12-14T12:00:00Z"}]})
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=100, run_url=RUN_URL,
+                                 runner=runner)
+        self.assertEqual(decision["selected"], [1])
 
     def test_incomplete_evidence_or_changed_head_fails_closed(self):
         legacy = {"headRefName": "ai/issue-1", "number": 9, "isDraft": False,
@@ -1322,13 +1534,19 @@ class StalledSlotRelease(unittest.TestCase):
                             prs=[self.stale_pr()])
         runner.pull_details[9] = {"headRefOid": "a" * 40,
                                   "auto_merge": {"enabled_by": "armer"}}
+        disarmed = []
+
+        def disarm(repo, number, head):
+            disarmed.append((repo, number, head))
+            runner.pull_details[9]["auto_merge"] = None
+            return True
+
         decision = scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
-                                 runner=runner)
+                                 runner=runner, disarm=disarm)
         self.assertEqual(decision["selected"], [2])
-        deletes = [args for args, body in runner.calls
-                   if args[:3] == ["api", "--method", "DELETE"]]
-        self.assertEqual(len(deletes), 1)
-        self.assertTrue(deletes[0][3].endswith("/pulls/9/auto-merge"))
+        self.assertEqual(disarmed, [(REPO, 9, "a" * 40)])
+        self.assertFalse(any(args[:3] == ["api", "--method", "DELETE"]
+                             for args, _ in runner.calls))
 
     def test_stalled_slot_fails_closed_without_write_budget(self):
         runner = FakeRunner([node(1, "[P1] stuck"), node(2, "[P0] next")],

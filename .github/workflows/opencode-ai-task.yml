@@ -535,6 +535,7 @@ jobs:
               BRANCH="ai/issue-${ISSUE_NUMBER}" DEFAULT_BRANCH="${APPROVED_BASE_BRANCH}" \
               MAX_ATTEMPTS="${INPUT_IMPLEMENTATION_MAX_ATTEMPTS}" \
               TRIGGER="${GATE_TRIGGER}" SENDER="${GATE_SENDER}" AUTHORISED_USER="${AUTHORISED_USER}" \
+              ADMISSION_VERIFIED="${ADMISSION_VERIFIED}" \
               bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh state)"; then
               echo "${IMPL_STATE_OUT}"
               echo "::error::Could not resolve the implementation lifecycle state; see the reason above."
@@ -969,6 +970,7 @@ jobs:
           EXPECTED_PR_AUTHOR: ${{ inputs.automation_pr_author }}
           TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.action }}
           SENDER: ${{ github.event.sender.login }}
+          ADMISSION_VERIFIED: ${{ github.event_name == 'workflow_dispatch' && inputs.admission_comment_id != '' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           bash automation/scripts/opencode-ai-task/implementation-lifecycle.sh prepare | tee -a "${GITHUB_OUTPUT}"
