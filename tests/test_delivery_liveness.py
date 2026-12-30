@@ -841,18 +841,29 @@ class Aggregation(unittest.TestCase):
 
     def test_heartbeat_rejects_failed_skipped_missing_and_observer_only_runs(self):
         cases = {
-            "failed operational job": [
-                {"name": "scheduler", "status": "completed", "conclusion": "success"},
-                {"name": "reconcile", "status": "completed", "conclusion": "failure"},
-                {"name": "observe", "status": "completed", "conclusion": "failure"}],
-            "skipped only": [
-                {"name": "scheduler", "status": "completed", "conclusion": "skipped"},
-                {"name": "observe", "status": "completed", "conclusion": "success"}],
-            "observer only": [
-                {"name": "observe", "status": "completed", "conclusion": "success"}],
-            "missing jobs": [],
+            "failed reconciler job": (
+                [
+                    {"name": "scheduler", "status": "completed", "conclusion": "success"},
+                    {"name": "reconcile", "status": "completed", "conclusion": "failure"},
+                    {"name": "observe", "status": "completed", "conclusion": "failure"}],
+                at(2), None),
+            "failed watchdog job": (
+                [
+                    {"name": "scheduler", "status": "completed", "conclusion": "failure"},
+                    {"name": "reconcile", "status": "completed", "conclusion": "success"}],
+                None, at(2)),
+            "skipped only": (
+                [
+                    {"name": "scheduler", "status": "completed", "conclusion": "skipped"},
+                    {"name": "reconcile", "status": "completed", "conclusion": "skipped"},
+                    {"name": "observe", "status": "completed", "conclusion": "success"}],
+                None, None),
+            "observer only": (
+                [{"name": "observe", "status": "completed", "conclusion": "success"}],
+                None, None),
+            "missing jobs": ([], None, None),
         }
-        for label, jobs in cases.items():
+        for label, (jobs, watchdog_value, reconciler_value) in cases.items():
             with self.subTest(label=label):
                 def api(endpoint, jobs=jobs):
                     if "central-ai-reconciliation.yml/runs?" in endpoint:
@@ -866,8 +877,55 @@ class Aggregation(unittest.TestCase):
                                              "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
                                              "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
                     beat = watchdog.collect_heartbeat(api=api)
-                self.assertIsNone(beat["watchdog_last_success"], label)
-                self.assertIsNone(beat["reconciler_last_success"], label)
+                self.assertEqual(beat["watchdog_last_success"], watchdog_value, label)
+                self.assertEqual(beat["reconciler_last_success"], reconciler_value, label)
+
+    def test_heartbeat_issues_wake_cannot_refresh_the_reconciler_beat(self):
+        # Hosted issues wake: scheduler and audit succeed, reconcile is skipped.
+        # Each beat binds to its own owning jobs and uses their completion time.
+        def api(endpoint):
+            if "central-ai-reconciliation.yml/runs?" in endpoint:
+                return {"workflow_runs": [{
+                    "id": 77, "status": "completed", "conclusion": "success",
+                    "created_at": at(20), "updated_at": at(2)}]}
+            if "/actions/runs/77/jobs" in endpoint:
+                return {"jobs": [
+                    {"name": "scheduler", "status": "completed", "conclusion": "success",
+                     "completed_at": at(6)},
+                    {"name": "obligations / audit", "status": "completed",
+                     "conclusion": "success", "completed_at": at(9)},
+                    {"name": "reconcile", "status": "completed", "conclusion": "skipped"},
+                    {"name": "observe", "status": "completed", "conclusion": "skipped"}]}
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                     "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertEqual(beat["watchdog_last_success"], at(6))
+        self.assertIsNone(beat["reconciler_last_success"])
+
+    def test_heartbeat_truncated_job_page_is_unknown_not_healthy(self):
+        def api(endpoint):
+            if "central-ai-reconciliation.yml/runs?" in endpoint:
+                return {"workflow_runs": [{
+                    "id": 78, "status": "completed", "conclusion": "success",
+                    "updated_at": at(2)}]}
+            if "/actions/runs/78/jobs" in endpoint:
+                # A first page of successes that omits a failed job.
+                return {"total_count": 3, "jobs": [
+                    {"name": "scheduler", "status": "completed",
+                     "conclusion": "success"},
+                    {"name": "reconcile", "status": "completed",
+                     "conclusion": "success"}]}
+            raise AssertionError(endpoint)
+
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                     "WATCHDOG_WORKFLOW": "central-ai-reconciliation.yml",
+                                     "RECONCILER_WORKFLOW": "central-ai-reconciliation.yml"}):
+            beat = watchdog.collect_heartbeat(api=api)
+        self.assertIsNone(beat["watchdog_last_success"])
+        self.assertIsNone(beat["reconciler_last_success"])
 
     def test_heartbeat_unavailable_jobs_is_unknown_not_healthy(self):
         def api(endpoint):

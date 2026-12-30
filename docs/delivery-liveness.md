@@ -208,15 +208,22 @@ runs of the watchdog/reconciler workflows. Inputs:
 | `REQUIRED_CHECKS` | JSON list of mandatory check names; empty means CI obligations are not audited and the report is degraded |
 | `WATCHDOG_WORKFLOW` / `RECONCILER_WORKFLOW` | Workflow names used for heartbeat evidence |
 
-Heartbeat evidence is read from the newest completed run's per-job conclusions,
-not the workflow's aggregate conclusion. The liveness observer job is excluded
-from that decision, so an observer failure (for example after a delayed
-schedule) cannot erase the success of every operational job it observes and
-lock the sweep into permanent failure. At least one non-observer job must have
-completed successfully; a failed, skipped-only, missing or unavailable job
-result is never healthy. Missing reads, truncated pages, unavailable job detail,
-unknown heartbeats and unconfigured checks are recorded under `unknowns`;
-`summary.healthy` is false whenever an unknown exists. An edited owner command is visible but is never
+Heartbeat evidence is read from the newest completed run where the job that
+owns each beat ran, using per-job conclusions rather than the workflow's
+aggregate conclusion and the owning job's completion time rather than the
+run's update time. In the consolidated sweep the watchdog beat binds to the
+scheduler and audit/obligations jobs, and the reconciler beat binds to the
+`reconcile` job; an `issues` wake that skips `reconcile` therefore cannot
+refresh the reconciler beat. The liveness observer job is excluded from both,
+so an observer failure (for example after a delayed schedule) cannot erase
+the success of the operational jobs it observes and lock the sweep into
+permanent failure. At least one owning job must have completed successfully;
+a failed, skipped-only, missing or unavailable owning job result is never
+healthy, and a truncated job page (its `total_count` exceeds the returned
+rows) is reported as unknown rather than healthy. Missing reads, truncated
+pages, unavailable job detail, unknown heartbeats and unconfigured checks are
+recorded under `unknowns`; `summary.healthy` is false whenever an unknown
+exists. An edited owner command is visible but is never
 executed silently. A PR review with an outstanding change request is a hold,
 not an orphan.
 

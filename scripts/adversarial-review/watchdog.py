@@ -98,8 +98,73 @@ def heartbeat_jobs_healthy(jobs):
     return succeeded
 
 
+# Each heartbeat role is bound to the jobs that own its work. The consolidated
+# sweep points both roles at one workflow, but an `issues` wake runs only the
+# scheduler and audit jobs: it cannot prove the reconciler is alive.
+HEARTBEAT_OWNER_JOBS = {
+    "central-ai-reconciliation.yml": {
+        "watchdog": frozenset(("scheduler", "obligations", "obligations / audit")),
+        "reconciler": frozenset(("reconcile",)),
+    },
+    "delivery-watchdog.yml": {
+        "watchdog": frozenset(("audit",)),
+    },
+    # The standalone reconciler reusable workflow has no single job named
+    # `reconcile`; every non-observer job is reconciler work.
+    "reconcile-review.yml": {
+        "reconciler": None,
+    },
+}
+
+
+def heartbeat_owner_job(role, workflow, job):
+    """Whether a job owns the work behind ``role``'s heartbeat."""
+    name = (job.get("name") or "").strip().lower()
+    if is_observer_job(job):
+        return False
+    owners = HEARTBEAT_OWNER_JOBS.get(workflow, {})
+    if role in owners:
+        expected = owners[role]
+        if expected is None:
+            return True
+        return name in expected
+    if role == "watchdog":
+        return name in ("audit", "scheduler") or "audit" in name or "obligations" in name
+    return "reconcile" in name
+
+
+def heartbeat_role_evidence(jobs, role, workflow):
+    """Owner-job evidence for one run: (present, healthy, completion time).
+
+    A skipped owner job means that work did not run in this event, so the run
+    carries no evidence for the role. A failed, cancelled or incomplete owner
+    job is present and unhealthy. The completion time comes from the owning
+    job, not the aggregate run.
+    """
+    owned = [job for job in jobs or []
+             if isinstance(job, dict) and heartbeat_owner_job(role, workflow, job)]
+    ran = [job for job in owned
+           if (job.get("status") or "completed").lower() == "completed"
+           and (job.get("conclusion") or "").lower() != "skipped"]
+    if not ran:
+        return False, False, None
+    completed = []
+    for job in ran:
+        if (job.get("conclusion") or "").lower() != "success":
+            return True, False, None
+        stamp = job.get("completed_at") or job.get("updated_at")
+        if stamp:
+            completed.append(stamp)
+    return True, True, max(completed) if completed else None
+
+
 def heartbeat_run_jobs(api, endpoint, run):
-    """Read one run's job conclusions, bounded to a single page."""
+    """Read one run's job conclusions, bounded to a single page.
+
+    A jobs page whose ``total_count`` exceeds the returned rows is incomplete:
+    the omitted job could be a failure, so it proves nothing and is reported as
+    unknown rather than healthy.
+    """
     if isinstance(run.get("jobs"), list):
         return run["jobs"]
     run_id = run.get("id")
@@ -107,7 +172,10 @@ def heartbeat_run_jobs(api, endpoint, run):
         return None
     page = api(f"{endpoint}/actions/runs/{run_id}/jobs?per_page=100")
     if isinstance(page, dict):
-        return page.get("jobs") or []
+        jobs = page.get("jobs") or []
+        if (page.get("total_count") or 0) > len(jobs):
+            raise ValueError(f"job evidence for run {run_id} is truncated")
+        return jobs
     if isinstance(page, list):
         return workflow_jobs(page)
     return None
@@ -118,10 +186,11 @@ def read_heartbeat(api, endpoint):
 
     Pagination must never be used with a small page size here: a busy workflow
     would make ``--paginate`` walk hundreds of pages and time out, which is an
-    unknown observation, not evidence that the heartbeat is missing. The newest
-    completed run with operational jobs decides the heartbeat: a failed or
-    skipped-only operational result is never healthy, and an observer-only
-    failure is ignored.
+    unknown observation, not evidence that the heartbeat is missing. Each role
+    binds to the job that owns its work: the newest completed run where that
+    job ran decides the role's heartbeat, and the last success time is the
+    owning job's completion time. Skipped owner jobs or observer-only failures
+    are ignored; a failed owner job is not healthy.
     """
     heartbeat = {}
     for name, key, workflow in (
@@ -151,12 +220,13 @@ def read_heartbeat(api, endpoint):
                             continue
                         seen.add(run_id)
                     jobs = heartbeat_run_jobs(api, endpoint, run)
-                    operational = [job for job in jobs or []
-                                   if isinstance(job, dict) and not is_observer_job(job)]
-                    if not operational:
+                    present, healthy, completed = heartbeat_role_evidence(
+                        jobs, name, workflow)
+                    if not present:
                         continue
-                    if heartbeat_jobs_healthy(jobs):
-                        value = run.get("updated_at") or run.get("created_at")
+                    if healthy:
+                        value = (completed or run.get("updated_at")
+                                 or run.get("created_at"))
                     found = True
                     break
                 if found or len(raw) < HEARTBEAT_RUN_PAGE_SIZE:
