@@ -6,6 +6,8 @@ Recovery routing and durable acknowledgements belong to the follow-up child
 issue; ``recover-plan`` only renders the bounded plan for review.
 """
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -1051,8 +1053,9 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
     a repeated plan contains nothing already handled. ``exclude`` targets were
     already acted on in this pass, and the cap applies after that exclusion.
-    Budget is counted in GitHub writes: a dispatch episode is one durable
-    comment plus one dispatch (two), an escalation is one comment.
+    Budget is counted in GitHub writes: a dispatch episode is the intent
+    comment, the dispatch and the receiver-binding record (three), an
+    escalation is one comment.
     Sweep-owned classes are reported with ``action="sweep"`` and never consume
     an episode; an armed held or escalated PR is reported for disarm.
     A pull request Central does not own (#677) is an explicit skip with no
@@ -1145,7 +1148,7 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
             plan.append(report(row, pull, "skip", action or "none", decision,
                                request))
             continue
-        cost = 1 if request is None else 2
+        cost = 1 if request is None else 3
         if spent + cost > max_writes:
             plan.append(report(row, pull, "skip", "budget", decision, request))
             continue
@@ -1174,8 +1177,47 @@ def definite_dispatch_rejection(exc):
     return 400 <= code < 500 and code not in (408, 429)
 
 
+def caller_contract(repository, workflow, base, api=None):
+    """Content digest of the installed caller workflow at the base branch.
+
+    The digest proves that the caller contract or permissions changed after a
+    rejected dispatch attempt; an unreadable caller is explicitly unknown.
+    """
+    try:
+        row = (api or review.api)(
+            f"repos/{repository}/contents/.github/workflows/{workflow}?ref={base}")
+        if not isinstance(row, dict):
+            return "unknown"
+        content = row.get("content") or ""
+        raw = base64.b64decode(content) if content else b""
+        return hashlib.sha256(raw).hexdigest() if raw else "unknown"
+    except (ValueError, KeyError, TypeError, OSError, AttributeError,
+            review.subprocess.SubprocessError):
+        return "unknown"
+
+
+def _workflow_run_ids(workflow, repository, base):
+    """Current run ids for one dispatched workflow, or None when unreadable."""
+    try:
+        rows = workflow_runs(review.pages(
+            f"repos/{repository}/actions/workflows/{workflow}"
+            f"/runs?event=workflow_dispatch&branch={base}"
+            f"&per_page={DISPATCH_RUN_PAGE_SIZE}"))
+        return {run.get("id") for run in rows
+                if isinstance(run, dict) and run.get("id") is not None}
+    except (ValueError, KeyError, TypeError, OSError, AttributeError,
+            review.subprocess.SubprocessError):
+        return None
+
+
 def driver_dispatch(request, routes, repository, base):
-    """Dispatch the one mechanism the driver requested, with declared inputs."""
+    """Dispatch the one mechanism the driver requested, with declared inputs.
+
+    After the POST the dispatch reads the workflow's runs back to bind the
+    authoritative receiver run id and the installed caller contract digest to
+    the attempt. A run list that cannot be read or does not show exactly one
+    new run leaves the identity unbound rather than guessing from a title.
+    """
     mechanism = (request or {}).get("mechanism") or ""
     workflow = routes.get(mechanism) or (request or {}).get("workflow") or ""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
@@ -1184,6 +1226,7 @@ def driver_dispatch(request, routes, repository, base):
     inputs = driver_inputs(request)
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
+    seen = _workflow_run_ids(workflow, repository, base)
     try:
         review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
     except ValueError as exc:
@@ -1198,7 +1241,22 @@ def driver_dispatch(request, routes, repository, base):
                 f"Dispatch of {workflow} outcome uncertain: {failure_detail(exc)}"
             ) from exc
         raise operation_failure(f"Dispatch of {workflow}", exc) from exc
-    return {"workflow": workflow, "inputs": inputs}
+    run_id = None
+    if seen is not None:
+        for poll in range(DISPATCH_VERIFY_ATTEMPTS):
+            if poll:
+                time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
+            after = _workflow_run_ids(workflow, repository, base)
+            if after is None:
+                break
+            fresh = sorted(after - seen, key=str)
+            if len(fresh) == 1:
+                run_id = fresh[0] if type(fresh[0]) is int else None
+                break
+            if len(fresh) > 1:
+                break
+    return {"workflow": workflow, "inputs": inputs, "run": run_id,
+            "caller": caller_contract(repository, workflow, base)}
 
 
 def driver_budget(recovery_result, max_writes):
@@ -1294,6 +1352,15 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
+    # The installed caller contract digest is live evidence for a rejected
+    # attempt: a verified correction on the same PR snapshot allows one retry.
+    contracts = dict(observation.get("caller_contracts") or {})
+    for workflow in sorted(set((routes or {}).values())):
+        if re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow or "") \
+                and workflow not in contracts:
+            contracts[workflow] = caller_contract(repository, workflow, base)
+    if contracts:
+        observation = {**observation, "caller_contracts": contracts}
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
                        max_actions, exclude,
                        policy_identity=assessments.review_policy_identity(),

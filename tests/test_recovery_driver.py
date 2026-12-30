@@ -1476,7 +1476,8 @@ class SweepIntegration(unittest.TestCase):
                 NOW, POLICY)
             self.assertEqual([(item["action"], item["skip"]) for item in second],
                              [("skip", "no-op")])
-            self.assertEqual(second[0]["decision"]["reason"], "receiver-reserved")
+            self.assertEqual(second[0]["decision"]["reason"],
+                             "receiver-observation-pending")
             later = NOW + timedelta(minutes=60)
             third = watchdog.driver_plan(
                 self.observation({**pull, "comments": pull["comments"] + store}),
@@ -1526,25 +1527,53 @@ class SweepIntegration(unittest.TestCase):
 
     def test_dispatch_adapts_to_the_declared_caller_interface(self):
         routes = watchdog.driver_routes()
-        with patch.object(watchdog.review, "gh") as gh:
-            watchdog.driver_dispatch(
-                {"mechanism": "revise", "workflow": "central-ai-task.yml",
-                 "inputs": {"pr_number": "446",
-                            "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
-                routes, REPO, "main")
-        self.assertIn("inputs[task_mode]=revision", gh.call_args.args)
-        self.assertIn("inputs[comment_id]=950", gh.call_args.args)
-        self.assertIn("inputs[dry_run]=false", gh.call_args.args)
-        with patch.object(watchdog.review, "gh") as gh:
-            watchdog.driver_dispatch(
-                {"mechanism": "remediate", "transition": "conflict",
-                 "workflow": "central-ai-task.yml",
-                 "inputs": {"pr_number": "352", "conflict_head": HEAD,
-                            "conflict_base": BASE}},
-                routes, REPO, "main")
-        self.assertIn("inputs[remediation_event]=checks-failed", gh.call_args.args)
-        self.assertIn("inputs[conflict_head]=" + HEAD, gh.call_args.args)
-        self.assertIn("inputs[conflict_base]=" + BASE, gh.call_args.args)
+        state = {"posted": False, "calls": []}
+
+        def fake_gh(endpoint, *args, input_data=None):
+            if endpoint.endswith("/dispatches"):
+                state["posted"] = True
+                state["calls"].append(args)
+                return b""
+            if "/contents/" in endpoint:
+                return json.dumps({"content": "bmFtZTogY2FsbGVyCg=="})
+            raise AssertionError(endpoint)
+
+        def fake_pages(endpoint):
+            if not state["posted"]:
+                return [{"workflow_runs": []}]
+            return [{"workflow_runs": [{
+                "id": 777, "event": "workflow_dispatch", "head_branch": "main",
+                "head_sha": BASE, "path": ".github/workflows/central-ai-task.yml",
+                "status": "completed", "conclusion": "failure",
+                "created_at": at(1), "display_title": "OpenCode AI task",
+                "pull_requests": []}]}]
+
+        def dispatch(request):
+            state["posted"] = False
+            state["calls"].clear()
+            with patch.object(watchdog.review, "gh", fake_gh), \
+                    patch.object(watchdog.review, "pages", fake_pages):
+                result = watchdog.driver_dispatch(request, routes, REPO, "main")
+            return result, list(state["calls"])
+
+        result, calls = dispatch(
+            {"mechanism": "revise", "workflow": "central-ai-task.yml",
+             "inputs": {"pr_number": "446",
+                        "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}})
+        self.assertIn("inputs[task_mode]=revision", calls[0])
+        self.assertIn("inputs[comment_id]=950", calls[0])
+        self.assertIn("inputs[dry_run]=false", calls[0])
+        self.assertEqual(result["run"], 777)
+        self.assertRegex(result["caller"], r"^[0-9a-f]{64}$")
+        result, calls = dispatch(
+            {"mechanism": "remediate", "transition": "conflict",
+             "workflow": "central-ai-task.yml",
+             "inputs": {"pr_number": "352", "conflict_head": HEAD,
+                        "conflict_base": BASE}})
+        self.assertIn("inputs[remediation_event]=checks-failed", calls[0])
+        self.assertIn("inputs[conflict_head]=" + HEAD, calls[0])
+        self.assertIn("inputs[conflict_base]=" + BASE, calls[0])
+        self.assertEqual(result["run"], 777)
         # Every dispatched input must be declared by the real caller, and the
         # event value must be one of its declared choices.
         text = (ROOT / ".github/workflows/central-ai-task.yml").read_text()
@@ -1614,8 +1643,8 @@ class SweepIntegration(unittest.TestCase):
         pull, rows, _ = rudiment_352(clarification=True)
         observation = self.observation({**pull, "comments": rows})
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-            budget = watchdog.driver_plan(observation, NOW, POLICY, max_writes=1)
-            plan = watchdog.driver_plan(observation, NOW, POLICY, max_writes=2)
+            budget = watchdog.driver_plan(observation, NOW, POLICY, max_writes=2)
+            plan = watchdog.driver_plan(observation, NOW, POLICY, max_writes=3)
         self.assertEqual([(item["action"], item["skip"]) for item in budget],
                          [("skip", "budget")])
         self.assertEqual([item["action"] for item in plan], ["dispatch"])
@@ -2616,45 +2645,71 @@ class ReceiverObservation(unittest.TestCase):
             self.pull, self.rows, self.obs, NOW, policy_revision=POLICY)
         self.assertEqual(self.classification["class"], "revision")
         body = driver.episode_body(self.classification, ["initial"],
-                                   outcome="dispatched", attempt=1)
+                                   outcome="dispatched", attempt=1,
+                                   receiver_run=50918108249, caller="a" * 64)
         self.episode = comment(body, 1000, minutes_ago=90,
                                number=self.pull["number"])
 
-    def obs_with(self, runs=(), unknowns=()):
-        return {**self.obs, "recent_runs": list(runs), "unknowns": list(unknowns)}
+    def obs_with(self, runs=(), unknowns=(), callers=None):
+        return {**self.obs, "recent_runs": list(runs), "unknowns": list(unknowns),
+                "caller_contracts": dict(
+                    callers if callers is not None
+                    else {"central-ai-task.yml": "a" * 64})}
 
     def workflow_run(self, status="completed", conclusion="failure", minutes_ago=89,
             run_id=50918108249, **change):
+        # Production consumer shape: installed receivers are titled
+        # ``OpenCode AI task`` with an empty pull_requests array.
         row = {"id": run_id, "status": status, "conclusion": conclusion,
                "event": "workflow_dispatch", "head_branch": "main",
                "head_sha": BASE, "path": ".github/workflows/central-ai-task.yml",
-               "display_title": f"AI task PR #{self.pull['number']}",
+               "display_title": "OpenCode AI task", "pull_requests": [],
                "created_at": at(minutes_ago),
                "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
         row.update(change)
         return row
 
-    def decide(self, runs=(), unknowns=(), rows=None, classification=None):
+    def decide(self, runs=(), unknowns=(), rows=None, classification=None,
+               callers=None):
         return driver.episode_decision(
             classification or self.classification,
             rows if rows is not None else self.rows + [self.episode],
-            self.pull, NOW, observation=self.obs_with(runs, unknowns))
+            self.pull, NOW, observation=self.obs_with(runs, unknowns, callers))
 
-    def test_rejected_before_start_escalates_without_lease_replay(self):
+    def test_rejected_before_start_holds_then_retries_after_caller_correction(self):
         # Drum-converter #146: the run failed auth in seconds, no PR record.
+        # The consumer receiver shape has a generic title and no PR link; the
+        # persisted run id binds it to this attempt.
         decision = self.decide(runs=[self.workflow_run()])
-        self.assertEqual(decision["action"], "escalate")
-        self.assertEqual(decision["escalation_reason"],
-                         "escalated-dispatch-rejected-before-start")
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-rejected-awaiting-correction")
         self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
         self.assertEqual(decision["receiver"]["run"], 50918108249)
-        self.assertIn("50918108249", decision["body"])
-        # The escalation ends the episode: the next sweep is a no-op.
-        store = self.rows + [self.episode,
-                             comment(decision["body"], 1001, minutes_ago=1,
-                                     number=self.pull["number"])]
-        after = self.decide(runs=[self.workflow_run()], rows=store)
-        self.assertEqual(after["action"], "no-op")
+        self.assertFalse(decision["receiver"]["caller_corrected"])
+        # Unchanged duplicate wake stays a no-op: no terminal record, no retry.
+        again = self.decide(runs=[self.workflow_run()])
+        self.assertEqual((again["action"], again["reason"]),
+                         (decision["action"], decision["reason"]))
+        # A verified installed-caller correction allows one bounded retry.
+        fixed = self.decide(runs=[self.workflow_run()],
+                            callers={"central-ai-task.yml": "b" * 64})
+        self.assertEqual(fixed["action"], "create")
+        self.assertEqual(fixed["attempt"], 2)
+        self.assertEqual(fixed["retry_reason"],
+                         "receiver-rejected-caller-corrected")
+        # Exhausting the shared attempt budget escalates once instead of
+        # retrying loop after loop.
+        third = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="dispatched", attempt=3,
+            receiver_run=50918108249, caller="b" * 64),
+            1001, minutes_ago=88, number=self.pull["number"])
+        capped = self.decide(runs=[self.workflow_run()],
+                             rows=self.rows + [self.episode, third],
+                             callers={"central-ai-task.yml": "c" * 64})
+        self.assertEqual(capped["action"], "escalate")
+        self.assertEqual(capped["escalation_reason"],
+                         "escalated-dispatch-rejected-before-start")
+        self.assertIn("50918108249", capped["body"])
 
     def test_no_worker_times_out_after_lease_and_never_replays(self):
         decision = self.decide(runs=[])
@@ -2665,11 +2720,13 @@ class ReceiverObservation(unittest.TestCase):
 
     def test_within_grace_is_reserved(self):
         recent = comment(driver.episode_body(
-            self.classification, ["initial"], outcome="dispatched", attempt=1),
+            self.classification, ["initial"], outcome="dispatched", attempt=1,
+            receiver_run=50918108249, caller="a" * 64),
             1000, minutes_ago=2, number=self.pull["number"])
         decision = self.decide(runs=[], rows=self.rows + [recent])
         self.assertEqual(decision["action"], "no-op")
         self.assertEqual(decision["reason"], "receiver-reserved")
+        self.assertEqual(decision["receiver"]["state"], "reserved")
 
     def test_accepted_then_rejected_is_failed_after_start(self):
         accepted = comment(
@@ -2739,14 +2796,21 @@ class ReceiverObservation(unittest.TestCase):
                          "escalated-dispatch-green-no-op")
         self.assertEqual(decision["receiver"]["state"], "green-no-op")
 
-    def test_multiple_correlated_receiver_runs_fail_closed(self):
-        decision = self.decide(runs=[
-            self.workflow_run(run_id=1, minutes_ago=89),
-            self.workflow_run(run_id=2, minutes_ago=88)])
-        self.assertEqual(decision["action"], "escalate")
-        self.assertEqual(decision["escalation_reason"],
-                         "escalated-dispatch-observation-indeterminate")
-        self.assertIn("ambiguous", decision["receiver"]["reason"])
+    def test_manual_or_second_mechanism_run_is_not_this_attempt(self):
+        # A manual dispatch or second mechanism on the same PR/workflow/base
+        # with the same generic title must not become this attempt's receiver:
+        # only the persisted run id binds.
+        manual = self.workflow_run(run_id=123456789, minutes_ago=88,
+                                   display_title="AI task PR #42",
+                                   pull_requests=[{"number": 42}])
+        decision = self.decide(runs=[self.workflow_run(), manual])
+        self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
+        self.assertEqual(decision["receiver"]["run"], 50918108249)
+        # A run without the persisted identity is never adopted by title/head.
+        only_manual = self.decide(
+            runs=[self.workflow_run(run_id=123456789, display_title="AI task PR #42",
+                                    pull_requests=[{"number": 42}])])
+        self.assertEqual(only_manual["receiver"]["state"], "timed-out")
 
     def test_completed_with_verifiable_effect_is_no_op(self):
         completed = comment(
@@ -2765,13 +2829,39 @@ class ReceiverObservation(unittest.TestCase):
         self.assertEqual(decision["escalation_reason"],
                          "escalated-dispatch-observation-indeterminate")
 
+    def test_unavailable_run_index_holds_young_attempt_then_fails_closed(self):
+        # A transient observation failure at dispatch time holds through the
+        # bounded read-back window; it is not an immediate terminal record.
+        recent = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="ambiguous", attempt=1,
+            caller="a" * 64), 1000, minutes_ago=1, number=self.pull["number"])
+        intent = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="dispatched", attempt=1,
+            caller="a" * 64), 999, minutes_ago=2, number=self.pull["number"])
+        rows = self.rows + [intent, recent]
+        held = self.decide(runs=[], unknowns=["workflow run index unavailable"],
+                           rows=rows)
+        self.assertEqual(held["action"], "no-op")
+        self.assertEqual(held["reason"], "receiver-observation-pending")
+        self.assertEqual(held["receiver"]["state"], "indeterminate")
+        # Once the bounded window has passed, the outcome is terminal.
+        old = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="ambiguous", attempt=1,
+            caller="a" * 64), 1000, minutes_ago=60, number=self.pull["number"])
+        escalated = self.decide(runs=[], unknowns=["workflow run index unavailable"],
+                                rows=self.rows + [old])
+        self.assertEqual(escalated["action"], "escalate")
+        self.assertEqual(escalated["escalation_reason"],
+                         "escalated-dispatch-observation-indeterminate")
+
     def test_run_on_wrong_head_or_branch_or_event_is_ignored(self):
         for change in ({"head_sha": HEAD}, {"head_branch": "feature"},
                        {"event": "push"},
                        {"path": ".github/workflows/other.yml"}):
             with self.subTest(change=change):
                 decision = self.decide(runs=[self.workflow_run(**change)])
-                self.assertEqual(decision["receiver"]["state"], "timed-out")
+                self.assertEqual(decision["receiver"]["state"], "indeterminate")
+                self.assertIn("scope", decision["receiver"]["reason"])
 
     def test_changed_head_starts_fresh_episode_for_corrected_work(self):
         moved = pr(head="d" * 40)
@@ -2792,7 +2882,8 @@ class ReceiverObservation(unittest.TestCase):
             runs=[self.workflow_run(minutes_ago=89)],
             unknowns=["workflow run index truncated to the latest 100"])
         self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
-        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["action"], "no-op")
+        self.assertEqual(decision["reason"], "receiver-rejected-awaiting-correction")
 
     def test_truncated_index_with_uncovered_window_stays_indeterminate(self):
         decision = self.decide(
@@ -2801,14 +2892,16 @@ class ReceiverObservation(unittest.TestCase):
             unknowns=["workflow run index truncated to the latest 100"])
         self.assertEqual(decision["receiver"]["state"], "indeterminate")
         self.assertIn("not covered", decision["receiver"]["reason"])
+        self.assertEqual(decision["action"], "escalate")
 
     def test_manual_dispatch_for_other_pull_request_is_not_this_receiver(self):
         decision = self.decide(runs=[self.workflow_run(
-            display_title="AI task PR #999")])
+            run_id=123456789, display_title="AI task PR #999")])
         self.assertEqual(decision["receiver"]["state"], "timed-out")
 
     def test_unattributable_run_is_not_receiver_evidence(self):
-        decision = self.decide(runs=[self.workflow_run(display_title="Central AI task")])
+        decision = self.decide(runs=[self.workflow_run(
+            run_id=123456789, display_title="Central AI task")])
         self.assertEqual(decision["receiver"]["state"], "timed-out")
 
     def test_persisted_route_override_binds_observation(self):
@@ -2821,18 +2914,25 @@ class ReceiverObservation(unittest.TestCase):
                 NOW, POLICY,
                 routes={"revise": "consumer-task.yml",
                         "remediate": "central-ai-task.yml"})
+        classification = plan[0]["classification"]
         body = plan[0]["decision"]["body"]
         self.assertIn("workflow=consumer-task.yml", body)
-        record = comment(body, 1000, minutes_ago=90, number=self.pull["number"])
+        record = comment(driver.episode_body(
+            classification, ["initial"], outcome="dispatched", attempt=1,
+            receiver_run=50918108249, caller="a" * 64),
+            1000, minutes_ago=90, number=self.pull["number"])
         consumer = self.workflow_run(
             path=".github/workflows/consumer-task.yml")
         decision = self.decide(
-            runs=[consumer], rows=self.rows + [record])
+            runs=[consumer], rows=self.rows + [record],
+            callers={"consumer-task.yml": "a" * 64})
         self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
         # The static central workflow is no longer accepted for this record.
         static = self.workflow_run()
-        other = self.decide(runs=[static], rows=self.rows + [record])
-        self.assertEqual(other["receiver"]["state"], "timed-out")
+        other = self.decide(runs=[static], rows=self.rows + [record],
+                            callers={"consumer-task.yml": "a" * 64})
+        self.assertEqual(other["receiver"]["state"], "indeterminate")
+        self.assertIn("scope", other["receiver"]["reason"])
 
     def test_effect_marker_from_another_run_is_not_accepted(self):
         accepted = comment(
@@ -2857,7 +2957,7 @@ class ReceiverObservation(unittest.TestCase):
             rows=self.rows + [self.episode, accepted])
         self.assertEqual(decision["receiver"]["state"], "rejected-before-start")
 
-    def test_ambiguous_dispatch_observes_late_receiver_before_escalating(self):
+    def test_ambiguous_dispatch_without_identity_holds_then_escalates(self):
         recent = comment(driver.episode_body(
             self.classification, ["initial"], outcome="dispatched", attempt=1),
             1000, minutes_ago=3, number=self.pull["number"])
@@ -2865,15 +2965,27 @@ class ReceiverObservation(unittest.TestCase):
             self.classification, ["initial"], outcome="ambiguous", attempt=1),
             1001, minutes_ago=2, number=self.pull["number"])
         rows = self.rows + [recent, ambiguous]
+        # A lost POST response has no authoritative receiver run id: even a
+        # visible run with the same generic shape is never adopted by title.
         running = self.workflow_run(status="in_progress", conclusion=None,
                                     minutes_ago=2)
         decision = self.decide(runs=[running], rows=rows)
         self.assertEqual(decision["action"], "no-op")
-        self.assertEqual(decision["reason"], "receiver-running")
-        # With no run yet it is observed through the bounded grace window.
-        pending = self.decide(runs=[], rows=rows)
-        self.assertEqual(pending["action"], "no-op")
-        self.assertEqual(pending["reason"], "receiver-reserved")
+        self.assertEqual(decision["reason"], "receiver-observation-pending")
+        self.assertEqual(decision["receiver"]["state"], "indeterminate")
+        # The attempt is held through the bounded read-back window, then one
+        # explicit escalation asks the owner to verify it.
+        old_intent = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="dispatched", attempt=1),
+            1000, minutes_ago=60, number=self.pull["number"])
+        old_ambiguous = comment(driver.episode_body(
+            self.classification, ["initial"], outcome="ambiguous", attempt=1),
+            1001, minutes_ago=59, number=self.pull["number"])
+        escalated = self.decide(runs=[running],
+                                rows=self.rows + [old_intent, old_ambiguous])
+        self.assertEqual(escalated["action"], "escalate")
+        self.assertEqual(escalated["escalation_reason"],
+                         "escalated-dispatch-observation-indeterminate")
 
     def test_failed_remediation_worker_retries_when_cause_changed_or_escalates(self):
         accepted = comment(
@@ -2885,7 +2997,8 @@ class ReceiverObservation(unittest.TestCase):
                           "reason": "ci-remediation-budget-remaining",
                           "mechanism_attempt": 2, "attempt_budget": 2}
         body = driver.episode_body(classification, ["initial"],
-                                   outcome="dispatched", attempt=1)
+                                   outcome="dispatched", attempt=1,
+                                   receiver_run=50918108249, caller="a" * 64)
         episode = comment(body, 1000, minutes_ago=90,
                           number=self.pull["number"])
         decision = self.decide(
@@ -2924,16 +3037,80 @@ class ReceiverObservation(unittest.TestCase):
                     {"revise": "central-ai-task.yml"}, REPO, "main")
 
     def test_driver_plan_uses_receiver_observation(self):
-        # Production path: driver_plan passes the observation's run index.
+        # Production path: driver_plan passes the observation's run index and
+        # its installed-caller contract digest.
         observation = {**self.obs, "pull_requests": [
             {**self.pull, "comments": self.rows + [self.episode]}],
             "issues": [], "recent_runs": [self.workflow_run()], "settings": {},
-            "merged_pull_requests": [], "heartbeat": {}, "unknowns": []}
+            "merged_pull_requests": [], "heartbeat": {}, "unknowns": [],
+            "caller_contracts": {"central-ai-task.yml": "a" * 64}}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
             plan = watchdog.driver_plan(observation, NOW, POLICY)
-        self.assertEqual([item["action"] for item in plan], ["escalate"])
-        self.assertEqual(plan[0]["decision"]["escalation_reason"],
-                         "escalated-dispatch-rejected-before-start")
+        self.assertEqual([(item["action"], item["skip"]) for item in plan],
+                         [("skip", "no-op")])
+        self.assertEqual(plan[0]["decision"]["reason"],
+                         "receiver-rejected-awaiting-correction")
+        # A corrected installed caller on the same snapshot retries once.
+        corrected = {**observation,
+                     "caller_contracts": {"central-ai-task.yml": "b" * 64}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            retried = watchdog.driver_plan(corrected, NOW, POLICY)
+        self.assertEqual([item["action"] for item in retried], ["dispatch"])
+        self.assertEqual(retried[0]["decision"]["attempt"], 2)
+        self.assertEqual(retried[0]["decision"]["retry_reason"],
+                         "receiver-rejected-caller-corrected")
+
+    def test_dispatch_read_back_binds_run_and_caller_for_resume(self):
+        # Production transition: dispatch returns the authoritative run id and
+        # installed caller digest from read-back; execute_episode persists them
+        # in the episode ledger; the next pass observes the consumer-shaped
+        # receiver, holds an unchanged wake and retries once after correction.
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            obs = {**self.obs, "pull_requests": [
+                {**self.pull, "comments": self.rows}], "issues": [],
+                "recent_runs": [], "settings": {}, "merged_pull_requests": [],
+                "heartbeat": {}, "unknowns": []}
+            plan = watchdog.driver_plan(obs, NOW, POLICY)
+        self.assertEqual([item["action"] for item in plan], ["dispatch"])
+        store = []
+
+        def write(body):
+            row = comment(body, 1000 + len(store), minutes_ago=90,
+                          number=self.pull["number"])
+            store.append(row)
+            return row
+
+        result = driver.execute_episode(
+            self.pull, plan[0]["classification"], plan[0]["decision"],
+            lambda: self.rows + store, write,
+            lambda request: {"workflow": "central-ai-task.yml", "inputs": {},
+                             "run": 50918108249, "caller": "a" * 64})
+        self.assertTrue(result["dispatched"])
+        records = driver.episode_records(store, self.pull)
+        self.assertEqual([row["outcome"] for row in records],
+                         ["dispatched", "dispatched"])
+        self.assertEqual(records[-1]["receiver_run"], 50918108249)
+        self.assertEqual(records[-1]["caller"], "a" * 64)
+        seen = {**obs, "recent_runs": [self.workflow_run(minutes_ago=89)],
+                "caller_contracts": {"central-ai-task.yml": "a" * 64},
+                "pull_requests": [{**self.pull,
+                                   "comments": self.rows + store}]}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
+            held = watchdog.driver_plan(seen, NOW, POLICY)
+            again = watchdog.driver_plan(seen, NOW, POLICY)
+            fixed = {**seen,
+                     "caller_contracts": {"central-ai-task.yml": "b" * 64}}
+            resume = watchdog.driver_plan(fixed, NOW, POLICY)
+        self.assertEqual([(item["action"], item["skip"]) for item in held],
+                         [("skip", "no-op")])
+        self.assertEqual(held[0]["decision"]["reason"],
+                         "receiver-rejected-awaiting-correction")
+        self.assertEqual([(item["action"], item["skip"]) for item in again],
+                         [("skip", "no-op")])
+        self.assertEqual([item["action"] for item in resume], ["dispatch"])
+        self.assertEqual(resume[0]["decision"]["attempt"], 2)
+        self.assertEqual(resume[0]["decision"]["retry_reason"],
+                         "receiver-rejected-caller-corrected")
 
 if __name__ == "__main__":
     unittest.main()

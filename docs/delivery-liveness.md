@@ -369,7 +369,12 @@ spends exactly one more bounded attempt, and the final attempt records one
 explicit escalation naming the owner decision instead of retrying forever.
 A dispatch whose response is ambiguous (a timeout or transport error) is
 recorded and counted too, but it is never replayed blindly because the POST may
-have started a worker; the next sweep escalates for the owner to verify it.
+have started a worker. It is held through the bounded read-back window and then
+escalates once for the owner to verify it. A successful dispatch read-back
+binds the receiver run id and installed caller digest to the attempt; a
+receiver that rejected before a worker started holds while the caller is
+unchanged and retries once after a verified caller correction within the
+existing attempt budget.
 Every considered PR is reported in `driver_result`/`recovery.md`, including
 deliberate skips and their reasons (held, in-flight, waiting, already
 recorded, budget, excluded), and sweep-owned transitions are reported without

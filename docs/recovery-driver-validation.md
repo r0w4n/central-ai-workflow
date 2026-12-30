@@ -100,30 +100,39 @@ evidence that it passed.
 ## Receiver observation (#615)
 
 A dispatched recovery episode is no longer treated as a silent lease timeout.
-On the next recovery pass, `receiver_state` correlates authoritative
-`workflow_dispatch` runs by persisted effective workflow route, approved base
-branch, exact base commit, the exact pull request named by the run title or
-associated pull requests, and creation after the intent record of that attempt.
-Consumer route overrides are written into the episode record, so observation
-follows the route that was actually dispatched. Display titles without a pull
-request identity and branch names alone are not trusted. The observation
+The dispatch read-back binds the authoritative receiver run id and the
+installed caller contract digest to the attempt in the episode ledger, together
+with the persisted effective workflow route. Consumer route overrides are
+written into the episode record, so observation follows the route that was
+actually dispatched. On the next recovery pass, `receiver_state` accepts a
+`workflow_dispatch` run on the approved base branch and exact base commit only
+when it carries the recorded run id. Display titles, pull request numbers and
+the same head are never enough to adopt a manual run or a second mechanism's
+run as this attempt's receiver; the installed consumer shape (`OpenCode AI
+task`, empty `pull_requests`) is bound by its persisted run id. The observation
 distinguishes reserved, accepted, worker-started, completed-with-effect,
 green-no-op, rejected-before-start, failed-after-start, timed-out and
 indeterminate evidence.
 
 - A repository-wide truncated run index is only unknown when the episode's own
-time window is not covered by the visible runs; a visible receiver on that page
-is still observed.
-- An ambiguous dispatch response is preserved and observed through its bounded
-grace and read-back window before any retry or escalation. Transport timeouts
-stay distinct from definite HTTP rejections.
+  time window is not covered by the visible runs; a visible bound receiver on
+  that page is still observed.
+- Transient observation failures (unavailable or malformed run index, uncovered
+  truncated window, or an ambiguous dispatch without an authoritative run id)
+  are held through the bounded read-back window before any terminal owner
+  outcome. Transport timeouts stay distinct from definite HTTP rejections.
 - Worker and effect markers must bind to the same receiver run id or head; a
   newer marker from another attempt is never accepted as this attempt's effect.
 - A definite failure before worker acceptance (for example an authorization
-  error in seconds, as in drum-converter #146) escalates once with the receiver
-  run id and never replays the unchanged dispatch.
+  error in seconds, as in drum-converter #146) does not write a terminal record
+  while the caller contract is unchanged. The episode holds as a no-op; a
+  verified installed-caller correction (the live digest differs from the digest
+  recorded at dispatch) spends one automatic retry within the existing attempt
+  cap on the same PR snapshot. Only budget exhaustion escalates once with the
+  receiver run id.
 - Missing or indeterminate run evidence fails closed and never transfers
-  ownership; a late start is observed as running and holds the episode.
+  ownership; a late start of the bound run is observed as running and holds the
+  episode.
 - A green run with no accepted worker or verifiable effect escalates once.
 - A failed worker with a validated checkpoint can spend exactly one bounded
   retry within the existing attempt cap.
