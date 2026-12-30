@@ -6,8 +6,6 @@ Recovery routing and durable acknowledgements belong to the follow-up child
 issue; ``recover-plan`` only renders the bounded plan for review.
 """
 import argparse
-import base64
-import hashlib
 import json
 import os
 import re
@@ -66,22 +64,183 @@ def workflow_jobs(pages):
     return rows
 
 
+def is_observer_job(job):
+    """Whether a workflow job is the liveness observer, not operational work."""
+    name = (job.get("name") or "").strip().lower()
+    return (name == "observe" or name.endswith(" / observe")
+            or "delivery liveness observer" in name)
+
+
+def heartbeat_jobs_healthy(jobs):
+    """Operational job evidence for one completed run, ignoring the observer.
+
+    The observer can fail the whole workflow run while every job it observes
+    succeeded. That failure must not erase the sweep's own success, or a delayed
+    schedule deadlocks the heartbeat forever (#671). At least one non-observer
+    job must have completed successfully and no non-observer job may have failed
+    or been skipped-only. A run whose jobs are unavailable is not evidence.
+    """
+    if not isinstance(jobs, list) or not jobs:
+        return False
+    operational = [job for job in jobs
+                   if isinstance(job, dict) and not is_observer_job(job)]
+    if not operational:
+        return False
+    succeeded = False
+    for job in operational:
+        status = (job.get("status") or "completed").lower()
+        conclusion = (job.get("conclusion") or "").lower()
+        if status != "completed" or conclusion == "skipped":
+            continue
+        if conclusion != "success":
+            return False
+        succeeded = True
+    return succeeded
+
+
+# Each heartbeat role is bound to the jobs that own its work. The consolidated
+# sweep points both roles at one workflow, but an `issues` wake runs only the
+# scheduler and audit jobs: it cannot prove the reconciler is alive.
+#
+# GitHub names the jobs of a reusable workflow call `<caller> / <child>`. The
+# reconciler caller therefore appears as `reconcile / discover_reviews`,
+# `reconcile / discover_auto_merge` and so on, and the audit caller as
+# `obligations / audit`. An owner entry matches that name or its children.
+HEARTBEAT_OWNER_JOBS = {
+    "central-ai-reconciliation.yml": {
+        "watchdog": ("scheduler", "obligations"),
+        "reconciler": ("reconcile",),
+    },
+    "delivery-watchdog.yml": {
+        "watchdog": ("audit",),
+    },
+    # The standalone reconciler reusable workflow has no caller prefix; every
+    # non-observer job is reconciler work.
+    "reconcile-review.yml": {
+        "reconciler": None,
+    },
+}
+
+
+def heartbeat_owner_job(role, workflow, job):
+    """Whether a job owns the work behind ``role``'s heartbeat."""
+    name = (job.get("name") or "").strip().lower()
+    if is_observer_job(job):
+        return False
+    owners = HEARTBEAT_OWNER_JOBS.get(workflow, {})
+    if role in owners:
+        expected = owners[role]
+        if expected is None:
+            return True
+        return any(name == owner or name.startswith(owner + " / ")
+                   for owner in expected)
+    if role == "watchdog":
+        return name in ("audit", "scheduler") or "audit" in name or "obligations" in name
+    return "reconcile" in name
+
+
+def heartbeat_role_evidence(jobs, role, workflow):
+    """Owner-job evidence for one run: (present, healthy, completion time).
+
+    A skipped owner job means that work did not run in this event, so the run
+    carries no evidence for the role. A failed, cancelled or incomplete owner
+    job is present and unhealthy. The completion time comes from the owning
+    job, not the aggregate run.
+    """
+    owned = [job for job in jobs or []
+             if isinstance(job, dict) and heartbeat_owner_job(role, workflow, job)]
+    ran = [job for job in owned
+           if (job.get("status") or "completed").lower() == "completed"
+           and (job.get("conclusion") or "").lower() != "skipped"]
+    if not ran:
+        return False, False, None
+    completed = []
+    for job in ran:
+        if (job.get("conclusion") or "").lower() != "success":
+            return True, False, None
+        stamp = job.get("completed_at")
+        if not stamp:
+            # Success is proven but its completion time is not. Never borrow
+            # the aggregate run's updated_at/created_at, which can reflect the
+            # observer or unrelated work; the beat stays unknown.
+            return True, True, None
+        completed.append(stamp)
+    return True, True, max(completed) if completed else None
+
+
+def heartbeat_run_jobs(api, endpoint, run):
+    """Read one run's job conclusions, bounded to a single page.
+
+    A jobs page whose ``total_count`` exceeds the returned rows is incomplete:
+    the omitted job could be a failure, so it proves nothing and is reported as
+    unknown rather than healthy.
+    """
+    if isinstance(run.get("jobs"), list):
+        return run["jobs"]
+    run_id = run.get("id")
+    if not run_id:
+        return None
+    page = api(f"{endpoint}/actions/runs/{run_id}/jobs?per_page=100")
+    if isinstance(page, dict):
+        jobs = page.get("jobs") or []
+        if (page.get("total_count") or 0) > len(jobs):
+            raise ValueError(f"job evidence for run {run_id} is truncated")
+        return jobs
+    if isinstance(page, list):
+        return workflow_jobs(page)
+    return None
+
+
 def read_heartbeat(api, endpoint):
-    """One bounded read per heartbeat.
+    """Bounded heartbeat evidence from trusted per-job conclusions.
 
     Pagination must never be used with a small page size here: a busy workflow
     would make ``--paginate`` walk hundreds of pages and time out, which is an
-    unknown observation, not evidence that the heartbeat is missing.
+    unknown observation, not evidence that the heartbeat is missing. Each role
+    binds to the job that owns its work: the newest completed run where that
+    job ran decides the role's heartbeat, and the last success time is the
+    owning job's completion time. Skipped owner jobs or observer-only failures
+    are ignored; a failed owner job is not healthy.
     """
     heartbeat = {}
     for name, key, workflow in (
             ("watchdog", "watchdog_last_success", os.environ.get("WATCHDOG_WORKFLOW", "delivery-watchdog.yml")),
             ("reconciler", "reconciler_last_success", os.environ.get("RECONCILER_WORKFLOW", "reconcile-review.yml"))):
         try:
-            page = api(f"{endpoint}/actions/workflows/{workflow}/runs"
-                       f"?status=success&per_page={HEARTBEAT_PAGE_SIZE}")
-            runs = page.get("workflow_runs") or []
-            heartbeat[key] = runs[0].get("updated_at") if runs else None
+            value = None
+            seen = set()
+            found = False
+            # Bounded scan across completed pages: a page of observer-only or
+            # skipped-only runs must not hide the newest operational run.
+            for page_number in range(1, HEARTBEAT_RUN_PAGE_LIMIT + 1):
+                query = (f"{endpoint}/actions/workflows/{workflow}/runs"
+                         f"?status=completed&per_page={HEARTBEAT_RUN_PAGE_SIZE}")
+                if page_number > 1:
+                    query += f"&page={page_number}"
+                page = api(query)
+                raw = [run for run in (page.get("workflow_runs") or [])
+                       if isinstance(run, dict)
+                       and (run.get("status") or "completed").lower() == "completed"]
+                raw.sort(key=lambda run: run.get("updated_at") or run.get("created_at") or "",
+                         reverse=True)
+                for run in raw:
+                    run_id = run.get("id")
+                    if run_id is not None:
+                        if run_id in seen:
+                            continue
+                        seen.add(run_id)
+                    jobs = heartbeat_run_jobs(api, endpoint, run)
+                    present, healthy, completed = heartbeat_role_evidence(
+                        jobs, name, workflow)
+                    if not present:
+                        continue
+                    if healthy and completed:
+                        value = completed
+                    found = True
+                    break
+                if found or len(raw) < HEARTBEAT_RUN_PAGE_SIZE:
+                    break
+            heartbeat[key] = value
         except (ValueError, KeyError, TypeError, OSError, review.subprocess.SubprocessError) as exc:
             print(f"{name} heartbeat read failed: {review.diagnostic(exc)}", file=sys.stderr)
             heartbeat[key] = None
@@ -303,6 +462,10 @@ WRITE_CAP = 3
 # capped by obligation identity, and job detail is read only for the newest
 # runs. Anything beyond these bounds is recorded as unknown, never as healthy.
 HEARTBEAT_PAGE_SIZE = 1
+# Heartbeat evidence needs each run's job conclusions, not only the workflow
+# conclusion: the observer job can fail the run while operational jobs succeed.
+HEARTBEAT_RUN_PAGE_SIZE = 10
+HEARTBEAT_RUN_PAGE_LIMIT = 5
 RULESET_LIMIT = 5
 MERGED_LIMIT = 5
 RUN_PAGE_SIZE = 100
@@ -1034,6 +1197,13 @@ def driver_inputs(request):
                 values[key] = str(value)
         if values.get("continuation_handoff_id") and not values.get("comment_id"):
             values["comment_id"] = values["continuation_handoff_id"]
+        if not values.get("comment_id"):
+            # A revision dispatch without the immutable feedback comment or
+            # authenticated continuation handoff cannot pass the revision gate
+            # (#601/#623); never send a doomed request.
+            raise ValueError(
+                "Revision dispatch requires trusted comment_id or "
+                "continuation_handoff_id evidence")
     else:
         values = {}
     return {key: value for key, value in values.items() if value not in (None, "")}
@@ -1158,105 +1328,107 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     return plan
 
 
-def definite_dispatch_rejection(exc):
-    """Whether a failed dispatch response proves the request was refused.
-
-    Only an explicit HTTP 4xx answer (except timeout/rate-limit) proves no
-    worker started. A timeout, transport failure or 5xx/429 response is
-    uncertain because the POST may have reached GitHub.
-    """
-    if not isinstance(exc, review.subprocess.CalledProcessError):
-        return False
-    stderr = exc.stderr or b""
-    if isinstance(stderr, str):
-        stderr = stderr.encode()
-    match = re.search(rb"HTTP (\d{3})\b", stderr)
-    if not match:
-        return False
-    code = int(match.group(1))
-    return 400 <= code < 500 and code not in (408, 429)
-
-
-def caller_contract(repository, workflow, base, api=None):
-    """Content digest of the installed caller workflow at the base branch.
-
-    The digest proves that the caller contract or permissions changed after a
-    rejected dispatch attempt; an unreadable caller is explicitly unknown.
-    """
-    try:
-        row = (api or review.api)(
-            f"repos/{repository}/contents/.github/workflows/{workflow}?ref={base}")
-        if not isinstance(row, dict):
-            return "unknown"
-        content = row.get("content") or ""
-        raw = base64.b64decode(content) if content else b""
-        return hashlib.sha256(raw).hexdigest() if raw else "unknown"
-    except (ValueError, KeyError, TypeError, OSError, AttributeError,
-            review.subprocess.SubprocessError):
-        return "unknown"
+def _compat_runner(args, input_text=None):
+    """Read installed manifests through the same trusted API client."""
+    if len(args) >= 2 and args[0] == "api":
+        raw = review.gh(args[1])
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    if args[:2] == ["variable", "get"] and len(args) >= 3:
+        repository = ""
+        if "--repo" in args:
+            index = args.index("--repo")
+            if index + 1 < len(args):
+                repository = args[index + 1]
+        if repository:
+            raw = review.gh(
+                f"repos/{repository}/actions/variables/{args[2]}")
+            document = json.loads(raw.decode("utf-8", "replace")
+                                  if isinstance(raw, bytes) else (raw or "{}"))
+            if isinstance(document, dict) and "value" in document:
+                return str(document.get("value") or "")
+    raise ValueError("unsupported compatibility preflight read")
 
 
-def _workflow_run_ids(workflow, repository, base):
-    """Current run ids for one dispatched workflow, or None when unreadable."""
-    try:
-        rows = workflow_runs(review.pages(
-            f"repos/{repository}/actions/workflows/{workflow}"
-            f"/runs?event=workflow_dispatch&branch={base}"
-            f"&per_page={DISPATCH_RUN_PAGE_SIZE}"))
-        return {run.get("id") for run in rows
-                if isinstance(run, dict) and run.get("id") is not None}
-    except (ValueError, KeyError, TypeError, OSError, AttributeError,
-            review.subprocess.SubprocessError):
-        return None
+def driver_contract(request, repository, workflow, ref, inputs):
+    transition = {"revise": "revision", "remediate": "remediation"}.get(
+        request.get("mechanism"))
+    evidence = {}
+    problems = scheduler.caller_contract_problems(
+        repository, workflow, ref, runner=_compat_runner,
+        transition=transition, payload=inputs, report=evidence) if transition else []
+    return problems, evidence
 
 
 def driver_dispatch(request, routes, repository, base):
-    """Dispatch the one mechanism the driver requested, with declared inputs.
-
-    After the POST the dispatch reads the workflow's runs back to bind the
-    authoritative receiver run id and the installed caller contract digest to
-    the attempt. A run list that cannot be read or does not show exactly one
-    new run leaves the identity unbound rather than guessing from a title.
-    """
+    """Dispatch with exact caller inputs and retain GitHub's own run identity."""
     mechanism = (request or {}).get("mechanism") or ""
     workflow = routes.get(mechanism) or (request or {}).get("workflow") or ""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
         raise ValueError("Invalid driver recovery workflow")
-    args = ["-X", "POST", "-f", "ref=" + base]
     inputs = driver_inputs(request)
+    problems, evidence = driver_contract(
+        request, repository, workflow, request.get("base_sha") or base, inputs)
+    if problems:
+        raise ValueError("Installed caller contract is incompatible; dispatch avoided: "
+                         + "; ".join(problems[:3]))
+    args = ["-X", "POST", "-f", "ref=" + base, "-F", "return_run_details=true"]
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
-    seen = _workflow_run_ids(workflow, repository, base)
     try:
-        review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
-    except ValueError as exc:
-        # A definite local validation rejection: no request was sent.
-        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
-    except (OSError, review.subprocess.SubprocessError) as exc:
-        if not definite_dispatch_rejection(exc):
-            # Timeout, transport loss or a 5xx/429 response may have reached
-            # GitHub and started a worker. Preserve that uncertainty for the
-            # episode ledger instead of recording a definite rejection.
-            raise OSError(
-                f"Dispatch of {workflow} outcome uncertain: {failure_detail(exc)}"
-            ) from exc
-        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
-    run_id = None
-    if seen is not None:
-        for poll in range(DISPATCH_VERIFY_ATTEMPTS):
-            if poll:
-                time.sleep(DISPATCH_VERIFY_DELAY_SECONDS)
-            after = _workflow_run_ids(workflow, repository, base)
-            if after is None:
-                break
-            fresh = sorted(after - seen, key=str)
-            if len(fresh) == 1:
-                run_id = fresh[0] if type(fresh[0]) is int else None
-                break
-            if len(fresh) > 1:
-                break
-    return {"workflow": workflow, "inputs": inputs, "run": run_id,
-            "caller": caller_contract(repository, workflow, base)}
+        raw = review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+    except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", b"") or b""
+        if isinstance(detail, str):
+            detail = detail.encode()
+        detail = (detail + b" " + str(exc).encode()).decode("utf-8", "replace")
+        # Only a definitive client rejection proves no worker started. Timeouts,
+        # transport failures and 5xx responses stay ambiguous for the caller.
+        if isinstance(exc, ValueError) or (
+                re.search(r"HTTP (?:400|401|403|404|422)\b", detail)
+                and not re.search(r"rate limit", detail, re.I)):
+            raise operation_failure(f"Dispatch of {workflow}", exc) from exc
+        raise
+    try:
+        details = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        details = {}
+    run_id = details.get("workflow_run_id") if isinstance(details, dict) else None
+    return {"workflow": workflow, "inputs": inputs,
+            "run": run_id if type(run_id) is int and run_id > 0 else None,
+            "caller": scheduler.contract_revision_evidence(evidence)}
+
+
+def verified_receiver_correction(repository, base, classification, latest, intent,
+                                 run, workflow):
+    """Require a demonstrable installed-input or permission defect and its repair."""
+    original_ref = run.get("head_sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", original_ref):
+        return False
+    request = recovery_driver.dispatch_request(classification)
+    if not request:
+        return False
+    recovery_driver.dispatch_evidence(request, classification, intent["id"])
+    try:
+        inputs = driver_inputs(request)
+    except ValueError:
+        return False
+    previous, previous_evidence = driver_contract(
+        request, repository, workflow, original_ref, inputs)
+    # A content change or a currently valid route does not explain a past
+    # rejection. Retry only when validation can identify a prior defect.
+    if not previous or not previous_evidence.get("complete"):
+        return False
+    # If historical reusable refs may have moved, only a defect in the outer
+    # dispatch declaration is provable from the receiver's pinned commit alone.
+    recorded = latest.get("caller")
+    historical = scheduler.contract_revision_evidence(previous_evidence)
+    caller = f"{repository}/.github/workflows/{workflow}::workflow_dispatch:"
+    if recorded in ("", None, "unknown") or historical != recorded:
+        if not any(problem.startswith(caller) for problem in previous):
+            return False
+    current, current_evidence = driver_contract(
+        request, repository, workflow, base, inputs)
+    return not current and bool(current_evidence.get("complete"))
 
 
 def driver_budget(recovery_result, max_writes):
@@ -1352,15 +1524,19 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
-    # The installed caller contract digest is live evidence for a rejected
-    # attempt: a verified correction on the same PR snapshot allows one retry.
-    contracts = dict(observation.get("caller_contracts") or {})
-    for workflow in sorted(set((routes or {}).values())):
-        if re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow or "") \
-                and workflow not in contracts:
-            contracts[workflow] = caller_contract(repository, workflow, base)
-    if contracts:
-        observation = {**observation, "caller_contracts": contracts}
+
+    def read_receiver_run(run_id):
+        try:
+            return review.api(f"repos/{repository}/actions/runs/{run_id}")
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            return None
+
+    def verify_correction(classification, latest, intent, run, workflow):
+        return verified_receiver_correction(
+            repository, base, classification, latest, intent, run, workflow)
+
+    observation = {**observation, "read_receiver_run": read_receiver_run,
+                   "verify_receiver_correction": verify_correction}
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
                        max_actions, exclude,
                        policy_identity=assessments.review_policy_identity(),

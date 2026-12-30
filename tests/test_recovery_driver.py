@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -1526,6 +1527,7 @@ class SweepIntegration(unittest.TestCase):
                          [("skip", "excluded")])
 
     def test_dispatch_adapts_to_the_declared_caller_interface(self):
+        import base64
         routes = watchdog.driver_routes()
         state = {"posted": False, "calls": []}
 
@@ -1533,26 +1535,23 @@ class SweepIntegration(unittest.TestCase):
             if endpoint.endswith("/dispatches"):
                 state["posted"] = True
                 state["calls"].append(args)
-                return b""
+                return b'{"workflow_run_id":777}'
             if "/contents/" in endpoint:
-                return json.dumps({"content": "bmFtZTogY2FsbGVyCg=="})
+                name = endpoint.split("/.github/workflows/", 1)[1].split("?", 1)[0]
+                manifest = ROOT / (".github/workflows/" + name if
+                                   "central-ai-workflow/contents/" in endpoint else
+                                   "examples/generic-opencode-ai-task.yml")
+                return json.dumps({"content": base64.b64encode(manifest.read_bytes()).decode()})
+            if "/actions/variables/" in endpoint:
+                return b'{"value":"[]"}'
             raise AssertionError(endpoint)
-
-        def fake_pages(endpoint):
-            if not state["posted"]:
-                return [{"workflow_runs": []}]
-            return [{"workflow_runs": [{
-                "id": 777, "event": "workflow_dispatch", "head_branch": "main",
-                "head_sha": BASE, "path": ".github/workflows/central-ai-task.yml",
-                "status": "completed", "conclusion": "failure",
-                "created_at": at(1), "display_title": "OpenCode AI task",
-                "pull_requests": []}]}]
 
         def dispatch(request):
             state["posted"] = False
             state["calls"].clear()
             with patch.object(watchdog.review, "gh", fake_gh), \
-                    patch.object(watchdog.review, "pages", fake_pages):
+                    patch.object(watchdog.review, "pages",
+                                 side_effect=AssertionError("must not guess via a run list")):
                 result = watchdog.driver_dispatch(request, routes, REPO, "main")
             return result, list(state["calls"])
 
@@ -1561,6 +1560,7 @@ class SweepIntegration(unittest.TestCase):
              "inputs": {"pr_number": "446",
                         "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}})
         self.assertIn("inputs[task_mode]=revision", calls[0])
+        self.assertIn("return_run_details=true", calls[0])
         self.assertIn("inputs[comment_id]=950", calls[0])
         self.assertIn("inputs[dry_run]=false", calls[0])
         self.assertEqual(result["run"], 777)
@@ -2629,7 +2629,6 @@ class OwnershipPredicateParity(unittest.TestCase):
                 self.assertFalse(row["dispatchable"])
 
 
-
 class ReceiverObservation(unittest.TestCase):
     """#615: a dispatched request is observed, never blindly replayed."""
 
@@ -2676,7 +2675,7 @@ class ReceiverObservation(unittest.TestCase):
             rows if rows is not None else self.rows + [self.episode],
             self.pull, NOW, observation=self.obs_with(runs, unknowns, callers))
 
-    def test_rejected_before_start_holds_then_retries_after_caller_correction(self):
+    def test_rejected_before_start_holds_and_content_digest_alone_is_not_correction(self):
         # Drum-converter #146: the run failed auth in seconds, no PR record.
         # The consumer receiver shape has a generic title and no PR link; the
         # persisted run id binds it to this attempt.
@@ -2690,20 +2689,17 @@ class ReceiverObservation(unittest.TestCase):
         again = self.decide(runs=[self.workflow_run()])
         self.assertEqual((again["action"], again["reason"]),
                          (decision["action"], decision["reason"]))
-        # A verified installed-caller correction allows one bounded retry.
+        # A changed file digest alone does not prove the failure is corrected.
         fixed = self.decide(runs=[self.workflow_run()],
                             callers={"central-ai-task.yml": "b" * 64})
-        self.assertEqual(fixed["action"], "create")
-        self.assertEqual(fixed["attempt"], 2)
-        self.assertEqual(fixed["retry_reason"],
-                         "receiver-rejected-caller-corrected")
+        self.assertEqual(fixed["reason"], "receiver-rejected-awaiting-correction")
         # Exhausting the shared attempt budget escalates once instead of
         # retrying loop after loop.
         third = comment(driver.episode_body(
             self.classification, ["initial"], outcome="dispatched", attempt=3,
             receiver_run=50918108249, caller="b" * 64),
             1001, minutes_ago=88, number=self.pull["number"])
-        capped = self.decide(runs=[self.workflow_run()],
+        capped = self.decide(runs=[self.workflow_run(minutes_ago=87)],
                              rows=self.rows + [self.episode, third],
                              callers={"central-ai-task.yml": "c" * 64})
         self.assertEqual(capped["action"], "escalate")
@@ -3019,13 +3015,14 @@ class ReceiverObservation(unittest.TestCase):
                          "escalated-dispatch-receiver-failed")
 
     def test_driver_dispatch_preserves_transport_timeout_as_ambiguous(self):
+        request = {"mechanism": "revise", "inputs": {"pr_number": "42", "comment_id": "10"}}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
                 patch.object(watchdog.review, "gh",
                              side_effect=watchdog.review.subprocess.TimeoutExpired(
                                  ["gh"], 40)):
-            with self.assertRaises(OSError):
+            with self.assertRaises(subprocess.TimeoutExpired):
                 watchdog.driver_dispatch(
-                    {"mechanism": "revise", "inputs": {}},
+                    request,
                     {"revise": "central-ai-task.yml"}, REPO, "main")
         http_error = watchdog.review.subprocess.CalledProcessError(
             1, ["gh"], stderr=b"gh: HTTP 422 Unprocessable Entity")
@@ -3033,7 +3030,7 @@ class ReceiverObservation(unittest.TestCase):
                 patch.object(watchdog.review, "gh", side_effect=http_error):
             with self.assertRaises(ValueError):
                 watchdog.driver_dispatch(
-                    {"mechanism": "revise", "inputs": {}},
+                    request,
                     {"revise": "central-ai-task.yml"}, REPO, "main")
 
     def test_driver_plan_uses_receiver_observation(self):
@@ -3050,15 +3047,6 @@ class ReceiverObservation(unittest.TestCase):
                          [("skip", "no-op")])
         self.assertEqual(plan[0]["decision"]["reason"],
                          "receiver-rejected-awaiting-correction")
-        # A corrected installed caller on the same snapshot retries once.
-        corrected = {**observation,
-                     "caller_contracts": {"central-ai-task.yml": "b" * 64}}
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
-            retried = watchdog.driver_plan(corrected, NOW, POLICY)
-        self.assertEqual([item["action"] for item in retried], ["dispatch"])
-        self.assertEqual(retried[0]["decision"]["attempt"], 2)
-        self.assertEqual(retried[0]["decision"]["retry_reason"],
-                         "receiver-rejected-caller-corrected")
 
     def test_dispatch_read_back_binds_run_and_caller_for_resume(self):
         # Production transition: dispatch returns the authoritative run id and
@@ -3091,26 +3079,225 @@ class ReceiverObservation(unittest.TestCase):
                          ["dispatched", "dispatched"])
         self.assertEqual(records[-1]["receiver_run"], 50918108249)
         self.assertEqual(records[-1]["caller"], "a" * 64)
-        seen = {**obs, "recent_runs": [self.workflow_run(minutes_ago=89)],
-                "caller_contracts": {"central-ai-task.yml": "a" * 64},
+        seen = {**obs,
+                "read_receiver_run": lambda run_id: self.workflow_run(run_id=run_id),
                 "pull_requests": [{**self.pull,
                                    "comments": self.rows + store}]}
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
             held = watchdog.driver_plan(seen, NOW, POLICY)
             again = watchdog.driver_plan(seen, NOW, POLICY)
-            fixed = {**seen,
-                     "caller_contracts": {"central-ai-task.yml": "b" * 64}}
-            resume = watchdog.driver_plan(fixed, NOW, POLICY)
         self.assertEqual([(item["action"], item["skip"]) for item in held],
                          [("skip", "no-op")])
         self.assertEqual(held[0]["decision"]["reason"],
                          "receiver-rejected-awaiting-correction")
         self.assertEqual([(item["action"], item["skip"]) for item in again],
                          [("skip", "no-op")])
-        self.assertEqual([item["action"] for item in resume], ["dispatch"])
-        self.assertEqual(resume[0]["decision"]["attempt"], 2)
-        self.assertEqual(resume[0]["decision"]["retry_reason"],
-                         "receiver-rejected-caller-corrected")
+
+    def test_lost_dispatch_response_recovers_through_exact_continuation_receipt(self):
+        intent = comment(driver.episode_body(self.classification, [], outcome="dispatched"),
+                         1000, minutes_ago=53, number=self.pull["number"])
+        ambiguous = comment(driver.episode_body(self.classification, [], outcome="ambiguous"),
+                            1001, minutes_ago=52, number=self.pull["number"])
+        unrelated = comment("<!-- central-ai-revision comment=950 status=accepted run=777 -->",
+                            1002, minutes_ago=4, number=self.pull["number"])
+        accepted = comment("<!-- central-ai-revision comment=1000 status=accepted run=50918108249 -->",
+                           1003, minutes_ago=3, number=self.pull["number"])
+        reads = []
+
+        def read_run(run_id):
+            reads.append(run_id)
+            return self.workflow_run(status="in_progress", conclusion=None,
+                                     minutes_ago=51, run_id=run_id)
+
+        obs = {**self.obs, "unknowns": ["workflow run index unavailable"],
+               "read_receiver_run": read_run}
+        decision = driver.episode_decision(
+            self.classification, self.rows + [intent, ambiguous, unrelated, accepted],
+            self.pull, NOW, observation=obs)
+        self.assertEqual(reads, [50918108249])
+        self.assertEqual(decision["reason"], "receiver-running")
+
+    def test_verified_correction_requires_defect_at_receiver_revision(self):
+        import base64
+        compatible = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        incompatible = compatible.replace(
+            "      continuation_handoff_id: {description: Trusted recovery episode comment ID "
+            "for a continuation revision, type: string}\n", "")
+        manifests = {BASE: incompatible, "main": compatible}
+        reads = []
+
+        def gh(endpoint, *args):
+            if "/actions/variables/" in endpoint:
+                return b'{"value":"[]"}'
+            name, ref = endpoint.split("/.github/workflows/", 1)[1].split("?ref=")
+            if endpoint.startswith(f"repos/{REPO}/"):
+                reads.append(ref)
+                text = manifests[ref]
+            else:
+                text = (ROOT / ".github/workflows" / name).read_text()
+            return json.dumps({"content": base64.b64encode(text.encode()).decode()})
+
+        observation = {**self.obs, "read_receiver_run": lambda _: self.workflow_run(),
+                       "verify_receiver_correction": lambda *args:
+                       watchdog.verified_receiver_correction(REPO, "main", *args)}
+        with patch.object(watchdog.review, "gh", side_effect=gh):
+            fixed = driver.episode_decision(
+                self.classification, self.rows + [self.episode], self.pull,
+                NOW, observation=observation)
+            self.assertEqual(reads, [BASE, "main"])
+            self.assertEqual(fixed["retry_reason"], "receiver-rejected-caller-corrected")
+            self.assertEqual(fixed["attempt"], 2)
+            manifests[BASE] = compatible + "\n# Cosmetic edit only\n"
+            unchanged = driver.episode_decision(
+                self.classification, self.rows + [self.episode], self.pull,
+                NOW, observation=observation)
+        self.assertEqual(unchanged["reason"], "receiver-rejected-awaiting-correction")
+
+
+class DriverDispatchPreflight(unittest.TestCase):
+    """#623: validate the exact driver payload against the installed caller."""
+
+    def make_gh(self, caller_text, dispatch_error=None, calls=None, variable=None):
+        import base64
+        calls = calls if calls is not None else []
+
+        def fake(endpoint, *args, input_data=None):
+            calls.append((endpoint, args))
+            if "/actions/variables/" in endpoint:
+                if variable is None:
+                    raise subprocess.CalledProcessError(
+                        1, ["gh"], stderr=b"HTTP 404: Not Found")
+                return json.dumps({
+                    "name": "AI_REQUIRED_CHECKS", "value": variable}).encode()
+            if "/contents/" in endpoint:
+                name = endpoint.split("/.github/workflows/", 1)[1].split("?", 1)[0]
+                if "central-ai-workflow/contents" not in endpoint:
+                    text = caller_text
+                else:
+                    path = ROOT / ".github/workflows" / name
+                    text = path.read_text()
+                return json.dumps({"content": base64.b64encode(
+                    text.encode()).decode()}).encode()
+            if endpoint.endswith("/dispatches"):
+                if dispatch_error is not None:
+                    raise dispatch_error
+                return b""
+            raise AssertionError(endpoint)
+        return fake, calls
+
+    def test_thin_caller_rejects_revision_payload_before_post(self):
+        thin = """name: thin
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        fake, calls = self.make_gh(thin)
+        routes = watchdog.driver_routes()
+        routes["revise"] = "thin.yml"
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "thin.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    routes, REPO, "main")
+        self.assertTrue(any("thin.yml?ref=main" in endpoint for endpoint, _ in calls))
+        self.assertFalse(any(endpoint.endswith("/dispatches") for endpoint, _ in calls))
+
+    def test_driver_preflight_uses_configured_required_check_inventory(self):
+        route = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      pr_number: {type: string}
+      comment_id: {type: string}
+      dry_run: {type: string}
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy"]'
+    steps:
+      - run: echo ok
+"""
+        request = {"mechanism": "revise", "workflow": "route.yml",
+                   "inputs": {"pr_number": "446",
+                              "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}}
+        routes = watchdog.driver_routes()
+        routes["revise"] = "route.yml"
+        # The configured consumer variable decodes once to a list and is
+        # compared with the literal inventory in the installed route.
+        fake, calls = self.make_gh(route, variable='["consumer-ci"]')
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+                watchdog.driver_dispatch(request, routes, REPO, "main")
+        self.assertTrue(any("/actions/variables/AI_REQUIRED_CHECKS" in endpoint
+                            for endpoint, _ in calls))
+        self.assertFalse(any(endpoint.endswith("/dispatches")
+                             for endpoint, _ in calls))
+        # A matching configured inventory does not block the dispatch.
+        fake, calls = self.make_gh(route.replace(
+            "'[\"review-policy\"]'", "'[\"consumer-ci\"]'"),
+            variable='["consumer-ci"]')
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            watchdog.driver_dispatch(request, routes, REPO, "main")
+        self.assertTrue(any(endpoint.endswith("/dispatches")
+                            for endpoint, _ in calls))
+
+    def test_transport_uncertainty_stays_ambiguous_not_rejected(self):
+        import subprocess as _subprocess
+        caller = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        # A timeout from the dispatch POST must not become a ValueError: the
+        # episode ledger treats ValueError as a definite rejection.
+        timeout = _subprocess.TimeoutExpired("gh api", 40)
+        fake, calls = self.make_gh(caller, dispatch_error=timeout)
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaises(_subprocess.TimeoutExpired):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    watchdog.driver_routes(), REPO, "main")
+        # A definitive HTTP 422 validation response stays a ValueError.
+        rejected = _subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"HTTP 422: Validation Failed")
+        fake, calls = self.make_gh(caller, dispatch_error=rejected)
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaises(ValueError):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    watchdog.driver_routes(), REPO, "main")
+
+
+class RevisionDispatchEvidence(unittest.TestCase):
+    def test_revision_dispatch_requires_trusted_evidence(self):
+        with self.assertRaisesRegex(ValueError, "trusted comment_id"):
+            watchdog.driver_inputs({"mechanism": "revise",
+                                    "inputs": {"pr_number": "42"}})
+        adapted = watchdog.driver_inputs({
+            "mechanism": "revise",
+            "inputs": {"pr_number": "42", "continuation_handoff_id": "950"}})
+        self.assertEqual(adapted["comment_id"], "950")
+        self.assertEqual(adapted["continuation_handoff_id"], "950")
+
 
 if __name__ == "__main__":
     unittest.main()

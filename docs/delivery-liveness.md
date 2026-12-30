@@ -208,9 +208,28 @@ runs of the watchdog/reconciler workflows. Inputs:
 | `REQUIRED_CHECKS` | JSON list of mandatory check names; empty means CI obligations are not audited and the report is degraded |
 | `WATCHDOG_WORKFLOW` / `RECONCILER_WORKFLOW` | Workflow names used for heartbeat evidence |
 
-Missing reads, truncated pages, unavailable job detail, unknown heartbeats and
-unconfigured checks are recorded under `unknowns`; `summary.healthy` is false
-whenever an unknown exists. An edited owner command is visible but is never
+Heartbeat evidence is read from the newest completed run where the job that
+owns each beat ran, using per-job conclusions rather than the workflow's
+aggregate conclusion and the owning job's completion time rather than the
+run's update time. GitHub names reusable-workflow jobs `<caller> / <child>`,
+so in the consolidated sweep the watchdog beat binds to the `scheduler` job
+and the `obligations / audit` job, and the reconciler beat binds to the
+`reconcile` caller and its `reconcile / ...` child jobs (`discover_reviews`,
+`discover_auto_merge`, and the other emitted children); an `issues` wake that
+skips `reconcile` therefore cannot refresh the reconciler beat. The liveness
+observer job is excluded from both, so an observer failure (for example after
+a delayed schedule) cannot erase the success of the operational jobs it
+observes and lock the sweep into permanent failure. At least one owning job
+must have completed successfully; a failed, skipped-only, missing or
+unavailable owning job result is never healthy, and a truncated job page (its
+`total_count` exceeds the returned rows) is reported as unknown rather than
+healthy. The beat time must come from the owning jobs' own `completed_at`
+evidence: if any owning job that ran has no completion time, the beat stays
+unknown instead of borrowing the aggregate run's `updated_at` or `created_at`.
+Missing reads, truncated pages, unavailable job detail, missing job timestamps,
+unknown heartbeats and unconfigured checks are
+recorded under `unknowns`; `summary.healthy` is false whenever an unknown
+exists. An edited owner command is visible but is never
 executed silently. A PR review with an outstanding change request is a hold,
 not an orphan.
 
@@ -369,11 +388,12 @@ spends exactly one more bounded attempt, and the final attempt records one
 explicit escalation naming the owner decision instead of retrying forever.
 A dispatch whose response is ambiguous (a timeout or transport error) is
 recorded and counted too, but it is never replayed blindly because the POST may
-have started a worker. It is held through the bounded read-back window and then
-escalates once for the owner to verify it. A successful dispatch read-back
-binds the receiver run id and installed caller digest to the attempt; a
-receiver that rejected before a worker started holds while the caller is
-unchanged and retries once after a verified caller correction within the
+have started a worker. It is held through the bounded read-back window. The
+observer can recover the exact automatic revision receiver from its trusted
+continuation receipt, and escalates once if the outcome remains unknown. An
+acknowledged dispatch binds GitHub's returned run ID and installed reusable-chain
+evidence to the attempt. A receiver that rejected before a worker started
+retries only after the caller's defect and correction are verified within the
 existing attempt budget.
 Every considered PR is reported in `driver_result`/`recovery.md`, including
 deliberate skips and their reasons (held, in-flight, waiting, already

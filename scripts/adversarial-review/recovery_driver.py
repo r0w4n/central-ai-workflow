@@ -1455,9 +1455,7 @@ def mechanism_record_after(comments, p, anchor, expected_run=None, expected_head
             continue
         run_ids, heads = _marker_identity(c)
         if expected_run is not None:
-            if run_ids and expected_run not in run_ids:
-                continue
-            if not run_ids and not (heads and expected_head in heads):
+            if expected_run not in run_ids:
                 continue
         if expected_head is not None and heads and expected_head not in heads:
             continue
@@ -1511,6 +1509,30 @@ def _marker_state(row):
     return "unknown", "unknown"
 
 
+def receiver_intent(latest, comments, pr):
+    """The first reservation for this exact attempt, before any POST."""
+    return next((row for row in episode_records(comments, pr)
+                 if row["key"] == latest["key"]
+                 and row["attempt"] == latest["attempt"]
+                 and row["outcome"] == "dispatched"
+                 and row["id"] <= latest["id"]), None)
+
+
+def receiver_run_id(latest, intent, comments, pr):
+    """An explicit dispatch receipt or a revision echo of this #601 handoff."""
+    if latest.get("receiver_run"):
+        return latest["receiver_run"]
+    if not intent or latest["class"] != "revision":
+        return None
+    candidates = {
+        int(match[3]) for row in trusted_rows(comments, pr)
+        if (match := REVISION_STATUS.fullmatch(first(row)))
+        and int(match[1]) == intent["id"] and int(match[3]) > 0
+        and order(row) > order(intent["comment"])
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def receiver_state(classification, latest, comments, p, observation, now=None):
     """Observe what happened to one dispatched recovery request (#615).
 
@@ -1531,34 +1553,27 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
     # A persisted route binds observation to the consumer override that was
     # actually dispatched; old records fall back to the static template.
     workflow = latest.get("workflow") or request.get("workflow") or ""
-    comment = latest.get("comment") or {}
-    # Anchor at the intent record written before the POST, so a later binding
-    # record (run/caller identity) or ambiguous record never moves dispatch time.
-    intents = [row for row in episode_records(comments, p)
-               if row["key"] == latest["key"]
-               and row["attempt"] == latest["attempt"]
-               and row["outcome"] == "dispatched"
-               and row["id"] <= latest["id"]]
-    if intents:
-        comment = intents[0]["comment"]
+    intent = receiver_intent(latest, comments, p)
+    comment = (intent or latest).get("comment") or {}
     recorded_at = liveness.parse_time(comment.get("created_at")) \
         or liveness.parse_time(comment.get("updated_at"))
     if recorded_at is None:
         return {"state": "indeterminate", "reason": "episode record time unavailable",
                 "age_seconds": None}
-    if "recent_runs" not in observation:
+    read_run = observation.get("read_receiver_run")
+    if not read_run and "recent_runs" not in observation:
         # Older replay fixtures without a run index keep the legacy lease path.
         return {"state": "unobserved"}
     age = (now - recorded_at).total_seconds() if now is not None else None
     age_field = {"age_seconds": int(age) if age is not None else None}
     unknowns = [str(row) for row in observation.get("unknowns") or []]
-    if any(row.startswith("workflow run index unavailable") for row in unknowns):
+    if not read_run and any(row.startswith("workflow run index unavailable") for row in unknowns):
         # Transient observation failure: keep the attempt through bounded
         # read-back (the dispatch lease), never a terminal outcome at once.
         return {"state": "indeterminate", "reason": "workflow run index unavailable",
                 **age_field}
-    truncated = any(row.startswith("workflow run index truncated")
-                    for row in unknowns)
+    truncated = not read_run and any(
+        row.startswith("workflow run index truncated") for row in unknowns)
     runs = observation.get("recent_runs") or []
     if not isinstance(runs, list):
         return {"state": "indeterminate", "reason": "workflow run index malformed",
@@ -1566,15 +1581,6 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
     approved_base = observation.get("approved_base") or "main"
     workflow_name = workflow.rsplit("/", 1)[-1]
     expected_path = "/.github/workflows/" + workflow_name
-    caller_recorded = str(latest.get("caller") or "")
-    caller_current = str((observation.get("caller_contracts") or {}).get(workflow) or "")
-    caller_corrected = (bool(re.fullmatch(r"[0-9a-f]{64}", caller_recorded))
-                        and bool(re.fullmatch(r"[0-9a-f]{64}", caller_current))
-                        and caller_recorded != caller_current)
-    contract = {"caller_recorded": caller_recorded,
-                "caller_current": caller_current,
-                "caller_corrected": caller_corrected}
-
     def matches_scope(run):
         path = str(run.get("path") or "")
         if path.rsplit("/", 1)[-1] != workflow_name and not path.endswith(expected_path):
@@ -1585,24 +1591,30 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
             return False
         if run.get("head_sha") != latest.get("base"):
             return False
-        return True
+        started = liveness.parse_time(run.get("created_at"))
+        return started is not None and started >= recorded_at
 
-    bound = latest.get("receiver_run")
-    if type(bound) is not int or bound <= 0:
-        bound = None
+    bound = receiver_run_id(latest, intent, comments, p)
     if bound is None:
         # Without the authoritative run id recorded at dispatch, a run must
         # never be adopted by display title, pull request association or head.
         reason = ("receiver run identity not recorded for this dispatch attempt"
                   if latest.get("outcome") == "dispatched" else
                   "ambiguous dispatch has no authoritative receiver run identity")
-        return {"state": "indeterminate", "reason": reason, **contract, **age_field}
-    visible = [run for run in runs
-               if isinstance(run, dict) and run.get("id") == bound]
+        return {"state": "indeterminate", "reason": reason, **age_field}
+    if read_run:
+        direct = read_run(bound)
+        if not isinstance(direct, dict) or direct.get("id") != bound:
+            return {"state": "indeterminate",
+                    "reason": "bound receiver read-back unavailable", **age_field}
+        visible = [direct]
+    else:
+        visible = [run for run in runs
+                   if isinstance(run, dict) and run.get("id") == bound]
     if visible and not matches_scope(visible[0]):
         return {"state": "indeterminate",
                 "reason": "recorded receiver run does not match the dispatch scope",
-                **contract, **age_field}
+                **age_field}
     candidates = [run for run in visible if matches_scope(run)]
     if not candidates:
         # A repository-wide truncated index is harmless when this episode's
@@ -1615,19 +1627,19 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
             if not stamps or min(stamps) > recorded_at:
                 return {"state": "indeterminate",
                         "reason": "relevant receiver run window not covered",
-                        **contract, **age_field}
+                        **age_field}
         if age is None:
             return {"state": "indeterminate", "reason": "observation clock unavailable",
-                    **contract, "age_seconds": None}
+                    "age_seconds": None}
         if age < RECEIVER_OBSERVATION_GRACE_SECONDS:
             return {"state": "reserved", "reason": "recorded receiver run not visible yet",
-                    **contract, "age_seconds": int(age)}
+                    **age_field}
         if age < DISPATCH_LEASE_SECONDS:
             return {"state": "reserved", "reason": "recorded receiver run absent within grace",
-                    **contract, "age_seconds": int(age)}
+                    **age_field}
         return {"state": "timed-out",
                 "reason": "recorded receiver run absent within the dispatch lease",
-                **contract, "age_seconds": int(age)}
+                **age_field}
     run = candidates[0]
     run_id = run.get("id")
     run_url = run.get("html_url") or (f"https://github.com/{latest.get('repo') or ''}"
@@ -1645,7 +1657,7 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
     else:
         marker_accepted = False
     base = {"run": run_id, "run_url": run_url, "conclusion": run.get("conclusion"),
-            "status": run.get("status"), **contract}
+            "status": run.get("status")}
     if run.get("status") in ACTIVE_RUN:
         if marker_accepted:
             return {**base, "state": "worker-started",
@@ -1676,6 +1688,10 @@ def receiver_state(classification, latest, comments, p, observation, now=None):
             return {**base, "state": "failed-after-start",
                     "reason": f"receiver failed after mechanism record ({marker_status or conclusion})"}
         return {**base, "state": "rejected-before-start",
+                "caller_corrected": bool(
+                    intent and observation.get("verify_receiver_correction")
+                    and observation["verify_receiver_correction"](
+                        classification, latest, intent, run, workflow)),
                 "reason": f"receiver rejected before a worker acceptance record ({conclusion})"}
     return {**base, "state": "indeterminate",
             "reason": "receiver conclusion is unknown", **age_field}
@@ -1941,6 +1957,7 @@ def dispatch_request(classification):
         inputs.update({"expected_head": material["head"],
                        "expected_base": material["base"]})
     return {"episode": classification["episode"]["key"],
+            "base_sha": material["base"],
             "class": classification["class"],
             "transition": classification["transition"],
             "mechanism": template["mechanism"],
@@ -2035,6 +2052,20 @@ def terminal_observation(observation, now=None, policy_revision="",
     return rows
 
 
+def dispatch_evidence(request, classification, intent_id):
+    """Use the same immutable feedback inputs for dispatch and validation."""
+    if classification.get("class") == "revision":
+        inputs = request.setdefault("inputs", {})
+        material = (classification.get("episode") or {}).get("material") or {}
+        owner = material.get("owner") or ""
+        if re.fullmatch(r"[a-z]+:[1-9][0-9]*:.*", owner):
+            inputs.setdefault("owner_evidence", owner)
+        elif intent_id is not None and not inputs.get("comment_id"):
+            inputs["continuation_handoff_id"] = str(intent_id)
+            inputs["comment_id"] = str(intent_id)
+    return request
+
+
 def execute_episode(pr, classification, decision, read_comments, write, dispatch):
     """Reserve one episode attempt, then dispatch exactly one transition.
 
@@ -2087,15 +2118,7 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     # Authenticated continuation handoff (#601): an automatic revision dispatch
     # uses the durable trusted episode comment written above as its immutable
     # feedback record. Owner-driven revisions keep their owner evidence.
-    if classification.get("class") == "revision" and isinstance(request, dict):
-        inputs = request.setdefault("inputs", {})
-        material = (classification.get("episode") or {}).get("material") or {}
-        owner = material.get("owner") or ""
-        if re.fullmatch(r"[a-z]+:[1-9][0-9]*:.*", owner):
-            inputs.setdefault("owner_evidence", owner)
-        elif mine is not None and not inputs.get("comment_id"):
-            inputs["continuation_handoff_id"] = str(mine)
-            inputs["comment_id"] = str(mine)
+    dispatch_evidence(request, classification, mine)
     attempt = decision.get("attempt") or 1
     changed = decision.get("changed") or []
     try:
