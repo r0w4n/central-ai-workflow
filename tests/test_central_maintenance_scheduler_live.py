@@ -77,6 +77,8 @@ class FakeRunner:
         self.always_more = always_more
         self.label_applied = False
         self.caller_content = "caller v1"
+        self.central_workflows = {}
+        self.content_reads = []
         self.comment_posts = []
         self.label_posts = []
         self.calls = []
@@ -108,8 +110,23 @@ class FakeRunner:
             return "{}"
         if args[0] == "api" and "/contents/.github/workflows/" in args[1]:
             import base64
+            content = self.caller_content
+            if ("r0w4n/central-ai-workflow/contents/" in args[1]
+                    and (args[1].split("/.github/workflows/", 1)[1].split("?", 1)[0]
+                         in ({"opencode-ai-task.yml"} | set(self.central_workflows)))):
+                name = args[1].split("/.github/workflows/", 1)[1].split("?", 1)[0]
+                ref = (args[1].split("?ref=", 1)[1]
+                       if "?ref=" in args[1] else "")
+                self.content_reads.append((name, ref))
+                content = self.central_workflows.get(name)
+                if content is None:
+                    path = ROOT / ".github/workflows" / name
+                    content = (path.read_text() if path.exists()
+                               else self.caller_content)
             return json.dumps({"content": base64.b64encode(
-                self.caller_content.encode()).decode()})
+                content.encode()).decode()})
+        if args[:2] == ["variable", "get"]:
+            raise RuntimeError("gh variable get failed: HTTP 404: Not Found")
         if args[:3] == ["api", "--method", "POST"]:
             if args[3].endswith("/comments"):
                 self.comment_posts.append(json.loads(input_text or "{}").get("body", ""))
@@ -1221,11 +1238,11 @@ class DispatchContractPreflight(unittest.TestCase):
         def boom(*args, **kwargs):
             raise RuntimeError("checker bug")
 
-        scheduler._COMPAT_CACHE[key] = SimpleNamespace(check_dispatch_text=boom)
+        scheduler._COMPAT_CACHE[key] = SimpleNamespace(live_caller_problems=boom)
         try:
             with self.assertRaisesRegex(RuntimeError, "checker bug"):
                 scheduler.caller_contract_problems(
-                    REPO, "opencode-ai-task.yml", "main", runner)
+                    REPO, "route.yml", "main", runner)
         finally:
             if previous is None:
                 scheduler._COMPAT_CACHE.pop(key, None)
@@ -1240,6 +1257,129 @@ class DispatchContractPreflight(unittest.TestCase):
                           runner=runner)
         self.assertTrue(any("central-ai-dispatch-rejected" in body
                             for body in runner.comment_posts))
+
+    def test_implementation_route_with_pr_number_is_dispatched(self):
+        runner = FakeRunner([node(1)])
+        runner.caller_content = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      pr_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        decision = scheduler.run(REPO, NOW, apply=True, run_id=99,
+                                 run_url=RUN_URL, runner=runner)
+        self.assertEqual(decision["selected"], [1])
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), 1)
+
+    def test_live_preflight_reads_reusable_at_installed_pin(self):
+        pin = "a" * 40
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        runner = FakeRunner([node(1)])
+        runner.caller_content = example.replace("@main", "@" + pin)
+        runner.central_workflows["opencode-ai-task.yml"] = """on:
+  workflow_call:
+    inputs:
+      task_mode:
+        required: false
+      issue_number:
+        required: false
+      dry_run:
+        required: false
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  actions: write
+  statuses: write
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo installed
+"""
+        problems = scheduler.caller_contract_problems(
+            REPO, "route.yml", "main", runner)
+        self.assertIn(("opencode-ai-task.yml", pin), runner.content_reads)
+        self.assertTrue(any("input admission_comment_id is not declared" in problem
+                            for problem in problems), problems)
+        self.assertTrue(any("permission statuses: none < write" in problem
+                            for problem in problems), problems)
+
+    def test_live_preflight_reports_required_check_policy_drift(self):
+        caller = """name: drift
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      required_checks:
+        type: string
+        default: '["review-policy"]'
+permissions: {}
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy"]'
+    steps:
+      - run: echo ok
+"""
+        runner = FakeRunner([node(1)])
+        runner.caller_content = caller
+        from unittest.mock import patch
+        with patch.dict(scheduler.os.environ,
+                        {"REQUIRED_CHECKS": '["review-policy", "security"]'}):
+            problems = scheduler.caller_contract_problems(
+                REPO, "route.yml", "main", runner)
+        self.assertTrue(any("drift from configured policy" in problem
+                            for problem in problems), problems)
+
+    def test_repeated_unchanged_422_writes_no_new_grant_until_corrected(self):
+        runner = FreshIdRunner([node(1)], rejections=1)
+        runner.caller_content = "not a workflow manifest"
+        with self.assertRaisesRegex(ValueError, "HTTP 422"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        marker = runner.comment_posts[-1]
+        runner.comments[1] = [{
+            "id": 2000, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+            "created_at": "2026-12-14T11:00:00Z",
+            "updated_at": "2026-12-14T11:00:00Z", "body": marker}]
+        posts = len(runner.comment_posts)
+        writes_before = len(runner.calls)
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        self.assertEqual(len(runner.comment_posts), posts)
+        new_posts = [args for args, _ in runner.calls[writes_before:]
+                     if args[:3] == ["api", "--method", "POST"]]
+        self.assertEqual(new_posts, [])
+        # A verified caller correction resumes with exactly one dispatch.
+        dispatches = len([args for args, _ in runner.calls if args[0] == "workflow"])
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        runner.caller_content = example
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), dispatches + 1)
 
 
 if __name__ == "__main__":

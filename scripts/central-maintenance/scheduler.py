@@ -639,28 +639,80 @@ def rejected_dispatch(comments, issue_number, repository):
 _COMPAT_CACHE = {}
 
 
-def caller_contract_problems(repository, task_workflow, delivery_ref, runner=gh):
+def configured_required_checks(repository, runner=gh):
+    """Applicable required-check policy, or None when it cannot be read.
+
+    Prefer the trusted workflow environment; otherwise read the consumer's
+    configured repository variable. An unreadable policy is unknown, never a
+    reason to accept an arbitrary caller literal.
+    """
+    raw = os.environ.get("REQUIRED_CHECKS") or os.environ.get("AI_REQUIRED_CHECKS")
+    if raw:
+        try:
+            value = json.loads(raw)
+            if isinstance(value, list) and all(isinstance(row, str) for row in value):
+                return value
+        except ValueError:
+            pass
+    try:
+        raw = gh_json(["variable", "get", "AI_REQUIRED_CHECKS",
+                       "--repo", repository], runner=runner)
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+            subprocess.CalledProcessError):
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, list) and all(isinstance(row, str) for row in value):
+        return value
+    return None
+
+
+def caller_contract_problems(repository, task_workflow, delivery_ref, runner=gh,
+                             transition="implementation", payload=None,
+                             required_checks=None, resolve_required_checks=True):
     """Problems with the installed caller route, or [] when unreadable/unknown.
 
     The installed manifest is read from the exact delivery ref the scheduler
-    will dispatch to, and validated by the same trusted static compatibility
-    checker used for checkout checks. Candidate workflows are never inspected
-    as authority. Unreadable or non-workflow content is unknown and falls
-    through to the definitive 422 rejection record path instead of blocking a
-    valid route.
+    will dispatch to, and validated against the reusable workflow revisions
+    that manifest names (including nested permission ceilings). Candidate
+    workflows are never inspected as authority. Unreadable or non-workflow
+    content is unknown and falls through to the definitive 422 rejection record
+    path instead of blocking a valid route.
     """
     try:
         row = gh_json(["api", f"repos/{repository}/contents/.github/workflows/"
                               f"{task_workflow}?ref={delivery_ref}"], runner=runner)
         content = base64.b64decode(row.get("content") or "")
         text = content.decode("utf-8")
-    except (RuntimeError, ValueError, KeyError, TypeError, OSError, UnicodeDecodeError):
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, UnicodeDecodeError,
+            subprocess.SubprocessError):
         return []
     if "workflow_dispatch:" not in text or "\njobs:" not in "\n" + text:
         return []
     script = Path(__file__).resolve().parents[2] / "scripts/check-caller-compatibility.py"
     if not script.exists():
         return []
+
+    class Unavailable(Exception):
+        pass
+
+    def fetch(workflow, ref):
+        try:
+            detail = gh_json(
+                ["api", f"repos/r0w4n/central-ai-workflow/contents/"
+                         f".github/workflows/{workflow}?ref={ref}"],
+                runner=runner)
+            payload_bytes = base64.b64decode(detail.get("content") or "")
+            value = payload_bytes.decode("utf-8")
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+                UnicodeDecodeError, subprocess.SubprocessError) as exc:
+            raise Unavailable(str(exc)) from exc
+        if not value.strip():
+            raise Unavailable(f"empty reusable workflow {workflow}@{ref}")
+        return value
+
     try:
         module = _COMPAT_CACHE.get(str(script))
         if module is None:
@@ -669,9 +721,16 @@ def caller_contract_problems(repository, task_workflow, delivery_ref, runner=gh)
             spec.loader.exec_module(module)
             _COMPAT_CACHE[str(script)] = module
         name = f"{repository}/.github/workflows/{task_workflow}"
-        return module.check_dispatch_text(
-            str(Path(__file__).resolve().parents[2]), text, name,
-            task_workflow=task_workflow)
+        if resolve_required_checks and required_checks is None:
+            required_checks = configured_required_checks(repository, runner)
+        return module.live_caller_problems(
+            str(Path(__file__).resolve().parents[2]), text, name, fetch,
+            task_workflow=task_workflow, transition=transition,
+            payload=payload, required_checks=required_checks)
+    except Unavailable as exc:
+        print("::warning::Caller compatibility preflight unavailable: "
+              + _error_detail(exc)[:160], file=sys.stderr)
+        return []
     except (OSError, ValueError, ImportError, UnicodeError) as exc:
         # Expected unavailable/unparseable trusted preflight inputs fall
         # through to the definitive 422 rejection record path.
@@ -727,11 +786,27 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
                 (live.get("user") or {}).get("login"), live.get("body"),
                 live_comments, owner),
             runner))
+    # Suppress an identical already-rejected payload before any label or grant
+    # write: repeated unchanged wakes must not burn attempts until the caller
+    # is corrected. A changed installed caller digest permits one resume.
+    digest = payload_digest(dispatch_fields(issue["number"]))
+    rejected = rejected_dispatch(live_comments, issue["number"], repository)
+    installed = (caller_digest(repository, task_workflow, delivery_ref, runner)
+                 if rejected else "unknown")
+    if rejected and rejected["fields"] == digest:
+        if (installed == "unknown" or rejected["caller"] == "unknown"
+                or installed == rejected["caller"]
+                or rejected["attempts"] >= DISPATCH_REJECTION_CAP):
+            raise ValueError(
+                "An identical dispatch was already rejected with HTTP 422; "
+                "correct the installed caller before retrying")
+        print(f"Caller changed since the rejected dispatch; resuming once for issue #{issue['number']}")
     # Pre-dispatch contract check: a known incompatible installed route must
     # not consume a grant or a label cycle. Unknown/unparseable manifests fall
     # through to the definitive 422 rejection record path below.
     contract = caller_contract_problems(
-        repository, task_workflow, delivery_ref, runner)
+        repository, task_workflow, delivery_ref, runner,
+        transition="implementation")
     if contract:
         raise ValueError(
             "Installed caller contract is incompatible; dispatch avoided: "
@@ -759,22 +834,6 @@ def admit(issue, repository, now, run_id, run_url, ttl_minutes, runner=gh,
     # A failed response may follow a successful dispatch. Keep the grant and
     # attempt history; reconciliation releases it only with terminal evidence
     # or after expiry. Never delete the attempt or blindly replay the write.
-    digest = payload_digest(dispatch_fields(issue["number"]))
-    rejected = rejected_dispatch(live_comments, issue["number"], repository)
-    # The caller digest is read only when a rejection competes with this grant.
-    installed = (caller_digest(repository, task_workflow, delivery_ref, runner)
-                 if rejected else "unknown")
-    if rejected and rejected["fields"] == digest:
-        # The same payload was already refused with a definitive 422. Only a
-        # changed caller digest proves a correction; otherwise suppress the
-        # identical attempt instead of looping or asking for a label cycle.
-        if (installed == "unknown" or rejected["caller"] == "unknown"
-                or installed == rejected["caller"]
-                or rejected["attempts"] >= DISPATCH_REJECTION_CAP):
-            raise ValueError(
-                "An identical dispatch was already rejected with HTTP 422; "
-                "correct the installed caller before retrying")
-        print(f"Caller changed since the rejected dispatch; resuming once for issue #{issue['number']}")
     try:
         runner(["workflow", "run", task_workflow, "--repo", repository,
                 "--ref", delivery_ref, "-f", "task_mode=implementation",

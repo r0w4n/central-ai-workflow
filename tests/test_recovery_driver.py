@@ -2591,6 +2591,91 @@ class OwnershipPredicateParity(unittest.TestCase):
                 self.assertFalse(row["dispatchable"])
 
 
+class DriverDispatchPreflight(unittest.TestCase):
+    """#623: validate the exact driver payload against the installed caller."""
+
+    def make_gh(self, caller_text, dispatch_error=None, calls=None):
+        import base64
+        calls = calls if calls is not None else []
+
+        def fake(endpoint, *args, input_data=None):
+            calls.append((endpoint, args))
+            if "/contents/" in endpoint:
+                name = endpoint.split("/.github/workflows/", 1)[1].split("?", 1)[0]
+                if "central-ai-workflow/contents" not in endpoint:
+                    text = caller_text
+                else:
+                    path = ROOT / ".github/workflows" / name
+                    text = path.read_text()
+                return json.dumps({"content": base64.b64encode(
+                    text.encode()).decode()}).encode()
+            if endpoint.endswith("/dispatches"):
+                if dispatch_error is not None:
+                    raise dispatch_error
+                return b""
+            raise AssertionError(endpoint)
+        return fake, calls
+
+    def test_thin_caller_rejects_revision_payload_before_post(self):
+        thin = """name: thin
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        fake, calls = self.make_gh(thin)
+        routes = watchdog.driver_routes()
+        routes["revise"] = "thin.yml"
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "thin.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    routes, REPO, "main")
+        self.assertTrue(any("thin.yml?ref=main" in endpoint for endpoint, _ in calls))
+        self.assertFalse(any(endpoint.endswith("/dispatches") for endpoint, _ in calls))
+
+    def test_transport_uncertainty_stays_ambiguous_not_rejected(self):
+        import subprocess as _subprocess
+        caller = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        # A timeout from the dispatch POST must not become a ValueError: the
+        # episode ledger treats ValueError as a definite rejection.
+        timeout = _subprocess.TimeoutExpired("gh api", 40)
+        fake, calls = self.make_gh(caller, dispatch_error=timeout)
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaises(_subprocess.TimeoutExpired):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    watchdog.driver_routes(), REPO, "main")
+        # A definitive HTTP 422 validation response stays a ValueError.
+        rejected = _subprocess.CalledProcessError(
+            1, ["gh"], stderr=b"HTTP 422: Validation Failed")
+        fake, calls = self.make_gh(caller, dispatch_error=rejected)
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaises(ValueError):
+                watchdog.driver_dispatch(
+                    {"mechanism": "revise", "workflow": "central-ai-task.yml",
+                     "inputs": {"pr_number": "446",
+                                "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}},
+                    watchdog.driver_routes(), REPO, "main")
+
+
 class RevisionDispatchEvidence(unittest.TestCase):
     def test_revision_dispatch_requires_trusted_evidence(self):
         with self.assertRaisesRegex(ValueError, "trusted comment_id"):

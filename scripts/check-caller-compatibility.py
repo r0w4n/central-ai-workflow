@@ -19,6 +19,7 @@ Usage:
 """
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -112,6 +113,21 @@ def merge(left, right):
     return result
 
 
+def flow_items(value):
+    """Split a YAML flow mapping on commas outside expressions."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(value):
+        if char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append(value[start:index])
+            start = index + 1
+    items.append(value[start:])
+    return items
+
+
 def job_blocks(lines, jobs_index):
     jobs, current = [], None
     for i in range(jobs_index + 1, len(lines)):
@@ -122,39 +138,59 @@ def job_blocks(lines, jobs_index):
             break
         if indent(line) == 2 and content(line).endswith(":"):
             current = {"name": content(line)[:-1], "uses": None, "inputs": set(),
-                       "secrets": set(), "inherit": False, "permissions": None}
+                       "with_values": {}, "secrets": set(), "inherit": False,
+                       "permissions": None, "if": ""}
             jobs.append(current)
         elif current is None:
             continue
         elif indent(line) == 4 and re.match(r"^permissions\s*:", content(line)):
             current["permissions"] = permissions(lines, i, 4)
         elif indent(line) == 4 and content(line).startswith("uses:"):
+            current["section"] = None
             current["uses"] = content(line).partition(":")[2].strip()
+        elif indent(line) == 4 and content(line).startswith("if:"):
+            current["section"] = "if"
+            inline = content(line).partition(":")[2].strip()
+            if inline not in (">-", ">", "|-", "|"):
+                current["if"] = inline
         elif indent(line) == 4 and content(line).startswith("with:"):
             current["section"] = "with"
+            current["flow"] = False
             inline = content(line).partition(":")[2].strip()
             if inline.startswith("{"):
-                # The flow mapping may continue on following lines.
-                pending = inline[1:]
-                for item in pending.split(","):
-                    key = item.partition(":")[0].strip()
+                body = inline.strip()[1:]
+                if body.endswith("}"):
+                    body = body[:-1]
+                for item in flow_items(body):
+                    key, _, raw = item.partition(":")
+                    key = key.strip()
                     if key and key != "}":
                         current["inputs"].add(key)
-                current["flow"] = inline.count("{") > inline.count("}")
+                        current["with_values"][key] = raw.strip()
             elif inline:
-                current["inputs"].add(inline.partition(":")[0].strip())
+                key, _, raw = inline.partition(":")
+                current["inputs"].add(key.strip())
+                current["with_values"][key.strip()] = raw.strip()
         elif indent(line) == 4 and content(line) == "secrets:":
             current["section"] = "secrets"
+        elif indent(line) >= 6 and current.get("section") == "if":
+            current["if"] = (current.get("if") + " " + content(line)).strip()
         elif indent(line) >= 6 and current.get("section") == "with":
+            text_line = content(line)
             if current.get("flow"):
-                text_line = content(line)
-                for item in text_line.split(","):
-                    key = item.partition(":")[0].strip().lstrip("}")
+                for item in flow_items(text_line.lstrip("}")):
+                    key, _, raw = item.partition(":")
+                    key = key.strip().lstrip("}")
                     if key:
                         current["inputs"].add(key)
+                        current["with_values"][key] = raw.strip()
                 current["flow"] = text_line.count("{") > text_line.count("}")
             else:
-                current["inputs"].add(content(line).partition(":")[0])
+                key, _, raw = text_line.partition(":")
+                key = key.strip()
+                if key:
+                    current["inputs"].add(key)
+                    current["with_values"][key] = raw.strip()
         elif indent(line) >= 6 and current.get("section") == "secrets":
             text = content(line)
             if text.startswith("inherit:"):
@@ -166,8 +202,8 @@ def job_blocks(lines, jobs_index):
     return jobs
 
 
-def call_interface(path):
-    lines = path.read_text().splitlines()
+def call_interface_text(text):
+    lines = text.splitlines()
     inputs, secrets, outputs = {}, {}, set()
     section, name = None, None
     for i, line in enumerate(lines):
@@ -198,63 +234,87 @@ def call_interface(path):
             "permissions": effective_permissions(lines)}
 
 
-def scheduler_dispatch_fields(central_root):
-    """Request fields Central sends to a task caller, scheduler and driver.
+def call_interface(path):
+    return call_interface_text(path.read_text())
 
-    Read from production dispatch calls, never from a candidate workflow: both
-    files are trusted default-branch code. The driver path uses the REST form
-    ``inputs[name]=...``.
+
+def scheduler_dispatch_fields(central_root):
+    """Implementation request fields the scheduler sends to a task caller.
+
+    Read from production dispatch calls, never from a candidate workflow: the
+    scheduler is trusted default-branch code. Each transition is validated
+    with its own payload, never the union of unrelated driver fields.
     """
-    sources = (
-        (Path(central_root) / "scripts/central-maintenance/scheduler.py",
-         '"workflow", "run", task_workflow', "], None)", False),
-        # The driver also sets top-level request parameters (ref); only
-        # inputs[...] entries are caller input fields.
-        (Path(central_root) / "scripts/adversarial-review/watchdog.py",
-         'args = ["-X", "POST"', '# Record intent', True),
-    )
+    path = Path(central_root) / "scripts/central-maintenance/scheduler.py"
     fields, seen = [], set()
-    for path, marker, stop, inputs_only in sources:
-        if not path.exists():
-            continue
+    if path.exists():
         text = path.read_text()
+        marker = '"workflow", "run", task_workflow'
         if marker not in text:
             # A trusted dispatch source that cannot be read must be loud, not a
             # silent pass that disables the whole payload check.
             raise ValueError(f"dispatch call not found in trusted {path.name}")
         start = text.index(marker)
-        end = text.index(stop, start)
+        end = text.index("], None)", start)
         for match in DISPATCH_FIELD.finditer(text[start:end]):
             name = match[1] or match[2]
-            if inputs_only and not match[2]:
-                continue
             if name in seen:
                 continue
             seen.add(name)
             remainder = text[start + match.end():start + end]
-            value = remainder.split('"', 1)[0]
-            fields.append((name, value))
-    # The driver builds its request inputs in watchdog.driver_inputs from the
-    # trusted transition templates. Read those literal field names from the
-    # same default-branch source, never from a candidate caller workflow.
-    driver = Path(central_root) / "scripts/adversarial-review/watchdog.py"
-    if driver.exists():
-        text = driver.read_text()
-        start = text.find("def driver_inputs(request):")
-        end = text.find("# Classes whose transition", start) if start >= 0 else -1
-        if start >= 0 and end > start:
-            region = text[start:end]
-            names = []
-            for values in re.findall(r"values\s*=\s*\{(.*?)\}", region, re.S):
-                names += re.findall(r'"([a-z_][a-z0-9_]*)"\s*:', values)
-            names += re.findall(r'values\["([a-z_][a-z0-9_]*)"\]', region)
-            for name in names:
-                if name not in seen:
-                    seen.add(name)
-                    fields.append((name, ""))
+            fields.append((name, remainder.split('"', 1)[0]))
     if not fields:
         raise ValueError("no dispatch fields could be read from trusted Central sources")
     return fields
+
+
+def driver_dispatch_fields(central_root):
+    """Revision and remediation fields the driver can send to one caller.
+
+    Parsed from watchdog.driver_inputs in trusted default-branch code. The
+    implementation payload is intentionally not merged into these sets: a
+    route that accepts `pr_number` for another purpose must not be blocked for
+    an implementation dispatch.
+    """
+    path = Path(central_root) / "scripts/adversarial-review/watchdog.py"
+    if not path.exists():
+        return {}
+    text = path.read_text()
+    start = text.find("def driver_inputs(request):")
+    end = text.find("# Classes whose transition", start) if start >= 0 else -1
+    if start < 0 or end <= start:
+        return {}
+    region = text[start:end]
+    branches = {}
+    for mode, marker, stop in (
+            ("revision", 'elif mechanism == "revise":', 'else:'),
+            ("remediation", 'if mechanism == "remediate":',
+             'elif mechanism == "revise":')):
+        begin = region.find(marker)
+        finish = region.find(stop, begin) if begin >= 0 else -1
+        if begin < 0 or finish <= begin:
+            continue
+        chunk = region[begin:finish]
+        names = []
+        for values in re.findall(r"values\s*=\s*\{(.*?)\}", chunk, re.S):
+            names += re.findall(r'"([a-z_][a-z0-9_]*)"\s*:', values)
+        names += re.findall(r'values\["([a-z_][a-z0-9_]*)"\]', chunk)
+        fields, seen = [], set()
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            literal = re.search(r'"%s"\s*:\s*"([^"]*)"' % re.escape(name), chunk)
+            fields.append((name, literal[1] if literal else ""))
+        branches[mode] = fields
+    return branches
+
+
+def dispatch_fields_for(central_root, transition):
+    """The exact field list for one production transition."""
+    if transition == "implementation":
+        return scheduler_dispatch_fields(central_root)
+    return driver_dispatch_fields(central_root).get(transition, [])
 
 
 def dispatch_inputs(lines):
@@ -320,91 +380,79 @@ def dispatch_inputs(lines):
     return declared
 
 
-def check_dispatch_text(central_root, text, caller, task_workflow=None):
-    """Validate trusted dispatch fields against one caller's declarations.
+def job_transition_modes(job):
+    """Task modes a job explicitly handles through its if condition."""
+    expression = job.get("if") or ""
+    return set(re.findall(r"task_mode\s*==\s*'([a-z]+)'", expression)) | set(
+        re.findall(r"'([a-z]+)'\s*==\s*inputs\.task_mode", expression))
 
-    ``text`` is the installed caller content (not a path): this lets the
-    scheduler validate the exact installed route before a doomed dispatch and
-    lets the checker validate a local checkout without treating a candidate
-    workflow as authority. ``task_workflow`` is the consumer-specific route
-    filename when known; the caller is still identified by what it declares,
-    never by assuming it is Central's own workflow filename.
+
+def transition_jobs(task_jobs, mode):
+    """Task jobs that handle one transition, including mode-specific jobs."""
+    specific = [(job, job_transition_modes(job)) for job in task_jobs]
+    specific = [(job, modes) for job, modes in specific if modes]
+    if specific:
+        return [job for job, modes in specific if mode in modes]
+    return list(task_jobs)
+
+
+def check_dispatch_text(central_root, text, caller, task_workflow=None,
+                        transition=None, payload=None, task_interface=None,
+                        required_checks=None):
+    """Validate one production transition's payload against a caller.
+
+    Each transition is checked with its own fields, never the union of
+    unrelated transitions: the scheduler sends the implementation payload and
+    the driver sends its exact revision or remediation payload. A ``payload``
+    mapping validates the values actually dispatched by the driver. ``text``
+    is the installed caller content, never a candidate workflow. When
+    ``transition`` is omitted, implementation is always checked and richer
+    transitions are checked only when the caller exposes them.
     """
     lines = text.splitlines()
     declared = dispatch_inputs(lines)
     if declared is None:
         return []  # not a dispatchable caller
+    if (transition is None and payload is None
+            and not any(name in declared for name in
+                        ("task_mode", "issue_number", "admission_comment_id"))):
+        return []
     jobs_index = next((i for i, line in enumerate(lines)
                        if indent(line) == 0 and content(line) == "jobs:"), None)
     jobs = job_blocks(lines, jobs_index) if jobs_index is not None else []
-    problems = []
-    sent = scheduler_dispatch_fields(central_root)
-    if not any(name in declared for name in
-               ("task_mode", "issue_number", "admission_comment_id")):
-        return []
-    # A compatible thin caller may accept only the scheduler implementation
-    # contract. Driver-only revision/remediation fields are required only when
-    # the caller exposes that richer task route (for example pr_number).
-    driver_specific = {"pr_number", "comment_id", "continuation_handoff_id",
-                       "remediation_event", "conflict_head", "conflict_base"}
-    if not (driver_specific & set(declared)):
-        sent = [(name, value) for name, value in sent
-                if name not in driver_specific]
-    sent_names = [name for name, _ in sent]
-    route = task_workflow or Path(caller).name
-    for name, _ in sent:
-        if name not in declared:
-            problems.append(f"{caller}::workflow_dispatch: dispatch field {name} "
-                            "is not declared (GitHub rejects the request with 422); "
-                            f"proposed caller delta: declare workflow_dispatch input "
-                            f"{name} (type: string) and forward {name}: "
-                            f"${{{{ inputs.{name} }}}} to the task job")
-    for name, meta in sorted(declared.items()):
-        # An omitted input with a default is valid: GitHub applies the default.
-        if meta["required"] and meta["default"] is None and name not in sent_names:
-            problems.append(f"{caller}::workflow_dispatch: required input {name} "
-                            "is never sent by the scheduler; proposed caller delta: "
-                            f"remove required: true from {name} or supply a supported value")
-    for name, value in sent:
-        meta = declared.get(name)
-        # Only a plainly literal value can be validated; an expression,
-        # concatenation or format placeholder is resolved at run time.
-        if meta is None or not value or "{" in value or "%" in value:
-            continue
-        if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
-            problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
-                            f"is not one of {meta['options']} (422); proposed caller "
-                            f"delta: declare options {meta['options']} or forward the "
-                            "supported value")
-        if meta["type"] == "boolean" and value not in ("true", "false"):
-            problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
-                            f"input {name} (422)")
-        if meta["type"] == "number" and not re.fullmatch(
-                r"[-+]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|0x[0-9a-fA-F]+)",
-                value):
-            problems.append(f"{caller}::workflow_dispatch: value {value!r} for number "
-                            f"input {name} (422)")
-    # A sent field must be forwarded by at least one task job; separate
-    # implementation/remediation jobs legitimately forward different fields.
     task_jobs = [job for job in jobs
                  if CENTRAL.fullmatch(job["uses"] or "")
                  and CENTRAL.fullmatch(job["uses"])[1] == "opencode-ai-task.yml"]
-    forwarded = set().union(*(job["inputs"] for job in task_jobs)) if task_jobs else set()
-    for job in task_jobs:
+    if task_interface is None:
         target = Path(central_root) / ".github/workflows" / "opencode-ai-task.yml"
-        if not target.exists():
-            continue
-        interface = call_interface(target)
-        for name in sent_names:
-            if (name in declared and name in interface["inputs"]
-                    and name not in forwarded):
-                problems.append(f"{caller}::{job['name']}: dispatch input {name} "
-                                "is declared but not forwarded; proposed caller delta: "
-                                f"add {name}: ${{{{ inputs.{name} }}}} to {job['name']}")
-    # Required-check inventory drift: a literal required_checks list passed by
-    # the caller must be a unique, non-empty JSON list of check names. A flow
-    # value that is malformed or differs from the caller's own declared
-    # workflow_dispatch default is reported as drift, never silently replaced.
+        task_interface = call_interface(target) if target.exists() else None
+    problems = []
+    if payload is not None:
+        sent = [(name, "" if value is None else str(value))
+                for name, value in payload.items()]
+        modes = [payload.get("task_mode") or transition]
+        modes = [mode for mode in modes if mode]
+    elif transition is not None:
+        sent = dispatch_fields_for(central_root, transition)
+        modes = [transition]
+    else:
+        options = declared.get("task_mode", {}).get("options") or []
+        modes = ["implementation"]
+        rich = "pr_number" in declared
+        if rich and ("revision" in options or any(
+                name in declared for name in ("comment_id", "continuation_handoff_id"))):
+            modes.append("revision")
+        if rich and ("remediation" in options or any(
+                name in declared for name in ("remediation_event", "conflict_head",
+                                              "conflict_base"))):
+            modes.append("remediation")
+        sent = []
+    checked = []
+    for mode in modes:
+        mode_sent = sent if sent else dispatch_fields_for(central_root, mode)
+        problems.extend(dispatch_problems(
+            central_root, caller, declared, task_jobs, task_interface,
+            mode, mode_sent, checked))
     default_checks = declared.get("required_checks", {}).get("default")
     for match in re.finditer(r"^\s*required_checks\s*:\s*(.+?)\s*$",
                              text, re.M):
@@ -424,6 +472,13 @@ def check_dispatch_text(central_root, text, caller, task_workflow=None):
             problems.append(f"{caller}::required_checks: required check inventory "
                             "drift (empty, duplicate or non-string entries); "
                             "proposed caller delta: use unique non-empty check names")
+        elif required_checks is not None:
+            expected = list(required_checks)
+            if values != expected:
+                problems.append(f"{caller}::required_checks: required check inventory "
+                                f"drift from configured policy {expected!r} to "
+                                f"{values!r}; proposed caller delta: align the "
+                                "forwarded required_checks value with the policy")
         elif default_checks and str(default_checks).startswith("["):
             try:
                 declared_default = json.loads(str(default_checks))
@@ -437,10 +492,84 @@ def check_dispatch_text(central_root, text, caller, task_workflow=None):
     return problems
 
 
-def check_dispatch(central_root, caller, task_workflow=None):
+def dispatch_problems(central_root, caller, declared, task_jobs,
+                      task_interface, mode, sent, checked):
+    """Problems for one transition payload, deduplicated across modes."""
+    problems = []
+    sent_names = [name for name, _ in sent]
+    for name, _ in sent:
+        if name not in declared and name not in checked:
+            checked.append(name)
+            problems.append(f"{caller}::workflow_dispatch: dispatch field {name} "
+                            "is not declared (GitHub rejects the request with 422); "
+                            f"proposed caller delta: declare workflow_dispatch input "
+                            f"{name} (type: string) and forward {name}: "
+                            f"${{{{ inputs.{name} }}}} to the task job")
+    for name, meta in sorted(declared.items()):
+        # An omitted input with a default is valid: GitHub applies the default.
+        if meta["required"] and meta["default"] is None and name not in sent_names:
+            message = (f"{caller}::workflow_dispatch: required input {name} "
+                       "is never sent by the scheduler; proposed caller delta: "
+                       f"remove required: true from {name} or supply a supported value")
+            if message not in problems:
+                problems.append(message)
+    for name, value in sent:
+        meta = declared.get(name)
+        # Only a plainly literal value can be validated; an expression,
+        # concatenation or format placeholder is resolved at run time.
+        if meta is None or not value or "{" in value or "%" in value:
+            continue
+        if meta["type"] == "choice" and meta["options"] and value not in meta["options"]:
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for {name} "
+                            f"is not one of {meta['options']} (422); proposed caller "
+                            f"delta: declare options {meta['options']} or forward the "
+                            "supported value")
+        if meta["type"] == "boolean" and value not in ("true", "false"):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for boolean "
+                            f"input {name} (422)")
+        if meta["type"] == "number" and not re.fullmatch(
+                r"[-+]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|0x[0-9a-fA-F]+)",
+                value):
+            problems.append(f"{caller}::workflow_dispatch: value {value!r} for number "
+                            f"input {name} (422)")
+    selected = transition_jobs(task_jobs, mode)
+    if task_jobs and not selected:
+        problems.append(f"{caller}: no reusable task job handles the {mode} "
+                        "transition; proposed caller delta: add a task job for that mode")
+    for job in selected:
+        if task_interface is None:
+            continue
+        for name, expected in sent:
+            if name not in declared or name not in task_interface["inputs"]:
+                continue
+            raw = job["with_values"].get(name)
+            if raw is None:
+                message = (f"{caller}::{job['name']}: dispatch input {name} "
+                           "is declared but not forwarded; proposed caller delta: "
+                           f"add {name}: ${{{{ inputs.{name} }}}} to {job['name']}")
+                if message not in problems:
+                    problems.append(message)
+                continue
+            reference = re.search(r"(?<![A-Za-z0-9_])inputs\.%s\b" % re.escape(name), raw)
+            if reference:
+                continue
+            if expected and scalar(raw) == expected:
+                continue
+            message = (f"{caller}::{job['name']}: dispatch input {name} is declared "
+                       f"but its value {raw!r} does not forward inputs.{name}; "
+                       f"proposed caller delta: set {name}: ${{{{ inputs.{name} }}}}")
+            if message not in problems:
+                problems.append(message)
+    return problems
+
+
+def check_dispatch(central_root, caller, task_workflow=None, transition=None,
+                   required_checks=None):
     """Validate the scheduler/driver dispatch payload against a caller file."""
     return check_dispatch_text(central_root, Path(caller).read_text(),
-                               str(caller), task_workflow=task_workflow)
+                               str(caller), task_workflow=task_workflow,
+                               transition=transition,
+                               required_checks=required_checks)
 
 
 def satisfied(granted, required):
@@ -537,14 +666,101 @@ def check(central_root, caller, _seen=None):
     return problems
 
 
+def live_caller_problems(central_root, text, caller, fetch, task_workflow=None,
+                         transition=None, payload=None, required_checks=None):
+    """Validate an installed caller against the exact reusable revisions.
+
+    ``fetch(workflow_name, ref)`` returns the Central reusable workflow text at
+    the ref the installed caller names (or raises LookupError/OSError when it
+    cannot be read). Permission ceilings, required/extra inputs, secrets and
+    nested reusable calls are walked against that installed revision, never
+    the running checkout. The dispatch payload is then validated against the
+    same installed task interface, per transition.
+    """
+    problems = []
+    task_interface = None
+
+    def walk(label, caller_text, location, current_ref, visited):
+        nonlocal task_interface
+        lines = caller_text.splitlines()
+        jobs_index = next((i for i, line in enumerate(lines)
+                           if indent(line) == 0 and content(line) == "jobs:"), None)
+        if jobs_index is None:
+            return
+        base = workflow_permissions(lines)
+        for job in job_blocks(lines, jobs_index):
+            uses = job["uses"] or ""
+            match = CENTRAL.fullmatch(uses)
+            local = LOCAL.fullmatch(uses)
+            if local:
+                if location != "central":
+                    continue
+                name, ref = local[1], current_ref
+            elif match:
+                name, ref = match[1], match[2]
+                if ref != "main" and not SHA.fullmatch(ref):
+                    problems.append(
+                        f"{label}::{job['name']}: central ref must be protected "
+                        f"main or a full commit SHA, got {ref}")
+            else:
+                continue
+            target_text = fetch(name, ref)
+            if target_text is None:
+                raise LookupError(f"reusable workflow {name}@{ref} unavailable")
+            interface = call_interface_text(target_text)
+            if name == "opencode-ai-task.yml" and task_interface is None:
+                task_interface = interface
+            for input_name, required in sorted(interface["inputs"].items()):
+                if required and input_name not in job["inputs"]:
+                    problems.append(f"{label}::{job['name']}: missing required input {input_name}")
+            for input_name in sorted(job["inputs"]):
+                if input_name not in interface["inputs"]:
+                    problems.append(
+                        f"{label}::{job['name']}: input {input_name} is not "
+                        f"declared by {name}@{ref}; proposed caller delta: remove "
+                        "it or align the caller with the installed revision")
+            if not job["inherit"]:
+                for secret_name, required in sorted(interface["secrets"].items()):
+                    if required and secret_name not in job["secrets"]:
+                        problems.append(f"{label}::{job['name']}: missing required secret {secret_name}")
+            granted = job["permissions"] if job["permissions"] is not None else base
+            for gap in satisfied(granted, interface["permissions"]):
+                problems.append(f"{label}::{job['name']}: permission {gap}")
+            key = (name, ref)
+            if key not in visited:
+                visited.add(key)
+                walk(f"{name}@{ref}", target_text, "central", ref, visited)
+
+    walk(caller, text, "consumer", None, set())
+    problems.extend(check_dispatch_text(
+        central_root, text, caller, task_workflow=task_workflow,
+        transition=transition, payload=payload,
+        task_interface=task_interface, required_checks=required_checks))
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("callers", nargs="+")
     parser.add_argument("--central-root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--required-checks",
+                        help="JSON list of configured required check names")
     args = parser.parse_args()
+    required = None
+    raw_checks = (args.required_checks
+                  or os.environ.get("REQUIRED_CHECKS")
+                  or os.environ.get("AI_REQUIRED_CHECKS"))
+    if raw_checks:
+        try:
+            value = json.loads(raw_checks)
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                required = value
+        except ValueError:
+            pass
     problems = [problem for caller in args.callers
                 for problem in check(args.central_root, caller)
-                + check_dispatch(args.central_root, caller)]
+                + check_dispatch(args.central_root, caller,
+                                 required_checks=required)]
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:

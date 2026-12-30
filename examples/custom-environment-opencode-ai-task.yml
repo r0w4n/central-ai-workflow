@@ -37,11 +37,7 @@ on:
         description: Feedback comment ID (revision retry)
         required: false
         type: string
-      continuation_handoff_id:
-        description: Trusted recovery episode comment ID authorising a continuation revision
-        required: false
-        default: ''
-        type: string
+      continuation_handoff_id: {description: Trusted recovery episode comment ID for a continuation revision, type: string}
       remediation_event:
         description: Remediation trigger outcome
         required: false
@@ -65,10 +61,7 @@ on:
         description: Exact target head for a confirmed sync conflict
         required: false
         type: string
-      admission_comment_id:
-        description: Trusted admission comment ID from Central's backlog scheduler
-        required: false
-        type: string
+      admission_comment_id: {description: Trusted admission comment ID from Central's backlog scheduler, type: string}
       dry_run:
         description: Run authorisation checks only
         required: false

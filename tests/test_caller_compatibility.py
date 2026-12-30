@@ -295,7 +295,7 @@ jobs:
   ai-task:
     permissions: {contents: write, issues: write}
     uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
-    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+    with: {task_mode: ${{ inputs.task_mode }}, issue_number: ${{ inputs.issue_number }}, dry_run: ${{ inputs.dry_run }}, admission_comment_id: ${{ inputs.admission_comment_id }}}
 """
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "caller.yml"
@@ -327,7 +327,7 @@ jobs:
   ai-task:
     permissions: {contents: write, issues: write}
     uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
-    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+    with: {task_mode: ${{ inputs.task_mode }}, issue_number: ${{ inputs.issue_number }}, dry_run: ${{ inputs.dry_run }}, admission_comment_id: ${{ inputs.admission_comment_id }}}
 """
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "caller.yml"
@@ -340,14 +340,40 @@ jobs:
             (root / "scripts/central-maintenance").mkdir(parents=True)
             (root / "scripts/adversarial-review").mkdir(parents=True)
             (root / "scripts/central-maintenance/scheduler.py").write_text(
-                'runner(["workflow", "run", task_workflow, "-f", "task_mode=x"], None)\n')
+                'runner(["workflow", "run", task_workflow, "-f", "task_mode=implementation", '
+                '"-f", f"issue_number={n}", "-f", "dry_run=false", '
+                '"-f", f"admission_comment_id={claim}"], None)\n')
             (root / "scripts/adversarial-review/watchdog.py").write_text(
-                'args = ["-X", "POST", "-f", "ref=main"]\n'
-                'args += ["-f", f"inputs[admission_comment_id]={claim}"]\n'
-                '# Record intent\n')
+                'def driver_inputs(request):\n'
+                '    raw = request.get("inputs") or {}\n'
+                '    if mechanism == "remediate":\n'
+                '        values = {"task_mode": "remediation", "pr_number": raw.get("pr_number"),\n'
+                '                  "remediation_event": "checks-failed", "dry_run": "false"}\n'
+                '        if request.get("transition") == "conflict":\n'
+                '            values["conflict_head"] = raw.get("conflict_head")\n'
+                '            values["conflict_base"] = raw.get("conflict_base")\n'
+                '    elif mechanism == "revise":\n'
+                '        values = {"task_mode": "revision", "pr_number": raw.get("pr_number"),\n'
+                '                  "dry_run": "false"}\n'
+                '        values["comment_id"] = raw.get("comment_id")\n'
+                '        values["continuation_handoff_id"] = raw.get("continuation_handoff_id")\n'
+                '    else:\n'
+                '        values = {}\n'
+                '# Classes whose transition\n')
             fields = compat.scheduler_dispatch_fields(root)
             self.assertEqual([name for name, _ in fields],
-                             ["task_mode", "admission_comment_id"])
+                             ["task_mode", "issue_number", "dry_run",
+                              "admission_comment_id"])
+            transitions = compat.driver_dispatch_fields(root)
+            self.assertEqual([name for name, _ in transitions["revision"]],
+                             ["task_mode", "pr_number", "dry_run", "comment_id",
+                              "continuation_handoff_id"])
+            self.assertEqual([name for name, _ in transitions["remediation"]],
+                             ["task_mode", "pr_number", "remediation_event",
+                              "dry_run", "conflict_head", "conflict_base"])
+            self.assertEqual(dict(transitions["revision"])["task_mode"], "revision")
+            self.assertEqual(dict(transitions["remediation"])["remediation_event"],
+                             "checks-failed")
 
     def test_unreadable_dispatch_source_is_loud_not_silent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -425,7 +451,7 @@ jobs:
   task:
     permissions: {contents: write, issues: write}
     uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
-    with: {task_mode: a, issue_number: b, dry_run: c, admission_comment_id: d}
+    with: {task_mode: ${{ inputs.task_mode }}, issue_number: ${{ inputs.issue_number }}, dry_run: ${{ inputs.dry_run }}, admission_comment_id: ${{ inputs.admission_comment_id }}}
 """
         self.assertEqual(compat.check_dispatch_text(
             ROOT, thin, "thin.yml", task_workflow="thin.yml"), [])
@@ -450,11 +476,8 @@ jobs:
     def test_revision_missing_trusted_handoff_is_flagged(self):
         example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
         without = example.replace(
-            "      continuation_handoff_id:\n"
-            "        description: Trusted recovery episode comment ID authorising a continuation revision\n"
-            "        required: false\n"
-            "        default: ''\n"
-            "        type: string\n", "").replace(
+            "      continuation_handoff_id: {description: Trusted recovery episode comment ID "
+            "for a continuation revision, type: string}\n", "").replace(
             "      continuation_handoff_id: ${{ inputs.continuation_handoff_id || '' }}\n", "")
         problems = compat.check_dispatch_text(ROOT, without, "revision-route.yml")
         self.assertTrue(any("continuation_handoff_id is not declared" in problem
@@ -487,6 +510,165 @@ jobs:
                                    "'[\"review-policy\", \"\"]'")
         problems = compat.check_dispatch_text(ROOT, malformed, "drift.yml")
         self.assertTrue(any("required check inventory drift" in problem
+                            for problem in problems), problems)
+
+    def test_implementation_route_accepting_pr_number_is_not_blocked(self):
+        # Finding #623: accepting pr_number for another purpose must not make
+        # an implementation-only dispatch require revision/remediation fields.
+        caller = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      pr_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "route.yml"
+            path.write_text(caller)
+            self.assertEqual(compat.check_dispatch(ROOT, path), [])
+
+    def test_dropped_forwarded_value_is_rejected(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        blank = example.replace(
+            "      admission_comment_id: ${{ inputs.admission_comment_id || '' }}\n",
+            "      admission_comment_id: ''\n")
+        problems = compat.check_dispatch_text(ROOT, blank, "route.yml")
+        self.assertTrue(any(
+            "does not forward inputs.admission_comment_id" in problem
+            for problem in problems), problems)
+
+    def test_mode_specific_jobs_validate_selected_route(self):
+        caller = """name: split
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: choice, options: [implementation, revision], default: implementation}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      comment_id: {type: string}
+      pr_number: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  implement:
+    if: inputs.task_mode == 'implementation'
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+  revise:
+    if: inputs.task_mode == 'revision'
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read, actions: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      pr_number: ${{ inputs.pr_number }}
+      comment_id: ${{ inputs.issue_number }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        problems = compat.check_dispatch_text(ROOT, caller, "split.yml")
+        self.assertTrue(any("revise" in problem and "does not forward inputs.comment_id" in problem
+                            for problem in problems), problems)
+        self.assertFalse(any("implement" in problem for problem in problems), problems)
+
+    def test_live_preflight_uses_installed_revision_and_permissions(self):
+        pin = "a" * 40
+        caller = f"""name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {{type: string}}
+      issue_number: {{type: string}}
+      admission_comment_id: {{type: string}}
+      dry_run: {{type: boolean}}
+permissions: {{}}
+jobs:
+  task:
+    permissions: {{contents: write, issues: write, pull-requests: write, checks: read, actions: write}}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@{pin}
+    with:
+      task_mode: ${{{{ inputs.task_mode }}}}
+      issue_number: ${{{{ inputs.issue_number }}}}
+      admission_comment_id: ${{{{ inputs.admission_comment_id }}}}
+      dry_run: ${{{{ inputs.dry_run }}}}
+"""
+        reads = []
+        installed = """on:
+  workflow_call:
+    inputs:
+      task_mode:
+        required: false
+      issue_number:
+        required: false
+      dry_run:
+        required: false
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  actions: write
+  statuses: write
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo installed
+"""
+
+        def fetch(workflow, ref):
+            reads.append((workflow, ref))
+            return installed
+
+        problems = compat.live_caller_problems(
+            ROOT, caller, "route.yml", fetch, task_workflow="route.yml",
+            transition="implementation")
+        self.assertIn(("opencode-ai-task.yml", pin), reads)
+        self.assertTrue(any("input admission_comment_id is not declared" in problem
+                            for problem in problems), problems)
+        self.assertTrue(any("permission statuses: none < write" in problem
+                            for problem in problems), problems)
+
+    def test_required_check_drift_compares_configured_policy(self):
+        caller = """name: drift
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      required_checks:
+        type: string
+        default: '["review-policy"]'
+permissions: {}
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy"]'
+    steps:
+      - run: echo ok
+"""
+        problems = compat.check_dispatch_text(
+            ROOT, caller, "drift.yml", transition="implementation",
+            required_checks=["review-policy", "security"] )
+        self.assertTrue(any("drift from configured policy" in problem
                             for problem in problems), problems)
 
     def test_observer_permission_gap_and_nested_ceiling_stay_detected(self):
