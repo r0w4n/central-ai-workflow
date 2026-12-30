@@ -101,12 +101,24 @@ evidence that it passed.
 
 A dispatched recovery episode is no longer treated as a silent lease timeout.
 On the next recovery pass, `receiver_state` correlates authoritative
-`workflow_dispatch` runs by workflow path, approved base branch, exact base
-commit and creation after the episode record; display titles and branch names
-alone are not trusted. The observation distinguishes reserved, accepted,
-worker-started, completed-with-effect, green-no-op, rejected-before-start,
-failed-after-start, timed-out and indeterminate evidence.
+`workflow_dispatch` runs by persisted effective workflow route, approved base
+branch, exact base commit, the exact pull request named by the run title or
+associated pull requests, and creation after the intent record of that attempt.
+Consumer route overrides are written into the episode record, so observation
+follows the route that was actually dispatched. Display titles without a pull
+request identity and branch names alone are not trusted. The observation
+distinguishes reserved, accepted, worker-started, completed-with-effect,
+green-no-op, rejected-before-start, failed-after-start, timed-out and
+indeterminate evidence.
 
+- A repository-wide truncated run index is only unknown when the episode's own
+time window is not covered by the visible runs; a visible receiver on that page
+is still observed.
+- An ambiguous dispatch response is preserved and observed through its bounded
+grace and read-back window before any retry or escalation. Transport timeouts
+stay distinct from definite HTTP rejections.
+- Worker and effect markers must bind to the same receiver run id or head; a
+  newer marker from another attempt is never accepted as this attempt's effect.
 - A definite failure before worker acceptance (for example an authorization
   error in seconds, as in drum-converter #146) escalates once with the receiver
   run id and never replays the unchanged dispatch.
@@ -115,5 +127,8 @@ failed-after-start, timed-out and indeterminate evidence.
 - A green run with no accepted worker or verifiable effect escalates once.
 - A failed worker with a validated checkpoint can spend exactly one bounded
   retry within the existing attempt cap.
+- A failed remediation worker with remaining durable budget uses the existing
+  bounded retry policy when the mechanism reports a newer attempt; exhausted
+  work escalates once instead of staying a permanent no-op.
 - A corrected material snapshot (changed head/base/policy/owner/work) starts a
   fresh episode; unchanged duplicate wakes stay no-ops.

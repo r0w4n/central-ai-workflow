@@ -1045,7 +1045,7 @@ SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
-                exclude=frozenset(), policy_identity=None):
+                exclude=frozenset(), policy_identity=None, routes=None):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
@@ -1108,6 +1108,11 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
                                          "deferred": len(pending) - len(planned)}))
             spent += len(planned)
             continue
+        request = recovery_driver.dispatch_request(row)
+        effective = (routes or {}).get((request or {}).get("mechanism") or "") \
+            or (request or {}).get("workflow") or ""
+        if effective:
+            row = {**row, "effective_workflow": effective}
         terminal = recovery_driver.terminal_decision(row, comments, pull)
         if pull.get("auto_merge") is not None and (
                 row["class"] in ("held", "escalated") or terminal.get("disarm_required")):
@@ -1120,7 +1125,6 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
             if row["class"] != "completed":
                 plan.append(report(row, pull, "skip", row["class"]))
             continue
-        request = recovery_driver.dispatch_request(row)
         if row["class"] in SWEEP_OWNED:
             plan.append(report(row, pull, "sweep", request=request))
             continue
@@ -1151,6 +1155,25 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
     return plan
 
 
+def definite_dispatch_rejection(exc):
+    """Whether a failed dispatch response proves the request was refused.
+
+    Only an explicit HTTP 4xx answer (except timeout/rate-limit) proves no
+    worker started. A timeout, transport failure or 5xx/429 response is
+    uncertain because the POST may have reached GitHub.
+    """
+    if not isinstance(exc, review.subprocess.CalledProcessError):
+        return False
+    stderr = exc.stderr or b""
+    if isinstance(stderr, str):
+        stderr = stderr.encode()
+    match = re.search(rb"HTTP (\d{3})\b", stderr)
+    if not match:
+        return False
+    code = int(match.group(1))
+    return 400 <= code < 500 and code not in (408, 429)
+
+
 def driver_dispatch(request, routes, repository, base):
     """Dispatch the one mechanism the driver requested, with declared inputs."""
     mechanism = (request or {}).get("mechanism") or ""
@@ -1163,7 +1186,17 @@ def driver_dispatch(request, routes, repository, base):
         args += ["-f", f"inputs[{key}]={value}"]
     try:
         review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
-    except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
+    except ValueError as exc:
+        # A definite local validation rejection: no request was sent.
+        raise operation_failure(f"Dispatch of {workflow}", exc) from exc
+    except (OSError, review.subprocess.SubprocessError) as exc:
+        if not definite_dispatch_rejection(exc):
+            # Timeout, transport loss or a 5xx/429 response may have reached
+            # GitHub and started a worker. Preserve that uncertainty for the
+            # episode ledger instead of recording a definite rejection.
+            raise OSError(
+                f"Dispatch of {workflow} outcome uncertain: {failure_detail(exc)}"
+            ) from exc
         raise operation_failure(f"Dispatch of {workflow}", exc) from exc
     return {"workflow": workflow, "inputs": inputs}
 
@@ -1263,7 +1296,8 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
                        max_actions, exclude,
-                       policy_identity=assessments.review_policy_identity())
+                       policy_identity=assessments.review_policy_identity(),
+                       routes=routes)
     results = []
     cache = {}
 

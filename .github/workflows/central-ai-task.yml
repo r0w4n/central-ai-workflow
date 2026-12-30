@@ -3,6 +3,11 @@ run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
       inputs.remediation_event == 'checks-passed' && !inputs.dry_run &&
       format('Close AI CI remediation for PR #{0}', inputs.pr_number) ||
+      (github.event_name == 'workflow_dispatch' && inputs.task_mode == 'revision' &&
+       inputs.pr_number && format('AI task PR #{0}', inputs.pr_number)) ||
+      (github.event_name == 'workflow_dispatch' && inputs.task_mode == 'remediation' &&
+       inputs.remediation_event == 'checks-failed' && inputs.pr_number &&
+       format('AI task PR #{0}', inputs.pr_number)) ||
       (github.event_name == 'workflow_dispatch' && inputs.task_mode == 'implementation' &&
        inputs.admission_comment_id &&
        format('AI task issue #{0} claim {1}', inputs.issue_number, inputs.admission_comment_id)) ||
