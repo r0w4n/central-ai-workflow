@@ -253,6 +253,12 @@ Apply this architectural test before adding functionality:
     report hosted results only when they exist. Preserve genuine mandatory CI,
     security/protected promotion and explicit owner-authority gates, and never
     present a mocked test as live proof.
+14. Every PR that fully completes an issue must carry a closing keyword in its body
+    — Fixes #<n> (or Closes/Resolves) — so GitHub auto-closes the issue on
+    merge. A PR completing several issues lists a keyword per issue. Partial
+    or preparatory work uses a non-closing reference instead, so the issue
+    stays open until its acceptance criteria are met. Linking without a
+    keyword leaves implemented issues open.
 
 Do not weaken protected-path validation, allow untrusted Git metadata or setup
 outputs to cross trust boundaries, let an agent merge, bypass the trusted merge
