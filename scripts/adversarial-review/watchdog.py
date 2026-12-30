@@ -101,16 +101,21 @@ def heartbeat_jobs_healthy(jobs):
 # Each heartbeat role is bound to the jobs that own its work. The consolidated
 # sweep points both roles at one workflow, but an `issues` wake runs only the
 # scheduler and audit jobs: it cannot prove the reconciler is alive.
+#
+# GitHub names the jobs of a reusable workflow call `<caller> / <child>`. The
+# reconciler caller therefore appears as `reconcile / discover_reviews`,
+# `reconcile / discover_auto_merge` and so on, and the audit caller as
+# `obligations / audit`. An owner entry matches that name or its children.
 HEARTBEAT_OWNER_JOBS = {
     "central-ai-reconciliation.yml": {
-        "watchdog": frozenset(("scheduler", "obligations", "obligations / audit")),
-        "reconciler": frozenset(("reconcile",)),
+        "watchdog": ("scheduler", "obligations"),
+        "reconciler": ("reconcile",),
     },
     "delivery-watchdog.yml": {
-        "watchdog": frozenset(("audit",)),
+        "watchdog": ("audit",),
     },
-    # The standalone reconciler reusable workflow has no single job named
-    # `reconcile`; every non-observer job is reconciler work.
+    # The standalone reconciler reusable workflow has no caller prefix; every
+    # non-observer job is reconciler work.
     "reconcile-review.yml": {
         "reconciler": None,
     },
@@ -127,7 +132,8 @@ def heartbeat_owner_job(role, workflow, job):
         expected = owners[role]
         if expected is None:
             return True
-        return name in expected
+        return any(name == owner or name.startswith(owner + " / ")
+                   for owner in expected)
     if role == "watchdog":
         return name in ("audit", "scheduler") or "audit" in name or "obligations" in name
     return "reconcile" in name
@@ -152,9 +158,13 @@ def heartbeat_role_evidence(jobs, role, workflow):
     for job in ran:
         if (job.get("conclusion") or "").lower() != "success":
             return True, False, None
-        stamp = job.get("completed_at") or job.get("updated_at")
-        if stamp:
-            completed.append(stamp)
+        stamp = job.get("completed_at")
+        if not stamp:
+            # Success is proven but its completion time is not. Never borrow
+            # the aggregate run's updated_at/created_at, which can reflect the
+            # observer or unrelated work; the beat stays unknown.
+            return True, True, None
+        completed.append(stamp)
     return True, True, max(completed) if completed else None
 
 
@@ -224,9 +234,8 @@ def read_heartbeat(api, endpoint):
                         jobs, name, workflow)
                     if not present:
                         continue
-                    if healthy:
-                        value = (completed or run.get("updated_at")
-                                 or run.get("created_at"))
+                    if healthy and completed:
+                        value = completed
                     found = True
                     break
                 if found or len(raw) < HEARTBEAT_RUN_PAGE_SIZE:
