@@ -388,7 +388,13 @@ spends exactly one more bounded attempt, and the final attempt records one
 explicit escalation naming the owner decision instead of retrying forever.
 A dispatch whose response is ambiguous (a timeout or transport error) is
 recorded and counted too, but it is never replayed blindly because the POST may
-have started a worker; the next sweep escalates for the owner to verify it.
+have started a worker. It is held through the bounded read-back window. The
+observer can recover the exact automatic revision receiver from its trusted
+continuation receipt, and escalates once if the outcome remains unknown. An
+acknowledged dispatch binds GitHub's returned run ID and installed reusable-chain
+evidence to the attempt. A receiver that rejected before a worker started
+retries only after the caller's defect and correction are verified within the
+existing attempt budget.
 Every considered PR is reported in `driver_result`/`recovery.md`, including
 deliberate skips and their reasons (held, in-flight, waiting, already
 recorded, budget, excluded), and sweep-owned transitions are reported without

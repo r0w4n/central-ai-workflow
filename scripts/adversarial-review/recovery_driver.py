@@ -88,7 +88,10 @@ EPISODE = re.compile(
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) blocker=([0-9a-f]{64}) "
     r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16})"
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
-    r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))? -->")
+    r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))?"
+    r"(?: workflow=([A-Za-z0-9_.-]+\.yml))?"
+    r"(?: run=([1-9][0-9]*))?"
+    r"(?: caller=([0-9a-f]{64}|unknown))? -->")
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
             "ambiguous", "released")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
@@ -109,6 +112,10 @@ RELEASEABLE_OUTCOMES = frozenset(("planned", "dispatched", "failed"))
 # in-progress staleness bound (7200s), so a genuinely queued mechanism that
 # eventually starts and writes its status record is never retried underneath.
 DISPATCH_LEASE_SECONDS = 45 * 60
+# A receiver run can take a moment to appear in the Actions run index. Within
+# this observation grace a dispatched episode is still reserved; after it,
+# missing receiver evidence is a timed-out dispatch, not a blind retry (#615).
+RECEIVER_OBSERVATION_GRACE_SECONDS = 10 * 60
 # Trusted first-line markers a dispatched mechanism writes when it honours the
 # request. Any of them recorded after the episode record proves the dispatch
 # reached a mechanism and the episode is no longer the driver's to replay.
@@ -1266,7 +1273,10 @@ def episode_records(comments, p):
                      "blocker": match[8], "owner": match[9],
                      "clarification": match[10],
                      "claim": match[11] or "none", "work": match[12] or "none",
-                     "repo": match[13] or "", "attempt": int(match[14]) if match[14] else 1})
+                     "repo": match[13] or "", "attempt": int(match[14]) if match[14] else 1,
+                     "workflow": match[15] or "",
+                     "receiver_run": int(match[16]) if match[16] else None,
+                     "caller": match[17] or ""})
     return sorted(rows, key=lambda row: row["id"])
 
 
@@ -1313,7 +1323,7 @@ from disposition import disposition  # noqa: E402  one shared vocabulary
 
 
 def episode_body(classification, changed, outcome=None, attempt=1,
-                 failure_reason=None):
+                 failure_reason=None, receiver_run=None, caller=None):
     """Auditable episode record: trusted marker plus bounded static text.
 
     It contains no model prose and no untrusted text. The marker is the
@@ -1332,7 +1342,15 @@ def episode_body(classification, changed, outcome=None, attempt=1,
               f"owner={short(material['owner'])} "
               f"clarification={short(material['clarification'])} "
               f"claim={short(material['claim'])} work={short(material['work'])} "
-              f"repo={material['repository']} attempt={attempt} -->")
+              f"repo={material['repository']} attempt={attempt}"
+              + (f" workflow={classification['effective_workflow']}"
+                 if classification.get("effective_workflow") else "")
+              + (f" run={receiver_run}"
+                 if type(receiver_run) is int and receiver_run > 0 else "")
+              + (f" caller={caller}"
+                 if isinstance(caller, str) and
+                 re.fullmatch(r"[0-9a-f]{64}|unknown", caller) else "")
+              + " -->")
     resolved = episode_outcome(classification, outcome)
     lines = [marker,
              f"### AI recovery episode: {classification['class']}",
@@ -1391,19 +1409,55 @@ def _retry_attempt(classification, latest):
     return None
 
 
-def mechanism_record_after(comments, p, anchor):
+def _marker_identity(c):
+    """(run ids, heads) carried by a trusted mechanism marker.
+
+    Worker and effect evidence is bound to the exact receiver attempt: a
+    revision or remediation status names its run id and head, and chain
+    records name their head. A marker without either cannot be tied to a
+    specific attempt, so it is never accepted as that attempt's effect.
+    """
+    text = first(c)
+    if (m := REVISION_STATUS.fullmatch(text)):
+        return {int(m[3])}, set()
+    if (m := REMEDIATION.fullmatch(text)):
+        return ({int(m[6])} if m[6] != "0" else set()), {m[7]}
+    if (m := RESERVATION.fullmatch(text)):
+        return {int(m[1])}, {m[3]}
+    if (m := HANDOFF.fullmatch(text)):
+        return set(), {m[1]}
+    if (m := REQUEST.fullmatch(text)):
+        return {int(m[1])}, {m[2]}
+    if (m := ESCALATION.fullmatch(text)):
+        return set(), {m[1]}
+    if CLAIM.fullmatch(text):
+        hm = CLAIM_HEAD.search(c.get("body") or "")
+        return set(), ({hm[1]} if hm else set())
+    return set(), set()
+
+
+def mechanism_record_after(comments, p, anchor, expected_run=None, expected_head=None):
     """The newest trusted mechanism state recorded after ``anchor``.
 
     ``anchor`` is the durable order of an episode record. Mechanism status
     comments are reused and PATCHed in place, so the comparison uses the
     shared durable order (latest state time, then id), never the creation id
-    alone. Any mechanism marker newer than the episode record proves the
-    dispatched mechanism honoured the request.
+    alone. A marker newer than the episode record proves the dispatched
+    mechanism honoured the request only when it also binds to the same
+    attempt: its run id, when present, must equal ``expected_run`` and its
+    head, when present, must equal ``expected_head``. An unbound marker is
+    never accepted as evidence for a specific receiver attempt.
     """
     newest = None
     for c in trusted_rows(comments, p):
         marker = first(c)
         if not any(pattern.fullmatch(marker) for pattern in MECHANISM_MARKERS):
+            continue
+        run_ids, heads = _marker_identity(c)
+        if expected_run is not None:
+            if expected_run not in run_ids:
+                continue
+        if expected_head is not None and heads and expected_head not in heads:
             continue
         if newest is None or order(c) > order(newest):
             newest = c
@@ -1438,6 +1492,211 @@ def dispatch_lease_expired(classification, latest, comments, p, now=None):
     return mechanism_record_after(comments, p, order(comment)) is None
 
 
+def _marker_state(row):
+    """Machine-readable (kind, status) for a trusted mechanism record."""
+    marker = first(row)
+    if (m := REVISION_STATUS.fullmatch(marker)):
+        return "revision", m[2]
+    if (m := REMEDIATION.fullmatch(marker)):
+        return "remediation", m[5]
+    if RESERVATION.fullmatch(marker):
+        return "review", "accepted"
+    if CLAIM.fullmatch(marker) or HANDOFF.fullmatch(marker) \
+            or REQUEST.fullmatch(marker):
+        return "review", "completed"
+    if ESCALATION.fullmatch(marker):
+        return "escalation", "escalated"
+    return "unknown", "unknown"
+
+
+def receiver_intent(latest, comments, pr):
+    """The first reservation for this exact attempt, before any POST."""
+    return next((row for row in episode_records(comments, pr)
+                 if row["key"] == latest["key"]
+                 and row["attempt"] == latest["attempt"]
+                 and row["outcome"] == "dispatched"
+                 and row["id"] <= latest["id"]), None)
+
+
+def receiver_run_id(latest, intent, comments, pr):
+    """An explicit dispatch receipt or a revision echo of this #601 handoff."""
+    if latest.get("receiver_run"):
+        return latest["receiver_run"]
+    if not intent or latest["class"] != "revision":
+        return None
+    candidates = {
+        int(match[3]) for row in trusted_rows(comments, pr)
+        if (match := REVISION_STATUS.fullmatch(first(row)))
+        and int(match[1]) == intent["id"] and int(match[3]) > 0
+        and order(row) > order(intent["comment"])
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def receiver_state(classification, latest, comments, p, observation, now=None):
+    """Observe what happened to one dispatched recovery request (#615).
+
+    The episode comment binds the trusted episode key, attempt, head and base;
+    the dispatch read-back binds the authoritative receiver run id and the
+    installed caller contract digest to that attempt. A receiver run is only
+    this attempt's receiver when it carries the recorded run id. Display titles,
+    pull request numbers and the same head are never enough to adopt an
+    unrelated manual or second-mechanism run. Effect markers must bind to the
+    same run id or head. The result distinguishes reserved, accepted,
+    worker-started, completed-with-effect, green-no-op, rejected-before-start,
+    failed-after-start, timed-out and indeterminate evidence.
+    """
+    if not observation or latest is None \
+            or latest.get("outcome") not in ("dispatched", "ambiguous"):
+        return {"state": "not-applicable"}
+    request = dispatch_request(classification) or {}
+    # A persisted route binds observation to the consumer override that was
+    # actually dispatched; old records fall back to the static template.
+    workflow = latest.get("workflow") or request.get("workflow") or ""
+    intent = receiver_intent(latest, comments, p)
+    comment = (intent or latest).get("comment") or {}
+    recorded_at = liveness.parse_time(comment.get("created_at")) \
+        or liveness.parse_time(comment.get("updated_at"))
+    if recorded_at is None:
+        return {"state": "indeterminate", "reason": "episode record time unavailable",
+                "age_seconds": None}
+    read_run = observation.get("read_receiver_run")
+    if not read_run and "recent_runs" not in observation:
+        # Older replay fixtures without a run index keep the legacy lease path.
+        return {"state": "unobserved"}
+    age = (now - recorded_at).total_seconds() if now is not None else None
+    age_field = {"age_seconds": int(age) if age is not None else None}
+    unknowns = [str(row) for row in observation.get("unknowns") or []]
+    if not read_run and any(row.startswith("workflow run index unavailable") for row in unknowns):
+        # Transient observation failure: keep the attempt through bounded
+        # read-back (the dispatch lease), never a terminal outcome at once.
+        return {"state": "indeterminate", "reason": "workflow run index unavailable",
+                **age_field}
+    truncated = not read_run and any(
+        row.startswith("workflow run index truncated") for row in unknowns)
+    runs = observation.get("recent_runs") or []
+    if not isinstance(runs, list):
+        return {"state": "indeterminate", "reason": "workflow run index malformed",
+                **age_field}
+    approved_base = observation.get("approved_base") or "main"
+    workflow_name = workflow.rsplit("/", 1)[-1]
+    expected_path = "/.github/workflows/" + workflow_name
+    def matches_scope(run):
+        path = str(run.get("path") or "")
+        if path.rsplit("/", 1)[-1] != workflow_name and not path.endswith(expected_path):
+            return False
+        if run.get("event") != "workflow_dispatch":
+            return False
+        if run.get("head_branch") != approved_base:
+            return False
+        if run.get("head_sha") != latest.get("base"):
+            return False
+        started = liveness.parse_time(run.get("created_at"))
+        return started is not None and started >= recorded_at
+
+    bound = receiver_run_id(latest, intent, comments, p)
+    if bound is None:
+        # Without the authoritative run id recorded at dispatch, a run must
+        # never be adopted by display title, pull request association or head.
+        reason = ("receiver run identity not recorded for this dispatch attempt"
+                  if latest.get("outcome") == "dispatched" else
+                  "ambiguous dispatch has no authoritative receiver run identity")
+        return {"state": "indeterminate", "reason": reason, **age_field}
+    if read_run:
+        direct = read_run(bound)
+        if not isinstance(direct, dict) or direct.get("id") != bound:
+            return {"state": "indeterminate",
+                    "reason": "bound receiver read-back unavailable", **age_field}
+        visible = [direct]
+    else:
+        visible = [run for run in runs
+                   if isinstance(run, dict) and run.get("id") == bound]
+    if visible and not matches_scope(visible[0]):
+        return {"state": "indeterminate",
+                "reason": "recorded receiver run does not match the dispatch scope",
+                **age_field}
+    candidates = [run for run in visible if matches_scope(run)]
+    if not candidates:
+        # A repository-wide truncated index is harmless when this episode's
+        # relevant time window is fully covered by the visible page. Only an
+        # uncovered window is unknown evidence.
+        if truncated:
+            stamps = [liveness.parse_time(run.get("created_at")) for run in runs
+                      if isinstance(run, dict)]
+            stamps = [stamp for stamp in stamps if stamp is not None]
+            if not stamps or min(stamps) > recorded_at:
+                return {"state": "indeterminate",
+                        "reason": "relevant receiver run window not covered",
+                        **age_field}
+        if age is None:
+            return {"state": "indeterminate", "reason": "observation clock unavailable",
+                    "age_seconds": None}
+        if age < RECEIVER_OBSERVATION_GRACE_SECONDS:
+            return {"state": "reserved", "reason": "recorded receiver run not visible yet",
+                    **age_field}
+        if age < DISPATCH_LEASE_SECONDS:
+            return {"state": "reserved", "reason": "recorded receiver run absent within grace",
+                    **age_field}
+        return {"state": "timed-out",
+                "reason": "recorded receiver run absent within the dispatch lease",
+                **age_field}
+    run = candidates[0]
+    run_id = run.get("id")
+    run_url = run.get("html_url") or (f"https://github.com/{latest.get('repo') or ''}"
+                                      f"/actions/runs/{run_id}" if run_id else "")
+    marker = mechanism_record_after(
+        comments, p, order(comment),
+        expected_run=run_id if type(run_id) is int else None,
+        expected_head=latest.get("head"))
+    marker_kind, marker_status = _marker_state(marker) if marker else ("", "")
+    if marker_kind == "revision" and marker_status == "accepted":
+        marker_accepted = True
+    elif marker_kind in ("remediation", "implementation", "review") \
+            and marker_status in ("in_progress", "accepted"):
+        marker_accepted = True
+    else:
+        marker_accepted = False
+    base = {"run": run_id, "run_url": run_url, "conclusion": run.get("conclusion"),
+            "status": run.get("status")}
+    if run.get("status") in ACTIVE_RUN:
+        if marker_accepted:
+            return {**base, "state": "worker-started",
+                    "reason": "accepted receiver run is in progress"}
+        if run.get("status") == "in_progress":
+            return {**base, "state": "worker-started",
+                    "reason": "receiver run is in progress"}
+        return {**base, "state": "accepted",
+                "reason": "receiver run accepted and waiting to start"}
+    if run.get("status") != "completed":
+        return {**base, "state": "indeterminate",
+                "reason": "receiver run status is unknown", **age_field}
+    conclusion = run.get("conclusion")
+    if conclusion == "success":
+        verifiable = (marker_kind in ("revision", "remediation", "review",
+                                      "implementation", "escalation")
+                      and marker_status not in ("accepted", "in_progress"))
+        if verifiable:
+            return {**base, "state": "completed",
+                    "reason": f"receiver completed with {marker_kind} effect {marker_status}"}
+        return {**base, "state": "green-no-op",
+                "reason": ("receiver run completed green without a verifiable "
+                           "final effect" if marker_accepted else
+                           "receiver run completed green without an accepted worker or effect")}
+    if conclusion in ("failure", "timed_out", "startup_failure", "cancelled",
+                      "action_required"):
+        if marker_accepted or marker_kind in ("revision", "remediation", "review"):
+            return {**base, "state": "failed-after-start",
+                    "reason": f"receiver failed after mechanism record ({marker_status or conclusion})"}
+        return {**base, "state": "rejected-before-start",
+                "caller_corrected": bool(
+                    intent and observation.get("verify_receiver_correction")
+                    and observation["verify_receiver_correction"](
+                        classification, latest, intent, run, workflow)),
+                "reason": f"receiver rejected before a worker acceptance record ({conclusion})"}
+    return {**base, "state": "indeterminate",
+            "reason": "receiver conclusion is unknown", **age_field}
+
+
 def escalation_classification(classification, reason, owner_decision):
     """Relabel the current episode as one explicit owner escalation.
 
@@ -1450,7 +1709,7 @@ def escalation_classification(classification, reason, owner_decision):
             "owner_decision": owner_decision}
 
 
-def episode_decision(classification, comments, p, now=None):
+def episode_decision(classification, comments, p, now=None, observation=None):
     """Create a fresh episode or prove the current key is a no-op.
 
     Terminal/held/in-flight/waiting states have no dispatch episode. A key that
@@ -1473,6 +1732,138 @@ def episode_decision(classification, comments, p, now=None):
         attempt = _retry_attempt(classification, latest)
         changed = material_changes(latest, classification)
         lease_retry = False
+        receiver = receiver_state(classification, latest, comments, p,
+                                  observation, now)
+        state = receiver.get("state")
+        if state in ("reserved",):
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-reserved", "receiver": receiver}
+        if state in ("accepted", "worker-started"):
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-running", "receiver": receiver}
+        if state == "completed":
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-completed", "receiver": receiver}
+        if state == "failed-after-start":
+            if (classification.get("reason") == "validated-checkpoint-resume"
+                    and latest["attempt"] < attempt_cap(classification)
+                    and int(classification.get("mechanism_attempt") or 0)
+                    > latest["attempt"]):
+                attempt = latest["attempt"] + 1
+                return {"action": "create", "key": key, "previous": latest,
+                        "changed": changed, "attempt": attempt,
+                        "retry_reason": "receiver-failed-checkpoint-retry",
+                        "receiver": receiver,
+                        "body": episode_body(classification, changed,
+                                             outcome=_episode_intent(classification),
+                                             attempt=attempt)}
+            if classification.get("reason") in RETRY_REASONS:
+                # Reuse the existing bounded remediation retry policy once the
+                # mechanism reports a newer attempt (the cause changed). When
+                # the policy cannot spend another attempt, route the exhausted
+                # work to one truthful owner disposition instead of absorbing
+                # it at receiver-failed-after-start forever.
+                retry = _retry_attempt(classification, latest)
+                if retry is not None:
+                    return {"action": "create", "key": key, "previous": latest,
+                            "changed": changed, "attempt": retry,
+                            "retry_reason": "receiver-failed-remediation-retry",
+                            "receiver": receiver,
+                            "body": episode_body(classification, changed,
+                                                 outcome=_episode_intent(classification),
+                                                 attempt=retry)}
+                escalated = escalation_classification(
+                    classification, "dispatch-receiver-failed",
+                    "The dispatched remediation failed after a worker started and "
+                    "the bounded retry policy cannot spend another attempt: decide "
+                    "whether to retry manually, decompose the work, or accept "
+                    "this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "receiver": receiver,
+                        "escalation_reason": "escalated-dispatch-receiver-failed",
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-failed-after-start", "receiver": receiver}
+        if state == "indeterminate":
+            # Transient or unbound observation evidence is held through the
+            # bounded read-back window before any terminal owner outcome.
+            age = receiver.get("age_seconds")
+            if age is None or age < DISPATCH_LEASE_SECONDS:
+                return {"action": "no-op", "key": key, "record": latest,
+                        "reason": "receiver-observation-pending",
+                        "receiver": receiver}
+        if state == "rejected-before-start":
+            # A definite rejection with a correctable cause: hold the episode
+            # while the caller contract is unchanged, then retry once after a
+            # verified correction within the existing bounded attempt budget.
+            cap = attempt_cap(classification)
+            if receiver.get("caller_corrected") and latest["attempt"] < cap:
+                retry = latest["attempt"] + 1
+                return {"action": "create", "key": key, "previous": latest,
+                        "changed": changed, "attempt": retry,
+                        "retry_reason": "receiver-rejected-caller-corrected",
+                        "receiver": receiver,
+                        "body": episode_body(classification, changed,
+                                             outcome=_episode_intent(classification),
+                                             attempt=retry)}
+            if latest["attempt"] >= cap:
+                run_note = (f" Receiver run: {receiver['run']}."
+                            if type(receiver.get("run")) is int else "")
+                escalated = escalation_classification(
+                    classification, "dispatch-rejected-before-start",
+                    f"The receiver rejected the request before a worker started and "
+                    f"the bounded attempt budget is exhausted.{run_note} Decide whether "
+                    "to retry manually, decompose the work, or accept this pull request.")
+                return {"action": "escalate", "key": key, "previous": latest,
+                        "changed": changed, "attempt": latest["attempt"],
+                        "receiver": receiver,
+                        "escalation_reason": "escalated-dispatch-rejected-before-start",
+                        "body": episode_body(escalated, changed,
+                                             outcome="escalated",
+                                             attempt=latest["attempt"])}
+            return {"action": "no-op", "key": key, "record": latest,
+                    "reason": "receiver-rejected-awaiting-correction",
+                    "receiver": receiver}
+        if state in ("green-no-op", "timed-out", "indeterminate"):
+            reason = {
+                "green-no-op": ("dispatch-green-no-op",
+                                "The receiver workflow completed green without accepting "
+                                "the request or producing a verifiable effect."),
+                "timed-out": ("dispatch-timed-out",
+                              "No correlated receiver run appeared within the dispatch "
+                              "lease; the request is not replayed blindly."),
+                "indeterminate": ("dispatch-observation-indeterminate",
+                                  "The receiver run evidence is unavailable or "
+                                  "indeterminate; ownership never transfers on unknown "
+                                  "transport."),
+            }[state]
+            decision = (
+                "Inspect the receiver run and correct the caller authorization, "
+                "workflow permissions or input contract, then retry manually or "
+                "decompose the work.")
+            if state == "timed-out" and receiver.get("age_seconds") is not None \
+                    and receiver["age_seconds"] < DISPATCH_LEASE_SECONDS:
+                return {"action": "no-op", "key": key, "record": latest,
+                        "reason": "receiver-observation-pending",
+                        "receiver": receiver}
+            run_note = ""
+            if type(receiver.get("run")) is int:
+                run_note = f" Receiver run: {receiver['run']}."
+                if str(receiver.get("run_url") or "").startswith("https://"):
+                    run_note += f" Evidence: {receiver['run_url']}."
+            escalated = escalation_classification(
+                classification, reason[0],
+                f"{reason[1]}{run_note} {decision}")
+            return {"action": "escalate", "key": key, "previous": latest,
+                    "changed": changed, "attempt": latest["attempt"],
+                    "receiver": receiver,
+                    "escalation_reason": "escalated-" + reason[0],
+                    "body": episode_body(escalated, changed,
+                                         outcome="escalated",
+                                         attempt=latest["attempt"])}
         if attempt is None and dispatch_lease_expired(
                 classification, latest, comments, p, now):
             # The dispatched mechanism recorded nothing within the lease: a
@@ -1566,6 +1957,7 @@ def dispatch_request(classification):
         inputs.update({"expected_head": material["head"],
                        "expected_base": material["base"]})
     return {"episode": classification["episode"]["key"],
+            "base_sha": material["base"],
             "class": classification["class"],
             "transition": classification["transition"],
             "mechanism": template["mechanism"],
@@ -1660,6 +2052,20 @@ def terminal_observation(observation, now=None, policy_revision="",
     return rows
 
 
+def dispatch_evidence(request, classification, intent_id):
+    """Use the same immutable feedback inputs for dispatch and validation."""
+    if classification.get("class") == "revision":
+        inputs = request.setdefault("inputs", {})
+        material = (classification.get("episode") or {}).get("material") or {}
+        owner = material.get("owner") or ""
+        if re.fullmatch(r"[a-z]+:[1-9][0-9]*:.*", owner):
+            inputs.setdefault("owner_evidence", owner)
+        elif intent_id is not None and not inputs.get("comment_id"):
+            inputs["continuation_handoff_id"] = str(intent_id)
+            inputs["comment_id"] = str(intent_id)
+    return request
+
+
 def execute_episode(pr, classification, decision, read_comments, write, dispatch):
     """Reserve one episode attempt, then dispatch exactly one transition.
 
@@ -1712,15 +2118,7 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
     # Authenticated continuation handoff (#601): an automatic revision dispatch
     # uses the durable trusted episode comment written above as its immutable
     # feedback record. Owner-driven revisions keep their owner evidence.
-    if classification.get("class") == "revision" and isinstance(request, dict):
-        inputs = request.setdefault("inputs", {})
-        material = (classification.get("episode") or {}).get("material") or {}
-        owner = material.get("owner") or ""
-        if re.fullmatch(r"[a-z]+:[1-9][0-9]*:.*", owner):
-            inputs.setdefault("owner_evidence", owner)
-        elif mine is not None and not inputs.get("comment_id"):
-            inputs["continuation_handoff_id"] = str(mine)
-            inputs["comment_id"] = str(mine)
+    dispatch_evidence(request, classification, mine)
     attempt = decision.get("attempt") or 1
     changed = decision.get("changed") or []
     try:
@@ -1750,7 +2148,23 @@ def execute_episode(pr, classification, decision, read_comments, write, dispatch
                                     attempt=attempt, failure_reason=detail))
         return {"dispatched": False, "reason": "dispatch-ambiguous",
                 "error": detail, "record": record, "failed_record": failed}
-    return {"dispatched": True, "record": record, "result": result}
+    # Bind the authoritative receiver run id and installed caller contract
+    # digest to this attempt. The intent record above precedes the POST; this
+    # binding record lets the next pass observe only this attempt's receiver.
+    run_id = result.get("run") if isinstance(result, dict) else None
+    caller = result.get("caller") if isinstance(result, dict) else None
+    run_id = run_id if type(run_id) is int and run_id > 0 else None
+    caller = (caller if isinstance(caller, str)
+              and re.fullmatch(r"[0-9a-f]{64}|unknown", caller) else None)
+    bound = None
+    if run_id is not None or caller is not None:
+        bound = write(episode_body(classification, changed, outcome="dispatched",
+                                   attempt=attempt, receiver_run=run_id,
+                                   caller=caller))
+    outcome = {"dispatched": True, "record": record, "result": result}
+    if bound is not None:
+        outcome["binding_record"] = bound
+    return outcome
 
 
 def dispatch_observation(observation, read_comments, write, dispatch, now=None,
@@ -1788,7 +2202,8 @@ def dispatch_observation(observation, read_comments, write, dispatch, now=None,
             pr, comments, observation, now, policy_revision=policy_revision,
             review_mode=review_mode, base_contains=base_contains,
             policy_identity=policy_identity)
-        decision = episode_decision(classification, comments, pr, now)
+        decision = episode_decision(classification, comments, pr, now,
+                                    observation=observation)
         rows.append({"number": pr["number"], "class": classification["class"],
                      "action": decision["action"],
                      **execute_episode(pr, classification, decision,

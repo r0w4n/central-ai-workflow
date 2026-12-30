@@ -96,3 +96,50 @@ here.
 
 #466 closes only when this hosted proof exists; merging the driver code is not
 evidence that it passed.
+
+## Receiver observation (#615)
+
+A dispatched recovery episode is no longer treated as a silent lease timeout.
+The dispatch response binds GitHub's receiver run ID and the installed
+reusable-chain evidence to the attempt in the episode ledger, together with
+the effective workflow route. Consumer route overrides are
+written into the episode record, so observation follows the route that was
+actually dispatched. On the next recovery pass, `receiver_state` accepts a
+`workflow_dispatch` run on the approved base branch and exact base commit only
+when it carries the recorded run id. Display titles, pull request numbers and
+the same head are never enough to adopt a manual run or a second mechanism's
+run as this attempt's receiver; the installed consumer shape (`OpenCode AI
+task`, empty `pull_requests`) is bound by its persisted run id. The observation
+distinguishes reserved, accepted, worker-started, completed-with-effect,
+green-no-op, rejected-before-start, failed-after-start, timed-out and
+indeterminate evidence.
+
+- The observer reads a bound run directly by ID, independently of the
+  repository-wide run index. After a lost response, an automatic revision can
+  recover the run ID from a trusted status record echoing the exact #601
+  continuation comment; title, head and timing alone never bind a receiver.
+- Transient observation failures (unavailable or malformed run index, uncovered
+  truncated window, or an ambiguous dispatch without an authoritative run id)
+  are held through the bounded read-back window before any terminal owner
+  outcome. Transport timeouts stay distinct from definite HTTP rejections.
+- Worker and effect markers must bind to the same receiver run ID; a
+  newer marker from another attempt is never accepted as this attempt's effect.
+- A definite failure before worker acceptance (for example an authorization
+  error in seconds, as in drum-converter #146) does not write a terminal record
+  while the caller contract is unchanged. The episode holds as a no-op; a
+  verified installed-caller correction spends one automatic retry within the
+  existing attempt cap. Central checks the rejected receiver's caller revision
+  and the current route with the same dispatch payload. A changed digest or a
+  currently compatible caller alone does not prove a repair. If the prior
+  defect cannot be established, the driver does not retry automatically.
+- Missing or indeterminate run evidence fails closed and never transfers
+  ownership; a late start of the bound run is observed as running and holds the
+  episode.
+- A green run with no accepted worker or verifiable effect escalates once.
+- A failed worker with a validated checkpoint can spend exactly one bounded
+  retry within the existing attempt cap.
+- A failed remediation worker with remaining durable budget uses the existing
+  bounded retry policy when the mechanism reports a newer attempt; exhausted
+  work escalates once instead of staying a permanent no-op.
+- A corrected material snapshot (changed head/base/policy/owner/work) starts a
+  fresh episode; unchanged duplicate wakes stay no-ops.

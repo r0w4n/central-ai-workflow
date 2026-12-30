@@ -1217,14 +1217,15 @@ SWEEP_OWNED = frozenset(("review", "handover", "clean-completion"))
 
 
 def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX_ACTIONS,
-                exclude=frozenset(), policy_identity=None):
+                exclude=frozenset(), policy_identity=None, routes=None):
     """One bounded transition per fresh recovery episode, from one observation.
 
     Read-only: the durable episode ledger makes a duplicate sweep explicit, so
     a repeated plan contains nothing already handled. ``exclude`` targets were
     already acted on in this pass, and the cap applies after that exclusion.
-    Budget is counted in GitHub writes: a dispatch episode is one durable
-    comment plus one dispatch (two), an escalation is one comment.
+    Budget is counted in GitHub writes: a dispatch episode is the intent
+    comment, the dispatch and the receiver-binding record (three), an
+    escalation is one comment.
     Sweep-owned classes are reported with ``action="sweep"`` and never consume
     an episode; an armed held or escalated PR is reported for disarm.
     A pull request Central does not own (#677) is an explicit skip with no
@@ -1280,6 +1281,11 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
                                          "deferred": len(pending) - len(planned)}))
             spent += len(planned)
             continue
+        request = recovery_driver.dispatch_request(row)
+        effective = (routes or {}).get((request or {}).get("mechanism") or "") \
+            or (request or {}).get("workflow") or ""
+        if effective:
+            row = {**row, "effective_workflow": effective}
         terminal = recovery_driver.terminal_decision(row, comments, pull)
         if pull.get("auto_merge") is not None and (
                 row["class"] in ("held", "escalated") or terminal.get("disarm_required")):
@@ -1292,11 +1298,11 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
             if row["class"] != "completed":
                 plan.append(report(row, pull, "skip", row["class"]))
             continue
-        request = recovery_driver.dispatch_request(row)
         if row["class"] in SWEEP_OWNED:
             plan.append(report(row, pull, "sweep", request=request))
             continue
-        decision = recovery_driver.episode_decision(row, comments, pull, now)
+        decision = recovery_driver.episode_decision(
+            row, comments, pull, now, observation=observation)
         action = decision.get("action")
         if action == "escalate":
             cost = 1
@@ -1312,7 +1318,7 @@ def driver_plan(observation, now=None, policy_revision="", max_writes=DRIVER_MAX
             plan.append(report(row, pull, "skip", action or "none", decision,
                                request))
             continue
-        cost = 1 if request is None else 2
+        cost = 1 if request is None else 3
         if spent + cost > max_writes:
             plan.append(report(row, pull, "skip", "budget", decision, request))
             continue
@@ -1343,31 +1349,33 @@ def _compat_runner(args, input_text=None):
     raise ValueError("unsupported compatibility preflight read")
 
 
+def driver_contract(request, repository, workflow, ref, inputs):
+    transition = {"revise": "revision", "remediate": "remediation"}.get(
+        request.get("mechanism"))
+    evidence = {}
+    problems = scheduler.caller_contract_problems(
+        repository, workflow, ref, runner=_compat_runner,
+        transition=transition, payload=inputs, report=evidence) if transition else []
+    return problems, evidence
+
+
 def driver_dispatch(request, routes, repository, base):
-    """Dispatch the one mechanism the driver requested, with declared inputs."""
+    """Dispatch with exact caller inputs and retain GitHub's own run identity."""
     mechanism = (request or {}).get("mechanism") or ""
     workflow = routes.get(mechanism) or (request or {}).get("workflow") or ""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.yml", workflow):
         raise ValueError("Invalid driver recovery workflow")
     inputs = driver_inputs(request)
-    transition = {"revise": "revision", "remediate": "remediation"}.get(mechanism)
-    if transition:
-        # Validate the exact payload against the installed caller manifest and
-        # its reusable revision before the POST. A known incompatibility is a
-        # definite rejection; an unreadable manifest stays unknown and falls
-        # through to the dispatch response.
-        problems = scheduler.caller_contract_problems(
-            repository, workflow, base, runner=_compat_runner,
-            transition=transition, payload=inputs)
-        if problems:
-            raise ValueError(
-                "Installed caller contract is incompatible; dispatch avoided: "
-                + "; ".join(problems[:3]))
-    args = ["-X", "POST", "-f", "ref=" + base]
+    problems, evidence = driver_contract(
+        request, repository, workflow, request.get("base_sha") or base, inputs)
+    if problems:
+        raise ValueError("Installed caller contract is incompatible; dispatch avoided: "
+                         + "; ".join(problems[:3]))
+    args = ["-X", "POST", "-f", "ref=" + base, "-F", "return_run_details=true"]
     for key, value in sorted(inputs.items()):
         args += ["-f", f"inputs[{key}]={value}"]
     try:
-        review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
+        raw = review.gh(f"repos/{repository}/actions/workflows/{workflow}/dispatches", *args)
     except (ValueError, OSError, review.subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", b"") or b""
         if isinstance(detail, str):
@@ -1380,7 +1388,47 @@ def driver_dispatch(request, routes, repository, base):
                 and not re.search(r"rate limit", detail, re.I)):
             raise operation_failure(f"Dispatch of {workflow}", exc) from exc
         raise
-    return {"workflow": workflow, "inputs": inputs}
+    try:
+        details = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        details = {}
+    run_id = details.get("workflow_run_id") if isinstance(details, dict) else None
+    return {"workflow": workflow, "inputs": inputs,
+            "run": run_id if type(run_id) is int and run_id > 0 else None,
+            "caller": scheduler.contract_revision_evidence(evidence)}
+
+
+def verified_receiver_correction(repository, base, classification, latest, intent,
+                                 run, workflow):
+    """Require a demonstrable installed-input or permission defect and its repair."""
+    original_ref = run.get("head_sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", original_ref):
+        return False
+    request = recovery_driver.dispatch_request(classification)
+    if not request:
+        return False
+    recovery_driver.dispatch_evidence(request, classification, intent["id"])
+    try:
+        inputs = driver_inputs(request)
+    except ValueError:
+        return False
+    previous, previous_evidence = driver_contract(
+        request, repository, workflow, original_ref, inputs)
+    # A content change or a currently valid route does not explain a past
+    # rejection. Retry only when validation can identify a prior defect.
+    if not previous or not previous_evidence.get("complete"):
+        return False
+    # If historical reusable refs may have moved, only a defect in the outer
+    # dispatch declaration is provable from the receiver's pinned commit alone.
+    recorded = latest.get("caller")
+    historical = scheduler.contract_revision_evidence(previous_evidence)
+    caller = f"{repository}/.github/workflows/{workflow}::workflow_dispatch:"
+    if recorded in ("", None, "unknown") or historical != recorded:
+        if not any(problem.startswith(caller) for problem in previous):
+            return False
+    current, current_evidence = driver_contract(
+        request, repository, workflow, base, inputs)
+    return not current and bool(current_evidence.get("complete"))
 
 
 def driver_budget(recovery_result, max_writes):
@@ -1476,9 +1524,23 @@ def drive_live(observation, routes, max_actions=DRIVER_MAX_ACTIONS, now=None,
     if repository != os.environ.get("GITHUB_REPOSITORY"):
         raise ValueError("Driver target is outside this repository")
     base = observation.get("approved_base") or os.environ.get("APPROVED_BASE", "main")
+
+    def read_receiver_run(run_id):
+        try:
+            return review.api(f"repos/{repository}/actions/runs/{run_id}")
+        except (ValueError, OSError, review.subprocess.SubprocessError):
+            return None
+
+    def verify_correction(classification, latest, intent, run, workflow):
+        return verified_receiver_correction(
+            repository, base, classification, latest, intent, run, workflow)
+
+    observation = {**observation, "read_receiver_run": read_receiver_run,
+                   "verify_receiver_correction": verify_correction}
     plan = driver_plan(observation, now, os.environ.get("CENTRAL_SHA") or "",
                        max_actions, exclude,
-                       policy_identity=assessments.review_policy_identity())
+                       policy_identity=assessments.review_policy_identity(),
+                       routes=routes)
     results = []
     cache = {}
 
