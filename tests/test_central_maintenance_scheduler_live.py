@@ -78,6 +78,8 @@ class FakeRunner:
         self.label_applied = False
         self.caller_content = "caller v1"
         self.central_workflows = {}
+        self.consumer_workflows = {}
+        self.content_unreadable = False
         self.content_reads = []
         self.comment_posts = []
         self.label_posts = []
@@ -110,19 +112,25 @@ class FakeRunner:
             return "{}"
         if args[0] == "api" and "/contents/.github/workflows/" in args[1]:
             import base64
+            if self.content_unreadable:
+                raise RuntimeError(
+                    "gh api failed after 4 attempts: HTTP 500: Server Error")
             content = self.caller_content
+            name = args[1].split("/.github/workflows/", 1)[1].split("?", 1)[0]
+            ref = (args[1].split("?ref=", 1)[1]
+                   if "?ref=" in args[1] else "")
             if ("r0w4n/central-ai-workflow/contents/" in args[1]
-                    and (args[1].split("/.github/workflows/", 1)[1].split("?", 1)[0]
-                         in ({"opencode-ai-task.yml"} | set(self.central_workflows)))):
-                name = args[1].split("/.github/workflows/", 1)[1].split("?", 1)[0]
-                ref = (args[1].split("?ref=", 1)[1]
-                       if "?ref=" in args[1] else "")
+                    and (name in ({"opencode-ai-task.yml"}
+                                  | set(self.central_workflows)))):
                 self.content_reads.append((name, ref))
                 content = self.central_workflows.get(name)
                 if content is None:
                     path = ROOT / ".github/workflows" / name
                     content = (path.read_text() if path.exists()
                                else self.caller_content)
+            elif name in self.consumer_workflows:
+                self.content_reads.append((name, ref))
+                content = self.consumer_workflows[name]
             return json.dumps({"content": base64.b64encode(
                 content.encode()).decode()})
         if args[:2] == ["variable", "get"]:
@@ -217,6 +225,22 @@ class FreshIdRunner(RejectDispatchRunner):
             self.next_id += 1
             self.comment_posts.append(json.loads(input_text or "{}").get("body", ""))
             return json.dumps({"id": self.next_id})
+        return super().__call__(args, input_text)
+
+
+class VariableRunner(FakeRunner):
+    """Serve the configured repository variable through `gh variable get`."""
+
+    def __init__(self, *args, variable=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.variable = variable
+
+    def __call__(self, args, input_text=None):
+        if args[:2] == ["variable", "get"]:
+            self.calls.append((list(args), input_text))
+            if self.variable is None:
+                raise RuntimeError("gh variable get failed: HTTP 404: Not Found")
+            return self.variable
         return super().__call__(args, input_text)
 
 
@@ -1380,6 +1404,161 @@ jobs:
                       runner=runner)
         self.assertEqual(len([args for args, _ in runner.calls
                               if args[0] == "workflow"]), dispatches + 1)
+
+    def test_configured_required_checks_parses_variable_output_once(self):
+        runner = VariableRunner([], variable='["consumer-ci"]')
+        self.assertEqual(
+            scheduler.configured_required_checks(REPO, runner),
+            ["consumer-ci"])
+        runner.variable = "consumer-ci"
+        self.assertIsNone(scheduler.configured_required_checks(REPO, runner))
+
+    def test_preflight_reports_configured_required_check_inventory_mismatch(self):
+        caller = """name: drift
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+      required_checks:
+        type: string
+        default: '["review-policy"]'
+permissions: {}
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy"]'
+    steps:
+      - run: echo ok
+"""
+        runner = VariableRunner([node(1)], variable='["consumer-ci"]')
+        runner.caller_content = caller
+        with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        self.assertEqual(
+            [args for args, _ in runner.calls if args[0] == "workflow"], [])
+        problems = scheduler.caller_contract_problems(
+            REPO, "route.yml", "main", runner)
+        self.assertTrue(any("drift from configured policy ['consumer-ci']" in problem
+                            for problem in problems), problems)
+        matching = VariableRunner([node(1)], variable='["consumer-ci"]')
+        matching.caller_content = caller.replace(
+            "'[\"review-policy\"]'", "'[\"consumer-ci\"]'")
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=matching)
+        self.assertEqual(len([args for args, _ in matching.calls
+                              if args[0] == "workflow"]), 1)
+
+    def test_unknown_rejection_resumes_after_readable_verified_correction(self):
+        runner = FreshIdRunner([node(1)], rejections=1)
+        runner.caller_content = "not a workflow manifest"
+        runner.content_unreadable = True
+        with self.assertRaisesRegex(ValueError, "HTTP 422"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        marker = runner.comment_posts[-1]
+        self.assertIn("caller=unknown", marker)
+        self.assertIn("revision=unknown", marker)
+        runner.comments[1] = [{
+            "id": 2000, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+            "created_at": "2026-12-14T11:00:00Z",
+            "updated_at": "2026-12-14T11:00:00Z", "body": marker}]
+        dispatches = len([args for args, _ in runner.calls if args[0] == "workflow"])
+        # While the route is still unreadable the unknown request stays suppressed.
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), dispatches)
+        # A readable, fully verified clean route is a proven correction.
+        runner.content_unreadable = False
+        runner.caller_content = (
+            ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), dispatches + 1)
+
+    def test_reusable_revision_change_resumes_the_same_caller(self):
+        caller = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        runner = FreshIdRunner([node(1)], rejections=1)
+        runner.caller_content = caller
+        with self.assertRaisesRegex(ValueError, "HTTP 422"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        marker = runner.comment_posts[-1]
+        self.assertNotIn("revision=unknown", marker)
+        runner.comments[1] = [{
+            "id": 2000, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
+            "created_at": "2026-12-14T11:00:00Z",
+            "updated_at": "2026-12-14T11:00:00Z", "body": marker}]
+        dispatches = len([args for args, _ in runner.calls if args[0] == "workflow"])
+        with self.assertRaisesRegex(ValueError, "identical dispatch"):
+            scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                          runner=runner)
+        # An unchanged outer caller digest and unchanged reusable revision stay
+        # suppressed; a downstream fix behind @main changes the revision hash.
+        runner.central_workflows["opencode-ai-task.yml"] = (
+            (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+            + "\n# downstream fix behind @main\n")
+        scheduler.run(REPO, NOW, apply=True, run_id=99, run_url=RUN_URL,
+                      runner=runner)
+        self.assertEqual(len([args for args, _ in runner.calls
+                              if args[0] == "workflow"]), dispatches + 1)
+
+    def test_live_preflight_resolves_consumer_local_router(self):
+        caller = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  route:
+    permissions: {contents: write, issues: write}
+    uses: ./.github/workflows/router.yml
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        router = """name: router
+on:
+  workflow_call:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: string}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        runner = FakeRunner([node(1)])
+        runner.caller_content = caller
+        runner.consumer_workflows["router.yml"] = router
+        problems = scheduler.caller_contract_problems(
+            REPO, "route.yml", "main", runner)
+        self.assertIn(("router.yml", "main"), runner.content_reads)
+        self.assertTrue(any("permission pull-requests: none < write" in problem
+                            for problem in problems), problems)
 
 
 if __name__ == "__main__":

@@ -1162,6 +1162,19 @@ def _compat_runner(args, input_text=None):
     if len(args) >= 2 and args[0] == "api":
         raw = review.gh(args[1])
         return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    if args[:2] == ["variable", "get"] and len(args) >= 3:
+        repository = ""
+        if "--repo" in args:
+            index = args.index("--repo")
+            if index + 1 < len(args):
+                repository = args[index + 1]
+        if repository:
+            raw = review.gh(
+                f"repos/{repository}/actions/variables/{args[2]}")
+            document = json.loads(raw.decode("utf-8", "replace")
+                                  if isinstance(raw, bytes) else (raw or "{}"))
+            if isinstance(document, dict) and "value" in document:
+                return str(document.get("value") or "")
     raise ValueError("unsupported compatibility preflight read")
 
 
@@ -1180,8 +1193,7 @@ def driver_dispatch(request, routes, repository, base):
         # through to the dispatch response.
         problems = scheduler.caller_contract_problems(
             repository, workflow, base, runner=_compat_runner,
-            transition=transition, payload=inputs,
-            resolve_required_checks=False)
+            transition=transition, payload=inputs)
         if problems:
             raise ValueError(
                 "Installed caller contract is incompatible; dispatch avoided: "

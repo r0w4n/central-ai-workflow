@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -2594,12 +2595,18 @@ class OwnershipPredicateParity(unittest.TestCase):
 class DriverDispatchPreflight(unittest.TestCase):
     """#623: validate the exact driver payload against the installed caller."""
 
-    def make_gh(self, caller_text, dispatch_error=None, calls=None):
+    def make_gh(self, caller_text, dispatch_error=None, calls=None, variable=None):
         import base64
         calls = calls if calls is not None else []
 
         def fake(endpoint, *args, input_data=None):
             calls.append((endpoint, args))
+            if "/actions/variables/" in endpoint:
+                if variable is None:
+                    raise subprocess.CalledProcessError(
+                        1, ["gh"], stderr=b"HTTP 404: Not Found")
+                return json.dumps({
+                    "name": "AI_REQUIRED_CHECKS", "value": variable}).encode()
             if "/contents/" in endpoint:
                 name = endpoint.split("/.github/workflows/", 1)[1].split("?", 1)[0]
                 if "central-ai-workflow/contents" not in endpoint:
@@ -2648,6 +2655,48 @@ jobs:
                     routes, REPO, "main")
         self.assertTrue(any("thin.yml?ref=main" in endpoint for endpoint, _ in calls))
         self.assertFalse(any(endpoint.endswith("/dispatches") for endpoint, _ in calls))
+
+    def test_driver_preflight_uses_configured_required_check_inventory(self):
+        route = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      pr_number: {type: string}
+      comment_id: {type: string}
+      dry_run: {type: string}
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    with:
+      required_checks: '["review-policy"]'
+    steps:
+      - run: echo ok
+"""
+        request = {"mechanism": "revise", "workflow": "route.yml",
+                   "inputs": {"pr_number": "446",
+                              "owner_evidence": "clarification:950:2026-12-17T00:00:00Z"}}
+        routes = watchdog.driver_routes()
+        routes["revise"] = "route.yml"
+        # The configured consumer variable decodes once to a list and is
+        # compared with the literal inventory in the installed route.
+        fake, calls = self.make_gh(route, variable='["consumer-ci"]')
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "incompatible; dispatch avoided"):
+                watchdog.driver_dispatch(request, routes, REPO, "main")
+        self.assertTrue(any("/actions/variables/AI_REQUIRED_CHECKS" in endpoint
+                            for endpoint, _ in calls))
+        self.assertFalse(any(endpoint.endswith("/dispatches")
+                             for endpoint, _ in calls))
+        # A matching configured inventory does not block the dispatch.
+        fake, calls = self.make_gh(route.replace(
+            "'[\"review-policy\"]'", "'[\"consumer-ci\"]'"),
+            variable='["consumer-ci"]')
+        with patch.object(watchdog.review, "gh", side_effect=fake):
+            watchdog.driver_dispatch(request, routes, REPO, "main")
+        self.assertTrue(any(endpoint.endswith("/dispatches")
+                            for endpoint, _ in calls))
 
     def test_transport_uncertainty_stays_ambiguous_not_rejected(self):
         import subprocess as _subprocess

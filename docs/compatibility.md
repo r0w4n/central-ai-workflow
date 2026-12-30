@@ -192,10 +192,13 @@ fields, the driver revision fields, and the driver remediation fields are never
 merged. A route that accepts `pr_number` for another purpose is not blocked for
 an implementation dispatch. Each payload is checked for required inputs, types,
 choice options, and that every declared input value actually forwards
-`inputs.<name>` through the reusable task job selected for that transition,
-including separate mode-specific jobs. It never treats a candidate workflow as
-authority. Consumer-specific route filenames are accepted because a route is
-identified by its declared contract, not by assuming Central's own filename.
+`inputs.<name>` for a `workflow_dispatch` event and the selected task mode
+through the reusable task route, including separate mode-specific jobs and
+repository-local reusable routers. A conditional branch taken only on another
+event drops the value; an unsupported forwarding expression is reported as
+unknown, never verified. It never treats a candidate workflow as authority.
+Consumer-specific route filenames are accepted because a route is identified by
+its declared contract, not by assuming Central's own filename.
 
 Failures include a precise proposed caller delta: declare the missing input and
 forward it, add or fix the dropped forwarding value, align the type/options, or
@@ -210,13 +213,21 @@ rejection, while transport failures and 5xx responses stay ambiguous.
 
 The maintenance scheduler validates the installed caller manifest at the exact
 delivery ref and reads the reusable workflows it names at their pinned
-revision. It walks required and extra inputs, secrets, nested calls and job
-permission ceilings against that installed revision, not the running checkout,
-and compares literal `required_checks` values with the configured policy. A
-known incompatible route avoids the doomed dispatch and no label or grant is
-written. An identical already-rejected payload is suppressed before any label
-or grant write, so repeated unchanged wakes do not burn attempts; only a changed
-installed caller digest resumes once. Unreadable or unparseable manifests remain
-unknown and fall through to the definitive HTTP 422 path, which records a
-rejected grant, suppresses identical attempts, preserves ambiguity protection
-and resumes once after the installed caller changes.
+revision, including repository-local reusable calls (a consumer router or
+Central's own local task call) resolved against the installed caller's
+repository and ref. It walks required and extra inputs, secrets, nested calls
+and job permission ceilings against that installed revision, not the running
+checkout, and follows the selected nested chain for payload forwarding. It
+compares literal `required_checks` values with the configured policy, read from
+the trusted environment or the consumer repository variable and decoded once
+for both the scheduler and the recovery driver entrypoints. A known incompatible
+route avoids the doomed dispatch and no label or grant is written. An identical
+already-rejected payload is suppressed before any label or grant write, so
+repeated unchanged wakes do not burn attempts. A rejection record carries the
+installed caller digest and the reusable revision-chain digest; a changed caller
+or changed reusable revision (including a downstream fix behind `@main`) is a
+verified correction and resumes once. Unreadable or unparseable manifests
+remain unknown and fall through to the definitive HTTP 422 path, which records
+a rejected grant, suppresses identical still-unknown attempts, preserves
+ambiguity protection and resumes once after the route becomes readable and
+passes the verified contract check.

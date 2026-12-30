@@ -632,14 +632,14 @@ jobs:
       - run: echo installed
 """
 
-        def fetch(workflow, ref):
-            reads.append((workflow, ref))
+        def fetch(repository, workflow, ref):
+            reads.append((repository, workflow, ref))
             return installed
 
         problems = compat.live_caller_problems(
             ROOT, caller, "route.yml", fetch, task_workflow="route.yml",
             transition="implementation")
-        self.assertIn(("opencode-ai-task.yml", pin), reads)
+        self.assertIn((compat.CENTRAL_REPO, "opencode-ai-task.yml", pin), reads)
         self.assertTrue(any("input admission_comment_id is not declared" in problem
                             for problem in problems), problems)
         self.assertTrue(any("permission statuses: none < write" in problem
@@ -679,6 +679,136 @@ jobs:
                             for problem in observer), observer)
         self.assertTrue(any("statuses: none < read" in problem
                             for problem in observer), observer)
+
+    def test_conditional_forwarding_only_for_issues_wake_is_rejected(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        conditional = example.replace(
+            "      admission_comment_id: ${{ inputs.admission_comment_id || '' }}\n",
+            "      admission_comment_id: ${{ github.event_name == 'issues' && "
+            "inputs.admission_comment_id || '' }}\n")
+        problems = compat.check_dispatch_text(
+            ROOT, conditional, "route.yml", transition="implementation")
+        self.assertTrue(any("admission_comment_id" in problem
+                            and "does not forward" in problem
+                            for problem in problems), problems)
+
+    def test_unsupported_forwarding_form_is_reported_unknown_not_verified(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        unsupported = example.replace(
+            "      admission_comment_id: ${{ inputs.admission_comment_id || '' }}\n",
+            "      admission_comment_id: ${{ contains(inputs.admission_comment_id, "
+            "'-') || inputs.admission_comment_id }}\n")
+        problems = compat.check_dispatch_text(
+            ROOT, unsupported, "route.yml", transition="implementation")
+        self.assertTrue(any("admission_comment_id" in problem
+                            and "cannot be verified" in problem
+                            for problem in problems), problems)
+
+    def test_job_limited_to_another_event_is_rejected_for_dispatch(self):
+        example = (ROOT / "examples/generic-opencode-ai-task.yml").read_text()
+        start = example.index("    if: >-")
+        end = example.index("    uses: ", start)
+        issues_only = example[:start] + "    if: github.event_name == 'issues'\n" + example[end:]
+        problems = compat.check_dispatch_text(
+            ROOT, issues_only, "route.yml", transition="implementation")
+        self.assertTrue(any("does not run for a workflow_dispatch" in problem
+                            for problem in problems), problems)
+
+    def test_live_preflight_follows_consumer_local_router(self):
+        caller = """name: route
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  route:
+    permissions: {contents: write, issues: write}
+    uses: ./.github/workflows/router.yml
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        router = """name: router
+on:
+  workflow_call:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: string}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write}
+    uses: r0w4n/central-ai-workflow/.github/workflows/opencode-ai-task.yml@main
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ''
+      dry_run: ${{ inputs.dry_run }}
+"""
+        reads = []
+
+        def fetch(repository, name, ref):
+            reads.append((repository, name, ref))
+            if repository == "consumer/repo" and name == "router.yml":
+                return router
+            if repository == compat.CENTRAL_REPO and name == "opencode-ai-task.yml":
+                return (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+            raise LookupError(f"unexpected fetch {repository} {name}@{ref}")
+
+        problems = compat.live_caller_problems(
+            ROOT, caller, "consumer/repo/.github/workflows/route.yml", fetch,
+            task_workflow="route.yml", transition="implementation",
+            repository="consumer/repo", delivery_ref="main")
+        self.assertIn(("consumer/repo", "router.yml", "main"), reads)
+        self.assertIn((compat.CENTRAL_REPO, "opencode-ai-task.yml", "main"), reads)
+        self.assertTrue(any("does not forward inputs.admission_comment_id" in problem
+                            for problem in problems), problems)
+        self.assertTrue(any("permission pull-requests: none < write" in problem
+                            for problem in problems), problems)
+
+    def test_live_preflight_follows_central_local_task_call(self):
+        caller = """name: central-task
+on:
+  workflow_dispatch:
+    inputs:
+      task_mode: {type: string}
+      issue_number: {type: string}
+      admission_comment_id: {type: string}
+      dry_run: {type: boolean}
+permissions: {}
+jobs:
+  task:
+    permissions: {contents: write, issues: write, pull-requests: write, checks: read}
+    uses: ./.github/workflows/opencode-ai-task.yml
+    with:
+      task_mode: ${{ inputs.task_mode }}
+      issue_number: ${{ inputs.issue_number }}
+      admission_comment_id: ${{ inputs.admission_comment_id }}
+      dry_run: ${{ inputs.dry_run }}
+"""
+        reads = []
+
+        def fetch(repository, name, ref):
+            reads.append((repository, name, ref))
+            if repository == compat.CENTRAL_REPO and name == "opencode-ai-task.yml":
+                return (ROOT / ".github/workflows/opencode-ai-task.yml").read_text()
+            raise LookupError(f"unexpected fetch {repository} {name}@{ref}")
+
+        problems = compat.live_caller_problems(
+            ROOT, caller, "central/.github/workflows/central-ai-task.yml", fetch,
+            task_workflow="central-ai-task.yml", transition="implementation",
+            repository=compat.CENTRAL_REPO, delivery_ref="main")
+        self.assertIn((compat.CENTRAL_REPO, "opencode-ai-task.yml", "main"), reads)
+        self.assertTrue(any("permission actions: none < write" in problem
+                            for problem in problems), problems)
 
 
 if __name__ == "__main__":
