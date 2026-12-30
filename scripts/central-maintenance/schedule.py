@@ -208,10 +208,6 @@ def has_priority(issue, owner=None):
                 any(PRIORITY_LABEL.match(label) for label in labels(issue)))
 
 
-DISPOSITION = re.compile(
-    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) "
-    r"head=([0-9a-f]{40}) branch=ai/issue-([1-9][0-9]*) "
-    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
 WIP_STATES = ("held", "active", "pending-retry", "stalled", "none")
 
 
@@ -243,7 +239,8 @@ def disposition_key(issue, reason):
     """
     identity = "|".join([str(issue.get("number")),
                          issue.get("pr_head") or issue.get("open_pr_head") or "",
-                         issue.get("slot_progress_at") or "", reason or ""])
+                         issue.get("slot_progress_at") or "", reason or "",
+                         str(issue.get("latest_admission") or "")])
     return hashlib.sha256(identity.encode()).hexdigest()
 
 

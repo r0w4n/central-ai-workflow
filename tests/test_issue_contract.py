@@ -542,7 +542,7 @@ class AdmissionBoundClaimTests(unittest.TestCase):
             f"key={'a' * 64} head={marker_head or head} "
             f"branch={branch or f'ai/issue-{ADMISSION_NUMBER}'} "
             f"snapshot={snapshot or admission.snapshot_sha256(ORIGINAL_ISSUE)} "
-            f"blockers={'b' * 64} -->\n### Central delivery slot released\n")
+            f"blockers={'b' * 64} admission=100 -->\n### Central delivery slot released\n")
         return {"id": comment_id, "user": dict(author or BOT),
                 "issue_url": issue_url or ISSUE_URL, "created_at": created_at,
                 "updated_at": (admission.format_time(NOW - timedelta(minutes=7))
@@ -871,8 +871,10 @@ class AdmissionBoundClaimTests(unittest.TestCase):
         head = "c" * 40
         old, old_identity = self.bound_old_claim()
         self.preserved_pr(head)
-        self.gh.comments = [self.admission_a, old,
-                            self.disposition(400, head), self.admission_b]
+        self.gh.comments = [self.admission_a, old, self.disposition(400, head)]
+        with self.assertRaisesRegex(ValueError, "Admission was released"):
+            self.verify_publication(old["id"], old_identity)
+        self.gh.comments.append(self.admission_b)
         claim_id, checksum, value = self.run_claim(200)
         self.assertEqual(value["title"], AMENDED_ISSUE["title"])
         self.assertEqual(value["admission"]["id"], 200)

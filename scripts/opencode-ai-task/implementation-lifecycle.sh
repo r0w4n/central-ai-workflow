@@ -356,16 +356,40 @@ cmd_prepare() {
     pr_number="$(jq -r '.number' <<<"${pr}")"
     pr_url="$(jq -r '.url' <<<"${pr}")"
     pr_head="$(jq -r '.headRefOid' <<<"${pr}")"
-    local pr_data
+    local pr_data issue_data
     pr_data="$(pr_json "${pr_number}")"
     verify_pr "${pr_data}"
-    { [ "$(jq -r '.draft // false' <<<"${pr_data}")" = true ] ||
-      [ "${ADMISSION_VERIFIED:-false}" = true ]; } ||
-      fail "pull request #${pr_number} is not draft; an owner handover or review owns it"
     [ "$(jq -r '.head.sha // ""' <<<"${pr_data}")" = "${pr_head}" ] ||
       fail "pull request #${pr_number} head changed while it was being read"
     [ "${pr_head}" = "${head}" ] ||
       fail "pull request #${pr_number} head ${pr_head} does not match branch ${head}"
+    if [ "$(jq -r '.draft // false' <<<"${pr_data}")" != true ]; then
+      [ "${ADMISSION_VERIFIED:-false}" = true ] && [ -n "${claim_id}" ] ||
+        fail "pull request #${pr_number} is not draft; an owner handover or review owns it"
+      read_status "${pr_number}"
+      latest_lifecycle_status "${pr_number}"
+      [ -z "${ACTIVE_LIFECYCLE_REASON}" ] && [ "${STATUS_PHASE}" != completed ] ||
+        fail "pull request #${pr_number} is active or its implementation is complete"
+      jq -e 'has("auto_merge") and .auto_merge == null and
+             ([.labels[]?.name] | index("ai-no-merge") == null)' <<<"${pr_data}" >/dev/null ||
+        fail "pull request #${pr_number} is held or auto-merge is not confirmed disarmed"
+      issue_data="$(gh api "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}")" ||
+        fail "could not verify the live issue hold"
+      jq -e '.state == "open" and (.assignees | type == "array" and length == 0) and
+             ([.labels[]?.name] | index("ai-no-merge") == null)' <<<"${issue_data}" >/dev/null ||
+        fail "issue #${ISSUE_NUMBER} is held or unavailable"
+      python3 "$(dirname "$0")/../adversarial-review/issue_contract.py" \
+        verify-publication "${REPOSITORY}" "${ISSUE_NUMBER}" "${claim_id}" "${claim_sha}" |
+        jq -e '.admission.id > 0' >/dev/null ||
+        fail "the resumed implementation no longer owns its claim"
+      GH_TOKEN="${publish_token}" gh pr ready "${pr_number}" --undo --repo "${REPOSITORY}" >/dev/null ||
+        fail "could not return pull request #${pr_number} to draft"
+      pr_data="$(pr_json "${pr_number}")"
+      verify_pr "${pr_data}"
+      jq -e --arg head "${pr_head}" \
+        '.draft == true and .head.sha == $head and has("auto_merge") and .auto_merge == null' \
+        <<<"${pr_data}" >/dev/null || fail "could not confirm the resumed draft snapshot"
+    fi
   else
     # GitHub requires at least one commit between base and head. An empty
     # marker commit is the smallest native way to open the PR before any

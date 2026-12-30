@@ -88,7 +88,10 @@ EPISODE = re.compile(
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) blocker=([0-9a-f]{64}) "
     r"owner=([0-9a-f]{16}) clarification=([0-9a-f]{16})"
     r"(?: claim=([0-9a-f]{16}))?(?: work=([0-9a-f]{16}))?"
-    r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))? -->")
+    r"(?: repo=([\w.-]+/[\w.-]+))?(?: attempt=([1-9][0-9]*))?"
+    r"(?: workflow=([A-Za-z0-9_.-]+\.yml))?"
+    r"(?: run=([1-9][0-9]*))?"
+    r"(?: caller=([0-9a-f]{64}|unknown))? -->")
 OUTCOMES = ("planned", "dispatched", "completed", "escalated", "failed",
             "ambiguous", "released")
 EPISODE_CLASSES = frozenset(DISPATCHABLE | {"escalated"})
@@ -1266,7 +1269,10 @@ def episode_records(comments, p):
                      "blocker": match[8], "owner": match[9],
                      "clarification": match[10],
                      "claim": match[11] or "none", "work": match[12] or "none",
-                     "repo": match[13] or "", "attempt": int(match[14]) if match[14] else 1})
+                     "repo": match[13] or "", "attempt": int(match[14]) if match[14] else 1,
+                     "workflow": match[15] or "",
+                     "receiver_run": int(match[16]) if match[16] else None,
+                     "caller": match[17] or ""})
     return sorted(rows, key=lambda row: row["id"])
 
 

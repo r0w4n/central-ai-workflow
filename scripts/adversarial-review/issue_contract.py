@@ -28,10 +28,6 @@ from pathlib import Path
 MARKER = re.compile(r"<!-- central-ai-issue-claim v=1 issue=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 PR_MARKER = re.compile(r"<!-- central-ai-issue-claim id=([1-9][0-9]*) sha256=([0-9a-f]{64}) -->")
 RELEASE = re.compile(r"<!-- central-ai-admission-released claim=([1-9][0-9]*) -->")
-SLOT_DISPOSITION = re.compile(
-    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) "
-    r"head=([0-9a-f]{40}) branch=ai/issue-([1-9][0-9]*) "
-    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64}) -->")
 SLOT_EVIDENCE = re.compile(
     r"<!-- central-ai-slot-evidence issue=([1-9][0-9]*) "
     r"head=([0-9a-f]{40}|none) branch=ai/issue-([1-9][0-9]*) "
@@ -220,27 +216,23 @@ def verify_publication(repo, number, claim_id, expected_digest=None):
     require(type(claim_id) is int and claim_id > 0, "Invalid issue claim ID")
     comment = api(f"repos/{repo}/issues/comments/{claim_id}")
     value, checksum = decode(comment, repo, number, expected_digest)
-    stored = value.get("admission")
-    if stored is None:
-        return value, checksum
     module = admission_module()
     comments = comment_pages(issue_path(repo, number) + "/comments?per_page=100")
-    admissions = {row["id"]: row for row in module.claim_list(
-        comments, repo, number, datetime.now(timezone.utc))}
-    own = admissions.get(stored["id"])
-    require(own is not None, "Admission comment was not found")
-    require(not own["released"], "Admission was released")
+    admissions = module.claim_list(comments, repo, number, datetime.now(timezone.utc))
     records = claim_records(comments, repo, number)
     mine = next((record for record in records if record["id"] == claim_id), None)
     require(mine is not None, "Issue claim was not found in live comments")
+    own = lifecycle_identity(mine, admissions, comments, repo, number)
+    require(own is None or not own["released"], "Admission was released")
     own_key = (module.parse_time(mine["comment"]["created_at"]), mine["id"])
+    by_id = {row["id"]: row for row in admissions}
     for other in records:
         if other["id"] == claim_id:
             continue
         identity = other["value"].get("admission")
         if identity is None:
             continue
-        row = admissions.get(identity["id"])
+        row = by_id.get(identity["id"])
         if row is None or row["released"]:
             continue
         other_key = (module.parse_time(other["comment"]["created_at"]),
@@ -412,6 +404,8 @@ def resume_witness(comments, repo, number, admission_id, delivery, before=None):
             cutoff = admission_module().parse_time(before)
         except ValueError:
             return None
+    dispositions = {comment["id"]: match for comment, match in
+                    admission_module().slot_dispositions(comments or [], repo, number)}
     for comment in comments or []:
         if not trusted(comment, repo, number):
             continue
@@ -424,10 +418,9 @@ def resume_witness(comments, repo, number, admission_id, delivery, before=None):
                 continue
         body = comment.get("body") or ""
         first = body.split("\n", 1)[0]
-        match = SLOT_DISPOSITION.fullmatch(first)
+        match = dispositions.get(comment["id"])
         if match:
-            if (int(match[1]) == number and int(match[4]) == number
-                    and match[3] == head):
+            if match[3] == head and match[7] == str(admission_id):
                 return {"kind": "slot-disposition", "id": comment.get("id"),
                         "branch": branch, "head": head,
                         "snapshot": match[5], "blockers": match[6]}

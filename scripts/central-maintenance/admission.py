@@ -176,13 +176,34 @@ def trusted_comment(comment, repository, number):
             and comment.get("created_at") == comment.get("updated_at"))
 
 
+SLOT_DISPOSITION = re.compile(
+    r"<!-- central-ai-slot-disposition issue=([1-9][0-9]*) key=([0-9a-f]{64}) "
+    r"head=([0-9a-f]{40}) branch=ai/issue-([1-9][0-9]*) "
+    r"snapshot=([0-9a-f]{64}) blockers=([0-9a-f]{64})"
+    r"(?: admission=([1-9][0-9]*|none))? -->")
+
+
+def slot_dispositions(comments, repository, number):
+    for comment in comments:
+        if not trusted_comment(comment, repository, number):
+            continue
+        first = (comment.get("body") or "").split("\n", 1)[0]
+        match = SLOT_DISPOSITION.fullmatch(first)
+        if match and int(match[1]) == int(match[4]) == number:
+            yield comment, match
+
+
 def released_ids(comments, repository, number):
     """Trusted, immutable receipts revoke the corresponding claim, not its history."""
-    return {
+    releases = {
         int(match[1]) for comment in comments
         if trusted_comment(comment, repository, number)
         and (match := RELEASE.fullmatch((comment.get("body") or "").split("\n", 1)[0]))
     }
+    releases.update(int(match[7]) for _, match in
+                    slot_dispositions(comments, repository, number)
+                    if match[7] and match[7] != "none")
+    return releases
 
 
 def verify(issue, comment, repository, now, expected_id=None, comments=()):

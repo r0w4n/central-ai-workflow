@@ -376,14 +376,40 @@ cat >"$tmp/early-bin/gh" <<FAKEGH
 echo "\$@" >>"$tmp/early-gh.log"
 jqexpr=""; prev=""
 for a in "\$@"; do [ "\$prev" = "--jq" ] && jqexpr="\$a"; prev="\$a"; done
+head="\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)"
+draft=true
+[ ! -e "$tmp/ready-pr" ] || draft=false
+if [ "\$1 \$2" = "pr ready" ]; then
+  case " \$* " in *" --undo "*) rm "$tmp/ready-pr"; exit 0 ;; esac
+  exit 1
+fi
+if [ "\$1 \$2" = "pr list" ]; then
+  printf '[{"number":5,"url":"https://example.invalid/pull/5","isDraft":%s,"headRefOid":"%s"}]\n' "\$draft" "\$head"
+  exit 0
+fi
 if [ "\${1:-}" = api ] && printf '%s ' "\$@" | grep -q -- '-X PATCH'; then
   for a in "\$@"; do case "\$a" in body=@*) cp "\${a#body=@}" "$tmp/early-pr-body.md" ;; esac; done
   exit 0
 fi
+case "\$*" in
+  */issues/comments/200) jq '.[1]' "$tmp/claim-comments.json"; exit 0 ;;
+  *--slurp*issues/5/comments*) jq '[.]' "$tmp/claim-comments.json"; exit 0 ;;
+  *"-X POST"*issues/5/comments*) printf '300\n'; exit 0 ;;
+  *issues/5/comments*) [ -n "\$jqexpr" ] || printf '[]\n'; exit 0 ;;
+  *git/matching-refs/heads/*)
+    ref="\${2#*matching-refs/}"
+    sha="\$(git --git-dir='$EARLY_BARE' rev-parse --verify "refs/\$ref" 2>/dev/null)" ||
+      exit 0
+    printf '%s\n' "\$sha"; exit 0 ;;
+  *repos/r0w4n/example/compare/*)
+    range="\${2##*/}"
+    git --git-dir='$EARLY_BARE' merge-base --is-ancestor "\${range%...*}" "\${range#*...}" || exit 1
+    printf 'ahead\n'; exit 0 ;;
+  "api repos/r0w4n/example/issues/5") printf '{"state":"open","assignees":[],"labels":[]}\n'; exit 0 ;;
+esac
 case "\$1 \$2" in
   "api repos/"*)
-    head="\$(git --git-dir='$EARLY_BARE' rev-parse refs/heads/ai/issue-5)"
-    json="\$(printf '{"state":"open","merged":false,"draft":true,"base":{"ref":"main"},"head":{"ref":"ai/issue-5","sha":"%s","repo":{"full_name":"r0w4n/example"}}}' "\$head")"
+    json="\$(printf '{"state":"open","merged":false,"draft":%s,"auto_merge":null,"labels":[],"user":{"login":"github-actions[bot]"},"body":"<!-- central-ai-generated-pr -->","base":{"ref":"main"},"head":{"ref":"ai/issue-5","sha":"%s","repo":{"full_name":"r0w4n/example"}}}' "\$draft" "\$head")"
     if [ -n "\$jqexpr" ]; then printf '%s' "\$json" | jq -r "\$jqexpr"; else printf '%s\n' "\$json"; fi
     ;;
   *) exit 1 ;;
@@ -410,6 +436,51 @@ check "incomplete checkpoint creates no second pull request" "! grep -q 'pr crea
 # deliberately makes no additional edits. Exercise real capture/export,
 # validation, revalidation and publication from the exact checkpoint SHA.
 EARLY_CHECKPOINT="$(git --git-dir="$EARLY_BARE" rev-parse refs/heads/ai/checkpoint/issue-5)"
+: >"$tmp/ready-pr"
+CLAIM_SHA="$(PYTHONPATH="$here/../central-maintenance:$here/../adversarial-review" \
+  python3 - "$tmp/claim-comments.json" <<'PY'
+import base64
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import zlib
+import admission
+import issue_contract
+
+repo = "r0w4n/example"
+now = datetime.now(timezone.utc)
+labels = [{"name": "ai-task"}]
+grant = admission.make_payload(
+    {"number": 5, "title": "Test", "body": "Implement the issue", "labels": labels},
+    repo, 1, "https://example.invalid/run/1", now)
+value = {"issue": 5, "repository": repo, "title": "Test", "body": "Implement the issue",
+         "author": "r0w4n", "labels": labels, "comments": [],
+         "admission": {"id": 100, "sha256": admission.digest(grant)}}
+checksum = issue_contract.digest(value)
+payload = base64.b64encode(zlib.compress(issue_contract.canonical(value))).decode()
+body = (f"<!-- central-ai-issue-claim v=1 issue=5 sha256={checksum} -->\n"
+        f"<!-- payload={payload} -->\n{issue_contract.NOTICE}")
+stamp = admission.format_time(now)
+metadata = {"user": {"login": "github-actions[bot]", "type": "Bot"},
+            "issue_url": f"https://api.github.com/repos/{repo}/issues/5",
+            "created_at": stamp, "updated_at": stamp}
+Path(sys.argv[1]).write_text(json.dumps([
+    {**metadata, "id": 100, "body": admission.render(grant)},
+    {**metadata, "id": 200, "body": body},
+]))
+print(checksum)
+PY
+)"
+PATH="$tmp/early-bin:$PATH" GH_TOKEN="$DUMMY_TOKEN" RUNNER_TEMP="$tmp" \
+  REPOSITORY=r0w4n/example ISSUE_NUMBER=5 BRANCH=ai/issue-5 DEFAULT_BRANCH=main \
+  BASE_SHA="$EARLY_BASE" ADMISSION_VERIFIED=true ISSUE_CLAIM_ID=200 \
+  ISSUE_CLAIM_SHA256="$CLAIM_SHA" RUN_ID=2 \
+  bash "$here/implementation-lifecycle.sh" prepare >"$tmp/resumed-prepare.out"
+check "authorised resume returns the existing PR to draft" \
+  "[ ! -e '$tmp/ready-pr' ] && grep -qx 'pr_number=5' '$tmp/resumed-prepare.out'"
+check "authorised resume retains the checkpoint as its work head" \
+  "grep -qx 'work_head=$EARLY_CHECKPOINT' '$tmp/resumed-prepare.out'"
 git clone -q --branch ai/checkpoint/issue-5 "$EARLY_BARE" "$tmp/resumed"
 git clone -q --branch ai/checkpoint/issue-5 "$EARLY_BARE" "$tmp/resumed-trusted"
 (
@@ -473,6 +544,7 @@ PATH="$tmp/early-bin:$PATH" GH_TOKEN="$DUMMY_TOKEN" \
   PUBLISH_WORK="$EARLY_WORK" ARTIFACT_DIR="$tmp/resumed-validated" \
   BRANCH=ai/issue-5 ISSUE_NUMBER=5 BASE_SHA="$EARLY_CHECKPOINT" DEFAULT_BRANCH=main \
   REPOSITORY=r0w4n/example REMOTE_URL="$EARLY_BARE" PR_NUMBER=5 PR_HEAD="$EARLY_BASE" \
+  ISSUE_CLAIM_ID=200 ISSUE_CLAIM_SHA256="$CLAIM_SHA" \
   RESUME_CHECKPOINT_SHA="$EARLY_CHECKPOINT" \
   PR_CHECKPOINT=false PR_DRAFT=true PR_BODY_FILE="$tmp/early-new-body.md" \
   bash "$here/publish-pr.sh" >"$tmp/early-complete.out" 2>"$tmp/early-complete.err" && ECRC2=0 || ECRC2=$?

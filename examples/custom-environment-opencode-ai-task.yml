@@ -37,6 +37,7 @@ on:
         description: Feedback comment ID (revision retry)
         required: false
         type: string
+      continuation_handoff_id: {description: Trusted recovery episode comment ID for a continuation revision, type: string}
       remediation_event:
         description: Remediation trigger outcome
         required: false
@@ -60,10 +61,7 @@ on:
         description: Exact target head for a confirmed sync conflict
         required: false
         type: string
-      admission_comment_id:
-        description: Trusted admission comment ID from Central's backlog scheduler
-        required: false
-        type: string
+      admission_comment_id: {description: Trusted admission comment ID from Central's backlog scheduler, type: string}
       dry_run:
         description: Run authorisation checks only
         required: false
@@ -99,6 +97,7 @@ jobs:
       issue_number: ${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}
       pr_number: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr_number) }}
       comment_id: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}
+      continuation_handoff_id: ${{ inputs.continuation_handoff_id || '' }}
       remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       conflict_head: ${{ inputs.conflict_head || '' }}

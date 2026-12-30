@@ -34,6 +34,7 @@ on:
         description: Feedback comment ID (revision retry)
         required: false
         type: string
+      continuation_handoff_id: {description: Trusted recovery episode comment ID for a continuation revision, type: string}
       remediation_event:
         description: Remediation trigger outcome
         required: false
@@ -64,9 +65,7 @@ on:
         default: true
         type: boolean
 
-# actions: write is required in remediation mode: the reusable workflow's
-# notify job dispatches bounded retries, and a nested job may never request
-# more than its caller grants (write also covers the failed-check log reads).
+# actions: write covers retry dispatch and job-log reads; callers grant no less.
 permissions:
   contents: write
   issues: write
@@ -93,6 +92,7 @@ jobs:
       issue_number: ${{ format('{0}', github.event_name == 'issues' && github.event.issue.number || inputs.issue_number) }}
       pr_number: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr_number) }}
       comment_id: ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.id || inputs.comment_id) }}
+      continuation_handoff_id: ${{ inputs.continuation_handoff_id || '' }}
       remediation_event: ${{ inputs.remediation_event || 'checks-failed' }}
       remediation_max_attempts: ${{ inputs.remediation_max_attempts || '3' }}
       conflict_head: ${{ inputs.conflict_head || '' }}
@@ -116,9 +116,7 @@ jobs:
     secrets:
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      # Required for revision and remediation modes so branch pushes trigger
-      # pull_request checks and preview workflows. Also recommended for
-      # initial PRs. The App must be installed on this repository with
-      # contents: write and pull requests: write.
+      # App credentials for branch pushes that trigger pull_request checks.
+      # Install the App with contents: write and pull requests: write.
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
